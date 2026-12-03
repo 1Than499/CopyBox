@@ -1,0 +1,9 @@
+[package]
+name = "copybox-win"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+copybox-core = { path = "../copybox-core" }
+windows.workspace = true
+windows-core.workspace = true

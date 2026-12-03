@@ -1,0 +1,106 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use copybox_core::database::DatabaseService;
+use copybox_core::i18n::tr;
+use copybox_core::settings::{get_app_root_directory, SettingsManager};
+use copybox_ui::window_host::run_app;
+use copybox_win::tray::SingleInstanceGuard;
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::HWND;
+use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
+use windows::Win32::UI::HiDpi::{
+    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
+use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONINFORMATION, MB_OK};
+
+fn show_info_box(title: &str, msg: &str) {
+    let t: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
+    let m: Vec<u16> = msg.encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        let _ = MessageBoxW(
+            HWND::default(),
+            PCWSTR(m.as_ptr()),
+            PCWSTR(t.as_ptr()),
+            MB_OK | MB_ICONINFORMATION,
+        );
+    }
+}
+
+fn install_crash_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let log_path = get_app_root_directory().join("crash.log");
+        let entry = format!(
+            "[CopyBox v4.0.0 Panic]\n{info}\n----------------------------------------\n"
+        );
+        let _ = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+            .and_then(|mut f| std::io::Write::write_all(&mut f, entry.as_bytes()));
+    }));
+}
+
+fn main() {
+    install_crash_hook();
+
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+
+    let args: Vec<String> = std::env::args().collect();
+    let self_test = args.iter().any(|a| a == "--self-test");
+    let start_silent = args.iter().any(|a| a == "--silent");
+    let custom_dir: Option<PathBuf> = args
+        .windows(2)
+        .find(|w| w[0] == "--data-dir")
+        .map(|w| PathBuf::from(&w[1]));
+
+    let settings_mgr = match custom_dir {
+        Some(dir) => SettingsManager::load_with_root(dir),
+        None => SettingsManager::load_default(),
+    };
+    let lang = settings_mgr.settings.language.clone();
+
+    let _single_guard = if self_test {
+        None
+    } else {
+        match SingleInstanceGuard::try_acquire() {
+            Some(g) => Some(g),
+            None => {
+                show_info_box(
+                    tr(&lang, "AlreadyRunningTitle"),
+                    tr(&lang, "AlreadyRunningMsg"),
+                );
+                return;
+            }
+        }
+    };
+
+    let storage_dir = settings_mgr.storage_dir();
+    let db = match DatabaseService::open(&storage_dir) {
+        Ok(d) => Arc::new(d),
+        Err(e) => {
+            show_info_box("CopyBox Database Error", &format!("Failed to open database: {e}"));
+            return;
+        }
+    };
+
+    unsafe {
+        let _ = OleInitialize(None);
+    }
+    let res = run_app(settings_mgr, db, self_test, start_silent);
+    unsafe {
+        OleUninitialize();
+    }
+
+    if let Err(err) = res {
+        let log_path = get_app_root_directory().join("crash.log");
+        let _ = std::fs::write(log_path, &err);
+        if !self_test {
+            show_info_box("CopyBox Startup Error", &err);
+        }
+    }
+}

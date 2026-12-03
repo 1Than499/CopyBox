@@ -1,19 +1,45 @@
 <div align="center">
 
-# CopyBox 📦 v3.9.0
+# CopyBox 📦 v4.0.0
 
-**面向 Windows 10 / 11 的现代化贴边毛玻璃效率抽屉 & 100% 纯本地离线隐私剪贴板管理器。**  
-*A blazingly fast, privacy-first, 100% local clipboard manager & productivity drawer for Windows 10/11 built with .NET 8 & modern Fluent Design.*
+**纯 Rust 原生打造的 Windows 10 / 11 极简贴边效率抽屉 & 100% 本地离线隐私剪贴板管理器。**  
+*A blazingly fast, zero-dependency, 100% offline clipboard manager & productivity drawer for Windows 10/11 rewritten in pure Rust + Win32 / Direct2D 1.1 / DirectWrite.*
 
-[![.NET 8](https://img.shields.io/badge/.NET-8.0-512BD4?logo=dotnet&logoColor=white)](https://dotnet.microsoft.com/)
+[![Rust](https://img.shields.io/badge/Rust-Native%20Win32%20%2F%20Direct2D-DEA584?logo=rust&logoColor=white)](https://www.rust-lang.org/)
+[![Zero Dependencies](https://img.shields.io/badge/Single--File-2.99%20MB%20%7C%20Zero%20Runtime-10B981)](#)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011-0078D4?logo=windows&logoColor=white)](https://microsoft.com/windows)
-[![Release](https://img.shields.io/badge/Release-v3.9.0-success?logo=github&logoColor=white)](https://github.com/1Than499/CopyBox/releases)
+[![Release](https://img.shields.io/badge/Release-v4.0.0-success?logo=github&logoColor=white)](https://github.com/1Than499/CopyBox/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Offline First](https://img.shields.io/badge/Privacy-100%25%20Offline-success.svg)](#)
 
-[ **✨ v3.9.0 极简重构与体验升级** ](#-v390-版本更新说明-whats-new-in-v390) | [ **⚡ v3.1.5 效率进化说明** ](#-v315-版本更新说明-whats-new-in-v315) | [ **🚀 v3.0.4 优化与修复说明** ](#-v304-版本更新说明-whats-new-in-v304) | [ **🔥 v3.0.0 旗舰大版本更新** ](#-v300-版本更新说明-whats-new-in-v300) | [ **🇨🇳 简体中文** ](#-简体中文) | [ **🇺🇸 English** ](#-english)
+[ **🦀 v4.0.0 纯 Rust 原生重写** ](#-v400-纯-rust-原生重写大版本更新说明-whats-new-in-v400) | [ **✨ v3.9.0 极简重构** ](#-v390-版本更新说明-whats-new-in-v390) | [ **⚡ v3.1.5 效率进化** ](#-v315-版本更新说明-whats-new-in-v315) | [ **🔥 v3.0.0 旗舰模块** ](#-v300-版本更新说明-whats-new-in-v300) | [ **🇨🇳 简体中文** ](#-简体中文) | [ **🇺🇸 English** ](#-english)
 
 </div>
+
+---
+
+## 🦀 v4.0.0 纯 Rust 原生重写大版本更新说明 (What's New in v4.0.0)
+
+**CopyBox v4.0.0 完成了底层架构的彻底代际跃迁**：使用 **纯 Rust + 原生 Win32 / Direct2D 1.1 / DirectWrite / WIC / WinRT / COM** 从零重写，在 **100% 保留 v3.9.0 全部 28 项功能、交互与本地数据兼容** 的前提下，彻底消除 `.NET 8 Runtime` 与 `WebView2` 依赖，并全新重设计软件图标与双形态渲染管线，实现“单文件 2.99 MB + 毫秒级瞬启 + 极低静默内存”的极致轻量化体验。
+
+### 📊 v4.0.0 (Rust Native) vs v3.9.0 (.NET 8 WPF) 实机基准对比
+
+| 维度 | v3.9.0 (C# / .NET 8 WPF) | **v4.0.0 (纯 Rust + Direct2D 1.1)** | 提升幅度 |
+| :--- | :--- | :--- | :--- |
+| **外部运行时依赖** | 需安装 `.NET 8 Desktop Runtime` | **0 外部运行时依赖**（仅链接 Windows 系统内置 DLL） | 真正任意电脑双击即跑 |
+| **单文件体积** | `28.2 MB`（自包含 `~70–90 MB`） | **`2.99 MB`**（压缩包仅 `1.58 MB`，静态内嵌 SQLite 与 7 档高清图标） | **瘦身 89%+** |
+| **冷启动 → 监听就绪** | `~450–700 ms` | **`3–7 ms`** | **提速 80×+** |
+| **后台静默内存（Private WS）** | `~14–20 MB` | **`0.05–0.53 MB`**（隐藏延迟清理缩略图并归还冷物理页） | **直降 95%+** |
+| **前台展开内存（Private WS）** | `~45–55 MB` | **`15.5–17.1 MB`**（侧边栏 / 居中双形态实测） | **降低 65%+** |
+| **旧版数据向后兼容** | — | **100% 无损覆盖升级**（直读 `settings.json` / `clipboard.db` / `images/` / `.copybox.json`） | 零迁移成本 |
+
+### 🏗️ v4.0.0 核心架构与实机体验打磨
+- **4-Crate 分层 Rust 工作区（[copybox-rs/](copybox-rs/Cargo.toml)）**：`copybox-core`（纯业务逻辑与自动化兼容单测）→ `copybox-win`（隔离全部 `unsafe` Win32/WinRT/COM 系统服务）→ `copybox-ui`（Direct2D 1.1 / DirectWrite 极简控件与 4 大原生窗体）→ `copybox-app`（单实例、Per-Monitor V2 DPI 与资源嵌入）；
+- **🎨 全新重设计「玻璃叠卡」现代软件图标**：采用宝石蓝渐变圆角底壳 + 磨砂叠卡 + 纯白剪贴板极简设计，导出 `16 / 24 / 32 / 48 / 64 / 128 / 256 px` 全 7 档真透明无毛边 `.ico`，按系统实时 DPI 精确匹配大/小尺寸帧，并同步统一居中窗口左上角矢量徽标；
+- **🪟 居中模式真四周抗锯齿 R 角 & 任务栏支持（兼容 Win10 / Win11）**：为居中形态引入 32-bit 逐像素预乘 Alpha 渲染管线（`ID2D1DCRenderTarget` + `UpdateLayeredWindow(ULW_ALPHA)` + `12px` Direct2D 圆角几何遮罩图层），6 大主题与自定义壁纸在 Win10 与 Win11 上均呈现无黑角、抗锯齿真圆角与独立背景透明度；切入居中模式稳定显示于 Windows 任务栏并支持最小化/还原；
+- **⚡ DWM VSync 丝滑侧边栏 & 120FPS 异步硬件滑块**：侧边栏滑入/滑出接入 `DwmFlush()` 垂直同步节拍，配合 `WH_MOUSE_LL` + 全局鼠标离屏自动收起（兼容管理员提权窗口）与按钮化顶栏导航；快捷看板亮度与音量滑块解耦至独立合并异步工作线程，拖动丝滑零卡顿；
+- **🖥️ 完善 Per-Monitor V2 DPI 与开机静默自启适配**：修复 `--silent` 后台开机自启在 125%/150% 高分屏下的 DPI 同步问题并完整响应 `WM_DPICHANGED`，跨多屏与动态改缩放均 100% 铺满渲染；
+- **原位平滑升级**：将新版 `CopyBox.exe` 直接放进原有 v3.x 便携目录双击启动即可无缝继承全部剪贴板历史、自定义标签、置顶条目、图片缓存与偏好设置（原 `ClipVault/` C# 源码目录亦同步保留于仓库作为参考）。
 
 ---
 
@@ -147,11 +173,11 @@
 
 <div align="center">
 
-### 📥 绿色便携免安装版下载 (小白与普通用户推荐)
-无需安装 Git，也不需要复杂的开发环境，解压即用，数据默认随程序根目录便携存储，不写系统注册表：
+### 📥 绿色便携免安装版下载 (零依赖，双击即用)
+无需安装 `.NET Runtime`、Git 或任何第三方运行库，解压即用，数据默认随程序根目录便携存储，不写系统注册表：
 
-[![Download Portable Zip](https://img.shields.io/badge/下载便携压缩包-CopyBox--v3.9.0--Portable.zip-0078D4?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/1Than499/CopyBox/releases/download/v3.9.0/CopyBox-v3.9.0-Windows-x64-Portable.zip)  
-[![Direct EXE](https://img.shields.io/badge/直接下载单文件-CopyBox.exe%20(v3.9.0)-10B981?style=for-the-badge&logo=powershell&logoColor=white)](https://github.com/1Than499/CopyBox/releases/download/v3.9.0/CopyBox.exe)
+[![Download Portable Zip](https://img.shields.io/badge/下载便携压缩包-CopyBox--v4.0.0--Portable.zip-0078D4?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/1Than499/CopyBox/releases/download/v4.0.0/CopyBox-v4.0.0-Windows-x64-Portable.zip)  
+[![Direct EXE](https://img.shields.io/badge/直接下载单文件-CopyBox.exe%20(v4.0.0%20·%202.99MB)-10B981?style=for-the-badge&logo=rust&logoColor=white)](https://github.com/1Than499/CopyBox/releases/download/v4.0.0/CopyBox.exe)
 
 *(历史版本可通过顶部 **Branches** 切换查看对应分支，或查阅右侧 [📦 GitHub Releases 发行版列表](https://github.com/1Than499/CopyBox/releases))*
 
@@ -274,41 +300,43 @@ CopyBox 3.0.0 拥有精心打磨的 Fluent 视觉系统，在双形态设置中�
 
 ---
 
-## 🛠️ 技术栈与底层架构
+## 🛠️ 技术栈与底层架构 (v4.0.0 Rust Native)
 
-- **运行平台**：[.NET 8.0 SDK](https://dotnet.microsoft.com/) (Windows Desktop)
-- **UI 框架**：原生 WPF (.NET 8 Windows 10/11，零重型第三方 UI 库依赖)
-- **底层互操作**：
-  - `AddClipboardFormatListener`：系统剪贴板高频异步监听
-  - `RegisterHotKey`：全局 `Alt + V` 低延迟唤醒
-  - `WS_EX_NOACTIVATE`：侧边栏无侵入展示（点击卡片不夺取工作窗口光标焦点）
-  - `GetCursorPos` + `SetWindowsHookEx` (WH_MOUSE_LL)：屏幕左/右边缘悬停唤醒与外部物理边界失焦识别
-  - `MonitorFromPoint` + `GetMonitorInfo` + `GetDpiForMonitor`：多显示器工作区定位与 Per-Monitor DPI 独立缩放计算
-  - `SHQueryUserNotificationState` + `GetForegroundWindow`：Direct3D 独占全屏游戏与无边框全屏应用智能防误触识别
-  - `ExtractAssociatedIcon`：可执行程序原生高清图标提取与内存缓存
-  - `Windows.Media.Control` (SMTC)：原生流媒体全局播放会话控制
-- **本地存储**：`Microsoft.Data.Sqlite`（开启 **WAL 并发预写日志模式**）
-- **打包模式**：单文件独立免安装运行文件 (Single-File Binary)
+- **核心语言与工具链**：[Rust](https://www.rust-lang.org/)（Cargo Workspace：`copybox-core` / `copybox-win` / `copybox-ui` / `copybox-app`）
+- **图形与排版引擎**：原生 **Win32 + Direct2D 1.1 + DirectWrite + WIC**（零 WebView2、零 `.NET` 运行时、零重型 UI 框架依赖）
+- **底层系统互操作（`windows` crate）**：
+  - `AddClipboardFormatListener`：系统剪贴板低开销异步监听与防自循环守卫
+  - `RegisterHotKey`：全局主热键（默认 `Alt + V`，可自定义）与自定义动作独立全局热键
+  - `ImmSetCompositionWindow`：IMM32 中文输入法候选窗光标精准跟随
+  - `IDataObject` / `IDropSource` / `DoDragDrop`：原生 COM OLE 跨应用文本、图片与文件拖放
+  - `DwmSetWindowAttribute` / `DwmExtendFrameIntoClientArea`：Windows 11 原生云母 (Mica) / 亚克力 (Acrylic) / 圆角与 0%–85% 实时透明度
+  - `MonitorFromPoint` + `GetMonitorInfoW` + `GetDpiForMonitor`：多显示器工作区定位与 Per-Monitor V2 DPI 自适应
+  - `SHQueryUserNotificationState` + `GetForegroundWindow`：Direct3D 独占全屏游戏与无边框全屏应用防误触免打扰
+  - `Windows.Media.Ocr` & `Windows.Media.Control` (GSMTC)：独立 MTA 线程运行离线识图与全局媒体会话控制
+  - `IAudioEndpointVolume` (WASAPI) & `PowrProf`：系统主音量/麦克风静音与硬件屏幕亮度双向控制
+  - `GetProcessMemoryInfo(PROCESS_MEMORY_COUNTERS_EX2)` & `EmptyWorkingSet`：原生专用工作集实时读数与一键物理页回收
+- **本地存储**：`rusqlite (bundled)` 静态内嵌 SQLite 3（开启 **WAL 并发预写日志模式**，100% 兼容旧版 `clipboard.db` / `clipvault.db`）
+- **打包形态**：零外部 DLL 依赖的单文件原生可执行程序（`2.99 MB`）
 
 ---
 
 ## 🚀 快速上手与本地编译
 
-### 1. 环境准备
-确保您的计算机已安装 [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0)。
-
-### 2. 克隆项目并编译
+### 1. 编译 v4.0.0 Rust 原生版（推荐）
+确保本机已安装 [Rust 工具链](https://rustup.rs/)（支持 `x86_64-pc-windows-gnu` 或 `x86_64-pc-windows-msvc`）：
 ```bash
 git clone https://github.com/1Than499/CopyBox.git
-cd CopyBox/ClipVault
-dotnet build -c Release
+cd CopyBox/copybox-rs
+cargo test --workspace
+cargo build -p copybox-app --release
 ```
+生成的零依赖单文件可执行程序位于 `copybox-rs/target/release/CopyBox.exe`（发布目录副本同步位于 `publish/CopyBox.exe`，双击即可运行）。
 
-### 3. 发布单文件便携免安装版
+### 2. 编译历史 v3.9.0 C# WPF 归档版（可选）
 ```bash
+cd CopyBox/ClipVault
 dotnet publish -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -o ../publish/
 ```
-生成的单文件可执行程序位于 `publish/CopyBox.exe`（直接双击即可运行，绿色免安装）。
 
 ---
 
@@ -408,15 +436,16 @@ Windows' built-in clipboard history frequently suffers from sluggish popups, slo
 
 ---
 
-## 🚀 Build from Source
+## 🚀 Build from Source (v4.0.0 Rust Native)
 
 ```bash
 git clone https://github.com/1Than499/CopyBox.git
-cd CopyBox/ClipVault
-dotnet publish -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -o ../publish/
+cd CopyBox/copybox-rs
+cargo test --workspace
+cargo build -p copybox-app --release
 ```
 
-Single-file portable executable will be generated at `publish/CopyBox.exe`.
+The standalone zero-dependency executable (`2.99 MB`) is generated at `copybox-rs/target/release/CopyBox.exe` (and staged at `publish/CopyBox.exe`).
 
 ---
 

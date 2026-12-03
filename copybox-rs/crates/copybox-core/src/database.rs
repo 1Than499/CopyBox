@@ -1,0 +1,700 @@
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime};
+
+use rusqlite::{params, Connection, OptionalExtension, Row};
+use uuid::Uuid;
+
+use crate::models::{now_iso_string, ClipboardItem, CustomTagItem, DbStats};
+
+pub struct DatabaseService {
+    inner: Mutex<DbInner>,
+}
+
+struct DbInner {
+    storage_dir: PathBuf,
+    db_path: PathBuf,
+    conn: Connection,
+}
+
+impl DatabaseService {
+    pub fn open(storage_dir: impl AsRef<Path>) -> rusqlite::Result<Self> {
+        let inner = open_inner(storage_dir.as_ref())?;
+        Ok(Self {
+            inner: Mutex::new(inner),
+        })
+    }
+
+    pub fn switch_storage_directory(&self, new_dir: impl AsRef<Path>) -> rusqlite::Result<()> {
+        let new_inner = open_inner(new_dir.as_ref())?;
+        let mut guard = self.inner.lock().unwrap();
+        *guard = new_inner;
+        Ok(())
+    }
+
+    pub fn storage_dir(&self) -> PathBuf {
+        self.inner.lock().unwrap().storage_dir.clone()
+    }
+
+    pub fn db_path(&self) -> PathBuf {
+        self.inner.lock().unwrap().db_path.clone()
+    }
+
+    pub fn insert_item(&self, item: &mut ClipboardItem) -> rusqlite::Result<i64> {
+        let guard = self.inner.lock().unwrap();
+        if item.created_at.trim().is_empty() {
+            item.created_at = now_iso_string();
+        }
+        guard.conn.execute(
+            "INSERT INTO ClipboardItems (ItemType, Content, Summary, SourceApp, SourceProcess, CreatedAt, IsPinned, CharCount, Sha256, CustomTag, OcrText)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                item.item_type,
+                item.content,
+                item.summary,
+                item.source_app,
+                item.source_process,
+                item.created_at,
+                if item.is_pinned { 1 } else { 0 },
+                item.char_count,
+                item.sha256,
+                item.custom_tag,
+                item.ocr_text,
+            ],
+        )?;
+        let id = guard.conn.last_insert_rowid();
+        item.id = id;
+        if item.is_image() {
+            item.full_image_path = guard.storage_dir.join(&item.content).to_string_lossy().into_owned();
+        }
+        Ok(id)
+    }
+
+    pub fn get_recent_items(
+        &self,
+        search: &str,
+        category: &str,
+        limit: usize,
+    ) -> rusqlite::Result<Vec<ClipboardItem>> {
+        let guard = self.inner.lock().unwrap();
+        let trimmed_search = search.trim();
+        let has_search = !trimmed_search.is_empty();
+        let search_lower = trimmed_search.to_lowercase();
+
+        let mut conditions: Vec<String> = Vec::new();
+        let mut bind_vals: Vec<String> = Vec::new();
+
+        if has_search {
+            let idx = bind_vals.len() + 1;
+            conditions.push(format!(
+                "(Content LIKE ?{idx} OR Summary LIKE ?{idx} OR SourceApp LIKE ?{idx} OR CustomTag LIKE ?{idx} OR OcrText LIKE ?{idx})"
+            ));
+            bind_vals.push(format!("%{trimmed_search}%"));
+        }
+
+        let cat = category.trim();
+        if !cat.is_empty() && !cat.eq_ignore_ascii_case("all") {
+            if cat.eq_ignore_ascii_case("pinned") {
+                conditions.push("IsPinned = 1".to_string());
+            } else if cat.len() >= 4 && cat[..4].eq_ignore_ascii_case("tag:") {
+                let tag_name = cat[4..].trim().to_string();
+                let idx = bind_vals.len() + 1;
+                conditions.push(format!("LOWER(CustomTag) = LOWER(?{idx})"));
+                bind_vals.push(tag_name);
+            } else {
+                let idx = bind_vals.len() + 1;
+                conditions.push(format!("LOWER(ItemType) = LOWER(?{idx})"));
+                bind_vals.push(cat.to_string());
+            }
+        }
+
+        let where_clause = if conditions.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", conditions.join(" AND "))
+        };
+
+        let sql = format!(
+            "SELECT Id, ItemType, Content, Summary, SourceApp, SourceProcess, CreatedAt, IsPinned, CharCount, Sha256, CustomTag, OcrText
+             FROM ClipboardItems
+             {where_clause}
+             ORDER BY IsPinned DESC, CreatedAt DESC, Id DESC
+             LIMIT {limit}"
+        );
+
+        let mut stmt = guard.conn.prepare(&sql)?;
+        let params_refs: Vec<&dyn rusqlite::ToSql> =
+            bind_vals.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+
+        let rows = stmt.query_map(params_refs.as_slice(), |row| {
+            read_item_row(row, &guard.storage_dir)
+        })?;
+
+        let mut out = Vec::new();
+        for r in rows {
+            let mut it = r?;
+            if it.is_image()
+                && has_search
+                && !it.ocr_text.trim().is_empty()
+                && it.ocr_text.to_lowercase().contains(&search_lower)
+            {
+                it.is_ocr_keyword_matched = true;
+            }
+            out.push(it);
+        }
+        Ok(out)
+    }
+
+    pub fn get_latest_item_hash(&self) -> Option<String> {
+        let guard = self.inner.lock().unwrap();
+        guard
+            .conn
+            .query_row(
+                "SELECT Sha256 FROM ClipboardItems ORDER BY CreatedAt DESC, Id DESC LIMIT 1",
+                [],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .flatten()
+    }
+
+    pub fn toggle_pin(&self, id: i64) -> rusqlite::Result<()> {
+        let guard = self.inner.lock().unwrap();
+        guard.conn.execute(
+            "UPDATE ClipboardItems SET IsPinned = CASE WHEN IsPinned = 1 THEN 0 ELSE 1 END WHERE Id = ?1",
+            params![id],
+        )?;
+        Ok(())
+    }
+
+    pub fn promote_duplicate_by_hash(
+        &self,
+        sha256: &str,
+        source_app: &str,
+        source_process: &str,
+    ) -> rusqlite::Result<Option<ClipboardItem>> {
+        if sha256.trim().is_empty() {
+            return Ok(None);
+        }
+        let guard = self.inner.lock().unwrap();
+        let found: Option<ClipboardItem> = guard
+            .conn
+            .query_row(
+                "SELECT Id, ItemType, Content, Summary, SourceApp, SourceProcess, CreatedAt, IsPinned, CharCount, Sha256, CustomTag, OcrText
+                 FROM ClipboardItems
+                 WHERE Sha256 = ?1
+                 ORDER BY CreatedAt DESC, Id DESC
+                 LIMIT 1",
+                params![sha256],
+                |row| read_item_row(row, &guard.storage_dir),
+            )
+            .optional()?;
+
+        let Some(mut item) = found else {
+            return Ok(None);
+        };
+
+        let now = now_iso_string();
+        let next_app = if source_app.is_empty() {
+            item.source_app.clone()
+        } else {
+            source_app.to_string()
+        };
+        let next_proc = if source_process.is_empty() {
+            item.source_process.clone()
+        } else {
+            source_process.to_string()
+        };
+
+        guard.conn.execute(
+            "UPDATE ClipboardItems SET CreatedAt = ?1, SourceApp = ?2, SourceProcess = ?3 WHERE Id = ?4",
+            params![now, next_app, next_proc, item.id],
+        )?;
+
+        item.created_at = now;
+        item.source_app = next_app;
+        item.source_process = next_proc;
+        Ok(Some(item))
+    }
+
+    pub fn delete_item(&self, id: i64) -> rusqlite::Result<()> {
+        let guard = self.inner.lock().unwrap();
+        guard
+            .conn
+            .execute("DELETE FROM ClipboardItems WHERE Id = ?1", params![id])?;
+        cleanup_orphan_images(&guard.conn, &guard.storage_dir);
+        Ok(())
+    }
+
+    pub fn clear_all(&self) -> rusqlite::Result<()> {
+        let guard = self.inner.lock().unwrap();
+        // Protect pinned items and tagged items from clear-all
+        guard.conn.execute(
+            "DELETE FROM ClipboardItems WHERE IsPinned = 0 AND (CustomTag IS NULL OR CustomTag = '')",
+            [],
+        )?;
+        cleanup_orphan_images(&guard.conn, &guard.storage_dir);
+        Ok(())
+    }
+
+    pub fn prune_old_items_and_orphan_images(&self, max_non_protected: i32) -> rusqlite::Result<usize> {
+        let guard = self.inner.lock().unwrap();
+        let mut deleted = 0usize;
+        if max_non_protected > 0 {
+            deleted = guard.conn.execute(
+                "DELETE FROM ClipboardItems
+                 WHERE Id IN (
+                     SELECT Id FROM ClipboardItems
+                     WHERE IsPinned = 0 AND (CustomTag IS NULL OR CustomTag = '')
+                     ORDER BY CreatedAt DESC, Id DESC
+                     LIMIT -1 OFFSET ?1
+                 )",
+                params![max_non_protected],
+            )?;
+        }
+        cleanup_orphan_images(&guard.conn, &guard.storage_dir);
+        Ok(deleted)
+    }
+
+    pub fn count_images_missing_ocr(&self) -> i64 {
+        let guard = self.inner.lock().unwrap();
+        guard
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM ClipboardItems WHERE ItemType = 'Image' AND (OcrText IS NULL OR OcrText = '')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0)
+    }
+
+    pub fn get_images_missing_ocr(&self, limit: usize) -> rusqlite::Result<Vec<ClipboardItem>> {
+        let guard = self.inner.lock().unwrap();
+        let mut stmt = guard.conn.prepare(
+            "SELECT Id, ItemType, Content, Summary, SourceApp, SourceProcess, CreatedAt, IsPinned, CharCount, Sha256, CustomTag, OcrText
+             FROM ClipboardItems
+             WHERE ItemType = 'Image' AND (OcrText IS NULL OR OcrText = '')
+             ORDER BY CreatedAt DESC, Id DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |r| read_item_row(r, &guard.storage_dir))?;
+        rows.collect()
+    }
+
+    pub fn get_pinned_and_tagged_text_items(&self) -> rusqlite::Result<Vec<ClipboardItem>> {
+        let guard = self.inner.lock().unwrap();
+        let mut stmt = guard.conn.prepare(
+            "SELECT Id, ItemType, Content, Summary, SourceApp, SourceProcess, CreatedAt, IsPinned, CharCount, Sha256, CustomTag, OcrText
+             FROM ClipboardItems
+             WHERE ItemType != 'Image' AND (IsPinned = 1 OR (CustomTag IS NOT NULL AND CustomTag != ''))
+             ORDER BY CreatedAt DESC, Id DESC",
+        )?;
+        let rows = stmt.query_map([], |r| read_item_row(r, &guard.storage_dir))?;
+        rows.collect()
+    }
+
+    pub fn merge_backup_tags_and_items(
+        &self,
+        tags: &[CustomTagItem],
+        snippets: &[ClipboardItem],
+    ) -> rusqlite::Result<usize> {
+        let guard = self.inner.lock().unwrap();
+        let mut added = 0usize;
+
+        for t in tags {
+            let name = t.tag_name.trim();
+            if name.is_empty() {
+                continue;
+            }
+            let icon = if t.tag_icon.trim().is_empty() {
+                "🏷️"
+            } else {
+                t.tag_icon.trim()
+            };
+            let created = if t.created_at.trim().is_empty() {
+                now_iso_string()
+            } else {
+                t.created_at.clone()
+            };
+            guard.conn.execute(
+                "INSERT OR IGNORE INTO CustomTags (TagName, TagIcon, SortOrder, CreatedAt) VALUES (?1, ?2, ?3, ?4)",
+                params![name, icon, t.sort_order, created],
+            )?;
+        }
+
+        for s in snippets {
+            if s.content.is_empty() || s.is_image() {
+                continue;
+            }
+            if !s.sha256.trim().is_empty() {
+                let exists: i64 = guard.conn.query_row(
+                    "SELECT COUNT(*) FROM ClipboardItems WHERE Sha256 = ?1 AND Content = ?2",
+                    params![s.sha256, s.content],
+                    |r| r.get(0),
+                )?;
+                if exists > 0 {
+                    continue;
+                }
+            }
+            let itype = if s.item_type.trim().is_empty() {
+                "Text"
+            } else {
+                s.item_type.as_str()
+            };
+            let app = if s.source_app.trim().is_empty() {
+                "BackupImport"
+            } else {
+                s.source_app.as_str()
+            };
+            let created = if s.created_at.trim().is_empty() {
+                now_iso_string()
+            } else {
+                s.created_at.clone()
+            };
+            let chars = if s.char_count > 0 {
+                s.char_count
+            } else {
+                s.content.chars().count() as i64
+            };
+            guard.conn.execute(
+                "INSERT INTO ClipboardItems (ItemType, Content, Summary, SourceApp, SourceProcess, CreatedAt, IsPinned, CharCount, Sha256, CustomTag, OcrText)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, '')",
+                params![
+                    itype,
+                    s.content,
+                    s.summary,
+                    app,
+                    s.source_process,
+                    created,
+                    if s.is_pinned { 1 } else { 0 },
+                    chars,
+                    s.sha256,
+                    s.custom_tag,
+                ],
+            )?;
+            added += 1;
+        }
+        Ok(added)
+    }
+
+    pub fn get_custom_tags(&self) -> rusqlite::Result<Vec<CustomTagItem>> {
+        let guard = self.inner.lock().unwrap();
+        let mut stmt = guard.conn.prepare(
+            "SELECT Id, TagName, TagIcon, SortOrder, CreatedAt FROM CustomTags ORDER BY SortOrder ASC, Id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(CustomTagItem {
+                id: r.get(0)?,
+                tag_name: r.get(1)?,
+                tag_icon: r.get::<_, Option<String>>(2)?.unwrap_or_else(|| "🏷️".to_string()),
+                sort_order: r.get::<_, Option<i32>>(3)?.unwrap_or(0),
+                created_at: r.get::<_, Option<String>>(4)?.unwrap_or_else(now_iso_string),
+            })
+        })?;
+        rows.collect()
+    }
+
+    pub fn add_custom_tag(&self, tag_name: &str, tag_icon: &str) -> rusqlite::Result<bool> {
+        let clean = tag_name.trim();
+        if clean.is_empty() {
+            return Ok(false);
+        }
+        let icon = if tag_icon.trim().is_empty() {
+            "🏷️"
+        } else {
+            tag_icon.trim()
+        };
+        let guard = self.inner.lock().unwrap();
+        let existing: i64 = guard.conn.query_row(
+            "SELECT COUNT(*) FROM CustomTags WHERE LOWER(TagName) = LOWER(?1)",
+            params![clean],
+            |r| r.get(0),
+        )?;
+        if existing > 0 {
+            return Ok(false);
+        }
+        guard.conn.execute(
+            "INSERT INTO CustomTags (TagName, TagIcon, SortOrder, CreatedAt)
+             VALUES (?1, ?2, (SELECT COALESCE(MAX(SortOrder), 0) + 1 FROM CustomTags), ?3)",
+            params![clean, icon, now_iso_string()],
+        )?;
+        Ok(true)
+    }
+
+    pub fn delete_custom_tag(&self, tag_name: &str) -> rusqlite::Result<()> {
+        let clean = tag_name.trim();
+        if clean.is_empty() {
+            return Ok(());
+        }
+        let mut guard = self.inner.lock().unwrap();
+        let tx = guard.conn.transaction()?;
+        tx.execute(
+            "DELETE FROM CustomTags WHERE LOWER(TagName) = LOWER(?1)",
+            params![clean],
+        )?;
+        tx.execute(
+            "UPDATE ClipboardItems SET CustomTag = '' WHERE LOWER(CustomTag) = LOWER(?1)",
+            params![clean],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn set_item_custom_tag(&self, item_id: i64, tag_name: &str) -> rusqlite::Result<()> {
+        let guard = self.inner.lock().unwrap();
+        guard.conn.execute(
+            "UPDATE ClipboardItems SET CustomTag = ?1 WHERE Id = ?2",
+            params![tag_name.trim(), item_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_item_ocr_text(&self, item_id: i64, ocr_text: &str) -> rusqlite::Result<()> {
+        let guard = self.inner.lock().unwrap();
+        guard.conn.execute(
+            "UPDATE ClipboardItems SET OcrText = ?1 WHERE Id = ?2",
+            params![ocr_text.trim(), item_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_stats(&self) -> DbStats {
+        let guard = self.inner.lock().unwrap();
+        let db_size_bytes = fs::metadata(&guard.db_path).map(|m| m.len()).unwrap_or(0);
+        let (total_count, pinned_count) = guard
+            .conn
+            .query_row(
+                "SELECT COUNT(*), COALESCE(SUM(CASE WHEN IsPinned = 1 THEN 1 ELSE 0 END), 0) FROM ClipboardItems",
+                [],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+            )
+            .unwrap_or((0, 0));
+
+        let mut image_count = 0i64;
+        let mut images_size_bytes = 0u64;
+        let images_dir = guard.storage_dir.join("images");
+        if let Ok(entries) = fs::read_dir(images_dir) {
+            for e in entries.flatten() {
+                if let Ok(md) = e.metadata() {
+                    if md.is_file() {
+                        image_count += 1;
+                        images_size_bytes += md.len();
+                    }
+                }
+            }
+        }
+
+        DbStats {
+            db_size_bytes,
+            total_count,
+            pinned_count,
+            image_count,
+            images_size_bytes,
+        }
+    }
+}
+
+fn resolve_db_path(storage_dir: &Path) -> PathBuf {
+    let default_db = storage_dir.join("clipboard.db");
+    let alias_db = storage_dir.join("clipvault.db");
+    if !default_db.exists() && alias_db.exists() {
+        alias_db
+    } else {
+        default_db
+    }
+}
+
+fn open_inner(storage_dir: &Path) -> rusqlite::Result<DbInner> {
+    let _ = fs::create_dir_all(storage_dir);
+    let _ = fs::create_dir_all(storage_dir.join("images"));
+    let db_path = resolve_db_path(storage_dir);
+    let conn = Connection::open(&db_path)?;
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA busy_timeout = 3000;
+         PRAGMA cache_size = -2000;
+
+         CREATE TABLE IF NOT EXISTS ClipboardItems (
+             Id INTEGER PRIMARY KEY AUTOINCREMENT,
+             ItemType TEXT NOT NULL,
+             Content TEXT NOT NULL,
+             Summary TEXT NOT NULL,
+             SourceApp TEXT,
+             SourceProcess TEXT,
+             CreatedAt TEXT NOT NULL,
+             IsPinned INTEGER DEFAULT 0,
+             CharCount INTEGER DEFAULT 0,
+             Sha256 TEXT,
+             CustomTag TEXT DEFAULT '',
+             OcrText TEXT DEFAULT ''
+         );
+
+         CREATE TABLE IF NOT EXISTS CustomTags (
+             Id INTEGER PRIMARY KEY AUTOINCREMENT,
+             TagName TEXT NOT NULL UNIQUE COLLATE NOCASE,
+             TagIcon TEXT DEFAULT '🏷️',
+             SortOrder INTEGER DEFAULT 0,
+             CreatedAt TEXT NOT NULL
+         );
+
+         CREATE INDEX IF NOT EXISTS idx_items_created ON ClipboardItems(CreatedAt DESC);
+         CREATE INDEX IF NOT EXISTS idx_items_sha256 ON ClipboardItems(Sha256);
+         CREATE INDEX IF NOT EXISTS idx_items_pinned ON ClipboardItems(IsPinned);",
+    )?;
+
+    ensure_v3_columns(&conn)?;
+
+    let _ = conn.execute(
+        "DELETE FROM ClipboardItems WHERE ItemType = 'Text' AND (Content LIKE 'images\\%.png' OR Content LIKE 'images/%.png')",
+        [],
+    );
+
+    seed_if_empty(&conn)?;
+
+    Ok(DbInner {
+        storage_dir: storage_dir.to_path_buf(),
+        db_path,
+        conn,
+    })
+}
+
+fn ensure_v3_columns(conn: &Connection) -> rusqlite::Result<()> {
+    let mut has_tag = false;
+    let mut has_ocr = false;
+    {
+        let mut stmt = conn.prepare("PRAGMA table_info(ClipboardItems)")?;
+        let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
+        for col in cols.flatten() {
+            if col.eq_ignore_ascii_case("CustomTag") {
+                has_tag = true;
+            } else if col.eq_ignore_ascii_case("OcrText") {
+                has_ocr = true;
+            }
+        }
+    }
+    if !has_tag {
+        conn.execute("ALTER TABLE ClipboardItems ADD COLUMN CustomTag TEXT DEFAULT ''", [])?;
+    }
+    if !has_ocr {
+        conn.execute("ALTER TABLE ClipboardItems ADD COLUMN OcrText TEXT DEFAULT ''", [])?;
+    }
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_items_custom_tag ON ClipboardItems(CustomTag)",
+        [],
+    )?;
+    Ok(())
+}
+
+fn seed_if_empty(conn: &Connection) -> rusqlite::Result<()> {
+    let count: i64 = conn.query_row("SELECT COUNT(*) FROM ClipboardItems", [], |r| r.get(0))?;
+    if count > 0 {
+        return Ok(());
+    }
+    let now = now_iso_string();
+    let seeds = [
+        (
+            "Code",
+            "{\n  \"app\": \"CopyBox\",\n  \"version\": \"4.0.0\",\n  \"engine\": \"Rust + Direct2D\"\n}",
+            "[代码] JSON Config",
+            "VS Code",
+            "Code.exe",
+        ),
+        (
+            "Text",
+            "欢迎使用 CopyBox v4.0.0 纯 Rust 原生版：极速启动、零运行时依赖、100% 本地离线。",
+            "欢迎使用 CopyBox v4.0.0 纯 Rust 原生版",
+            "CopyBox",
+            "CopyBox.exe",
+        ),
+    ];
+    for (itype, content, summary, app, proc_name) in seeds {
+        conn.execute(
+            "INSERT INTO ClipboardItems (ItemType, Content, Summary, SourceApp, SourceProcess, CreatedAt, IsPinned, CharCount, Sha256, CustomTag, OcrText)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8, '', '')",
+            params![
+                itype,
+                content,
+                summary,
+                app,
+                proc_name,
+                now,
+                content.chars().count() as i64,
+                Uuid::new_v4().simple().to_string(),
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+fn read_item_row(r: &Row<'_>, storage_dir: &Path) -> rusqlite::Result<ClipboardItem> {
+    let item_type: String = r.get(1)?;
+    let content: String = r.get(2)?;
+    let full_image_path = if item_type.eq_ignore_ascii_case("Image") {
+        storage_dir.join(&content).to_string_lossy().into_owned()
+    } else {
+        String::new()
+    };
+    Ok(ClipboardItem {
+        id: r.get(0)?,
+        item_type,
+        content,
+        summary: r.get(3)?,
+        source_app: r.get::<_, Option<String>>(4)?.unwrap_or_default(),
+        source_process: r.get::<_, Option<String>>(5)?.unwrap_or_default(),
+        created_at: r.get(6)?,
+        is_pinned: r.get::<_, i64>(7)? == 1,
+        char_count: r.get(8)?,
+        sha256: r.get::<_, Option<String>>(9)?.unwrap_or_default(),
+        custom_tag: r.get::<_, Option<String>>(10)?.unwrap_or_default(),
+        ocr_text: r.get::<_, Option<String>>(11)?.unwrap_or_default(),
+        full_image_path,
+        is_ocr_keyword_matched: false,
+    })
+}
+
+fn cleanup_orphan_images(conn: &Connection, storage_dir: &Path) {
+    let images_dir = storage_dir.join("images");
+    if !images_dir.is_dir() {
+        return;
+    }
+
+    let mut referenced: HashSet<String> = HashSet::new();
+    if let Ok(mut stmt) = conn.prepare("SELECT Content FROM ClipboardItems WHERE ItemType = 'Image'") {
+        if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+            for rel in rows.flatten() {
+                if let Some(fname) = Path::new(&rel).file_name() {
+                    referenced.insert(fname.to_string_lossy().to_ascii_lowercase());
+                }
+            }
+        }
+    }
+
+    let safe_cutoff = SystemTime::now()
+        .checked_sub(Duration::from_secs(15))
+        .unwrap_or(SystemTime::UNIX_EPOCH);
+
+    if let Ok(entries) = fs::read_dir(&images_dir) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if !p.is_file() {
+                continue;
+            }
+            let Some(name) = p.file_name() else { continue };
+            if referenced.contains(&name.to_string_lossy().to_ascii_lowercase()) {
+                continue;
+            }
+            if let Ok(md) = e.metadata() {
+                if let Ok(modified) = md.modified() {
+                    if modified < safe_cutoff {
+                        let _ = fs::remove_file(&p);
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,822 @@
+use chrono::Local;
+use copybox_core::card_meta::{analyze_card_meta, tokenize_code_preview, CodeTokenKind};
+use copybox_core::i18n::{tr, tr_fmt1};
+use copybox_core::models::ClipboardItem;
+use copybox_core::sensitive::inspect_and_mask;
+use copybox_core::theme::{compute_alphas, get_spec, PaletteSpec, Rgba};
+
+use crate::gfx::{Canvas, FontRole, RectF, TextAlign};
+use crate::icons::{draw_icon, IconKind};
+use crate::state::{AppState, FocusedField, UiAction};
+use crate::text_input::TextFieldState;
+
+pub struct ThemeRuntime {
+    pub spec: PaletteSpec,
+    pub canvas_bg: Rgba,
+    pub header_bg: Rgba,
+    pub card_bg: Rgba,
+    pub card_hover: Rgba,
+    pub border: Rgba,
+    pub text_primary: Rgba,
+    pub text_secondary: Rgba,
+    pub accent: Rgba,
+    pub accent_soft: Rgba,
+    pub danger: Rgba,
+    pub code_bg: Rgba,
+    pub input_bg: Rgba,
+}
+
+impl ThemeRuntime {
+    pub fn from_state(st: &AppState) -> Self {
+        let s = &st.settings_mgr.settings;
+        let spec = get_spec(&s.theme_mode);
+        let alphas = compute_alphas(&s.backdrop_material, s.window_opacity);
+        let accent_soft = if spec.is_light {
+            spec.accent.with_alpha(26)
+        } else {
+            spec.accent.with_alpha(38)
+        };
+        let border_a = if spec.is_light { 235 } else { 220 };
+        let input_a = alphas.card_alpha.max(150);
+        let hover_a = alphas.card_alpha.saturating_add(18);
+        Self {
+            spec,
+            canvas_bg: spec.canvas.with_alpha(alphas.canvas_alpha),
+            header_bg: spec.header.with_alpha(alphas.header_alpha),
+            card_bg: spec.surface.with_alpha(alphas.card_alpha),
+            card_hover: spec.surface_hover.with_alpha(hover_a),
+            border: spec.border.with_alpha(border_a),
+            text_primary: spec.text_primary.with_alpha(255),
+            text_secondary: spec.text_secondary.with_alpha(255),
+            accent: spec.accent.with_alpha(255),
+            accent_soft,
+            danger: Rgba::new(0xEF, 0x44, 0x44, 255),
+            code_bg: spec.code_bg.with_alpha(alphas.card_alpha.max(180)),
+            input_bg: spec.input_bg.with_alpha(input_a),
+        }
+    }
+}
+
+pub fn format_relative_time(lang: &str, item: &ClipboardItem) -> String {
+    let dt = item.parsed_created_at();
+    let secs = (Local::now() - dt).num_seconds().max(0);
+    if secs < 60 {
+        tr(lang, "TimeJustNow").to_string()
+    } else if secs < 3600 {
+        tr_fmt1(lang, "TimeMinsAgo", secs / 60)
+    } else if secs < 86_400 {
+        tr_fmt1(lang, "TimeHoursAgo", secs / 3600)
+    } else {
+        tr_fmt1(lang, "TimeDaysAgo", secs / 86_400)
+    }
+}
+
+pub fn draw_window_chrome(
+    c: &mut Canvas<'_>,
+    st: &AppState,
+    th: &ThemeRuntime,
+    bounds: RectF,
+    radius: f32,
+) {
+    let s = &st.settings_mgr.settings;
+    let is_custom = s.theme_mode.eq_ignore_ascii_case("Custom")
+        && !s.custom_background_image_path.trim().is_empty();
+    let op = copybox_core::theme::normalize_window_opacity(s.window_opacity);
+    let is_dwm_translucent = (s.backdrop_material.eq_ignore_ascii_case("Mica")
+        || s.backdrop_material.eq_ignore_ascii_case("Acrylic"))
+        && op >= 0.99;
+
+    // Centered mode (radius > 0.5) uses true per-pixel alpha UpdateLayeredWindow -> clear to alpha=0
+    // so all 4 outer R-corners are 100% transparent & razor-sharp anti-aliased on both Win10 & Win11!
+    if radius > 0.5 || is_dwm_translucent {
+        c.clear(Rgba::new(0, 0, 0, 0));
+    } else {
+        c.clear(th.spec.canvas.with_alpha(255));
+    }
+
+    if is_custom {
+        if radius > 0.5 {
+            c.fill_rounded(bounds, radius, th.spec.canvas.with_alpha(255));
+        } else {
+            c.fill_rect(bounds, th.spec.canvas.with_alpha(255));
+        }
+        c.push_clip(bounds);
+        let _ = c.draw_image_cover(&s.custom_background_image_path, bounds, 1280);
+        let ov_a = (s.background_overlay_opacity.clamp(0.15, 0.92) * 255.0).round() as u8;
+        c.fill_rect(bounds, Rgba::new(0x10, 0x10, 0x14, ov_a));
+        c.pop_clip();
+    } else if radius > 0.5 {
+        c.fill_rounded(bounds, radius, th.canvas_bg);
+    } else {
+        c.fill_rect(bounds, th.canvas_bg);
+    }
+
+    if radius <= 0.5 {
+        c.stroke_rounded(bounds.inset(0.5), 0.0, 1.0, th.border);
+    }
+}
+
+pub fn draw_icon_btn(
+    c: &Canvas<'_>,
+    st: &mut AppState,
+    th: &ThemeRuntime,
+    rect: RectF,
+    icon: IconKind,
+    active: bool,
+    danger: bool,
+    hovered: bool,
+    action: UiAction,
+) {
+    if active {
+        c.fill_rounded(rect, 6.0, th.accent_soft);
+    } else if hovered {
+        let bg = if danger {
+            Rgba::new(0xEF, 0x44, 0x44, 34)
+        } else {
+            th.card_hover
+        };
+        c.fill_rounded(rect, 6.0, bg);
+    }
+    let col = if danger && hovered {
+        th.danger
+    } else if active {
+        th.accent
+    } else if hovered {
+        th.text_primary
+    } else {
+        th.text_secondary
+    };
+    let ir = RectF::new(
+        rect.x + (rect.w - 14.0) * 0.5,
+        rect.y + (rect.h - 14.0) * 0.5,
+        14.0,
+        14.0,
+    );
+    draw_icon(c, icon, ir, col);
+    st.push_hit(rect, action, true);
+}
+
+pub fn draw_pill_btn(
+    c: &Canvas<'_>,
+    st: &mut AppState,
+    th: &ThemeRuntime,
+    rect: RectF,
+    label: &str,
+    active: bool,
+    primary_accent: bool,
+    danger: bool,
+    hovered: bool,
+    action: UiAction,
+) {
+    let (bg, border, fg) = if primary_accent {
+        (
+            if hovered {
+                Rgba::new(
+                    th.accent.r.saturating_add(14),
+                    th.accent.g.saturating_add(14),
+                    th.accent.b.saturating_add(14),
+                    255,
+                )
+            } else {
+                th.accent
+            },
+            th.accent,
+            Rgba::new(255, 255, 255, 255),
+        )
+    } else if danger {
+        (
+            if hovered {
+                Rgba::new(0xEF, 0x44, 0x44, 42)
+            } else {
+                Rgba::new(0xEF, 0x44, 0x44, 22)
+            },
+            Rgba::new(0xEF, 0x44, 0x44, 110),
+            th.danger,
+        )
+    } else if active {
+        (th.accent_soft, th.accent.with_alpha_override(115), th.accent)
+    } else if hovered {
+        (th.card_hover, th.border, th.text_primary)
+    } else {
+        (th.card_bg, th.border, th.text_secondary)
+    };
+    c.fill_rounded(rect, 6.0, bg);
+    c.stroke_rounded(rect.inset(0.5), 6.0, 1.0, border);
+    c.draw_text(
+        label,
+        RectF::new(rect.x + 6.0, rect.y, (rect.w - 12.0).max(4.0), rect.h),
+        if active || primary_accent {
+            FontRole::Ui115Med
+        } else {
+            FontRole::Ui115
+        },
+        fg,
+        TextAlign::Center,
+        true,
+    );
+    st.push_hit(rect, action, true);
+}
+
+pub fn draw_segmented(
+    c: &Canvas<'_>,
+    st: &mut AppState,
+    th: &ThemeRuntime,
+    rect: RectF,
+    items: &[(&str, bool, UiAction)],
+    hover_pt: Option<(f32, f32)>,
+) {
+    if items.is_empty() {
+        return;
+    }
+    c.fill_rounded(rect, 7.0, th.input_bg);
+    c.stroke_rounded(rect.inset(0.5), 7.0, 1.0, th.border);
+    let pad = 2.0;
+    let cell_w = (rect.w - pad * 2.0) / items.len() as f32;
+    for (i, (label, active, action)) in items.iter().enumerate() {
+        let cr = RectF::new(
+            rect.x + pad + i as f32 * cell_w,
+            rect.y + pad,
+            cell_w,
+            rect.h - pad * 2.0,
+        );
+        let hov = hover_pt.map(|(x, y)| cr.contains(x, y)).unwrap_or(false);
+        if *active {
+            c.fill_rounded(cr, 5.0, th.card_bg);
+            c.stroke_rounded(cr.inset(0.5), 5.0, 1.0, th.border);
+        } else if hov {
+            c.fill_rounded(cr, 5.0, th.card_hover);
+        }
+        c.draw_text(
+            label,
+            cr,
+            if *active {
+                FontRole::Ui115Med
+            } else {
+                FontRole::Ui115
+            },
+            if *active || hov {
+                th.text_primary
+            } else {
+                th.text_secondary
+            },
+            TextAlign::Center,
+            true,
+        );
+        st.push_hit(cr, action.clone(), true);
+    }
+}
+
+pub fn draw_toggle_row(
+    c: &Canvas<'_>,
+    st: &mut AppState,
+    th: &ThemeRuntime,
+    rect: RectF,
+    label: &str,
+    checked: bool,
+    hover_pt: Option<(f32, f32)>,
+    action: UiAction,
+) {
+    let hov = hover_pt.map(|(x, y)| rect.contains(x, y)).unwrap_or(false);
+    if hov {
+        c.fill_rounded(rect, 6.0, th.card_hover);
+    }
+    c.draw_text(
+        label,
+        RectF::new(rect.x + 6.0, rect.y, (rect.w - 48.0).max(20.0), rect.h),
+        FontRole::Ui115,
+        th.text_primary,
+        TextAlign::Left,
+        true,
+    );
+    let sw_w = 32.0;
+    let sw_h = 18.0;
+    let sw = RectF::new(
+        rect.x + rect.w - sw_w - 6.0,
+        rect.y + (rect.h - sw_h) * 0.5,
+        sw_w,
+        sw_h,
+    );
+    let track_col = if checked {
+        th.accent
+    } else if th.spec.is_light {
+        Rgba::new(0xCB, 0xCB, 0xD2, 255)
+    } else {
+        Rgba::new(0x34, 0x34, 0x3E, 255)
+    };
+    c.fill_rounded(sw, 9.0, track_col);
+    let kx = if checked {
+        sw.x + sw.w - 9.0
+    } else {
+        sw.x + 9.0
+    };
+    c.fill_circle(kx, sw.y + sw.h * 0.5, 6.5, Rgba::new(255, 255, 255, 255));
+    st.push_hit(rect, action, true);
+}
+
+pub fn draw_slider_row(
+    c: &Canvas<'_>,
+    st: &mut AppState,
+    th: &ThemeRuntime,
+    rect: RectF,
+    icon: Option<IconKind>,
+    label: &str,
+    value_text: &str,
+    ratio: f32,
+    action: UiAction,
+) -> RectF {
+    let r = ratio.clamp(0.0, 1.0);
+    let mut lx = rect.x + 4.0;
+    if let Some(ic) = icon {
+        draw_icon(
+            c,
+            ic,
+            RectF::new(lx, rect.y + 3.0, 14.0, 14.0),
+            th.text_secondary,
+        );
+        lx += 20.0;
+    }
+    c.draw_text(
+        label,
+        RectF::new(lx, rect.y, rect.w * 0.55, 20.0),
+        FontRole::Ui115,
+        th.text_primary,
+        TextAlign::Left,
+        true,
+    );
+    c.draw_text(
+        value_text,
+        RectF::new(rect.x + rect.w - 56.0, rect.y, 52.0, 20.0),
+        FontRole::Mono10,
+        th.text_secondary,
+        TextAlign::Right,
+        true,
+    );
+
+    let track_hit = RectF::new(rect.x + 4.0, rect.y + 20.0, rect.w - 8.0, 18.0);
+    let ty = track_hit.y + track_hit.h * 0.5;
+    let bar = RectF::new(track_hit.x, ty - 2.0, track_hit.w, 4.0);
+    c.fill_rounded(bar, 2.0, th.border);
+    let fill_w = (bar.w * r).max(4.0);
+    c.fill_rounded(RectF::new(bar.x, bar.y, fill_w, bar.h), 2.0, th.accent);
+
+    let tx = bar.x + bar.w * r;
+    c.fill_circle(tx, ty, 6.0, Rgba::new(255, 255, 255, 255));
+    c.stroke_circle(tx, ty, 6.0, 1.5, th.accent);
+    st.push_hit(track_hit, action, true);
+    track_hit
+}
+
+pub fn draw_text_input(
+    c: &Canvas<'_>,
+    st: &mut AppState,
+    th: &ThemeRuntime,
+    rect: RectF,
+    field: FocusedField,
+    state: &TextFieldState,
+    placeholder: &str,
+    leading_icon: Option<IconKind>,
+    multiline: bool,
+) {
+    let focused = st.focused == field;
+    c.fill_rounded(rect, 7.0, th.input_bg);
+    c.stroke_rounded(
+        rect.inset(0.5),
+        7.0,
+        1.0,
+        if focused { th.accent } else { th.border },
+    );
+
+    let mut tx = rect.x + 10.0;
+    if let Some(ic) = leading_icon {
+        draw_icon(
+            c,
+            ic,
+            RectF::new(rect.x + 9.0, rect.y + (rect.h - 14.0) * 0.5, 14.0, 14.0),
+            if focused {
+                th.accent
+            } else {
+                th.text_secondary
+            },
+        );
+        tx += 20.0;
+    }
+
+    let text_rect = RectF::new(
+        tx,
+        if multiline { rect.y + 6.0 } else { rect.y },
+        (rect.x + rect.w - tx - 10.0).max(16.0),
+        if multiline {
+            (rect.h - 12.0).max(16.0)
+        } else {
+            rect.h
+        },
+    );
+
+    let role = if multiline {
+        FontRole::Ui12
+    } else {
+        FontRole::Ui115
+    };
+    if state.text.is_empty() {
+        c.draw_text(
+            placeholder,
+            text_rect,
+            role,
+            th.text_secondary.with_alpha_override(165),
+            TextAlign::Left,
+            !multiline,
+        );
+    } else {
+        c.draw_text(
+            &state.text,
+            text_rect,
+            role,
+            th.text_primary,
+            TextAlign::Left,
+            !multiline,
+        );
+    }
+
+    if focused {
+        let prefix = state.prefix_up_to_cursor();
+        let last_line = prefix.rsplit('\n').next().unwrap_or("");
+        let line_idx = if multiline {
+            prefix.matches('\n').count() as f32
+        } else {
+            0.0
+        };
+        let cx_off = c.gfx.measure_text_width(last_line, role);
+        let cx = (text_rect.x + cx_off).min(text_rect.x + text_rect.w - 1.0);
+        let cy1 = if multiline {
+            (text_rect.y + line_idx * 17.0).min(text_rect.y + text_rect.h - 14.0)
+        } else {
+            rect.y + (rect.h - 15.0) * 0.5
+        };
+        c.draw_line(cx, cy1, cx, cy1 + 15.0, 1.3, th.accent);
+        st.caret_anchor_dip = (cx, cy1 + 18.0);
+    }
+
+    st.push_hit(rect, UiAction::FocusField(field), false);
+}
+
+pub fn draw_card(
+    c: &mut Canvas<'_>,
+    st: &mut AppState,
+    th: &ThemeRuntime,
+    rect: RectF,
+    idx: usize,
+    hover_pt: Option<(f32, f32)>,
+    compact_grid: bool,
+) {
+    let item = match st.cards.get(idx) {
+        Some(it) => it.clone(),
+        None => return,
+    };
+    let lang = st.lang().to_string();
+    let is_selected = st.selected_index == idx;
+    let is_hovered = hover_pt.map(|(x, y)| rect.contains(x, y)).unwrap_or(false);
+    if is_hovered {
+        st.hovered_card_idx = Some(idx);
+    }
+
+    let bg = if is_hovered { th.card_hover } else { th.card_bg };
+    let border = if is_selected {
+        th.accent
+    } else if item.is_pinned {
+        th.accent.with_alpha_override(110)
+    } else {
+        th.border
+    };
+    c.fill_rounded(rect, 8.0, bg);
+    c.stroke_rounded(rect.inset(0.5), 8.0, if is_selected { 1.3 } else { 1.0 }, border);
+
+    // Base card hit zone (added BEFORE top-right action buttons so buttons win hit-test)
+    st.push_card_hit(rect, idx);
+
+    // Smart metadata & sensitive detection
+    let meta = analyze_card_meta(&item.content, item.is_image(), item.is_file());
+    let sens = if !item.is_image() && !item.is_file() && st.settings_mgr.settings.auto_mask_sensitive_data {
+        let ins = inspect_and_mask(&item.content);
+        if ins.is_sensitive { Some(ins) } else { None }
+    } else {
+        None
+    };
+    let is_masked = sens.is_some() && !st.revealed_masks.contains(&item.id);
+    let in_queue = st.paste_queue.iter().any(|q| q.id == item.id);
+
+    // Top metadata row (20px)
+    let pad_x = 10.0;
+    let top_y = rect.y + 7.0;
+    let mut chip_x = rect.x + pad_x;
+
+    // Pinned accent dot
+    if item.is_pinned {
+        c.fill_circle(chip_x + 3.5, top_y + 9.0, 3.0, th.accent);
+        chip_x += 11.0;
+    }
+
+    // Tag pill
+    if item.has_custom_tag() {
+        let tw = (c.gfx.measure_text_width(&item.custom_tag, FontRole::Ui10) + 12.0).min(86.0);
+        let tr_rect = RectF::new(chip_x, top_y + 1.0, tw, 16.0);
+        c.fill_rounded(tr_rect, 4.0, th.accent_soft);
+        c.draw_text(
+            &item.custom_tag,
+            RectF::new(tr_rect.x + 5.0, tr_rect.y, tr_rect.w - 10.0, tr_rect.h),
+            FontRole::Ui10,
+            th.accent,
+            TextAlign::Center,
+            true,
+        );
+        chip_x += tw + 5.0;
+    }
+
+    // OCR matched badge
+    if item.is_ocr_keyword_matched {
+        let badge = tr(&lang, "OcrMatchedBadge");
+        let bw = 32.0;
+        let br = RectF::new(chip_x, top_y + 1.0, bw, 16.0);
+        c.fill_rounded(br, 4.0, Rgba::new(0x10, 0xB9, 0x81, 36));
+        c.draw_text(
+            badge,
+            br,
+            FontRole::Ui10,
+            Rgba::new(0x10, 0xB9, 0x81, 255),
+            TextAlign::Center,
+            true,
+        );
+        chip_x += bw + 5.0;
+    }
+
+    // Sensitive badge
+    if let Some(ref sk) = sens {
+        let label = tr(&lang, sk.badge_key);
+        let bw = (c.gfx.measure_text_width(label, FontRole::Ui10) + 12.0).min(68.0);
+        let br = RectF::new(chip_x, top_y + 1.0, bw, 16.0);
+        c.fill_rounded(br, 4.0, Rgba::new(0xF5, 0x9E, 0x0B, 34));
+        c.draw_text(
+            label,
+            br,
+            FontRole::Ui10,
+            Rgba::new(0xF5, 0x9E, 0x0B, 255),
+            TextAlign::Center,
+            true,
+        );
+        chip_x += bw + 5.0;
+    }
+
+    // Queue badge
+    if in_queue {
+        let br = RectF::new(chip_x, top_y + 1.0, 20.0, 16.0);
+        c.fill_rounded(br, 4.0, th.accent_soft);
+        c.draw_text("Q", br, FontRole::Ui10, th.accent, TextAlign::Center, true);
+        chip_x += 24.0;
+    }
+
+    // Source app quiet label when room permits
+    if !item.source_app.is_empty() && !is_hovered {
+        let avail = (rect.x + rect.w - 86.0 - chip_x).max(0.0);
+        if avail > 36.0 {
+            c.draw_text(
+                &item.source_app,
+                RectF::new(chip_x, top_y, avail, 18.0),
+                FontRole::Ui10,
+                th.text_secondary.with_alpha_override(190),
+                TextAlign::Left,
+                true,
+            );
+        }
+    }
+
+    // Right side of top row: either hover action bar or quiet timestamp + [1..9] shortcut badge
+    if is_hovered {
+        let mut bx = rect.x + rect.w - 8.0;
+        let btn_s = 21.0;
+        let by = top_y - 2.0;
+
+        let mut push_btn = |c: &Canvas<'_>, st: &mut AppState, icon: IconKind, active: bool, danger: bool, act: UiAction| {
+            bx -= btn_s;
+            let r = RectF::new(bx, by, btn_s, btn_s);
+            let h = hover_pt.map(|(x, y)| r.contains(x, y)).unwrap_or(false);
+            draw_icon_btn(c, st, th, r, icon, active, danger, h, act);
+            bx -= 2.0;
+        };
+
+        push_btn(c, st, IconKind::Trash, false, true, UiAction::CardDelete(item.id));
+        push_btn(c, st, IconKind::More, false, false, UiAction::CardContextMenu(item.id));
+        push_btn(c, st, IconKind::Tag, item.has_custom_tag(), false, UiAction::CardAssignTagMenu(item.id));
+        push_btn(c, st, IconKind::Pin, item.is_pinned, false, UiAction::CardTogglePin(item.id));
+        push_btn(c, st, IconKind::Copy, false, false, UiAction::CardCopy(item.id));
+
+        if item.is_image() {
+            push_btn(c, st, IconKind::PinScreen, false, false, UiAction::CardPinScreen(item.id));
+            push_btn(c, st, IconKind::Ocr, item.has_ocr_text(), false, UiAction::CardExtractOcr(item.id));
+        } else if meta.extracted_url.is_some() {
+            push_btn(c, st, IconKind::Link, false, false, UiAction::CardOpenUrl(item.id));
+        } else if sens.is_some() {
+            push_btn(c, st, IconKind::Eye, !is_masked, false, UiAction::CardToggleMask(item.id));
+        }
+    } else {
+        let mut rx = rect.x + rect.w - 10.0;
+        if idx < 9 {
+            let bw = 16.0;
+            let br = RectF::new(rx - bw, top_y + 1.0, bw, 16.0);
+            c.fill_rounded(br, 4.0, th.input_bg);
+            c.stroke_rounded(br.inset(0.5), 4.0, 1.0, th.border);
+            c.draw_text(
+                &(idx + 1).to_string(),
+                br,
+                FontRole::Mono10,
+                th.text_secondary,
+                TextAlign::Center,
+                true,
+            );
+            rx -= bw + 6.0;
+        }
+        let rel = format_relative_time(&lang, &item);
+        c.draw_text(
+            &rel,
+            RectF::new(rx - 68.0, top_y, 68.0, 18.0),
+            FontRole::Ui10,
+            th.text_secondary.with_alpha_override(185),
+            TextAlign::Right,
+            true,
+        );
+    }
+
+    // Body region
+    let body = RectF::new(
+        rect.x + pad_x,
+        rect.y + 30.0,
+        rect.w - pad_x * 2.0,
+        (rect.h - 38.0).max(20.0),
+    );
+
+    if item.is_image() {
+        let has_ocr = item.has_ocr_text();
+        let img_rect = if has_ocr {
+            RectF::new(body.x, body.y, body.w, (body.h - 18.0).max(32.0))
+        } else {
+            body
+        };
+        c.fill_rounded(img_rect, 6.0, th.input_bg);
+        let ok = c.draw_image_fit(&item.full_image_path, img_rect.inset(2.0), 420);
+        if !ok {
+            c.draw_text(
+                &item.summary,
+                img_rect,
+                FontRole::Ui115,
+                th.text_secondary,
+                TextAlign::Center,
+                true,
+            );
+        }
+        if has_ocr {
+            let ocr_line = item.ocr_text.replace(['\r', '\n'], " ");
+            c.draw_text(
+                &ocr_line,
+                RectF::new(body.x, img_rect.y + img_rect.h + 3.0, body.w, 15.0),
+                FontRole::Ui10,
+                th.text_secondary,
+                TextAlign::Left,
+                true,
+            );
+        }
+    } else if let Some(swatch) = meta.color_swatch {
+        let sw = RectF::new(body.x, body.y + 4.0, 36.0, 36.0);
+        c.fill_rounded(sw, 8.0, swatch);
+        c.stroke_rounded(sw.inset(0.5), 8.0, 1.0, th.border);
+        c.draw_text(
+            item.content.trim(),
+            RectF::new(body.x + 46.0, body.y + 4.0, body.w - 46.0, 20.0),
+            FontRole::Mono11,
+            th.text_primary,
+            TextAlign::Left,
+            true,
+        );
+        c.draw_text(
+            &format!("RGB({}, {}, {})", swatch.r, swatch.g, swatch.b),
+            RectF::new(body.x + 46.0, body.y + 24.0, body.w - 46.0, 16.0),
+            FontRole::Ui105,
+            th.text_secondary,
+            TextAlign::Left,
+            true,
+        );
+    } else if is_masked {
+        let masked = &sens.as_ref().unwrap().masked_text;
+        c.draw_text(
+            masked,
+            body,
+            FontRole::Mono11,
+            th.text_secondary,
+            TextAlign::Left,
+            false,
+        );
+    } else if item.is_code() || meta.is_json {
+        c.fill_rounded(body, 6.0, th.code_bg);
+        c.stroke_rounded(body.inset(0.5), 6.0, 1.0, th.border.with_alpha_override(120));
+        let tokens = tokenize_code_preview(&item.content);
+        let mut runs: Vec<(&str, Rgba)> = Vec::with_capacity(tokens.len());
+        for tk in &tokens {
+            let col = match tk.kind {
+                CodeTokenKind::Key => th.spec.code_key.with_alpha(255),
+                CodeTokenKind::Colon | CodeTokenKind::Brace => th.spec.code_brace.with_alpha(255),
+                CodeTokenKind::StringLit => th.spec.code_str.with_alpha(255),
+                CodeTokenKind::NumberOrKeyword => th.spec.code_num.with_alpha(255),
+                CodeTokenKind::Plain => th.spec.code_text.with_alpha(255),
+            };
+            runs.push((tk.text.as_str(), col));
+        }
+        c.draw_colored_runs(&runs, body.inset(6.0), FontRole::Mono11);
+    } else {
+        let preview = if item.is_file() {
+            if !item.summary.is_empty() {
+                item.summary.as_str()
+            } else {
+                item.content.as_str()
+            }
+        } else {
+            item.content.as_str()
+        };
+        let snippet: String = if preview.chars().count() > 260 {
+            let mut s: String = preview.chars().take(260).collect();
+            s.push_str("...");
+            s
+        } else {
+            preview.to_string()
+        };
+        c.draw_text(
+            &snippet,
+            body,
+            if compact_grid {
+                FontRole::Ui12
+            } else {
+                FontRole::Ui12
+            },
+            if meta.extracted_url.is_some() {
+                th.accent
+            } else {
+                th.text_primary
+            },
+            TextAlign::Left,
+            false,
+        );
+    }
+}
+
+pub fn draw_scrollbar(
+    c: &Canvas<'_>,
+    th: &ThemeRuntime,
+    track: RectF,
+    scroll_y: f32,
+    max_scroll: f32,
+) {
+    if max_scroll <= 1.0 || track.h < 24.0 {
+        return;
+    }
+    let total_h = track.h + max_scroll;
+    let thumb_h = ((track.h / total_h) * track.h).clamp(24.0, track.h * 0.75);
+    let ratio = (scroll_y / max_scroll).clamp(0.0, 1.0);
+    let ty = track.y + (track.h - thumb_h) * ratio;
+    c.fill_rounded(
+        RectF::new(track.x + track.w - 4.5, ty, 3.0, thumb_h),
+        1.5,
+        th.text_secondary.with_alpha_override(95),
+    );
+}
+
+pub fn draw_toast(c: &Canvas<'_>, st: &mut AppState, th: &ThemeRuntime, bounds: RectF) {
+    let Some(msg) = st.active_toast().map(|s| s.to_string()) else {
+        return;
+    };
+    let tw = (c.gfx.measure_text_width(&msg, FontRole::Ui115Med) + 28.0).clamp(80.0, bounds.w - 40.0);
+    let th_h = 28.0;
+    let r = RectF::new(
+        bounds.x + (bounds.w - tw) * 0.5,
+        bounds.y + bounds.h - 42.0 - th_h,
+        tw,
+        th_h,
+    );
+    let bg = if th.spec.is_light {
+        Rgba::new(0x1D, 0x1D, 0x1F, 236)
+    } else {
+        Rgba::new(0xF4, 0xF4, 0xF5, 240)
+    };
+    let fg = if th.spec.is_light {
+        Rgba::new(255, 255, 255, 255)
+    } else {
+        Rgba::new(0x11, 0x11, 0x14, 255)
+    };
+    c.fill_rounded(r, 14.0, bg);
+    c.draw_text(&msg, r, FontRole::Ui115Med, fg, TextAlign::Center, true);
+}
+
+pub trait RgbaAlphaExt {
+    fn with_alpha_override(self, a: u8) -> Rgba;
+}
+
+impl RgbaAlphaExt for Rgba {
+    fn with_alpha_override(self, a: u8) -> Rgba {
+        Rgba::new(self.r, self.g, self.b, a)
+    }
+}

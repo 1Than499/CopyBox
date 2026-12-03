@@ -1,0 +1,964 @@
+use std::collections::HashMap;
+use std::mem::{size_of, ManuallyDrop};
+use std::path::Path;
+use std::ptr;
+
+use copybox_core::theme::Rgba;
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
+    D2D_SIZE_U,
+};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1CreateFactory, ID2D1Bitmap, ID2D1DCRenderTarget, ID2D1Factory, ID2D1Geometry,
+    ID2D1HwndRenderTarget, ID2D1RenderTarget, ID2D1SolidColorBrush,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS,
+    D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
+    D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE, D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+};
+use windows::Win32::Graphics::Gdi::{
+    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, AC_SRC_ALPHA,
+    AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP,
+    HDC, HGDIOBJ,
+};
+use windows::Win32::UI::WindowsAndMessaging::{UpdateLayeredWindow, ULW_ALPHA};
+use windows::Win32::Graphics::DirectWrite::{
+    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout,
+    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+    DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+    DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TRIMMING,
+    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Imaging::{
+    CLSID_WICImagingFactory, GUID_ContainerFormatPng, GUID_WICPixelFormat32bppPBGRA,
+    IWICImagingFactory, WICBitmapCacheOnDemand, WICBitmapDitherTypeNone, WICBitmapEncoderNoCache,
+    WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnLoad,
+};
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RectF {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl RectF {
+    pub const fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
+        Self { x, y, w, h }
+    }
+
+    pub fn contains(self, px: f32, py: f32) -> bool {
+        px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
+    }
+
+    pub fn to_d2d(self) -> D2D_RECT_F {
+        D2D_RECT_F {
+            left: self.x,
+            top: self.y,
+            right: self.x + self.w,
+            bottom: self.y + self.h,
+        }
+    }
+
+    pub fn inset(self, pad: f32) -> Self {
+        Self::new(
+            self.x + pad,
+            self.y + pad,
+            (self.w - pad * 2.0).max(0.0),
+            (self.h - pad * 2.0).max(0.0),
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextAlign {
+    Left,
+    Center,
+    Right,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FontRole {
+    Title13Semi,
+    Ui12,
+    Ui115,
+    Ui115Med,
+    Ui105,
+    Ui10,
+    Mono11,
+    Mono10,
+}
+
+pub struct GfxContext {
+    pub d2d: ID2D1Factory,
+    pub dwrite: IDWriteFactory,
+    pub wic: IWICImagingFactory,
+    pub fmt_title_13: IDWriteTextFormat,
+    pub fmt_ui_12: IDWriteTextFormat,
+    pub fmt_ui_115: IDWriteTextFormat,
+    pub fmt_ui_115_med: IDWriteTextFormat,
+    pub fmt_ui_105: IDWriteTextFormat,
+    pub fmt_ui_10: IDWriteTextFormat,
+    pub fmt_mono_11: IDWriteTextFormat,
+    pub fmt_mono_10: IDWriteTextFormat,
+}
+
+impl GfxContext {
+    pub fn new() -> windows::core::Result<Self> {
+        unsafe {
+            let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+            let wic: IWICImagingFactory =
+                CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_ALL)?;
+
+            let mk = |family: PCWSTR, weight, size: f32, wrap: bool| -> windows::core::Result<IDWriteTextFormat> {
+                let f = dwrite.CreateTextFormat(
+                    family,
+                    None,
+                    weight,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    size,
+                    w!("zh-CN"),
+                )?;
+                let _ = f.SetWordWrapping(if wrap {
+                    DWRITE_WORD_WRAPPING_WRAP
+                } else {
+                    DWRITE_WORD_WRAPPING_NO_WRAP
+                });
+                let trim = DWRITE_TRIMMING {
+                    granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                    delimiter: 0,
+                    delimiterCount: 0,
+                };
+                if let Ok(ellipsis) = dwrite.CreateEllipsisTrimmingSign(&f) {
+                    let _ = f.SetTrimming(&trim, &ellipsis);
+                }
+                Ok(f)
+            };
+
+            let ui = w!("Microsoft YaHei UI");
+            let mono = w!("Cascadia Mono");
+
+            Ok(Self {
+                fmt_title_13: mk(ui, DWRITE_FONT_WEIGHT_SEMI_BOLD, 13.0, false)?,
+                fmt_ui_12: mk(ui, DWRITE_FONT_WEIGHT_REGULAR, 12.0, true)?,
+                fmt_ui_115: mk(ui, DWRITE_FONT_WEIGHT_REGULAR, 11.5, false)?,
+                fmt_ui_115_med: mk(ui, DWRITE_FONT_WEIGHT_MEDIUM, 11.5, false)?,
+                fmt_ui_105: mk(ui, DWRITE_FONT_WEIGHT_REGULAR, 10.5, false)?,
+                fmt_ui_10: mk(ui, DWRITE_FONT_WEIGHT_REGULAR, 10.0, false)?,
+                fmt_mono_11: mk(mono, DWRITE_FONT_WEIGHT_REGULAR, 11.0, true)?,
+                fmt_mono_10: mk(mono, DWRITE_FONT_WEIGHT_REGULAR, 10.0, false)?,
+                d2d,
+                dwrite,
+                wic,
+            })
+        }
+    }
+
+    pub fn format(&self, role: FontRole) -> &IDWriteTextFormat {
+        match role {
+            FontRole::Title13Semi => &self.fmt_title_13,
+            FontRole::Ui12 => &self.fmt_ui_12,
+            FontRole::Ui115 => &self.fmt_ui_115,
+            FontRole::Ui115Med => &self.fmt_ui_115_med,
+            FontRole::Ui105 => &self.fmt_ui_105,
+            FontRole::Ui10 => &self.fmt_ui_10,
+            FontRole::Mono11 => &self.fmt_mono_11,
+            FontRole::Mono10 => &self.fmt_mono_10,
+        }
+    }
+
+    pub fn create_hwnd_target(
+        &self,
+        hwnd: HWND,
+        width_px: u32,
+        height_px: u32,
+        dpi: f32,
+    ) -> windows::core::Result<ID2D1HwndRenderTarget> {
+        unsafe {
+            let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: dpi,
+                dpiY: dpi,
+                ..Default::default()
+            };
+            let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
+                hwnd,
+                pixelSize: D2D_SIZE_U {
+                    width: width_px.max(1),
+                    height: height_px.max(1),
+                },
+                presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+            };
+            let rt = self.d2d.CreateHwndRenderTarget(&rt_props, &hwnd_props)?;
+            rt.SetDpi(dpi, dpi);
+            rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            Ok(rt)
+        }
+    }
+
+    pub fn measure_text_width(&self, text: &str, role: FontRole) -> f32 {
+        if text.is_empty() {
+            return 0.0;
+        }
+        unsafe {
+            let wide: Vec<u16> = text.encode_utf16().collect();
+            if let Ok(layout) = self
+                .dwrite
+                .CreateTextLayout(&wide, self.format(role), 2000.0, 40.0)
+            {
+                let mut metrics = Default::default();
+                if layout.GetMetrics(&mut metrics).is_ok() {
+                    return metrics.widthIncludingTrailingWhitespace;
+                }
+            }
+            text.chars().count() as f32 * 8.0
+        }
+    }
+
+    pub fn render_offscreen_png<F>(
+        &self,
+        dip_w: u32,
+        dip_h: u32,
+        scale: f32,
+        out_png: &Path,
+        draw_fn: F,
+    ) -> windows::core::Result<()>
+    where
+        F: FnOnce(&mut Canvas<'_>),
+    {
+        unsafe {
+            let px_w = ((dip_w as f32) * scale).round() as u32;
+            let px_h = ((dip_h as f32) * scale).round() as u32;
+            let bmp = self.wic.CreateBitmap(
+                px_w,
+                px_h,
+                &GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapCacheOnDemand,
+            )?;
+            let props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0 * scale,
+                dpiY: 96.0 * scale,
+                ..Default::default()
+            };
+            let rt = self.d2d.CreateWicBitmapRenderTarget(&bmp, &props)?;
+            rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            let mut thumbs = ThumbCache::new();
+            rt.BeginDraw();
+            {
+                let mut canvas = Canvas::new(self, &rt, &mut thumbs);
+                draw_fn(&mut canvas);
+            }
+            rt.EndDraw(None, None)?;
+
+            if let Some(parent) = out_png.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let stream = self.wic.CreateStream()?;
+            let wide: Vec<u16> = out_png
+                .to_string_lossy()
+                .encode_utf16()
+                .chain(Some(0))
+                .collect();
+            stream.InitializeFromFilename(PCWSTR(wide.as_ptr()), 0x4000_0000)?;
+            let enc = self.wic.CreateEncoder(&GUID_ContainerFormatPng, ptr::null())?;
+            enc.Initialize(&stream, WICBitmapEncoderNoCache)?;
+            let mut frame = None;
+            let mut pbag = None;
+            enc.CreateNewFrame(&mut frame, &mut pbag)?;
+            let frame = frame.unwrap();
+            frame.Initialize(None)?;
+            frame.SetSize(px_w, px_h)?;
+            let mut pf = GUID_WICPixelFormat32bppPBGRA;
+            frame.SetPixelFormat(&mut pf)?;
+            frame.WriteSource(&bmp, ptr::null())?;
+            frame.Commit()?;
+            enc.Commit()?;
+            Ok(())
+        }
+    }
+
+    /// Renders offscreen at 1.0x scale and returns the alpha bytes of the 4 outer corners
+    /// `(top_left, top_right, bottom_left, bottom_right, center)` for R-corner transparency verification.
+    pub fn sample_offscreen_corner_alphas<F>(
+        &self,
+        dip_w: u32,
+        dip_h: u32,
+        draw_fn: F,
+    ) -> windows::core::Result<[u8; 5]>
+    where
+        F: FnOnce(&mut Canvas<'_>),
+    {
+        unsafe {
+            let bmp = self.wic.CreateBitmap(
+                dip_w,
+                dip_h,
+                &GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapCacheOnDemand,
+            )?;
+            let props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                ..Default::default()
+            };
+            let rt = self.d2d.CreateWicBitmapRenderTarget(&bmp, &props)?;
+            rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            let mut thumbs = ThumbCache::new();
+            rt.BeginDraw();
+            {
+                let mut canvas = Canvas::new(self, &rt, &mut thumbs);
+                draw_fn(&mut canvas);
+            }
+            rt.EndDraw(None, None)?;
+
+            let stride = dip_w * 4;
+            let mut buf = vec![0u8; (stride * dip_h) as usize];
+            bmp.CopyPixels(ptr::null(), stride, &mut buf)?;
+            let alpha_at = |x: u32, y: u32| -> u8 {
+                let idx = (y * stride + x * 4 + 3) as usize;
+                buf[idx]
+            };
+            Ok([
+                alpha_at(0, 0),
+                alpha_at(dip_w - 1, 0),
+                alpha_at(0, dip_h - 1),
+                alpha_at(dip_w - 1, dip_h - 1),
+                alpha_at(dip_w / 2, dip_h / 2),
+            ])
+        }
+    }
+}
+
+pub struct ThumbCache {
+    map: HashMap<String, (ID2D1Bitmap, u32, u32)>,
+}
+
+impl Default for ThumbCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ThumbCache {
+    pub fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.map.clear();
+    }
+
+    pub fn get_or_load(
+        &mut self,
+        gfx: &GfxContext,
+        rt: &ID2D1RenderTarget,
+        path: &str,
+        max_w: u32,
+    ) -> Option<(ID2D1Bitmap, u32, u32)> {
+        if path.is_empty() {
+            return None;
+        }
+        let key = format!("{path}@{max_w}");
+        if let Some(hit) = self.map.get(&key) {
+            return Some(hit.clone());
+        }
+        if !Path::new(path).exists() {
+            return None;
+        }
+        let loaded = load_d2d_bitmap_scaled(&gfx.wic, rt, Path::new(path), max_w)?;
+        if self.map.len() > 48 {
+            self.map.clear();
+        }
+        self.map.insert(key, loaded.clone());
+        Some(loaded)
+    }
+}
+
+pub fn load_d2d_bitmap_scaled(
+    wic: &IWICImagingFactory,
+    rt: &ID2D1RenderTarget,
+    path: &Path,
+    max_width: u32,
+) -> Option<(ID2D1Bitmap, u32, u32)> {
+    unsafe {
+        let wide: Vec<u16> = path
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
+        let decoder = wic
+            .CreateDecoderFromFilename(
+                PCWSTR(wide.as_ptr()),
+                None,
+                windows::Win32::Foundation::GENERIC_READ,
+                WICDecodeMetadataCacheOnLoad,
+            )
+            .ok()?;
+        let frame = decoder.GetFrame(0).ok()?;
+        let (mut w, mut h) = (0u32, 0u32);
+        frame.GetSize(&mut w, &mut h).ok()?;
+        if w == 0 || h == 0 {
+            return None;
+        }
+
+        let conv = wic.CreateFormatConverter().ok()?;
+        if max_width > 0 && w > max_width {
+            let new_h = ((h as f64) * (max_width as f64 / w as f64)).round().max(1.0) as u32;
+            let scaler = wic.CreateBitmapScaler().ok()?;
+            scaler
+                .Initialize(&frame, max_width, new_h, WICBitmapInterpolationModeFant)
+                .ok()?;
+            conv.Initialize(
+                &scaler,
+                &GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapDitherTypeNone,
+                None,
+                0.0,
+                WICBitmapPaletteTypeCustom,
+            )
+            .ok()?;
+            w = max_width;
+            h = new_h;
+        } else {
+            conv.Initialize(
+                &frame,
+                &GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapDitherTypeNone,
+                None,
+                0.0,
+                WICBitmapPaletteTypeCustom,
+            )
+            .ok()?;
+        }
+
+        let bmp = rt.CreateBitmapFromWicBitmap(&conv, None).ok()?;
+        Some((bmp, w, h))
+    }
+}
+
+#[inline]
+pub fn d2d_color(c: Rgba) -> D2D1_COLOR_F {
+    let (r, g, b, a) = c.to_f32_tuple();
+    D2D1_COLOR_F { r, g, b, a }
+}
+
+pub struct Canvas<'a> {
+    pub gfx: &'a GfxContext,
+    pub rt: &'a ID2D1RenderTarget,
+    pub thumbs: &'a mut ThumbCache,
+    brush_cache: Option<ID2D1SolidColorBrush>,
+}
+
+impl<'a> Canvas<'a> {
+    pub fn new(
+        gfx: &'a GfxContext,
+        rt: &'a ID2D1RenderTarget,
+        thumbs: &'a mut ThumbCache,
+    ) -> Self {
+        let brush = unsafe {
+            rt.CreateSolidColorBrush(&d2d_color(Rgba::new(255, 255, 255, 255)), None)
+                .ok()
+        };
+        Self {
+            gfx,
+            rt,
+            thumbs,
+            brush_cache: brush,
+        }
+    }
+
+    fn brush(&self, color: Rgba) -> Option<&ID2D1SolidColorBrush> {
+        if let Some(ref b) = self.brush_cache {
+            unsafe {
+                b.SetColor(&d2d_color(color));
+            }
+            Some(b)
+        } else {
+            None
+        }
+    }
+
+    pub fn clear(&self, color: Rgba) {
+        unsafe {
+            self.rt.Clear(Some(&d2d_color(color)));
+        }
+    }
+
+    pub fn push_clip(&self, rect: RectF) {
+        unsafe {
+            self.rt
+                .PushAxisAlignedClip(&rect.to_d2d(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
+    }
+
+    pub fn pop_clip(&self) {
+        unsafe {
+            self.rt.PopAxisAlignedClip();
+        }
+    }
+
+    /// Pushes a true anti-aliased rounded-rectangle geometric clip mask via Direct2D Layer.
+    /// Returns true if the layer was pushed (caller MUST pair with `pop_rounded_clip`).
+    pub fn push_rounded_clip(&self, rect: RectF, radius: f32) -> bool {
+        if radius <= 0.5 {
+            return false;
+        }
+        unsafe {
+            let rr = D2D1_ROUNDED_RECT {
+                rect: rect.to_d2d(),
+                radiusX: radius,
+                radiusY: radius,
+            };
+            let Ok(geom) = self.gfx.d2d.CreateRoundedRectangleGeometry(&rr) else {
+                return false;
+            };
+            let Ok(layer) = self.rt.CreateLayer(None) else {
+                return false;
+            };
+            let mask: ID2D1Geometry = geom.into();
+            let params = D2D1_LAYER_PARAMETERS {
+                contentBounds: rect.to_d2d(),
+                geometricMask: ManuallyDrop::new(Some(mask)),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                maskTransform: windows::Foundation::Numerics::Matrix3x2 {
+                    M11: 1.0,
+                    M12: 0.0,
+                    M21: 0.0,
+                    M22: 1.0,
+                    M31: 0.0,
+                    M32: 0.0,
+                },
+                opacity: 1.0,
+                opacityBrush: ManuallyDrop::new(None),
+                layerOptions: D2D1_LAYER_OPTIONS_NONE,
+            };
+            self.rt.PushLayer(&params, &layer);
+            // Explicitly drop the COM reference held inside ManuallyDrop after PushLayer AddRef'd it
+            let mut m = params.geometricMask;
+            ManuallyDrop::drop(&mut m);
+            true
+        }
+    }
+
+    pub fn pop_rounded_clip(&self) {
+        unsafe {
+            self.rt.PopLayer();
+        }
+    }
+
+    pub fn fill_rect(&self, rect: RectF, color: Rgba) {
+        if let Some(b) = self.brush(color) {
+            unsafe {
+                self.rt.FillRectangle(&rect.to_d2d(), b);
+            }
+        }
+    }
+
+    pub fn fill_rounded(&self, rect: RectF, radius: f32, color: Rgba) {
+        if let Some(b) = self.brush(color) {
+            let rr = D2D1_ROUNDED_RECT {
+                rect: rect.to_d2d(),
+                radiusX: radius,
+                radiusY: radius,
+            };
+            unsafe {
+                self.rt.FillRoundedRectangle(&rr, b);
+            }
+        }
+    }
+
+    pub fn stroke_rounded(&self, rect: RectF, radius: f32, width: f32, color: Rgba) {
+        if let Some(b) = self.brush(color) {
+            let rr = D2D1_ROUNDED_RECT {
+                rect: rect.to_d2d(),
+                radiusX: radius,
+                radiusY: radius,
+            };
+            unsafe {
+                self.rt.DrawRoundedRectangle(&rr, b, width, None);
+            }
+        }
+    }
+
+    pub fn fill_circle(&self, cx: f32, cy: f32, r: f32, color: Rgba) {
+        if let Some(b) = self.brush(color) {
+            let el = D2D1_ELLIPSE {
+                point: D2D_POINT_2F { x: cx, y: cy },
+                radiusX: r,
+                radiusY: r,
+            };
+            unsafe {
+                self.rt.FillEllipse(&el, b);
+            }
+        }
+    }
+
+    pub fn stroke_circle(&self, cx: f32, cy: f32, r: f32, stroke: f32, color: Rgba) {
+        if let Some(b) = self.brush(color) {
+            let el = D2D1_ELLIPSE {
+                point: D2D_POINT_2F { x: cx, y: cy },
+                radiusX: r,
+                radiusY: r,
+            };
+            unsafe {
+                self.rt.DrawEllipse(&el, b, stroke, None);
+            }
+        }
+    }
+
+    pub fn draw_line(&self, x1: f32, y1: f32, x2: f32, y2: f32, stroke: f32, color: Rgba) {
+        if let Some(b) = self.brush(color) {
+            unsafe {
+                self.rt.DrawLine(
+                    D2D_POINT_2F { x: x1, y: y1 },
+                    D2D_POINT_2F { x: x2, y: y2 },
+                    b,
+                    stroke,
+                    None,
+                );
+            }
+        }
+    }
+
+    pub fn draw_text(
+        &self,
+        text: &str,
+        rect: RectF,
+        role: FontRole,
+        color: Rgba,
+        align: TextAlign,
+        v_center: bool,
+    ) {
+        if text.is_empty() || rect.w <= 1.0 || rect.h <= 1.0 {
+            return;
+        }
+        let Some(b) = self.brush(color) else { return };
+        let fmt = self.gfx.format(role);
+        unsafe {
+            let wide: Vec<u16> = text.encode_utf16().collect();
+            if let Ok(layout) = self
+                .gfx
+                .dwrite
+                .CreateTextLayout(&wide, fmt, rect.w, rect.h)
+            {
+                let ta = match align {
+                    TextAlign::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
+                    TextAlign::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
+                    TextAlign::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
+                };
+                let _ = layout.SetTextAlignment(ta);
+                let _ = layout.SetParagraphAlignment(if v_center {
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+                } else {
+                    DWRITE_PARAGRAPH_ALIGNMENT_NEAR
+                });
+                self.rt.DrawTextLayout(
+                    D2D_POINT_2F {
+                        x: rect.x,
+                        y: rect.y,
+                    },
+                    &layout,
+                    b,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                );
+            } else {
+                self.rt.DrawText(
+                    &wide,
+                    fmt,
+                    &rect.to_d2d(),
+                    b,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+        }
+    }
+
+    pub fn draw_colored_runs(&self, runs: &[(&str, Rgba)], rect: RectF, role: FontRole) {
+        if runs.is_empty() || rect.w <= 1.0 || rect.h <= 1.0 {
+            return;
+        }
+        let mut full_text = String::new();
+        let mut ranges: Vec<(u32, u32, Rgba)> = Vec::with_capacity(runs.len());
+        let mut utf16_pos = 0u32;
+        for &(seg, col) in runs {
+            let len16 = seg.encode_utf16().count() as u32;
+            if len16 > 0 {
+                full_text.push_str(seg);
+                ranges.push((utf16_pos, len16, col));
+                utf16_pos += len16;
+            }
+        }
+        if full_text.is_empty() {
+            return;
+        }
+        let fmt = self.gfx.format(role);
+        unsafe {
+            let wide: Vec<u16> = full_text.encode_utf16().collect();
+            let Ok(layout): windows::core::Result<IDWriteTextLayout> =
+                self.gfx.dwrite.CreateTextLayout(&wide, fmt, rect.w, rect.h)
+            else {
+                return;
+            };
+            let _ = layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            let _ = layout.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+
+            // Create distinct brush per unique color (at most ~5 syntax colors per card)
+            let mut color_brushes: Vec<(Rgba, ID2D1SolidColorBrush)> = Vec::new();
+            for &(start, len, col) in &ranges {
+                let brush_idx = if let Some(idx) = color_brushes.iter().position(|(c, _)| *c == col)
+                {
+                    idx
+                } else if let Ok(nb) = self.rt.CreateSolidColorBrush(&d2d_color(col), None) {
+                    color_brushes.push((col, nb));
+                    color_brushes.len() - 1
+                } else {
+                    continue;
+                };
+                let tr = windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_RANGE {
+                    startPosition: start,
+                    length: len,
+                };
+                let _ = layout.SetDrawingEffect(&color_brushes[brush_idx].1, tr);
+            }
+
+            if let Some(default_b) = self.brush(ranges[0].2) {
+                self.rt.DrawTextLayout(
+                    D2D_POINT_2F {
+                        x: rect.x,
+                        y: rect.y,
+                    },
+                    &layout,
+                    default_b,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                );
+            }
+        }
+    }
+
+    pub fn draw_image_fit(&mut self, path: &str, dest: RectF, max_decode_w: u32) -> bool {
+        let Some((bmp, bw, bh)) = self.thumbs.get_or_load(self.gfx, self.rt, path, max_decode_w)
+        else {
+            return false;
+        };
+        if bw == 0 || bh == 0 {
+            return false;
+        }
+        let scale = (dest.w / bw as f32).min(dest.h / bh as f32).min(1.0);
+        let dw = bw as f32 * scale;
+        let dh = bh as f32 * scale;
+        let dx = dest.x + (dest.w - dw) * 0.5;
+        let dy = dest.y + (dest.h - dh) * 0.5;
+        let draw_rect = RectF::new(dx, dy, dw, dh).to_d2d();
+        unsafe {
+            self.rt.DrawBitmap(
+                &bmp,
+                Some(&draw_rect),
+                1.0,
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                None,
+            );
+        }
+        true
+    }
+
+    pub fn draw_image_cover(&mut self, path: &str, dest: RectF, max_decode_w: u32) -> bool {
+        let Some((bmp, bw, bh)) = self.thumbs.get_or_load(self.gfx, self.rt, path, max_decode_w)
+        else {
+            return false;
+        };
+        if bw == 0 || bh == 0 {
+            return false;
+        }
+        let scale = (dest.w / bw as f32).max(dest.h / bh as f32);
+        let dw = bw as f32 * scale;
+        let dh = bh as f32 * scale;
+        let dx = dest.x + (dest.w - dw) * 0.5;
+        let dy = dest.y + (dest.h - dh) * 0.5;
+        let draw_rect = RectF::new(dx, dy, dw, dh).to_d2d();
+        unsafe {
+            self.rt.DrawBitmap(
+                &bmp,
+                Some(&draw_rect),
+                1.0,
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                None,
+            );
+        }
+        true
+    }
+}
+
+/// True per-pixel 32-bit premultiplied alpha backing surface for UpdateLayeredWindow(ULW_ALPHA).
+/// Gives razor-sharp anti-aliased 4-corner R-corners & background-only transparency on BOTH Win10 & Win11!
+pub struct LayeredSurface {
+    hdc: HDC,
+    hbmp: HBITMAP,
+    old_obj: HGDIOBJ,
+    pub width: u32,
+    pub height: u32,
+    pub dc_rt: ID2D1DCRenderTarget,
+}
+
+impl LayeredSurface {
+    pub fn new(gfx: &GfxContext, width: u32, height: u32) -> windows::core::Result<Self> {
+        let w = width.max(1);
+        let h = height.max(1);
+        unsafe {
+            let props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                usage: D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE,
+                ..Default::default()
+            };
+            let dc_rt = gfx.d2d.CreateDCRenderTarget(&props)?;
+            dc_rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            dc_rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+
+            let hdc = CreateCompatibleDC(HDC::default());
+            let (hbmp, old_obj) = create_dib_32(hdc, w, h)?;
+            Ok(Self {
+                hdc,
+                hbmp,
+                old_obj,
+                width: w,
+                height: h,
+                dc_rt,
+            })
+        }
+    }
+
+    pub fn ensure_size(&mut self, width: u32, height: u32) -> windows::core::Result<()> {
+        let w = width.max(1);
+        let h = height.max(1);
+        if self.width == w && self.height == h {
+            return Ok(());
+        }
+        unsafe {
+            let _ = SelectObject(self.hdc, self.old_obj);
+            let _ = DeleteObject(self.hbmp);
+            let (hbmp, old_obj) = create_dib_32(self.hdc, w, h)?;
+            self.hbmp = hbmp;
+            self.old_obj = old_obj;
+            self.width = w;
+            self.height = h;
+        }
+        Ok(())
+    }
+
+    pub fn render_and_present<F>(
+        &mut self,
+        hwnd: HWND,
+        gfx: &GfxContext,
+        thumbs: &mut ThumbCache,
+        dpi_scale: f32,
+        draw_fn: F,
+    ) -> windows::core::Result<()>
+    where
+        F: FnOnce(&mut Canvas<'_>),
+    {
+        unsafe {
+            let rc = RECT {
+                left: 0,
+                top: 0,
+                right: self.width as i32,
+                bottom: self.height as i32,
+            };
+            self.dc_rt.BindDC(self.hdc, &rc)?;
+            self.dc_rt.SetDpi(96.0 * dpi_scale, 96.0 * dpi_scale);
+            self.dc_rt.BeginDraw();
+            {
+                let base: &ID2D1RenderTarget = &self.dc_rt;
+                let mut canvas = Canvas::new(gfx, base, thumbs);
+                draw_fn(&mut canvas);
+            }
+            self.dc_rt.EndDraw(None, None)?;
+
+            let size = SIZE {
+                cx: self.width as i32,
+                cy: self.height as i32,
+            };
+            let pt_src = POINT { x: 0, y: 0 };
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            UpdateLayeredWindow(
+                hwnd,
+                HDC::default(),
+                None,
+                Some(&size),
+                self.hdc,
+                Some(&pt_src),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for LayeredSurface {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = SelectObject(self.hdc, self.old_obj);
+            let _ = DeleteObject(self.hbmp);
+            let _ = DeleteDC(self.hdc);
+        }
+    }
+}
+
+unsafe fn create_dib_32(hdc: HDC, w: u32, h: u32) -> windows::core::Result<(HBITMAP, HGDIOBJ)> {
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w as i32,
+            biHeight: -(h as i32), // top-down 32bpp BGRA
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits = ptr::null_mut();
+    let hbmp = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0)?;
+    let old = SelectObject(hdc, hbmp);
+    Ok((hbmp, old))
+}

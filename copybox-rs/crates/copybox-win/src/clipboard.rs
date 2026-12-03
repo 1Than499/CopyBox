@@ -1,0 +1,671 @@
+use std::fs;
+use std::mem::size_of;
+use std::path::Path;
+use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use copybox_core::card_meta::detect_is_code;
+use copybox_core::lan_crypto::sha256_hex;
+use copybox_core::models::{now_iso_string, AppSettings, ClipboardItem};
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND};
+use windows::Win32::Graphics::Gdi::{BITMAPINFOHEADER, BI_BITFIELDS, BI_RGB};
+use windows::Win32::Graphics::Imaging::{
+    CLSID_WICImagingFactory, GUID_ContainerFormatPng, GUID_WICPixelFormat32bppBGRA,
+    IWICImagingFactory, WICBitmapCacheOnLoad, WICBitmapEncoderNoCache, WICDecodeMetadataCacheOnLoad,
+};
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
+use windows::Win32::System::DataExchange::{
+    AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData,
+    IsClipboardFormatAvailable, OpenClipboard, RemoveClipboardFormatListener, SetClipboardData,
+};
+use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::System::Ole::{CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT};
+use windows::Win32::UI::Shell::{DragQueryFileW, DROPFILES, HDROP};
+
+use crate::window_fx::get_foreground_window_info;
+
+const PASSWORD_MANAGERS: &[&str] = &[
+    "1password",
+    "bitwarden",
+    "keepass",
+    "keepassxc",
+    "lastpass",
+    "dashlane",
+    "enpass",
+    "roboform",
+    "nordpass",
+    "proton pass",
+];
+
+static START_EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
+fn now_ms() -> u64 {
+    START_EPOCH
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_millis() as u64
+}
+
+pub struct ClipboardGuard {
+    pub is_paused: AtomicBool,
+    suppress_until_ms: AtomicU64,
+    last_img_w: AtomicI32,
+    last_img_h: AtomicI32,
+    last_img_until_ms: AtomicU64,
+}
+
+impl Default for ClipboardGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ClipboardGuard {
+    pub fn new() -> Self {
+        Self {
+            is_paused: AtomicBool::new(false),
+            suppress_until_ms: AtomicU64::new(0),
+            last_img_w: AtomicI32::new(0),
+            last_img_h: AtomicI32::new(0),
+            last_img_until_ms: AtomicU64::new(0),
+        }
+    }
+
+    pub fn suppress_internal(&self, duration_ms: u64) {
+        self.suppress_until_ms
+            .store(now_ms() + duration_ms, Ordering::SeqCst);
+    }
+
+    pub fn notify_internal_image(&self, w: i32, h: i32, duration_ms: u64) {
+        self.suppress_internal(duration_ms);
+        self.last_img_w.store(w, Ordering::SeqCst);
+        self.last_img_h.store(h, Ordering::SeqCst);
+        self.last_img_until_ms
+            .store(now_ms() + duration_ms, Ordering::SeqCst);
+    }
+
+    pub fn is_suppressed(&self) -> bool {
+        now_ms() < self.suppress_until_ms.load(Ordering::SeqCst)
+    }
+
+    pub fn matches_recent_internal_image(&self, w: i32, h: i32) -> bool {
+        now_ms() < self.last_img_until_ms.load(Ordering::SeqCst)
+            && self.last_img_w.load(Ordering::SeqCst) == w
+            && self.last_img_h.load(Ordering::SeqCst) == h
+    }
+}
+
+pub fn attach_clipboard_listener(hwnd: HWND) -> bool {
+    unsafe { AddClipboardFormatListener(hwnd).is_ok() }
+}
+
+pub fn detach_clipboard_listener(hwnd: HWND) {
+    unsafe {
+        let _ = RemoveClipboardFormatListener(hwnd);
+    }
+}
+
+pub fn is_process_blacklisted(proc_name: &str, settings: &AppSettings) -> bool {
+    let lower = proc_name.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    if settings.ignore_password_managers && PASSWORD_MANAGERS.iter().any(|&p| p == lower) {
+        return true;
+    }
+    for tok in settings
+        .custom_privacy_blacklist
+        .split([',', ';', '，', '；', '\r', '\n'])
+    {
+        let mut c = tok.trim().to_ascii_lowercase();
+        if let Some(stripped) = c.strip_suffix(".exe") {
+            c = stripped.to_string();
+        }
+        if !c.is_empty() && c == lower {
+            return true;
+        }
+    }
+    false
+}
+
+fn open_clipboard_retry(owner: Option<HWND>) -> bool {
+    for _ in 0..5 {
+        unsafe {
+            if OpenClipboard(owner.unwrap_or_default()).is_ok() {
+                return true;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    false
+}
+
+pub fn clear_system_clipboard() -> bool {
+    if !open_clipboard_retry(None) {
+        return false;
+    }
+    unsafe {
+        let ok = EmptyClipboard().is_ok();
+        let _ = CloseClipboard();
+        ok
+    }
+}
+
+pub fn get_clipboard_text() -> Option<String> {
+    if !open_clipboard_retry(None) {
+        return None;
+    }
+    let result = unsafe {
+        let text = if IsClipboardFormatAvailable(CF_UNICODETEXT.0 as u32).is_ok() {
+            read_unicode_text_locked()
+        } else {
+            None
+        };
+        let _ = CloseClipboard();
+        text
+    };
+    result
+}
+
+pub fn set_clipboard_text(text: &str) -> bool {
+    if !open_clipboard_retry(None) {
+        return false;
+    }
+    unsafe {
+        let _ = EmptyClipboard();
+        let utf16: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+        let bytes = utf16.len() * 2;
+        let ok = match GlobalAlloc(GMEM_MOVEABLE, bytes) {
+            Ok(hmem) => {
+                let ptr = GlobalLock(hmem) as *mut u16;
+                if !ptr.is_null() {
+                    ptr::copy_nonoverlapping(utf16.as_ptr(), ptr, utf16.len());
+                    let _ = GlobalUnlock(hmem);
+                    SetClipboardData(CF_UNICODETEXT.0 as u32, HANDLE(hmem.0)).is_ok()
+                } else {
+                    false
+                }
+            }
+            Err(_) => false,
+        };
+        let _ = CloseClipboard();
+        ok
+    }
+}
+
+pub fn set_clipboard_file_drop(paths: &[String]) -> bool {
+    if paths.is_empty() || !open_clipboard_retry(None) {
+        return false;
+    }
+    unsafe {
+        let _ = EmptyClipboard();
+        let mut wide_list: Vec<u16> = Vec::new();
+        for p in paths {
+            wide_list.extend(p.encode_utf16());
+            wide_list.push(0);
+        }
+        wide_list.push(0);
+
+        let total_bytes = size_of::<DROPFILES>() + wide_list.len() * 2;
+        let ok = match GlobalAlloc(GMEM_MOVEABLE, total_bytes) {
+            Ok(hmem) => {
+                let dst = GlobalLock(hmem) as *mut u8;
+                if !dst.is_null() {
+                    let df = DROPFILES {
+                        pFiles: size_of::<DROPFILES>() as u32,
+                        pt: Default::default(),
+                        fNC: false.into(),
+                        fWide: true.into(),
+                    };
+                    ptr::write(dst as *mut DROPFILES, df);
+                    ptr::copy_nonoverlapping(
+                        wide_list.as_ptr() as *const u8,
+                        dst.add(size_of::<DROPFILES>()),
+                        wide_list.len() * 2,
+                    );
+                    let _ = GlobalUnlock(hmem);
+                    SetClipboardData(CF_HDROP.0 as u32, HANDLE(hmem.0)).is_ok()
+                } else {
+                    false
+                }
+            }
+            Err(_) => false,
+        };
+        let _ = CloseClipboard();
+        ok
+    }
+}
+
+/// Decodes a local PNG/JPG image via WIC and puts a standard bottom-up 32bpp CF_DIB on the clipboard.
+pub fn set_clipboard_image_file(path: &Path) -> Option<(i32, i32)> {
+    let (w, h, bgra) = decode_image_file_bgra(path)?;
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    if !open_clipboard_retry(None) {
+        return None;
+    }
+    unsafe {
+        let _ = EmptyClipboard();
+        let stride = (w as usize) * 4;
+        let pixel_bytes = stride * (h as usize);
+        let total = size_of::<BITMAPINFOHEADER>() + pixel_bytes;
+
+        let ok = match GlobalAlloc(GMEM_MOVEABLE, total) {
+            Ok(hmem) => {
+                let dst = GlobalLock(hmem) as *mut u8;
+                if !dst.is_null() {
+                    let bih = BITMAPINFOHEADER {
+                        biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                        biWidth: w,
+                        biHeight: h, // positive = bottom-up DIB (maximally compatible with WeChat/Office/Paint)
+                        biPlanes: 1,
+                        biBitCount: 32,
+                        biCompression: BI_RGB.0,
+                        biSizeImage: pixel_bytes as u32,
+                        ..Default::default()
+                    };
+                    ptr::write(dst as *mut BITMAPINFOHEADER, bih);
+                    let pix_dst = dst.add(size_of::<BITMAPINFOHEADER>());
+                    for row in 0..(h as usize) {
+                        let src_row = (h as usize - 1 - row) * stride;
+                        ptr::copy_nonoverlapping(
+                            bgra.as_ptr().add(src_row),
+                            pix_dst.add(row * stride),
+                            stride,
+                        );
+                    }
+                    let _ = GlobalUnlock(hmem);
+                    SetClipboardData(CF_DIB.0 as u32, HANDLE(hmem.0)).is_ok()
+                } else {
+                    false
+                }
+            }
+            Err(_) => false,
+        };
+        let _ = CloseClipboard();
+        if ok { Some((w, h)) } else { None }
+    }
+}
+
+/// Captures current clipboard contents with full v3.9.0 parity:
+/// - Skips paused / internal writes / blacklisted privacy processes
+/// - Prioritizes real text over bitmap preview (fixes PPTX/Office rich text copy)
+/// - Fixes 32bpp DIB all-zero Alpha channel from GDI / WeChat / QQ screenshots
+pub fn capture_current_clipboard(
+    settings: &AppSettings,
+    guard: &ClipboardGuard,
+) -> Option<ClipboardItem> {
+    if guard.is_paused.load(Ordering::Relaxed) || guard.is_suppressed() {
+        return None;
+    }
+
+    let (source_app, source_proc) = get_foreground_window_info();
+    if is_process_blacklisted(&source_proc, settings) {
+        return None;
+    }
+
+    if !open_clipboard_retry(None) {
+        return None;
+    }
+
+    enum RawClip {
+        Text(String),
+        Image { w: i32, h: i32, bgra: Vec<u8> },
+        Files(Vec<String>),
+        None,
+    }
+
+    let raw = unsafe {
+        let has_text = IsClipboardFormatAvailable(CF_UNICODETEXT.0 as u32).is_ok();
+        let has_dib = IsClipboardFormatAvailable(CF_DIBV5.0 as u32).is_ok()
+            || IsClipboardFormatAvailable(CF_DIB.0 as u32).is_ok();
+        let has_files = IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_ok();
+
+        let extracted = if has_text && !has_files {
+            if let Some(t) = read_unicode_text_locked() {
+                if let Some(clean_item_text) = filter_text_candidate(&t, &source_proc, has_dib) {
+                    RawClip::Text(clean_item_text)
+                } else if has_dib {
+                    extract_dib_locked().map_or(RawClip::None, |(w, h, bgra)| RawClip::Image { w, h, bgra })
+                } else {
+                    RawClip::None
+                }
+            } else if has_dib {
+                extract_dib_locked().map_or(RawClip::None, |(w, h, bgra)| RawClip::Image { w, h, bgra })
+            } else {
+                RawClip::None
+            }
+        } else if has_dib {
+            extract_dib_locked().map_or(RawClip::None, |(w, h, bgra)| RawClip::Image { w, h, bgra })
+        } else if has_files {
+            let files = read_hdrop_locked();
+            if files.is_empty() {
+                RawClip::None
+            } else {
+                RawClip::Files(files)
+            }
+        } else if has_text {
+            read_unicode_text_locked()
+                .and_then(|t| filter_text_candidate(&t, &source_proc, false))
+                .map_or(RawClip::None, RawClip::Text)
+        } else {
+            RawClip::None
+        };
+
+        let _ = CloseClipboard();
+        extracted
+    };
+
+    match raw {
+        RawClip::Text(text) => {
+            let hash = sha256_hex(text.as_bytes());
+            let is_code = detect_is_code(&text);
+            let mut summary: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            if summary.chars().count() > 80 {
+                summary = summary.chars().take(80).collect::<String>() + "...";
+            }
+            let summary = if is_code {
+                format!("[代码] {summary}")
+            } else {
+                summary
+            };
+            Some(ClipboardItem {
+                item_type: if is_code { "Code" } else { "Text" }.to_string(),
+                char_count: text.chars().count() as i64,
+                content: text,
+                summary,
+                source_app,
+                source_process: source_proc,
+                created_at: now_iso_string(),
+                sha256: hash,
+                ..Default::default()
+            })
+        }
+        RawClip::Image { w, h, mut bgra } => {
+            if guard.matches_recent_internal_image(w, h) {
+                return None;
+            }
+            fix_dib_zero_alpha(&mut bgra);
+            let png_bytes = encode_bgra_to_png(w as u32, h as u32, &bgra)?;
+            let hash = sha256_hex(&png_bytes);
+            let storage = Path::new(&settings.storage_directory);
+            let images_dir = storage.join("images");
+            let _ = fs::create_dir_all(&images_dir);
+            let rel_path = format!("images\\{hash}.png");
+            let full_path = images_dir.join(format!("{hash}.png"));
+            if !full_path.exists() {
+                let _ = fs::write(&full_path, &png_bytes);
+            }
+            Some(ClipboardItem {
+                item_type: "Image".to_string(),
+                content: rel_path,
+                full_image_path: full_path.to_string_lossy().into_owned(),
+                summary: format!("[截图/图片] {w} × {h} px"),
+                source_app,
+                source_process: source_proc,
+                created_at: now_iso_string(),
+                sha256: hash,
+                char_count: png_bytes.len() as i64,
+                ..Default::default()
+            })
+        }
+        RawClip::Files(files) => {
+            let content = files.join("\r\n");
+            let hash = sha256_hex(content.as_bytes());
+            let first_name = Path::new(&files[0])
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| files[0].clone());
+            let summary = if files.len() == 1 {
+                format!("[文件] {first_name}")
+            } else {
+                format!("[文件列表] {first_name} 等 {} 个文件", files.len())
+            };
+            Some(ClipboardItem {
+                item_type: "File".to_string(),
+                char_count: content.chars().count() as i64,
+                content,
+                summary,
+                source_app,
+                source_process: source_proc,
+                created_at: now_iso_string(),
+                sha256: hash,
+                ..Default::default()
+            })
+        }
+        RawClip::None => None,
+    }
+}
+
+fn filter_text_candidate(raw: &str, source_proc: &str, has_bitmap: bool) -> Option<String> {
+    if raw.trim().is_empty() {
+        return None;
+    }
+    let visible = raw
+        .replace('\u{FFFC}', "")
+        .replace('\u{200B}', "")
+        .trim()
+        .to_string();
+    if visible.is_empty() {
+        return None;
+    }
+
+    let text = if raw.contains('\u{000B}') {
+        raw.replace("\r\u{000B}", "\r\n").replace('\u{000B}', "\r\n")
+    } else {
+        raw.to_string()
+    };
+
+    let lower = visible.to_ascii_lowercase();
+    if (lower.starts_with("images\\") || lower.starts_with("images/")) && lower.ends_with(".png") {
+        return None;
+    }
+    if source_proc.eq_ignore_ascii_case("CopyBox") && lower.starts_with("images") {
+        return None;
+    }
+
+    if has_bitmap {
+        if lower == "[图片]" || lower == "[image]" {
+            return None;
+        }
+        if !visible.contains('\n')
+            && (visible.starts_with("\\\\") || visible.get(1..3) == Some(":\\"))
+            && [".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".ico"]
+                .iter()
+                .any(|ext| lower.ends_with(ext))
+        {
+            return None;
+        }
+    }
+
+    Some(text)
+}
+
+unsafe fn read_unicode_text_locked() -> Option<String> {
+    let h = GetClipboardData(CF_UNICODETEXT.0 as u32).ok()?;
+    let hmem = HGLOBAL(h.0);
+    let sz = GlobalSize(hmem);
+    if sz < 2 {
+        return None;
+    }
+    let p = GlobalLock(hmem) as *const u16;
+    if p.is_null() {
+        return None;
+    }
+    let slice = std::slice::from_raw_parts(p, sz / 2);
+    let len = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+    let s = String::from_utf16_lossy(&slice[..len]);
+    let _ = GlobalUnlock(hmem);
+    Some(s)
+}
+
+unsafe fn read_hdrop_locked() -> Vec<String> {
+    let mut out = Vec::new();
+    let Ok(h) = GetClipboardData(CF_HDROP.0 as u32) else {
+        return out;
+    };
+    let hdrop = HDROP(h.0);
+    let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, None);
+    for i in 0..count {
+        let len = DragQueryFileW(hdrop, i, None) as usize;
+        if len > 0 {
+            let mut buf = vec![0u16; len + 1];
+            DragQueryFileW(hdrop, i, Some(&mut buf));
+            out.push(String::from_utf16_lossy(&buf[..len]));
+        }
+    }
+    out
+}
+
+unsafe fn extract_dib_locked() -> Option<(i32, i32, Vec<u8>)> {
+    let h = GetClipboardData(CF_DIBV5.0 as u32)
+        .or_else(|_| GetClipboardData(CF_DIB.0 as u32))
+        .ok()?;
+    let hmem = HGLOBAL(h.0);
+    let total_sz = GlobalSize(hmem);
+    if total_sz < size_of::<BITMAPINFOHEADER>() {
+        return None;
+    }
+    let base = GlobalLock(hmem) as *const u8;
+    if base.is_null() {
+        return None;
+    }
+
+    let bih = ptr::read_unaligned(base as *const BITMAPINFOHEADER);
+    let w = bih.biWidth;
+    let h_signed = bih.biHeight;
+    let h_abs = h_signed.abs();
+    let top_down = h_signed < 0;
+    let bpp = bih.biBitCount;
+
+    if w <= 0 || h_abs <= 0 || w > 16384 || h_abs > 16384 || (bpp != 24 && bpp != 32) {
+        let _ = GlobalUnlock(hmem);
+        return None;
+    }
+
+    let mut offset = bih.biSize as usize;
+    if bih.biCompression == BI_BITFIELDS.0 && bih.biSize == size_of::<BITMAPINFOHEADER>() as u32 {
+        offset += 12;
+    } else if bih.biClrUsed > 0 {
+        offset += (bih.biClrUsed as usize) * 4;
+    }
+
+    let src_stride = (((w as usize) * (bpp as usize) + 31) / 32) * 4;
+    if offset + src_stride * (h_abs as usize) > total_sz {
+        let _ = GlobalUnlock(hmem);
+        return None;
+    }
+
+    let mut bgra = vec![0u8; (w as usize) * (h_abs as usize) * 4];
+    for row in 0..(h_abs as usize) {
+        let src_row = if top_down { row } else { h_abs as usize - 1 - row };
+        let src_ptr = base.add(offset + src_row * src_stride);
+        let dst_row = &mut bgra[row * (w as usize) * 4..(row + 1) * (w as usize) * 4];
+        if bpp == 32 {
+            ptr::copy_nonoverlapping(src_ptr, dst_row.as_mut_ptr(), (w as usize) * 4);
+        } else {
+            for x in 0..(w as usize) {
+                dst_row[x * 4] = *src_ptr.add(x * 3);
+                dst_row[x * 4 + 1] = *src_ptr.add(x * 3 + 1);
+                dst_row[x * 4 + 2] = *src_ptr.add(x * 3 + 2);
+                dst_row[x * 4 + 3] = 255;
+            }
+        }
+    }
+
+    let _ = GlobalUnlock(hmem);
+    Some((w, h_abs, bgra))
+}
+
+pub fn fix_dib_zero_alpha(bgra: &mut [u8]) {
+    if bgra.len() < 4 {
+        return;
+    }
+    let has_non_zero = bgra.chunks_exact(4).any(|px| px[3] > 0);
+    if !has_non_zero {
+        for px in bgra.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+    }
+}
+
+pub fn encode_bgra_to_png(w: u32, h: u32, bgra: &[u8]) -> Option<Vec<u8>> {
+    unsafe {
+        let wic: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_ALL).ok()?;
+        let tmp = std::env::temp_dir().join(format!(
+            "cb_enc_{}.png",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let stream = wic.CreateStream().ok()?;
+        let wide: Vec<u16> = tmp.to_string_lossy().encode_utf16().chain(Some(0)).collect();
+        stream.InitializeFromFilename(PCWSTR(wide.as_ptr()), 0x4000_0000).ok()?;
+
+        let encoder = wic.CreateEncoder(&GUID_ContainerFormatPng, ptr::null()).ok()?;
+        encoder.Initialize(&stream, WICBitmapEncoderNoCache).ok()?;
+        let mut frame = None;
+        let mut props = None;
+        encoder.CreateNewFrame(&mut frame, &mut props).ok()?;
+        let frame = frame?;
+        frame.Initialize(None).ok()?;
+        frame.SetSize(w, h).ok()?;
+        let mut fmt = GUID_WICPixelFormat32bppBGRA;
+        frame.SetPixelFormat(&mut fmt).ok()?;
+        frame.WritePixels(h, w * 4, bgra).ok()?;
+        frame.Commit().ok()?;
+        encoder.Commit().ok()?;
+        drop(frame);
+        drop(encoder);
+        drop(stream);
+
+        let bytes = fs::read(&tmp).ok();
+        let _ = fs::remove_file(&tmp);
+        bytes
+    }
+}
+
+pub fn decode_image_file_bgra(path: &Path) -> Option<(i32, i32, Vec<u8>)> {
+    if !path.exists() {
+        return None;
+    }
+    unsafe {
+        let wic: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_ALL).ok()?;
+        let wide: Vec<u16> = path.to_string_lossy().encode_utf16().chain(Some(0)).collect();
+        let decoder = wic
+            .CreateDecoderFromFilename(
+                PCWSTR(wide.as_ptr()),
+                None,
+                windows::Win32::Foundation::GENERIC_READ,
+                WICDecodeMetadataCacheOnLoad,
+            )
+            .ok()?;
+        let frame = decoder.GetFrame(0).ok()?;
+        let (mut w, mut h) = (0u32, 0u32);
+        frame.GetSize(&mut w, &mut h).ok()?;
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let conv = wic.CreateFormatConverter().ok()?;
+        conv.Initialize(
+            &frame,
+            &GUID_WICPixelFormat32bppBGRA,
+            windows::Win32::Graphics::Imaging::WICBitmapDitherTypeNone,
+            None,
+            0.0,
+            windows::Win32::Graphics::Imaging::WICBitmapPaletteTypeCustom,
+        )
+        .ok()?;
+        let bmp = wic.CreateBitmapFromSource(&conv, WICBitmapCacheOnLoad).ok()?;
+        let stride = w * 4;
+        let mut buf = vec![0u8; (stride * h) as usize];
+        bmp.CopyPixels(ptr::null(), stride, &mut buf).ok()?;
+        Some((w as i32, h as i32, buf))
+    }
+}

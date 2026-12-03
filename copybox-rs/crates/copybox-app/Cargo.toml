@@ -1,0 +1,14 @@
+[package]
+name = "copybox-app"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "CopyBox"
+path = "src/main.rs"
+
+[dependencies]
+copybox-core = { path = "../copybox-core" }
+copybox-win = { path = "../copybox-win" }
+copybox-ui = { path = "../copybox-ui" }
+windows.workspace = true

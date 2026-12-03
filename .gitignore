@@ -31,3 +31,7 @@ $RECYCLE.BIN/
 .DS_Store
 cover_render_profile/
 publish/*.zip
+
+## Rust Workspace
+copybox-rs/target/
+copybox-rs/dist/

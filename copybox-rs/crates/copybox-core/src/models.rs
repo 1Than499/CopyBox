@@ -1,0 +1,256 @@
+use chrono::{DateTime, Local, NaiveDateTime, TimeZone};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct AppSettings {
+    pub follow_app_directory: bool,
+    pub storage_directory: String,
+
+    pub hotkey_modifiers: String,
+    pub hotkey_key: String,
+
+    pub window_mode: String,
+    pub close_action: String,
+    pub double_click_action: String,
+    pub hide_on_deactivate: bool,
+
+    pub theme_mode: String,
+    pub custom_background_image_path: String,
+    pub background_overlay_opacity: f64,
+    pub window_opacity: f64,
+
+    pub language: String,
+
+    pub ignore_password_managers: bool,
+    pub custom_privacy_blacklist: String,
+    pub deduplicate_on_copy: bool,
+    pub auto_convert_image_to_web_p: bool,
+    pub max_history_count: i32,
+    pub start_with_windows: bool,
+    pub portable_mode: bool,
+
+    pub enable_fullscreen_dnd: bool,
+    pub is_manual_dnd_mode: bool,
+    pub dock_edge: String,
+    pub monitor_strategy: String,
+    pub auto_mask_sensitive_data: bool,
+
+    pub backdrop_material: String,
+    pub enable_sound_effects: bool,
+    pub scratchpad_content: String,
+
+    pub custom_actions: Vec<CustomActionItem>,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            follow_app_directory: true,
+            storage_directory: String::new(),
+            hotkey_modifiers: "Alt".to_string(),
+            hotkey_key: "V".to_string(),
+            window_mode: "Sidebar".to_string(),
+            close_action: "MinimizeToTray".to_string(),
+            double_click_action: "CopyOnly".to_string(),
+            hide_on_deactivate: false,
+            theme_mode: "Dark".to_string(),
+            custom_background_image_path: String::new(),
+            background_overlay_opacity: 0.75,
+            window_opacity: 0.92,
+            language: "zh-CN".to_string(),
+            ignore_password_managers: true,
+            custom_privacy_blacklist: String::new(),
+            deduplicate_on_copy: true,
+            auto_convert_image_to_web_p: false,
+            max_history_count: 1000,
+            start_with_windows: false,
+            portable_mode: true,
+            enable_fullscreen_dnd: true,
+            is_manual_dnd_mode: false,
+            dock_edge: "Right".to_string(),
+            monitor_strategy: "FollowCursor".to_string(),
+            auto_mask_sensitive_data: true,
+            backdrop_material: "Default".to_string(),
+            enable_sound_effects: false,
+            scratchpad_content: String::new(),
+            custom_actions: vec![
+                CustomActionItem {
+                    id: "screenclip".to_string(),
+                    name: "屏幕截图".to_string(),
+                    icon: "✂️".to_string(),
+                    command_or_path: "ms-screenclip:".to_string(),
+                    activate_existing_instance: true,
+                    hotkey: String::new(),
+                },
+                CustomActionItem {
+                    id: "calc".to_string(),
+                    name: "计算器".to_string(),
+                    icon: String::new(),
+                    command_or_path: "calc".to_string(),
+                    activate_existing_instance: true,
+                    hotkey: String::new(),
+                },
+                CustomActionItem {
+                    id: "taskmgr".to_string(),
+                    name: "任务管理".to_string(),
+                    icon: String::new(),
+                    command_or_path: "taskmgr".to_string(),
+                    activate_existing_instance: true,
+                    hotkey: String::new(),
+                },
+            ],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct CustomActionItem {
+    pub id: String,
+    pub name: String,
+    pub icon: String,
+    pub command_or_path: String,
+    pub activate_existing_instance: bool,
+    pub hotkey: String,
+}
+
+impl Default for CustomActionItem {
+    fn default() -> Self {
+        Self {
+            id: Uuid::new_v4().simple().to_string(),
+            name: String::new(),
+            icon: String::new(),
+            command_or_path: String::new(),
+            activate_existing_instance: true,
+            hotkey: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct ClipboardItem {
+    pub id: i64,
+    pub item_type: String,
+    pub content: String,
+    pub summary: String,
+    pub source_app: String,
+    pub source_process: String,
+    pub created_at: String,
+    pub is_pinned: bool,
+    pub char_count: i64,
+    pub sha256: String,
+    pub custom_tag: String,
+    pub ocr_text: String,
+    #[serde(skip)]
+    pub full_image_path: String,
+    #[serde(skip)]
+    pub is_ocr_keyword_matched: bool,
+}
+
+impl Default for ClipboardItem {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            item_type: "Text".to_string(),
+            content: String::new(),
+            summary: String::new(),
+            source_app: String::new(),
+            source_process: String::new(),
+            created_at: now_iso_string(),
+            is_pinned: false,
+            char_count: 0,
+            sha256: String::new(),
+            custom_tag: String::new(),
+            ocr_text: String::new(),
+            full_image_path: String::new(),
+            is_ocr_keyword_matched: false,
+        }
+    }
+}
+
+impl ClipboardItem {
+    pub fn is_image(&self) -> bool {
+        self.item_type.eq_ignore_ascii_case("Image")
+    }
+
+    pub fn is_code(&self) -> bool {
+        self.item_type.eq_ignore_ascii_case("Code")
+    }
+
+    pub fn is_file(&self) -> bool {
+        self.item_type.eq_ignore_ascii_case("File")
+    }
+
+    pub fn has_custom_tag(&self) -> bool {
+        !self.custom_tag.trim().is_empty()
+    }
+
+    pub fn has_ocr_text(&self) -> bool {
+        self.is_image() && !self.ocr_text.trim().is_empty()
+    }
+
+    pub fn parsed_created_at(&self) -> DateTime<Local> {
+        parse_iso_datetime(&self.created_at).unwrap_or_else(Local::now)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct CustomTagItem {
+    pub id: i64,
+    pub tag_name: String,
+    pub tag_icon: String,
+    pub sort_order: i32,
+    pub created_at: String,
+}
+
+impl Default for CustomTagItem {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            tag_name: String::new(),
+            tag_icon: "🏷️".to_string(),
+            sort_order: 0,
+            created_at: now_iso_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DbStats {
+    pub db_size_bytes: u64,
+    pub total_count: i64,
+    pub pinned_count: i64,
+    pub image_count: i64,
+    pub images_size_bytes: u64,
+}
+
+pub fn now_iso_string() -> String {
+    Local::now().to_rfc3339_opts(chrono::SecondsFormat::AutoSi, false)
+}
+
+pub fn parse_iso_datetime(raw: &str) -> Option<DateTime<Local>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        return Some(dt.with_timezone(&Local));
+    }
+    for fmt in &[
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%dT%H:%M:%S",
+    ] {
+        if let Ok(naive) = NaiveDateTime::parse_from_str(trimmed, fmt) {
+            if let Some(dt) = Local.from_local_datetime(&naive).single() {
+                return Some(dt);
+            }
+        }
+    }
+    None
+}

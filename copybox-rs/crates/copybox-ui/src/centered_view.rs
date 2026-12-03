@@ -1,0 +1,441 @@
+use copybox_core::i18n::{tr, tr_fmt1};
+use copybox_core::theme::Rgba;
+
+use crate::gfx::{Canvas, FontRole, RectF, TextAlign};
+use crate::icons::IconKind;
+use crate::sidebar_view::{draw_active_overlay, draw_category_pills, draw_settings_content};
+use crate::state::{ActiveOverlay, AppState, FocusedField, UiAction};
+use crate::widgets::{
+    draw_card, draw_icon_btn, draw_pill_btn, draw_scrollbar, draw_text_input, draw_toast,
+    draw_window_chrome, ThemeRuntime,
+};
+
+pub fn render_centered(
+    c: &mut Canvas<'_>,
+    st: &mut AppState,
+    dip_w: f32,
+    dip_h: f32,
+    hover_pt: Option<(f32, f32)>,
+) {
+    st.hit_zones.clear();
+    st.hit_clip_stack.clear();
+    st.hovered_card_idx = None;
+    let th = ThemeRuntime::from_state(st);
+    let bounds = RectF::new(0.0, 0.0, dip_w, dip_h);
+    let lang = st.lang().to_string();
+    let corner_r = 12.0;
+
+    // Clear outside R-corners to true alpha=0 transparency, then clip ALL content (every theme + wallpaper + header + footer + overlays!) to crisp 12px R-corners!
+    c.clear(Rgba::new(0, 0, 0, 0));
+    let masked = c.push_rounded_clip(bounds, corner_r);
+    draw_window_chrome(c, st, &th, bounds, corner_r);
+
+    // 1. Header bar (46px)
+    let header_h = 46.0;
+    c.fill_rect(RectF::new(0.0, 0.0, dip_w, header_h), th.header_bg);
+    c.draw_line(0.0, header_h - 0.5, dip_w, header_h - 0.5, 1.0, th.border);
+
+    // Draggable header area (excluding right icon buttons)
+    let drag_r = RectF::new(0.0, 0.0, dip_w - 160.0, header_h);
+    st.push_hit(drag_r, UiAction::DragWindowHeader, false);
+
+    // Unified Concept-A layered glass clipboard logo mark + title
+    let lx = 14.0;
+    let ly = 13.0;
+    let ls = 20.0;
+    c.fill_rounded(RectF::new(lx, ly, ls, ls), 5.5, Rgba::new(0x25, 0x63, 0xEB, 255));
+    c.stroke_rounded(
+        RectF::new(lx + 0.5, ly + 0.5, ls - 1.0, ls - 1.0),
+        5.0,
+        0.9,
+        Rgba::new(0x7D, 0xD3, 0xFC, 145),
+    );
+    // Frosted back card peeking to the left
+    c.fill_rounded(
+        RectF::new(lx + 3.4, ly + 6.0, 8.2, 10.2),
+        2.0,
+        Rgba::new(255, 255, 255, 115),
+    );
+    // Crisp pure-white front clipboard card + top pill clip + 2 minimal lines
+    c.fill_rounded(
+        RectF::new(lx + 6.4, ly + 4.8, 9.6, 11.4),
+        2.2,
+        Rgba::new(255, 255, 255, 250),
+    );
+    c.fill_rounded(
+        RectF::new(lx + 8.6, ly + 3.4, 5.2, 2.4),
+        1.2,
+        Rgba::new(0xBF, 0xDB, 0xFE, 255),
+    );
+    c.draw_line(
+        lx + 8.6,
+        ly + 9.4,
+        lx + 13.8,
+        ly + 9.4,
+        1.1,
+        Rgba::new(0x94, 0xA3, 0xB8, 175),
+    );
+    c.draw_line(
+        lx + 8.6,
+        ly + 12.2,
+        lx + 12.4,
+        ly + 12.2,
+        1.1,
+        Rgba::new(0x94, 0xA3, 0xB8, 150),
+    );
+    c.draw_text(
+        tr(&lang, "AppTitle"),
+        RectF::new(42.0, 0.0, 120.0, header_h),
+        FontRole::Title13Semi,
+        th.text_primary,
+        TextAlign::Left,
+        true,
+    );
+
+    // Right controls: LAN, Quick Theme, Settings, Minimize, Close
+    let by = 10.0;
+    let bs = 26.0;
+    let mut rx = dip_w - 12.0;
+    let close_r = RectF::new(rx - bs, by, bs, bs);
+    rx -= bs + 4.0;
+    let min_r = RectF::new(rx - bs, by, bs, bs);
+    rx -= bs + 4.0;
+    let set_r = RectF::new(rx - bs, by, bs, bs);
+    rx -= bs + 4.0;
+    let thm_r = RectF::new(rx - bs, by, bs, bs);
+    rx -= bs + 4.0;
+    let lan_r = RectF::new(rx - bs, by, bs, bs);
+
+    draw_icon_btn(
+        c,
+        st,
+        &th,
+        lan_r,
+        IconKind::Phone,
+        st.lan_server.is_some(),
+        false,
+        hover_pt.map(|(x, y)| lan_r.contains(x, y)).unwrap_or(false),
+        UiAction::ToggleLanOverlay,
+    );
+    draw_icon_btn(
+        c,
+        st,
+        &th,
+        thm_r,
+        if th.spec.is_light {
+            IconKind::Moon
+        } else {
+            IconKind::Sun
+        },
+        false,
+        false,
+        hover_pt.map(|(x, y)| thm_r.contains(x, y)).unwrap_or(false),
+        UiAction::QuickToggleTheme,
+    );
+    draw_icon_btn(
+        c,
+        st,
+        &th,
+        set_r,
+        IconKind::Settings,
+        st.overlay == ActiveOverlay::CenteredSettings,
+        false,
+        hover_pt.map(|(x, y)| set_r.contains(x, y)).unwrap_or(false),
+        UiAction::OpenSettings,
+    );
+    draw_icon_btn(
+        c,
+        st,
+        &th,
+        min_r,
+        IconKind::Minimize,
+        false,
+        false,
+        hover_pt.map(|(x, y)| min_r.contains(x, y)).unwrap_or(false),
+        UiAction::MinimizeWindow,
+    );
+    draw_icon_btn(
+        c,
+        st,
+        &th,
+        close_r,
+        IconKind::Close,
+        false,
+        true,
+        hover_pt.map(|(x, y)| close_r.contains(x, y)).unwrap_or(false),
+        UiAction::CloseWindow,
+    );
+
+    // 2. Toolbar: Search + Category Pills + Scratchpad
+    let pad = 16.0;
+    let mut y = header_h + 12.0;
+    let search_w = (dip_w * 0.34).clamp(220.0, 310.0);
+    let search_r = RectF::new(pad, y, search_w, 32.0);
+    let search_state = st.search_input.clone();
+    draw_text_input(
+        c,
+        st,
+        &th,
+        search_r,
+        FocusedField::Search,
+        &search_state,
+        tr(&lang, "SearchPlaceholder"),
+        Some(IconKind::Search),
+        false,
+    );
+    if !search_state.text.is_empty() {
+        let clr_r = RectF::new(search_r.x + search_r.w - 24.0, search_r.y + 5.0, 20.0, 22.0);
+        let h = hover_pt.map(|(x, y)| clr_r.contains(x, y)).unwrap_or(false);
+        draw_icon_btn(c, st, &th, clr_r, IconKind::Close, false, false, h, UiAction::ClearSearch);
+    }
+
+    let note_r = RectF::new(dip_w - pad - 32.0, y, 32.0, 32.0);
+    draw_icon_btn(
+        c,
+        st,
+        &th,
+        note_r,
+        IconKind::Note,
+        st.scratchpad_expanded,
+        false,
+        hover_pt.map(|(x, y)| note_r.contains(x, y)).unwrap_or(false),
+        UiAction::ToggleScratchpad,
+    );
+
+    let pills_x = search_r.x + search_r.w + 12.0;
+    let pills_r = RectF::new(pills_x, y + 4.0, (note_r.x - 10.0 - pills_x).max(80.0), 24.0);
+    draw_category_pills(c, st, &th, pills_r, hover_pt);
+    y += 42.0;
+
+    // Optional Scratchpad
+    if st.scratchpad_expanded {
+        let sp_h = 74.0;
+        let sp_r = RectF::new(pad, y, dip_w - pad * 2.0, sp_h);
+        c.fill_rounded(sp_r, 8.0, th.card_bg);
+        c.stroke_rounded(sp_r.inset(0.5), 8.0, 1.0, th.border);
+        let sp_hdr_r = RectF::new(sp_r.x, sp_r.y, sp_r.w - 98.0, 24.0);
+        st.push_hit(sp_hdr_r, UiAction::ToggleScratchpad, true);
+        let copy_r = RectF::new(sp_r.x + sp_r.w - 94.0, sp_r.y + 6.0, 42.0, 20.0);
+        let clr_r = RectF::new(sp_r.x + sp_r.w - 48.0, sp_r.y + 6.0, 40.0, 20.0);
+        c.draw_text(
+            tr(&lang, "ScratchpadTitle"),
+            RectF::new(sp_r.x + 10.0, sp_r.y + 6.0, 80.0, 20.0),
+            FontRole::Ui105,
+            th.text_secondary,
+            TextAlign::Left,
+            true,
+        );
+        draw_pill_btn(
+            c,
+            st,
+            &th,
+            copy_r,
+            tr(&lang, "ScratchpadCopy"),
+            false,
+            false,
+            false,
+            hover_pt.map(|(x, y)| copy_r.contains(x, y)).unwrap_or(false),
+            UiAction::CopyScratchpad,
+        );
+        draw_pill_btn(
+            c,
+            st,
+            &th,
+            clr_r,
+            tr(&lang, "ScratchpadClear"),
+            false,
+            false,
+            false,
+            hover_pt.map(|(x, y)| clr_r.contains(x, y)).unwrap_or(false),
+            UiAction::ClearScratchpad,
+        );
+        let sp_state = st.scratchpad_input.clone();
+        draw_text_input(
+            c,
+            st,
+            &th,
+            RectF::new(sp_r.x + 8.0, sp_r.y + 28.0, sp_r.w - 16.0, sp_h - 34.0),
+            FocusedField::Scratchpad,
+            &sp_state,
+            tr(&lang, "ScratchpadPlaceholder"),
+            None,
+            true,
+        );
+        y += sp_h + 10.0;
+    }
+
+    // Optional Paste Queue Bar
+    if !st.paste_queue.is_empty() {
+        let q_r = RectF::new(pad, y, dip_w - pad * 2.0, 30.0);
+        c.fill_rounded(q_r, 7.0, th.accent_soft);
+        let q_lbl = tr_fmt1(&lang, "QueueCount", st.paste_queue.len());
+        c.draw_text(
+            &q_lbl,
+            RectF::new(q_r.x + 12.0, q_r.y, 160.0, 30.0),
+            FontRole::Ui115Med,
+            th.accent,
+            TextAlign::Left,
+            true,
+        );
+        let next_r = RectF::new(q_r.x + q_r.w - 116.0, q_r.y + 4.0, 64.0, 22.0);
+        let clr_r = RectF::new(q_r.x + q_r.w - 48.0, q_r.y + 4.0, 40.0, 22.0);
+        draw_pill_btn(
+            c,
+            st,
+            &th,
+            next_r,
+            tr(&lang, "QueuePasteNext"),
+            false,
+            true,
+            false,
+            hover_pt.map(|(x, y)| next_r.contains(x, y)).unwrap_or(false),
+            UiAction::PasteNextQueue,
+        );
+        draw_pill_btn(
+            c,
+            st,
+            &th,
+            clr_r,
+            tr(&lang, "QueueClear"),
+            false,
+            false,
+            false,
+            hover_pt.map(|(x, y)| clr_r.contains(x, y)).unwrap_or(false),
+            UiAction::ClearQueue,
+        );
+        y += 38.0;
+    }
+
+    // 3. 2-Column Virtualized Card Grid
+    let footer_h = 30.0;
+    let grid_r = RectF::new(0.0, y, dip_w, (dip_h - footer_h - y).max(60.0));
+    let cols = 2usize;
+    let gap = 10.0;
+    let col_w = (dip_w - pad * 2.0 - gap) * 0.5;
+    let card_h = 122.0;
+    let rows = (st.cards.len() + cols - 1) / cols;
+    let total_h = rows as f32 * (card_h + gap) + 12.0;
+    st.list_max_scroll = (total_h - grid_r.h).max(0.0);
+    st.list_scroll_y = st.list_scroll_y.clamp(0.0, st.list_max_scroll);
+
+    c.push_clip(grid_r);
+    st.push_hit_clip(grid_r);
+    let grid_hover = hover_pt.filter(|&(hx, hy)| grid_r.contains(hx, hy));
+    let count = st.cards.len();
+    for idx in 0..count {
+        let row = idx / cols;
+        let col = idx % cols;
+        let cy = grid_r.y + 2.0 + row as f32 * (card_h + gap) - st.list_scroll_y;
+        if cy + card_h < grid_r.y - 20.0 || cy > grid_r.y + grid_r.h + 20.0 {
+            continue;
+        }
+        let cx = pad + col as f32 * (col_w + gap);
+        draw_card(
+            c,
+            st,
+            &th,
+            RectF::new(cx, cy, col_w, card_h),
+            idx,
+            grid_hover,
+            true,
+        );
+    }
+    st.pop_hit_clip();
+    c.pop_clip();
+    draw_scrollbar(c, &th, grid_r, st.list_scroll_y, st.list_max_scroll);
+
+    // 4. Footer Bar (30px)
+    let footer_r = RectF::new(0.0, dip_h - footer_h, dip_w, footer_h);
+    c.fill_rect(footer_r, th.header_bg);
+    c.draw_line(0.0, footer_r.y + 0.5, dip_w, footer_r.y + 0.5, 1.0, th.border);
+
+    c.draw_text(
+        tr(&lang, "BottomTips"),
+        RectF::new(16.0, footer_r.y, dip_w - 200.0, footer_h),
+        FontRole::Ui105,
+        th.text_secondary,
+        TextAlign::Left,
+        true,
+    );
+
+    let mem_str = st.memory_text.clone();
+    let mem_w = c.gfx.measure_text_width(&mem_str, FontRole::Mono10) + 12.0;
+    let mem_r = RectF::new(dip_w - 16.0 - mem_w, footer_r.y + 4.0, mem_w, footer_h - 8.0);
+    let mem_h = hover_pt.map(|(x, y)| mem_r.contains(x, y)).unwrap_or(false);
+    if mem_h {
+        c.fill_rounded(mem_r, 4.0, th.card_hover);
+    }
+    c.draw_text(
+        &mem_str,
+        mem_r,
+        FontRole::Mono10,
+        if mem_h { th.accent } else { th.text_secondary },
+        TextAlign::Center,
+        true,
+    );
+    st.push_hit(mem_r, UiAction::TrimMemoryNow, true);
+
+    let count_str = format!("{} ·", tr_fmt1(&lang, "SidebarRecordCount", st.cards.len()));
+    c.draw_text(
+        &count_str,
+        RectF::new(mem_r.x - 86.0, footer_r.y, 82.0, footer_h),
+        FontRole::Ui105,
+        th.text_secondary,
+        TextAlign::Right,
+        true,
+    );
+
+    // 5. Centered Settings Drawer Overlay (shares 100% of settings state & live preview!)
+    if st.overlay == ActiveOverlay::CenteredSettings {
+        c.fill_rounded(bounds, 12.0, Rgba::new(0, 0, 0, 115));
+        st.push_hit(bounds, UiAction::CloseSettings, false);
+
+        let dw = 386.0;
+        let dr = RectF::new(dip_w - dw - 10.0, 10.0, dw, dip_h - 20.0);
+        c.fill_rounded(dr, 10.0, th.spec.canvas.with_alpha(250));
+        c.stroke_rounded(dr.inset(0.5), 10.0, 1.0, th.border);
+        st.push_hit(dr, UiAction::FocusField(FocusedField::None), false);
+
+        // Drawer header
+        let dh = 42.0;
+        c.draw_text(
+            tr(&lang, "SettingsTitle"),
+            RectF::new(dr.x + 16.0, dr.y, 140.0, dh),
+            FontRole::Title13Semi,
+            th.text_primary,
+            TextAlign::Left,
+            true,
+        );
+        let done_r = RectF::new(dr.x + dw - 66.0, dr.y + 8.0, 54.0, 26.0);
+        draw_pill_btn(
+            c,
+            st,
+            &th,
+            done_r,
+            tr(&lang, "BtnDone"),
+            false,
+            true,
+            false,
+            hover_pt.map(|(x, y)| done_r.contains(x, y)).unwrap_or(false),
+            UiAction::CloseSettings,
+        );
+        c.draw_line(dr.x, dr.y + dh, dr.x + dw, dr.y + dh, 1.0, th.border);
+
+        draw_settings_content(
+            c,
+            st,
+            &th,
+            RectF::new(dr.x, dr.y + dh, dw, dr.h - dh),
+            hover_pt,
+        );
+    }
+
+    draw_active_overlay(c, st, &th, bounds, hover_pt);
+    draw_toast(c, st, &th, bounds);
+
+    if masked {
+        c.pop_rounded_clip();
+    }
+    // Crisp anti-aliased 1px outer border along the true 12px R-corner perimeter (concentric radius = corner_r - 0.5)
+    c.stroke_rounded(bounds.inset(0.5), corner_r - 0.5, 1.0, th.border);
+}

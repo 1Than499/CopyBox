@@ -1,0 +1,11 @@
+[package]
+name = "copybox-ui"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+copybox-core = { path = "../copybox-core" }
+copybox-win = { path = "../copybox-win" }
+chrono.workspace = true
+windows.workspace = true
+windows-core.workspace = true
