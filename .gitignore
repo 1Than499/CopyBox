@@ -40,4 +40,11 @@ copybox-rs/dist/
 /CopyBox-v*-Windows-x64-Portable.zip
 !/CopyBox-v4.1.0-Windows-x64-Portable.zip
 /ClipVault/
+/docs/
 /promo_v*/
+/publish/CopyBox-v*.exe
+/publish/e_sqlite3.dll
+/assets/preview.jpg
+/assets/preview.png
+/assets/v2_clipboard.png
+/assets/v2_dashboard.png
