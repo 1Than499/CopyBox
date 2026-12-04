@@ -21,13 +21,16 @@ use copybox_win::clipboard::{
 };
 use copybox_win::hotkey::{
     parse_main_hotkey, register_hotkey, try_parse_hotkey_gesture, unregister_hotkey,
-    CUSTOM_ACTION_HOTKEY_BASE, MAIN_HOTKEY_ID,
+    CUSTOM_ACTION_HOTKEY_BASE, EXT_BATCH_HOTKEY_ID, MAIN_HOTKEY_ID,
 };
 use copybox_win::media::{control_media, query_current_media, MediaAction, MediaInfo};
 use copybox_win::memory::{get_formatted_memory_usage, trim_working_set};
 use copybox_win::ocr::{backfill_missing_ocr, recognize_image_file};
 use copybox_win::ole_dnd::start_ole_drag;
-use copybox_win::paste::{copy_item_to_clipboard, paste_item_to_target, record_foreground_window};
+use copybox_win::paste::{
+    copy_item_to_clipboard, copy_multiple_items_to_clipboard, paste_item_to_target,
+    paste_multiple_items_to_target, record_foreground_window,
+};
 use copybox_win::sound::{play_copy_cue, play_pop_cue};
 use copybox_win::sys_ctrl::{
     execute_custom_action, get_best_lan_ip, get_master_volume, get_screen_brightness,
@@ -35,8 +38,8 @@ use copybox_win::sys_ctrl::{
     toggle_master_mute, toggle_mic_mute, toggle_windows_theme,
 };
 use copybox_win::tray::{
-    TrayIcon, TRAY_CMD_CLEAR, TRAY_CMD_DND, TRAY_CMD_EXIT, TRAY_CMD_PAUSE, TRAY_CMD_SETTINGS,
-    TRAY_CMD_SHOW, WM_TRAY_ICON,
+    TrayIcon, TRAY_CMD_CLEAR, TRAY_CMD_DND, TRAY_CMD_EXIT, TRAY_CMD_EXT_BATCH, TRAY_CMD_PAUSE,
+    TRAY_CMD_SETTINGS, TRAY_CMD_SHOW, WM_TRAY_ICON,
 };
 use copybox_win::window_fx::{
     apply_window_backdrop, get_cursor_pos, get_target_monitor_bounds, get_window_rect,
@@ -54,9 +57,10 @@ use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitiali
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{MARGINS, WM_MOUSELEAVE};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent,
-    TME_LEAVE, TRACKMOUSEEVENT, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F,
-    VK_HOME, VK_LBUTTON, VK_LEFT, VK_RBUTTON, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP, VK_V,
+    GetAsyncKeyState, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, MOD_ALT,
+    MOD_CONTROL, TME_LEAVE, TRACKMOUSEEVENT, VK_A, VK_BACK, VK_C, VK_CONTROL, VK_DELETE, VK_DOWN,
+    VK_END, VK_ESCAPE, VK_F, VK_HOME, VK_LBUTTON, VK_LEFT, VK_RBUTTON, VK_RETURN, VK_RIGHT,
+    VK_SHIFT, VK_TAB, VK_UP, VK_V,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow,
@@ -85,6 +89,7 @@ use crate::context_menu::{
 };
 use crate::gfx::{GfxContext, LayeredSurface, ThumbCache};
 use crate::pin_window::spawn_pin_image_window;
+use crate::preview_window::PreviewPopup;
 use crate::sidebar_view::render_sidebar;
 use crate::state::{ActiveOverlay, AppState, FocusedField, SidebarView, UiAction};
 use crate::template_dialog::show_template_input_dialog;
@@ -238,6 +243,7 @@ const TIMER_MEM_REFRESH: usize = 2;
 const TIMER_HW_SYNC: usize = 3;
 const TIMER_IDLE_TRIM: usize = 5;
 const TIMER_CLICK_OUTSIDE: usize = 6;
+const TIMER_HOVER_PREVIEW: usize = 7;
 
 const SIDEBAR_DIP_W: f32 = 360.0;
 const CENTERED_DIP_W: f32 = 860.0;
@@ -309,6 +315,10 @@ struct WindowHost {
     mouse_hook: Option<HHOOK>,
 
     slide_anim: Option<SlideAnim>,
+    active_dock_left: bool,
+    preview_popup: PreviewPopup,
+    pending_preview_card_id: Option<i64>,
+    pending_preview_idx: Option<usize>,
     lan_queue: Arc<Mutex<Vec<LanEvent>>>,
     hw_snap: Arc<Mutex<HwSnapshot>>,
 }
@@ -496,6 +506,7 @@ impl WindowHost {
 
     fn register_all_hotkeys(&mut self) {
         unregister_hotkey(self.hwnd, MAIN_HOTKEY_ID);
+        unregister_hotkey(self.hwnd, EXT_BATCH_HOTKEY_ID);
         for i in 0..self.registered_custom_hotkeys {
             unregister_hotkey(self.hwnd, CUSTOM_ACTION_HOTKEY_BASE + i as i32);
         }
@@ -504,6 +515,13 @@ impl WindowHost {
         let s = &self.state.settings_mgr.settings;
         let (mods, vk) = parse_main_hotkey(&s.hotkey_modifiers, &s.hotkey_key);
         let _ = register_hotkey(self.hwnd, MAIN_HOTKEY_ID, mods, vk);
+        // External multi-copy batch collector toggle: Ctrl+Alt+C
+        let _ = register_hotkey(
+            self.hwnd,
+            EXT_BATCH_HOTKEY_ID,
+            MOD_CONTROL.0 | MOD_ALT.0,
+            b'C' as u32,
+        );
 
         for (i, act) in s.custom_actions.iter().enumerate() {
             if let Some((cm, cvk)) = try_parse_hotkey_gesture(&act.hotkey) {
@@ -511,6 +529,87 @@ impl WindowHost {
             }
             self.registered_custom_hotkeys = i + 1;
         }
+    }
+
+    fn update_tray_tooltip(&self) {
+        let Some(ref t) = self.tray else { return };
+        let lang = self.state.lang();
+        if self.state.external_batch_active {
+            let tip = format!(
+                "CopyBox · {}",
+                tr_fmt1(lang, "ExtBatchTitle", self.state.external_batch_items.len())
+            );
+            t.update_tooltip(&tip);
+        } else {
+            let s = &self.state.settings_mgr.settings;
+            t.update_tooltip(&format!("CopyBox ({}+{})", s.hotkey_modifiers, s.hotkey_key));
+        }
+    }
+
+    fn toggle_external_batch(&mut self) {
+        let lang = self.state.lang().to_string();
+        if self.state.external_batch_active {
+            self.state.external_batch_active = false;
+            play_copy_cue(&self.state.settings_mgr.settings);
+            self.state.set_toast(tr(&lang, "ExtBatchOffToast"));
+        } else {
+            self.state.external_batch_items.clear();
+            self.state.external_batch_active = true;
+            play_pop_cue(&self.state.settings_mgr.settings);
+            self.state.set_toast(tr(&lang, "ExtBatchOnToast"));
+        }
+        self.update_tray_tooltip();
+        if self.visible {
+            self.invalidate();
+        }
+    }
+
+    fn collect_external_batch_item(&mut self, item: ClipboardItem) {
+        if !self.state.external_batch_active {
+            return;
+        }
+        if self
+            .state
+            .external_batch_items
+            .last()
+            .map(|prev| !prev.sha256.is_empty() && prev.sha256 == item.sha256)
+            .unwrap_or(false)
+        {
+            return;
+        }
+        self.state.external_batch_items.push(item);
+        let n = self.state.external_batch_items.len();
+        if n >= 2 {
+            let (ok, _) = copy_multiple_items_to_clipboard(
+                &self.state.external_batch_items,
+                &self.state.settings_mgr.settings,
+                &self.state.clip_guard,
+            );
+            if ok {
+                play_copy_cue(&self.state.settings_mgr.settings);
+            }
+        }
+        self.update_tray_tooltip();
+        if self.visible {
+            let lang = self.state.lang().to_string();
+            self.state.set_toast(tr_fmt1(&lang, "ExtBatchMergedToast", n));
+            self.invalidate();
+        }
+    }
+
+    fn resolve_dock_left_for_cursor(&mut self, mon: &MonitorBounds) -> bool {
+        let edge = &self.state.settings_mgr.settings.dock_edge;
+        if edge.eq_ignore_ascii_case("Left") {
+            self.active_dock_left = true;
+        } else if edge.eq_ignore_ascii_case("Auto") {
+            if let Some(pt) = get_cursor_pos() {
+                let mid_x = (mon.monitor_rect.left + mon.monitor_rect.right) / 2;
+                self.active_dock_left = pt.x < mid_x;
+            }
+        } else {
+            self.active_dock_left = false;
+        }
+        self.active_dock_left
     }
 
     fn compute_target_geometry(&mut self) -> (MonitorBounds, i32, i32, i32, i32, i32) {
@@ -521,16 +620,26 @@ impl WindowHost {
 
         if self.is_sidebar() {
             let w = (SIDEBAR_DIP_W * self.dpi_scale).round() as i32;
-            let h = (wr.bottom - wr.top).max(400);
-            let is_left = self
+            let work_h = (wr.bottom - wr.top).max(400);
+            let pct = self
                 .state
                 .settings_mgr
                 .settings
-                .dock_edge
-                .eq_ignore_ascii_case("Left");
+                .sidebar_height_percent
+                .clamp(45, 100);
+            let h = ((work_h as f32 * pct as f32 / 100.0).round() as i32).clamp(320, work_h);
+            let y = wr.top + (work_h - h) / 2;
+
+            let edge = &self.state.settings_mgr.settings.dock_edge;
+            if edge.eq_ignore_ascii_case("Left") {
+                self.active_dock_left = true;
+            } else if !edge.eq_ignore_ascii_case("Auto") {
+                self.active_dock_left = false;
+            }
+            let is_left = self.active_dock_left;
             let target_x = if is_left { wr.left } else { wr.right - w };
             let off_x = if is_left { wr.left - w } else { wr.right };
-            (mon, off_x, target_x, wr.top, w, h)
+            (mon, off_x, target_x, y, w, h)
         } else {
             let w = (CENTERED_DIP_W * self.dpi_scale).round() as i32;
             let h = (CENTERED_DIP_H * self.dpi_scale).round() as i32;
@@ -538,6 +647,113 @@ impl WindowHost {
             let y = wr.top + ((wr.bottom - wr.top) - h) / 2;
             (mon, x, x, y, w, h)
         }
+    }
+
+    fn apply_sidebar_geometry_live(&mut self) {
+        if self.is_sidebar() && self.visible {
+            self.cancel_hover_preview();
+            let (_, _, tx, y, w, h) = self.compute_target_geometry();
+            unsafe {
+                let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, tx, y, w, h, SWP_NOACTIVATE);
+            }
+            self.invalidate();
+        }
+    }
+
+    fn cancel_hover_preview(&mut self) {
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_HOVER_PREVIEW);
+        }
+        self.pending_preview_card_id = None;
+        self.pending_preview_idx = None;
+        self.preview_popup.hide();
+    }
+
+    fn can_show_hover_preview(&self) -> bool {
+        self.visible
+            && self.slide_anim.is_none()
+            && !self.in_modal_dialog
+            && self.state.settings_mgr.settings.enable_hover_preview
+            && self.state.overlay == ActiveOverlay::None
+            && !(self.is_sidebar() && self.state.sidebar_view != SidebarView::Clipboard)
+            && self.state.dragging_slider.is_none()
+            && self.drag_candidate.is_none()
+    }
+
+    fn sync_hover_preview(&mut self) {
+        if !self.can_show_hover_preview() {
+            self.cancel_hover_preview();
+            return;
+        }
+        let (Some(idx), Some(_rect)) = (self.state.hovered_card_idx, self.state.hovered_card_rect) else {
+            self.cancel_hover_preview();
+            return;
+        };
+        let Some(card_id) = self.state.cards.get(idx).map(|c| c.id) else {
+            self.cancel_hover_preview();
+            return;
+        };
+        if self.preview_popup.shown_card_id() == Some(card_id) {
+            return;
+        }
+        if self.pending_preview_card_id == Some(card_id) {
+            return;
+        }
+        self.pending_preview_card_id = Some(card_id);
+        self.pending_preview_idx = Some(idx);
+        let delay_ms = if self.preview_popup.is_visible() {
+            115
+        } else {
+            320
+        };
+        unsafe {
+            let _ = SetTimer(self.hwnd, TIMER_HOVER_PREVIEW, delay_ms, None);
+        }
+    }
+
+    fn show_pending_hover_preview(&mut self) {
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_HOVER_PREVIEW);
+        }
+        if !self.can_show_hover_preview() {
+            self.cancel_hover_preview();
+            return;
+        }
+        let (Some(idx), Some(card_rect)) =
+            (self.state.hovered_card_idx, self.state.hovered_card_rect)
+        else {
+            self.cancel_hover_preview();
+            return;
+        };
+        if self.pending_preview_idx != Some(idx) {
+            return;
+        }
+        let Some(item) = self.state.cards.get(idx).cloned() else {
+            self.cancel_hover_preview();
+            return;
+        };
+        if self.pending_preview_card_id != Some(item.id) {
+            return;
+        }
+        let Some(owner_rect) = get_window_rect(self.hwnd) else {
+            return;
+        };
+        if self.gfx.is_none() {
+            self.gfx = GfxContext::new().ok();
+        }
+        let Some(ref gfx) = self.gfx else { return };
+        let mon = get_target_monitor_bounds(&self.state.settings_mgr.settings.monitor_strategy);
+        self.preview_popup.show_for_item(
+            gfx,
+            &self.state,
+            &item,
+            owner_rect,
+            card_rect,
+            self.active_dock_left,
+            !self.is_sidebar(),
+            &mon,
+            self.dpi_scale,
+        );
     }
 
     fn install_outside_mouse_hook(&mut self) {
@@ -586,6 +802,12 @@ impl WindowHost {
         let want_centered = !self.is_sidebar();
         if self.mode_styled_centered != want_centered {
             self.sync_window_mode_styles(false);
+        }
+
+        if self.is_sidebar() && !self.visible {
+            let strat = self.state.settings_mgr.settings.monitor_strategy.clone();
+            let mon = get_target_monitor_bounds(&strat);
+            self.resolve_dock_left_for_cursor(&mon);
         }
 
         let (_, off_x, target_x, y, w, h) = self.compute_target_geometry();
@@ -663,6 +885,7 @@ impl WindowHost {
         if !self.visible {
             return;
         }
+        self.cancel_hover_preview();
         self.state.focused = FocusedField::None;
         self.state.dragging_slider = None;
         self.hover_pt = None;
@@ -693,6 +916,7 @@ impl WindowHost {
     }
 
     fn finish_hide_cleanup(&mut self) {
+        self.cancel_hover_preview();
         self.slide_anim = None;
         stop_vsync_anim_pacer();
         self.uninstall_outside_mouse_hook();
@@ -830,7 +1054,8 @@ impl WindowHost {
         let Some(pt) = get_cursor_pos() else {
             return;
         };
-        let is_left = s.dock_edge.eq_ignore_ascii_case("Left");
+        let is_auto = s.dock_edge.eq_ignore_ascii_case("Auto");
+        let cfg_left = s.dock_edge.eq_ignore_ascii_case("Left");
 
         // Scenario 1: Hidden -> monitor screen edge hot-zone to slide out
         if !self.visible {
@@ -841,26 +1066,41 @@ impl WindowHost {
             }
             let mon = get_target_monitor_bounds(&s.monitor_strategy);
             let in_y = pt.y >= mon.work_rect.top + 24 && pt.y <= mon.work_rect.bottom - 24;
-            let at_edge = if is_left {
-                pt.x <= mon.monitor_rect.left + 6 && pt.x >= mon.monitor_rect.left - 2
+            let at_left = pt.x <= mon.monitor_rect.left + 6 && pt.x >= mon.monitor_rect.left - 2;
+            let at_right = pt.x >= mon.monitor_rect.right - 6 && pt.x <= mon.monitor_rect.right + 2;
+            let triggered_side = if is_auto {
+                if at_left {
+                    Some(true)
+                } else if at_right {
+                    Some(false)
+                } else {
+                    None
+                }
+            } else if cfg_left {
+                if at_left { Some(true) } else { None }
+            } else if at_right {
+                Some(false)
             } else {
-                pt.x >= mon.monitor_rect.right - 6 && pt.x <= mon.monitor_rect.right + 2
+                None
             };
 
-            if in_y && at_edge {
-                self.edge_dwell_ticks = self.edge_dwell_ticks.saturating_add(1);
-                if self.edge_dwell_ticks >= 2 {
-                    self.edge_dwell_ticks = 0;
-                    if s.enable_fullscreen_dnd && is_foreground_fullscreen_or_game() {
-                        return;
+            if in_y {
+                if let Some(side_left) = triggered_side {
+                    self.edge_dwell_ticks = self.edge_dwell_ticks.saturating_add(1);
+                    if self.edge_dwell_ticks >= 2 {
+                        self.edge_dwell_ticks = 0;
+                        if s.enable_fullscreen_dnd && is_foreground_fullscreen_or_game() {
+                            return;
+                        }
+                        self.active_dock_left = side_left;
+                        self.show_window(false);
+                        // Cursor is already on the sidebar edge -> enable instant mouse-away retract!
+                        self.mouse_entered_after_show = true;
                     }
-                    self.show_window(false);
-                    // Cursor is already on the sidebar edge -> enable instant mouse-away retract!
-                    self.mouse_entered_after_show = true;
+                    return;
                 }
-            } else {
-                self.edge_dwell_ticks = 0;
             }
+            self.edge_dwell_ticks = 0;
             return;
         }
 
@@ -881,7 +1121,7 @@ impl WindowHost {
                 self.mouse_entered_after_show = true;
                 self.outside_hover_ticks = 0;
             } else {
-                let moved_outside = if is_left {
+                let moved_outside = if self.active_dock_left {
                     pt.x > wr.right + 28
                 } else {
                     pt.x < wr.left - 28
@@ -910,7 +1150,7 @@ impl WindowHost {
 
         let s = &self.state.settings_mgr.settings;
         if s.deduplicate_on_copy {
-            if let Ok(Some(_promoted)) = self.state.db.promote_duplicate_by_hash(
+            if let Ok(Some(promoted)) = self.state.db.promote_duplicate_by_hash(
                 &item.sha256,
                 &item.source_app,
                 &item.source_process,
@@ -921,9 +1161,11 @@ impl WindowHost {
                 } else {
                     self.db_dirty = true;
                 }
+                self.collect_external_batch_item(promoted);
                 return;
             }
         } else if self.state.db.get_latest_item_hash().as_deref() == Some(item.sha256.as_str()) {
+            self.collect_external_batch_item(item);
             return;
         }
 
@@ -969,6 +1211,7 @@ impl WindowHost {
             self.db_dirty = false;
             self.invalidate();
         }
+        self.collect_external_batch_item(item);
     }
 
     fn resolve_template_inputs(&mut self, item: &ClipboardItem) -> Option<Option<HashMap<String, String>>> {
@@ -1116,6 +1359,13 @@ impl WindowHost {
                 self.state.settings_mgr.settings.window_opacity = op;
                 self.apply_visual_chrome();
                 self.invalidate();
+            }
+            UiAction::SliderSidebarHeight => {
+                let pct = (45.0 + ratio * 55.0).round().clamp(45.0, 100.0) as i32;
+                if pct != self.state.settings_mgr.settings.sidebar_height_percent {
+                    self.state.settings_mgr.settings.sidebar_height_percent = pct;
+                    self.apply_sidebar_geometry_live();
+                }
             }
             _ => {}
         }
@@ -1340,6 +1590,151 @@ impl WindowHost {
                 self.state.settings_mgr.settings.scratchpad_content.clear();
                 let _ = self.state.settings_mgr.save();
             }
+            UiAction::ToggleMultiSelectMode => {
+                if self.state.multi_select_mode || !self.state.selected_card_ids.is_empty() {
+                    self.state.clear_multi_select();
+                } else {
+                    self.state.multi_select_mode = true;
+                }
+            }
+            UiAction::ToggleCardMultiSelect(idx) => {
+                self.state.toggle_multi_select_card(idx);
+            }
+            UiAction::MultiCopyMerged => {
+                let items = self.state.selected_multi_items();
+                if !items.is_empty() {
+                    let count = items.len();
+                    let (ok, as_files) = copy_multiple_items_to_clipboard(
+                        &items,
+                        &self.state.settings_mgr.settings,
+                        &self.state.clip_guard,
+                    );
+                    if ok {
+                        play_copy_cue(&self.state.settings_mgr.settings);
+                        let key = if as_files {
+                            "MultiFilesCopiedToast"
+                        } else {
+                            "MultiCopiedToast"
+                        };
+                        self.state.set_toast(tr_fmt1(&lang, key, count));
+                    }
+                }
+            }
+            UiAction::MultiPasteMerged => {
+                let items = self.state.selected_multi_items();
+                if !items.is_empty() {
+                    let count = items.len();
+                    let target = self.state.target_hwnd;
+                    let settings = self.state.settings_mgr.settings.clone();
+                    let guard = self.state.clip_guard.clone();
+                    let keep_open = self.is_sidebar() && self.state.is_pinned;
+                    let (ok, as_files) = paste_multiple_items_to_target(
+                        &items,
+                        target,
+                        &settings,
+                        &guard,
+                        || {
+                            if !keep_open {
+                                self.hide_window(false);
+                            }
+                        },
+                    );
+                    if ok {
+                        self.state.clear_multi_select();
+                        if keep_open {
+                            let key = if as_files {
+                                "MultiFilesCopiedToast"
+                            } else {
+                                "MultiCopiedToast"
+                            };
+                            self.state.set_toast(tr_fmt1(&lang, key, count));
+                        }
+                    }
+                }
+            }
+            UiAction::MultiAddToQueue => {
+                let items = self.state.selected_multi_items();
+                let mut added = 0usize;
+                for it in items {
+                    if !self.state.paste_queue.iter().any(|q| q.id == it.id) {
+                        self.state.paste_queue.push(it);
+                        added += 1;
+                    }
+                }
+                if added > 0 {
+                    self.state.set_toast(tr_fmt1(&lang, "MultiQueuedToast", added));
+                }
+                self.state.clear_multi_select();
+            }
+            UiAction::MultiDeleteSelected => {
+                let ids = self.state.selected_card_ids.clone();
+                if !ids.is_empty() {
+                    let n = ids.len();
+                    for id in &ids {
+                        let _ = self.state.db.delete_item(*id);
+                    }
+                    self.state.paste_queue.retain(|q| !ids.contains(&q.id));
+                    self.state.clear_multi_select();
+                    self.state.reload_all();
+                    self.state.set_toast(tr_fmt1(&lang, "MultiDeletedToast", n));
+                }
+            }
+            UiAction::ClearMultiSelect => {
+                self.state.clear_multi_select();
+            }
+            UiAction::CycleMultiCopySeparator => {
+                let next = match self.state.settings_mgr.settings.multi_copy_separator.as_str() {
+                    "\n" => " ",
+                    " " => ", ",
+                    _ => "\n",
+                };
+                self.state.settings_mgr.settings.multi_copy_separator = next.to_string();
+                let _ = self.state.settings_mgr.save();
+            }
+            UiAction::ToggleExternalBatch => {
+                self.toggle_external_batch();
+                return;
+            }
+            UiAction::ExternalBatchCopyMerged => {
+                let items = self.state.external_batch_items.clone();
+                if !items.is_empty() {
+                    let count = items.len();
+                    let (ok, as_files) = copy_multiple_items_to_clipboard(
+                        &items,
+                        &self.state.settings_mgr.settings,
+                        &self.state.clip_guard,
+                    );
+                    if ok {
+                        play_copy_cue(&self.state.settings_mgr.settings);
+                        let key = if as_files {
+                            "MultiFilesCopiedToast"
+                        } else {
+                            "MultiCopiedToast"
+                        };
+                        self.state.set_toast(tr_fmt1(&lang, key, count));
+                    }
+                }
+            }
+            UiAction::ExternalBatchQueue => {
+                let items = self.state.external_batch_items.clone();
+                let mut added = 0usize;
+                for it in items {
+                    if !self.state.paste_queue.iter().any(|q| q.id == it.id) {
+                        self.state.paste_queue.push(it);
+                        added += 1;
+                    }
+                }
+                self.state.external_batch_active = false;
+                self.update_tray_tooltip();
+                if added > 0 {
+                    self.state.set_toast(tr_fmt1(&lang, "MultiQueuedToast", added));
+                }
+            }
+            UiAction::ExternalBatchStop => {
+                self.state.external_batch_active = false;
+                self.update_tray_tooltip();
+                self.state.set_toast(tr(&lang, "ExtBatchOffToast"));
+            }
             UiAction::PasteNextQueue => {
                 if !self.state.paste_queue.is_empty() {
                     let next = self.state.paste_queue.remove(0);
@@ -1499,7 +1894,10 @@ impl WindowHost {
                 self.state.overlay = ActiveOverlay::AddAction;
                 self.state.focused = FocusedField::AddActionName;
             }
-            UiAction::SliderBrightness | UiAction::SliderVolume | UiAction::SliderOpacity => {
+            UiAction::SliderBrightness
+            | UiAction::SliderVolume
+            | UiAction::SliderOpacity
+            | UiAction::SliderSidebarHeight => {
                 self.handle_slider_at(&action, click_x);
             }
             UiAction::ToggleVolumeMute => {
@@ -1521,30 +1919,38 @@ impl WindowHost {
                 self.state.settings_mgr.settings.hotkey_key = key.to_string();
                 let _ = self.state.settings_mgr.save();
                 self.register_all_hotkeys();
-                if let Some(ref t) = self.tray {
-                    t.update_tooltip(&format!("CopyBox ({mods}+{key})"));
-                }
+                self.update_tray_tooltip();
             }
             UiAction::SetLanguage(l) => {
                 self.state.settings_mgr.settings.language = l.to_string();
                 let _ = self.state.settings_mgr.save();
-                if let Some(ref t) = self.tray {
-                    t.update_tooltip(tr(l, "TrayTooltip"));
-                }
+                self.update_tray_tooltip();
             }
             UiAction::SetDockEdge(edge) => {
                 self.state.settings_mgr.settings.dock_edge = edge.to_string();
                 let _ = self.state.settings_mgr.save();
-                if self.is_sidebar() && self.visible {
-                    let (_, _, tx, y, w, h) = self.compute_target_geometry();
-                    unsafe {
-                        let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, tx, y, w, h, SWP_NOACTIVATE);
-                    }
-                }
+                let strat = self.state.settings_mgr.settings.monitor_strategy.clone();
+                let mon = get_target_monitor_bounds(&strat);
+                self.resolve_dock_left_for_cursor(&mon);
+                self.apply_sidebar_geometry_live();
             }
             UiAction::SetMonitorStrategy(strat) => {
                 self.state.settings_mgr.settings.monitor_strategy = strat.to_string();
                 let _ = self.state.settings_mgr.save();
+            }
+            UiAction::SetSidebarHeight(pct) => {
+                self.state.settings_mgr.settings.sidebar_height_percent = pct.clamp(45, 100);
+                let _ = self.state.settings_mgr.save();
+                self.apply_sidebar_geometry_live();
+            }
+            UiAction::ToggleHoverPreview => {
+                let s = &mut self.state.settings_mgr.settings;
+                s.enable_hover_preview = !s.enable_hover_preview;
+                let enabled = s.enable_hover_preview;
+                let _ = self.state.settings_mgr.save();
+                if !enabled {
+                    self.cancel_hover_preview();
+                }
             }
             UiAction::ToggleStartWithWindows => {
                 let next = !self.state.settings_mgr.settings.start_with_windows;
@@ -1893,6 +2299,7 @@ impl WindowHost {
                     }
                 }
             }
+            self.sync_hover_preview();
             return;
         }
 
@@ -1934,6 +2341,7 @@ impl WindowHost {
                 self.rt = None;
             }
         }
+        self.sync_hover_preview();
     }
 }
 
@@ -2018,6 +2426,8 @@ unsafe extern "system" fn main_wnd_proc(
                 let id = wparam.0 as i32;
                 if id == MAIN_HOTKEY_ID {
                     h.toggle_window();
+                } else if id == EXT_BATCH_HOTKEY_ID {
+                    h.toggle_external_batch();
                 } else if id >= CUSTOM_ACTION_HOTKEY_BASE {
                     let idx = (id - CUSTOM_ACTION_HOTKEY_BASE) as usize;
                     if let Some(act) = h.state.settings_mgr.settings.custom_actions.get(idx).cloned() {
@@ -2036,15 +2446,17 @@ unsafe extern "system" fn main_wnd_proc(
                     let lang = h.state.lang().to_string();
                     let paused = h.state.clip_guard.is_paused.load(Ordering::Relaxed);
                     let dnd = h.state.settings_mgr.settings.is_manual_dnd_mode;
+                    let ext_batch = h.state.external_batch_active;
                     h.in_modal_dialog = true;
                     let cmd = h
                         .tray
                         .as_ref()
-                        .map(|t| t.show_context_menu(&lang, paused, dnd))
+                        .map(|t| t.show_context_menu(&lang, paused, dnd, ext_batch))
                         .unwrap_or(0);
                     h.in_modal_dialog = false;
                     match cmd {
                         TRAY_CMD_SHOW => h.show_window(false),
+                        TRAY_CMD_EXT_BATCH => h.toggle_external_batch(),
                         TRAY_CMD_PAUSE => {
                             h.state.clip_guard.is_paused.store(!paused, Ordering::SeqCst);
                         }
@@ -2087,6 +2499,7 @@ unsafe extern "system" fn main_wnd_proc(
                         }
                     }
                     TIMER_CLICK_OUTSIDE => h.poll_click_outside(),
+                    TIMER_HOVER_PREVIEW => h.show_pending_hover_preview(),
                     _ => {}
                 }
             }
@@ -2193,16 +2606,20 @@ unsafe extern "system" fn main_wnd_proc(
             if let Some(h) = get_host(hwnd) {
                 h.tracking_mouse = false;
                 h.hover_pt = None;
+                h.cancel_hover_preview();
                 h.invalidate();
             }
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
             if let Some(h) = get_host(hwnd) {
+                h.cancel_hover_preview();
                 let raw_x = (lparam.0 & 0xFFFF) as i16 as i32;
                 let raw_y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
                 let dip_x = raw_x as f32 / h.dpi_scale;
                 let dip_y = raw_y as f32 / h.dpi_scale;
+                let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+                let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
 
                 if let Some((_, zone)) = h.state.hit_test(dip_x, dip_y) {
                     let act = zone.action.clone();
@@ -2211,12 +2628,23 @@ unsafe extern "system" fn main_wnd_proc(
                     match act {
                         UiAction::SliderBrightness
                         | UiAction::SliderVolume
-                        | UiAction::SliderOpacity => {
+                        | UiAction::SliderOpacity
+                        | UiAction::SliderSidebarHeight => {
                             h.state.dragging_slider = Some(act.clone());
                             h.state.slider_track_rect = zrect;
                             let _ = SetCapture(hwnd);
                             h.handle_slider_at(&act, dip_x);
                             return LRESULT(0);
+                        }
+                        UiAction::SelectCard(ci) if shift => {
+                            h.state.focused = FocusedField::None;
+                            h.state.range_multi_select_cards(ci);
+                            h.invalidate();
+                        }
+                        UiAction::SelectCard(ci) if ctrl || h.state.multi_select_mode => {
+                            h.state.focused = FocusedField::None;
+                            h.state.toggle_multi_select_card(ci);
+                            h.invalidate();
                         }
                         _ => {
                             if let Some(ci) = card_idx {
@@ -2237,7 +2665,7 @@ unsafe extern "system" fn main_wnd_proc(
                 h.drag_candidate = None;
                 if let Some(sl) = h.state.dragging_slider.take() {
                     let _ = ReleaseCapture();
-                    if sl == UiAction::SliderOpacity {
+                    if sl == UiAction::SliderOpacity || sl == UiAction::SliderSidebarHeight {
                         let _ = h.state.settings_mgr.save();
                     }
                 }
@@ -2246,11 +2674,15 @@ unsafe extern "system" fn main_wnd_proc(
         }
         WM_LBUTTONDBLCLK => {
             if let Some(h) = get_host(hwnd) {
+                h.cancel_hover_preview();
                 let dip_x = (lparam.0 & 0xFFFF) as i16 as f32 / h.dpi_scale;
                 let dip_y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / h.dpi_scale;
                 if let Some((_, zone)) = h.state.hit_test(dip_x, dip_y) {
                     if let Some(idx) = zone.card_idx {
-                        if let Some(item) = h.state.cards.get(idx).cloned() {
+                        if h.state.multi_select_mode {
+                            h.state.toggle_multi_select_card(idx);
+                            h.invalidate();
+                        } else if let Some(item) = h.state.cards.get(idx).cloned() {
                             if h.state
                                 .settings_mgr
                                 .settings
@@ -2295,6 +2727,7 @@ unsafe extern "system" fn main_wnd_proc(
         }
         WM_MOUSEWHEEL => {
             if let Some(h) = get_host(hwnd) {
+                h.cancel_hover_preview();
                 let delta = ((wparam.0 >> 16) as i16) as f32 / 120.0;
                 let step = -delta * 46.0;
                 let in_settings = (h.is_sidebar() && h.state.sidebar_view == SidebarView::Settings)
@@ -2332,12 +2765,16 @@ unsafe extern "system" fn main_wnd_proc(
                 let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
 
                 if vk == VK_ESCAPE.0 {
+                    h.cancel_hover_preview();
                     if h.state.overlay != ActiveOverlay::None {
                         h.state.overlay = ActiveOverlay::None;
                         h.state.focused = FocusedField::None;
                         h.invalidate();
                     } else if h.is_sidebar() && h.state.sidebar_view == SidebarView::Settings {
                         h.state.sidebar_view = SidebarView::Clipboard;
+                        h.invalidate();
+                    } else if h.state.multi_select_mode || !h.state.selected_card_ids.is_empty() {
+                        h.state.clear_multi_select();
                         h.invalidate();
                     } else if !h.state.search_input.text.is_empty() {
                         h.dispatch_action(UiAction::ClearSearch, 0.0);
@@ -2437,11 +2874,20 @@ unsafe extern "system" fn main_wnd_proc(
                     return LRESULT(0);
                 }
 
-                // Unfocused card navigation, P pin, Del delete & 1..9 quick paste
+                // Unfocused card navigation, multi-select Ctrl+A/Ctrl+C, P pin, Del delete & 1..9 quick paste
                 let n = h.state.cards.len();
                 if n > 0 {
                     let cols = if h.is_sidebar() { 1 } else { 2 };
-                    if vk == VK_DOWN.0 {
+                    if ctrl && vk == VK_A.0 {
+                        h.state.select_all_visible_cards();
+                        h.invalidate();
+                    } else if ctrl && vk == VK_C.0 {
+                        if !h.state.selected_card_ids.is_empty() {
+                            h.dispatch_action(UiAction::MultiCopyMerged, 0.0);
+                        } else if let Some(it) = h.state.cards.get(h.state.selected_index).cloned() {
+                            h.copy_item(&it, false);
+                        }
+                    } else if vk == VK_DOWN.0 {
                         h.state.selected_index = (h.state.selected_index + cols).min(n - 1);
                         let est_y = (h.state.selected_index / cols) as f32 * 96.0;
                         if est_y > h.state.list_scroll_y + 380.0 {
@@ -2462,7 +2908,9 @@ unsafe extern "system" fn main_wnd_proc(
                         h.state.selected_index = h.state.selected_index.saturating_sub(1);
                         h.invalidate();
                     } else if vk == VK_RETURN.0 {
-                        if let Some(it) = h.state.cards.get(h.state.selected_index).cloned() {
+                        if !h.state.selected_card_ids.is_empty() {
+                            h.dispatch_action(UiAction::MultiPasteMerged, 0.0);
+                        } else if let Some(it) = h.state.cards.get(h.state.selected_index).cloned() {
                             h.paste_item(&it, shift);
                         }
                     } else if vk == b'P' as u16 && !ctrl {
@@ -2630,6 +3078,7 @@ unsafe extern "system" fn main_wnd_proc(
             detach_clipboard_listener(hwnd);
             if let Some(h) = get_host(hwnd) {
                 unregister_hotkey(hwnd, MAIN_HOTKEY_ID);
+                unregister_hotkey(hwnd, EXT_BATCH_HOTKEY_ID);
                 for i in 0..h.registered_custom_hotkeys {
                     unregister_hotkey(hwnd, CUSTOM_ACTION_HOTKEY_BASE + i as i32);
                 }
@@ -2638,8 +3087,10 @@ unsafe extern "system" fn main_wnd_proc(
                 let _ = KillTimer(hwnd, TIMER_HW_SYNC);
                 let _ = KillTimer(hwnd, TIMER_IDLE_TRIM);
                 let _ = KillTimer(hwnd, TIMER_CLICK_OUTSIDE);
+                let _ = KillTimer(hwnd, TIMER_HOVER_PREVIEW);
                 stop_vsync_anim_pacer();
                 h.uninstall_outside_mouse_hook();
+                h.preview_popup.destroy();
                 h.thumbs.clear();
                 h.rt = None;
                 h.layered = None;
@@ -2679,7 +3130,7 @@ fn load_embedded_app_icons() -> (Option<HICON>, Option<HICON>) {
     }
 }
 
-/// Runs the native CopyBox v4.0.0 Win32 + Direct2D application.
+/// Runs the native CopyBox v4.1.0 Win32 + Direct2D application.
 /// When `self_test` is true, measures real startup/idle/expanded telemetry and exits cleanly.
 /// When `start_silent` is false (normal double-click), opens the active window immediately like v3.9.0.
 pub fn run_app(
@@ -2739,6 +3190,11 @@ pub fn run_app(
         let init_dpi_scale = get_target_monitor_bounds(&state.settings_mgr.settings.monitor_strategy)
             .dpi_scale_x
             .max(1.0) as f32;
+        let init_dock_left = state
+            .settings_mgr
+            .settings
+            .dock_edge
+            .eq_ignore_ascii_case("Left");
         let mut host = Box::new(WindowHost {
             hwnd,
             gfx: None,
@@ -2771,6 +3227,10 @@ pub fn run_app(
             prev_mouse_down: false,
             mouse_hook: None,
             slide_anim: None,
+            active_dock_left: init_dock_left,
+            preview_popup: PreviewPopup::new(),
+            pending_preview_card_id: None,
+            pending_preview_idx: None,
             lan_queue: Arc::new(Mutex::new(Vec::new())),
             hw_snap: Arc::new(Mutex::new(HwSnapshot::default())),
         });
@@ -2812,6 +3272,16 @@ pub fn run_app(
                 (0.0, 0, 0.0)
             };
 
+            // Live verification of custom sidebar height (75% centered vertically) & Auto dock edge
+            let orig_sb_pct = host.state.settings_mgr.settings.sidebar_height_percent;
+            let orig_edge = host.state.settings_mgr.settings.dock_edge.clone();
+            let (mon_st, _, _, y100, _, h100) = host.compute_target_geometry();
+            host.state.settings_mgr.settings.sidebar_height_percent = 75;
+            let (_, _, _, y75, _, h75) = host.compute_target_geometry();
+            let sb_height_custom_ok = h75 < h100 && y75 > y100 && y75 >= mon_st.work_rect.top;
+            host.state.settings_mgr.settings.sidebar_height_percent = orig_sb_pct;
+            host.state.settings_mgr.settings.dock_edge = orig_edge;
+
             // Live verification of Centered mode (Taskbar WS_EX_APPWINDOW, no WS_EX_TOOLWINDOW, UpdateLayeredWindow OK, stays visible on switch!)
             let orig_mode = host.state.settings_mgr.settings.window_mode.clone();
             host.state.settings_mgr.settings.window_mode = "Centered".to_string();
@@ -2829,7 +3299,7 @@ pub fn run_app(
                 copybox_win::memory::get_private_working_set_bytes() as f64 / (1024.0 * 1024.0);
 
             let report = format!(
-                "SELF_TEST_OK|cold_start_ms={cold_ms}|idle_mb={idle_mb:.2}|expanded_mb={expanded_mb:.2}|post_hide_mb={post_hide_mb:.2}|clip_listener={clip_ok}|cards={}|tags={}|dpi_scale={:.2}|sb_dpi={sb_dpi_x:.1}|sb_px_w={sb_px_w}|sb_dip_w={sb_dip_w:.1}|centered_appwindow={centered_appwindow}|centered_toolwindow={centered_toolwindow}|centered_ulw_ok={centered_layered_ok}|centered_visible={centered_stayed_visible}",
+                "SELF_TEST_OK|cold_start_ms={cold_ms}|idle_mb={idle_mb:.2}|expanded_mb={expanded_mb:.2}|post_hide_mb={post_hide_mb:.2}|clip_listener={clip_ok}|cards={}|tags={}|dpi_scale={:.2}|sb_dpi={sb_dpi_x:.1}|sb_px_w={sb_px_w}|sb_dip_w={sb_dip_w:.1}|sb_h100={h100}|sb_h75={h75}|sb_height_custom_ok={sb_height_custom_ok}|centered_appwindow={centered_appwindow}|centered_toolwindow={centered_toolwindow}|centered_ulw_ok={centered_layered_ok}|centered_visible={centered_stayed_visible}",
                 host.state.cards.len(),
                 host.state.custom_tags.len(),
                 host.dpi_scale

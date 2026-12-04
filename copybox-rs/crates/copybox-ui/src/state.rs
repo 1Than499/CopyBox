@@ -65,10 +65,22 @@ pub enum UiAction {
     DeleteCustomTag(String),
     OpenAddTagOverlay,
 
-    // Scratchpad & Queue
+    // Scratchpad, Multi-select, External Batch & Queue
     ToggleScratchpad,
     CopyScratchpad,
     ClearScratchpad,
+    ToggleMultiSelectMode,
+    ToggleCardMultiSelect(usize),
+    MultiCopyMerged,
+    MultiPasteMerged,
+    MultiAddToQueue,
+    MultiDeleteSelected,
+    ClearMultiSelect,
+    CycleMultiCopySeparator,
+    ToggleExternalBatch,
+    ExternalBatchCopyMerged,
+    ExternalBatchQueue,
+    ExternalBatchStop,
     PasteNextQueue,
     ClearQueue,
 
@@ -108,6 +120,9 @@ pub enum UiAction {
     SetLanguage(&'static str),
     SetDockEdge(&'static str),
     SetMonitorStrategy(&'static str),
+    SliderSidebarHeight,
+    SetSidebarHeight(i32),
+    ToggleHoverPreview,
     ToggleStartWithWindows,
     SetTheme(&'static str),
     BrowseWallpaper,
@@ -166,7 +181,15 @@ pub struct AppState {
     pub active_category: String,
     pub selected_index: usize,
     pub hovered_card_idx: Option<usize>,
+    pub hovered_card_rect: Option<RectF>,
     pub hovered_zone_idx: Option<usize>,
+
+    // In-app multi-select & External batch copy
+    pub multi_select_mode: bool,
+    pub selected_card_ids: Vec<i64>,
+    pub multi_select_anchor: Option<usize>,
+    pub external_batch_active: bool,
+    pub external_batch_items: Vec<ClipboardItem>,
 
     pub sidebar_view: SidebarView,
     pub overlay: ActiveOverlay,
@@ -246,7 +269,13 @@ impl AppState {
             active_category: "all".to_string(),
             selected_index: 0,
             hovered_card_idx: None,
+            hovered_card_rect: None,
             hovered_zone_idx: None,
+            multi_select_mode: false,
+            selected_card_ids: Vec::new(),
+            multi_select_anchor: None,
+            external_batch_active: false,
+            external_batch_items: Vec::new(),
             sidebar_view: SidebarView::Clipboard,
             overlay: ActiveOverlay::None,
             focused: FocusedField::None,
@@ -307,6 +336,77 @@ impl AppState {
         if self.selected_index >= self.cards.len() {
             self.selected_index = 0;
         }
+    }
+
+    /// 1-based selection order if card `id` is currently multi-selected.
+    pub fn multi_select_position(&self, id: i64) -> Option<usize> {
+        self.selected_card_ids
+            .iter()
+            .position(|&x| x == id)
+            .map(|p| p + 1)
+    }
+
+    pub fn toggle_multi_select_card(&mut self, idx: usize) {
+        let Some(id) = self.cards.get(idx).map(|c| c.id) else {
+            return;
+        };
+        if let Some(pos) = self.selected_card_ids.iter().position(|&x| x == id) {
+            self.selected_card_ids.remove(pos);
+        } else {
+            self.selected_card_ids.push(id);
+        }
+        self.multi_select_anchor = Some(idx);
+        self.selected_index = idx;
+    }
+
+    pub fn range_multi_select_cards(&mut self, idx: usize) {
+        if idx >= self.cards.len() {
+            return;
+        }
+        let anchor = self
+            .multi_select_anchor
+            .unwrap_or(self.selected_index)
+            .min(self.cards.len().saturating_sub(1));
+        let (lo, hi) = if anchor <= idx {
+            (anchor, idx)
+        } else {
+            (idx, anchor)
+        };
+        for i in lo..=hi {
+            let id = self.cards[i].id;
+            if !self.selected_card_ids.contains(&id) {
+                self.selected_card_ids.push(id);
+            }
+        }
+        self.selected_index = idx;
+    }
+
+    pub fn select_all_visible_cards(&mut self) {
+        self.multi_select_mode = true;
+        for c in &self.cards {
+            if !self.selected_card_ids.contains(&c.id) {
+                self.selected_card_ids.push(c.id);
+            }
+        }
+    }
+
+    pub fn clear_multi_select(&mut self) {
+        self.selected_card_ids.clear();
+        self.multi_select_anchor = None;
+        self.multi_select_mode = false;
+    }
+
+    /// Resolves currently multi-selected items in exact user selection order.
+    pub fn selected_multi_items(&self) -> Vec<ClipboardItem> {
+        let mut out = Vec::with_capacity(self.selected_card_ids.len());
+        for &id in &self.selected_card_ids {
+            if let Some(item) = self.cards.iter().find(|c| c.id == id) {
+                out.push(item.clone());
+            } else if let Ok(Some(item)) = self.db.get_item_by_id(id) {
+                out.push(item);
+            }
+        }
+        out
     }
 
     pub fn set_toast(&mut self, msg: impl Into<String>) {

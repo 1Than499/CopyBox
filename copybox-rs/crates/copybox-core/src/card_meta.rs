@@ -223,11 +223,15 @@ fn re_code_token() -> &'static Regex {
 }
 
 pub fn tokenize_code_preview(raw: &str) -> Vec<CodeToken> {
+    tokenize_code_with_limit(raw, 420)
+}
+
+pub fn tokenize_code_with_limit(raw: &str, max_chars: usize) -> Vec<CodeToken> {
     if raw.is_empty() {
         return Vec::new();
     }
-    let preview: String = if raw.chars().count() > 420 {
-        let mut s: String = raw.chars().take(420).collect();
+    let preview: String = if raw.chars().count() > max_chars {
+        let mut s: String = raw.chars().take(max_chars).collect();
         s.push_str("...");
         s
     } else {

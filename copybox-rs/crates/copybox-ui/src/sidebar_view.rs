@@ -6,8 +6,9 @@ use crate::gfx::{Canvas, FontRole, RectF, TextAlign};
 use crate::icons::{draw_icon, IconKind};
 use crate::state::{ActiveOverlay, AppState, FocusedField, SidebarView, UiAction};
 use crate::widgets::{
-    draw_card, draw_icon_btn, draw_pill_btn, draw_scrollbar, draw_segmented, draw_slider_row,
-    draw_text_input, draw_toast, draw_toggle_row, draw_window_chrome, RgbaAlphaExt, ThemeRuntime,
+    draw_card, draw_external_batch_bar, draw_icon_btn, draw_multi_select_bar, draw_pill_btn,
+    draw_scrollbar, draw_segmented, draw_slider_row, draw_text_input, draw_toast, draw_toggle_row,
+    draw_window_chrome, multi_select_bar_height, RgbaAlphaExt, ThemeRuntime,
 };
 
 pub fn card_height_sidebar(item: &ClipboardItem) -> f32 {
@@ -43,6 +44,7 @@ pub fn render_sidebar(
     st.hit_zones.clear();
     st.hit_clip_stack.clear();
     st.hovered_card_idx = None;
+    st.hovered_card_rect = None;
     let th = ThemeRuntime::from_state(st);
     let bounds = RectF::new(0.0, 0.0, dip_w, dip_h);
 
@@ -56,7 +58,7 @@ pub fn render_sidebar(
 
     let lang = st.lang().to_string();
     if st.sidebar_view == SidebarView::Settings {
-        // Settings header: tactile [< 返回] pill button + Title + v4.0.0
+        // Settings header: tactile [< 返回] pill button + Title + live APP_VERSION
         let back_lbl = if lang == "en-US" { "Back" } else { "返回" };
         let back_r = RectF::new(10.0, 9.0, 66.0, 28.0);
         let back_h = hover_pt.map(|(x, y)| back_r.contains(x, y)).unwrap_or(false);
@@ -86,8 +88,9 @@ pub fn render_sidebar(
             TextAlign::Left,
             true,
         );
+        let ver_badge = format!("v{}", copybox_core::APP_VERSION);
         c.draw_text(
-            "v4.0.0",
+            &ver_badge,
             RectF::new(dip_w - 72.0, 0.0, 60.0, header_h),
             FontRole::Mono10,
             th.text_secondary,
@@ -301,10 +304,12 @@ fn draw_sidebar_clipboard(
     let pad = 12.0;
     let mut y = area.y + 10.0;
 
-    // Search row + scratchpad toggle button
+    // Search row + [In-app Multi-Select] + [External Batch Collect] + [Scratchpad]
     let search_h = 32.0;
-    let note_btn_w = 32.0;
-    let search_r = RectF::new(area.x + pad, y, area.w - pad * 2.0 - note_btn_w - 6.0, search_h);
+    let btn_w = 28.0;
+    let btn_gap = 4.0;
+    let tools_w = btn_w * 3.0 + btn_gap * 2.0;
+    let search_r = RectF::new(area.x + pad, y, (area.w - pad * 2.0 - tools_w - 6.0).max(110.0), search_h);
     let search_state = st.search_input.clone();
     draw_text_input(
         c,
@@ -323,8 +328,33 @@ fn draw_sidebar_clipboard(
         draw_icon_btn(c, st, th, clr_r, IconKind::Close, false, false, h, UiAction::ClearSearch);
     }
 
-    let note_r = RectF::new(search_r.x + search_r.w + 6.0, y, note_btn_w, search_h);
-    let note_h = hover_pt.map(|(x, y)| note_r.contains(x, y)).unwrap_or(false);
+    let multi_r = RectF::new(search_r.x + search_r.w + 6.0, y, btn_w, search_h);
+    let ext_r = RectF::new(multi_r.x + btn_w + btn_gap, y, btn_w, search_h);
+    let note_r = RectF::new(ext_r.x + btn_w + btn_gap, y, btn_w, search_h);
+
+    let multi_active = st.multi_select_mode || !st.selected_card_ids.is_empty();
+    draw_icon_btn(
+        c,
+        st,
+        th,
+        multi_r,
+        IconKind::CheckSquare,
+        multi_active,
+        false,
+        hover_pt.map(|(x, y)| multi_r.contains(x, y)).unwrap_or(false),
+        UiAction::ToggleMultiSelectMode,
+    );
+    draw_icon_btn(
+        c,
+        st,
+        th,
+        ext_r,
+        IconKind::LayersPlus,
+        st.external_batch_active,
+        false,
+        hover_pt.map(|(x, y)| ext_r.contains(x, y)).unwrap_or(false),
+        UiAction::ToggleExternalBatch,
+    );
     draw_icon_btn(
         c,
         st,
@@ -333,7 +363,7 @@ fn draw_sidebar_clipboard(
         IconKind::Note,
         st.scratchpad_expanded,
         false,
-        note_h,
+        hover_pt.map(|(x, y)| note_r.contains(x, y)).unwrap_or(false),
         UiAction::ToggleScratchpad,
     );
     y += search_h + 8.0;
@@ -342,6 +372,23 @@ fn draw_sidebar_clipboard(
     let pills_r = RectF::new(area.x + pad, y, area.w - pad * 2.0, 24.0);
     draw_category_pills(c, st, th, pills_r, hover_pt);
     y += 32.0;
+
+    // External Batch Copy active status banner
+    if st.external_batch_active {
+        let eb_h = 32.0;
+        let eb_r = RectF::new(area.x + pad, y, area.w - pad * 2.0, eb_h);
+        draw_external_batch_bar(c, st, th, eb_r, hover_pt);
+        y += eb_h + 8.0;
+    }
+
+    // In-app Multi-Select action bar
+    if st.multi_select_mode || !st.selected_card_ids.is_empty() {
+        let bar_w = area.w - pad * 2.0;
+        let ms_h = multi_select_bar_height(bar_w);
+        let ms_r = RectF::new(area.x + pad, y, bar_w, ms_h);
+        draw_multi_select_bar(c, st, th, ms_r, hover_pt);
+        y += ms_h + 8.0;
+    }
 
     // Collapsible Scratchpad
     if st.scratchpad_expanded {
@@ -957,32 +1004,49 @@ pub fn draw_settings_content(
     );
     y += 34.0;
 
-    // Dock Edge & Monitor Strategy
+    // Dock Edge (Left / Right / Auto cursor-follow)
     let half = (w - 8.0) * 0.5;
+    c.draw_text(
+        tr(&lang, "DockEdgeLabel"),
+        RectF::new(area.x + pad + 2.0, y, w, 16.0),
+        FontRole::Ui10,
+        th.text_secondary,
+        TextAlign::Left,
+        true,
+    );
+    y += 18.0;
+    let is_left = s.dock_edge.eq_ignore_ascii_case("Left");
+    let is_auto = s.dock_edge.eq_ignore_ascii_case("Auto");
+    let is_right = !is_left && !is_auto;
     draw_segmented(
         c,
         st,
         th,
-        RectF::new(area.x + pad, y, half, 26.0),
+        RectF::new(area.x + pad, y, w, 26.0),
         &[
-            (
-                tr(&lang, "DockEdgeLeft"),
-                s.dock_edge.eq_ignore_ascii_case("Left"),
-                UiAction::SetDockEdge("Left"),
-            ),
-            (
-                tr(&lang, "DockEdgeRight"),
-                !s.dock_edge.eq_ignore_ascii_case("Left"),
-                UiAction::SetDockEdge("Right"),
-            ),
+            (tr(&lang, "DockEdgeLeft"), is_left, UiAction::SetDockEdge("Left")),
+            (tr(&lang, "DockEdgeRight"), is_right, UiAction::SetDockEdge("Right")),
+            (tr(&lang, "DockEdgeAuto"), is_auto, UiAction::SetDockEdge("Auto")),
         ],
         hover_in,
     );
+    y += 32.0;
+
+    // Monitor Strategy
+    c.draw_text(
+        tr(&lang, "MonitorStrategyLabel"),
+        RectF::new(area.x + pad + 2.0, y, w, 16.0),
+        FontRole::Ui10,
+        th.text_secondary,
+        TextAlign::Left,
+        true,
+    );
+    y += 18.0;
     draw_segmented(
         c,
         st,
         th,
-        RectF::new(area.x + pad + half + 8.0, y, half, 26.0),
+        RectF::new(area.x + pad, y, w, 26.0),
         &[
             (
                 tr(&lang, "MonitorFollowCursor"),
@@ -998,6 +1062,47 @@ pub fn draw_settings_content(
         hover_in,
     );
     y += 32.0;
+
+    // Sidebar custom height slider (45%..100%) + quick presets
+    let sb_h_pct = s.sidebar_height_percent.clamp(45, 100);
+    let _ = draw_slider_row(
+        c,
+        st,
+        th,
+        RectF::new(area.x + pad, y, w, 38.0),
+        None,
+        tr(&lang, "SidebarHeightLabel"),
+        &format!("{sb_h_pct}%"),
+        ((sb_h_pct - 45) as f32 / 55.0).clamp(0.0, 1.0),
+        UiAction::SliderSidebarHeight,
+    );
+    y += 40.0;
+    draw_segmented(
+        c,
+        st,
+        th,
+        RectF::new(area.x + pad, y, w, 24.0),
+        &[
+            ("60%", sb_h_pct == 60, UiAction::SetSidebarHeight(60)),
+            ("75%", sb_h_pct == 75, UiAction::SetSidebarHeight(75)),
+            ("90%", sb_h_pct == 90, UiAction::SetSidebarHeight(90)),
+            ("100%", sb_h_pct == 100, UiAction::SetSidebarHeight(100)),
+        ],
+        hover_in,
+    );
+    y += 30.0;
+
+    draw_toggle_row(
+        c,
+        st,
+        th,
+        RectF::new(area.x + pad, y, w, 28.0),
+        tr(&lang, "ChkHoverPreview"),
+        s.enable_hover_preview,
+        hover_in,
+        UiAction::ToggleHoverPreview,
+    );
+    y += 30.0;
 
     draw_toggle_row(
         c,

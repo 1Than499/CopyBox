@@ -6,8 +6,9 @@ use crate::icons::IconKind;
 use crate::sidebar_view::{draw_active_overlay, draw_category_pills, draw_settings_content};
 use crate::state::{ActiveOverlay, AppState, FocusedField, UiAction};
 use crate::widgets::{
-    draw_card, draw_icon_btn, draw_pill_btn, draw_scrollbar, draw_text_input, draw_toast,
-    draw_window_chrome, ThemeRuntime,
+    draw_card, draw_external_batch_bar, draw_icon_btn, draw_multi_select_bar, draw_pill_btn,
+    draw_scrollbar, draw_text_input, draw_toast, draw_window_chrome, multi_select_bar_height,
+    ThemeRuntime,
 };
 
 pub fn render_centered(
@@ -20,6 +21,7 @@ pub fn render_centered(
     st.hit_zones.clear();
     st.hit_clip_stack.clear();
     st.hovered_card_idx = None;
+    st.hovered_card_rect = None;
     let th = ThemeRuntime::from_state(st);
     let bounds = RectF::new(0.0, 0.0, dip_w, dip_h);
     let lang = st.lang().to_string();
@@ -189,7 +191,35 @@ pub fn render_centered(
         draw_icon_btn(c, st, &th, clr_r, IconKind::Close, false, false, h, UiAction::ClearSearch);
     }
 
-    let note_r = RectF::new(dip_w - pad - 32.0, y, 32.0, 32.0);
+    let btn_w = 30.0;
+    let btn_gap = 5.0;
+    let note_r = RectF::new(dip_w - pad - btn_w, y, btn_w, 32.0);
+    let ext_r = RectF::new(note_r.x - btn_gap - btn_w, y, btn_w, 32.0);
+    let multi_r = RectF::new(ext_r.x - btn_gap - btn_w, y, btn_w, 32.0);
+
+    let multi_active = st.multi_select_mode || !st.selected_card_ids.is_empty();
+    draw_icon_btn(
+        c,
+        st,
+        &th,
+        multi_r,
+        IconKind::CheckSquare,
+        multi_active,
+        false,
+        hover_pt.map(|(x, y)| multi_r.contains(x, y)).unwrap_or(false),
+        UiAction::ToggleMultiSelectMode,
+    );
+    draw_icon_btn(
+        c,
+        st,
+        &th,
+        ext_r,
+        IconKind::LayersPlus,
+        st.external_batch_active,
+        false,
+        hover_pt.map(|(x, y)| ext_r.contains(x, y)).unwrap_or(false),
+        UiAction::ToggleExternalBatch,
+    );
     draw_icon_btn(
         c,
         st,
@@ -203,9 +233,26 @@ pub fn render_centered(
     );
 
     let pills_x = search_r.x + search_r.w + 12.0;
-    let pills_r = RectF::new(pills_x, y + 4.0, (note_r.x - 10.0 - pills_x).max(80.0), 24.0);
+    let pills_r = RectF::new(pills_x, y + 4.0, (multi_r.x - 10.0 - pills_x).max(80.0), 24.0);
     draw_category_pills(c, st, &th, pills_r, hover_pt);
     y += 42.0;
+
+    // External Batch Copy active status banner
+    if st.external_batch_active {
+        let eb_h = 32.0;
+        let eb_r = RectF::new(pad, y, dip_w - pad * 2.0, eb_h);
+        draw_external_batch_bar(c, st, &th, eb_r, hover_pt);
+        y += eb_h + 8.0;
+    }
+
+    // In-app Multi-Select action bar
+    if st.multi_select_mode || !st.selected_card_ids.is_empty() {
+        let bar_w = dip_w - pad * 2.0;
+        let ms_h = multi_select_bar_height(bar_w);
+        let ms_r = RectF::new(pad, y, bar_w, ms_h);
+        draw_multi_select_bar(c, st, &th, ms_r, hover_pt);
+        y += ms_h + 8.0;
+    }
 
     // Optional Scratchpad
     if st.scratchpad_expanded {

@@ -1,20 +1,36 @@
 <div align="center">
 
-# CopyBox 📦 v4.0.0
+# CopyBox 📦 v4.1.0
 
 **纯 Rust 原生打造的 Windows 10 / 11 极简贴边效率抽屉 & 100% 本地离线隐私剪贴板管理器。**  
 *A blazingly fast, zero-dependency, 100% offline clipboard manager & productivity drawer for Windows 10/11 rewritten in pure Rust + Win32 / Direct2D 1.1 / DirectWrite.*
 
 [![Rust](https://img.shields.io/badge/Rust-Native%20Win32%20%2F%20Direct2D-DEA584?logo=rust&logoColor=white)](https://www.rust-lang.org/)
-[![Zero Dependencies](https://img.shields.io/badge/Single--File-2.99%20MB%20%7C%20Zero%20Runtime-10B981)](#)
+[![Zero Dependencies](https://img.shields.io/badge/Single--File-3.03%20MB%20%7C%20Zero%20Runtime-10B981)](#)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011-0078D4?logo=windows&logoColor=white)](https://microsoft.com/windows)
-[![Release](https://img.shields.io/badge/Release-v4.0.0-success?logo=github&logoColor=white)](https://github.com/1Than499/CopyBox/releases)
+[![Release](https://img.shields.io/badge/Release-v4.1.0-success?logo=github&logoColor=white)](https://github.com/1Than499/CopyBox/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Offline First](https://img.shields.io/badge/Privacy-100%25%20Offline-success.svg)](#)
 
-[ **🦀 v4.0.0 纯 Rust 原生重写** ](#-v400-纯-rust-原生重写大版本更新说明-whats-new-in-v400) | [ **✨ v3.9.0 极简重构** ](#-v390-版本更新说明-whats-new-in-v390) | [ **⚡ v3.1.5 效率进化** ](#-v315-版本更新说明-whats-new-in-v315) | [ **🔥 v3.0.0 旗舰模块** ](#-v300-版本更新说明-whats-new-in-v300) | [ **🇨🇳 简体中文** ](#-简体中文) | [ **🇺🇸 English** ](#-english)
+[ **✨ v4.1.0 体验进化** ](#-v410-版本更新说明-whats-new-in-v410) | [ **🦀 v4.0.0 Rust 原生重写** ](#-v400-纯-rust-原生重写大版本更新说明-whats-new-in-v400) | [ **⚡ v3.9.0 极简重构** ](#-v390-版本更新说明-whats-new-in-v390) | [ **🔥 v3.0.0 旗舰模块** ](#-v300-版本更新说明-whats-new-in-v300) | [ **🇨🇳 简体中文** ](#-简体中文) | [ **🇺🇸 English** ](#-english)
 
 </div>
+
+---
+
+## ✨ v4.1.0 版本更新说明 (What's New in v4.1.0)
+
+围绕真实用户反馈的四大高频使用痛点，**CopyBox v4.1.0** 在纯 Rust + Direct2D 1.1 原生架构上带来了多项核心生产力升级：
+
+1. **☑️ 双向多选复制（软件内多选 + 外部跨应用连选）**：
+   - **软件内多选**：支持 `Ctrl + 单击` 逐条勾选、`Shift + 单击` 连续区间选中，或点击搜索栏右侧 **`☑`** 进入多选模式（支持 `Ctrl + A` 全选、`Ctrl + C` 合并复制、`Enter` 合并直贴、`Esc` 退出）；卡片按选择顺序标注 **`1 / 2 / 3`** 序号，多选栏支持 **合并复制 / 合并直贴 / 批量入队 / 批量删除** 以及一键切换文本分隔符（`换行` / `空格` / `逗号`）；当选中项全为文件或本地图片时自动合成多文件 `CF_HDROP`，支持跨目录一次性粘贴多个文件。
+   - **外部多选连选（全局热键 `Ctrl + Alt + C`）**：可通过搜索栏 **`⊕`** 按钮、系统托盘菜单或全局快捷键 **`Ctrl + Alt + C`** 随时开关；开启后在外部任意应用/文件夹中多次按 `Ctrl + C`（内置防连续误触去重），CopyBox 会按顺序自动累加合并并实时写入系统剪贴板，切到目标位置按一次 `Ctrl + V` 即可全部贴出。
+2. **📏 侧边栏长度（高度）自由定制**：
+   - 在 **设置 → 通用** 新增 **`侧边栏长度`** 实时滑块（`45%`–`100%` 丝滑拖动、自动在屏幕工作区垂直居中）及 `60% / 75% / 90% / 100%` 四档一键预设，大屏与小屏均可找到最趁手的抽屉长度。
+3. **🧲 侧边栏触发方向跟随鼠标（左 / 右 / 双向跟随）**：
+   - **设置 → 通用 → 贴边方向** 升级为三选一：**`左侧` | `右侧` | `跟随鼠标`**；设为「跟随鼠标」后，鼠标碰屏幕左边缘即从左侧滑出、碰右边缘即从右侧滑出，热键/托盘呼出亦按光标所在半屏就近展开，移开自动收回方向完全自适应。
+4. **🔍 鼠标悬停卡片原生浮窗预览**：
+   - 新增独立原生 Direct2D 悬浮预览窗（`WS_EX_NOACTIVATE | WS_EX_TRANSPARENT` 不抢焦点、穿透点击、12px 真透明抗锯齿圆角、自动避让屏幕边界）；鼠标悬停卡片约 `320ms` 即展示完整长文本、代码/JSON 语法高亮、高分辨率大图与 OCR 文字、多文件清单或色值色块，并严格遵守敏感信息遮罩（可在 **设置 → 通用 → `悬停预览卡片`** 自由开关）。
 
 ---
 
@@ -176,8 +192,8 @@
 ### 📥 绿色便携免安装版下载 (零依赖，双击即用)
 无需安装 `.NET Runtime`、Git 或任何第三方运行库，解压即用，数据默认随程序根目录便携存储，不写系统注册表：
 
-[![Download Portable Zip](https://img.shields.io/badge/下载便携压缩包-CopyBox--v4.0.0--Portable.zip-0078D4?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/1Than499/CopyBox/releases/download/v4.0.0/CopyBox-v4.0.0-Windows-x64-Portable.zip)  
-[![Direct EXE](https://img.shields.io/badge/直接下载单文件-CopyBox.exe%20(v4.0.0%20·%202.99MB)-10B981?style=for-the-badge&logo=rust&logoColor=white)](https://github.com/1Than499/CopyBox/releases/download/v4.0.0/CopyBox.exe)
+[![Download Portable Zip](https://img.shields.io/badge/下载便携压缩包-CopyBox--v4.1.0--Portable.zip-0078D4?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/1Than499/CopyBox/releases/download/v4.1.0/CopyBox-v4.1.0-Windows-x64-Portable.zip)  
+[![Direct EXE](https://img.shields.io/badge/直接下载单文件-CopyBox.exe%20(v4.1.0%20·%203.03MB)-10B981?style=for-the-badge&logo=rust&logoColor=white)](https://github.com/1Than499/CopyBox/releases/download/v4.1.0/CopyBox.exe)
 
 *(历史版本可通过顶部 **Branches** 切换查看对应分支，或查阅右侧 [📦 GitHub Releases 发行版列表](https://github.com/1Than499/CopyBox/releases))*
 
@@ -292,15 +308,17 @@ CopyBox 3.0.0 拥有精心打磨的 Fluent 视觉系统，在双形态设置中�
 | `屏幕左/右贴边边缘悬停` | 侧边栏贴边收起后，鼠标移至所选贴边侧（右侧或左侧）屏幕边缘自动滑出唤起 |
 | `1` ~ `9` 或 `Alt + 1~9` | 直接秒贴前 1~9 条对应历史内容 |
 | `↑` / `↓` | 在卡片列表中上下快速导航移动 |
-| `Enter` | 选定当前卡片并自动贴入目标窗口光标处 |
+| `Enter` | 选定当前卡片并自动贴入目标窗口光标处（多选状态下直接合并贴入所选全部项） |
+| `Ctrl + 单击` / `Shift + 单击` | 软件内逐条勾选或区间连选多张卡片（`Ctrl+A` 全选，`Ctrl+C` 合并复制） |
+| `Ctrl + Alt + C` | 全局开启/结束「外部多选连选」，跨软件连续 `Ctrl+C` 自动累加合并到剪贴板 |
 | `Del` | 从本地数据库物理删除当前选中的历史条目 |
 | `P` | 将当前条目切换置顶状态 (Pin / Unpin) |
 | `鼠标右键` 或 `Apps` | 呼出卡片功能上下文菜单 |
-| `Esc` | 瞬间收起并隐藏窗口 |
+| `Esc` | 优先清空多选/搜索，再次按下瞬间收起并隐藏窗口 |
 
 ---
 
-## 🛠️ 技术栈与底层架构 (v4.0.0 Rust Native)
+## 🛠️ 技术栈与底层架构 (v4.1.0 Rust Native)
 
 - **核心语言与工具链**：[Rust](https://www.rust-lang.org/)（Cargo Workspace：`copybox-core` / `copybox-win` / `copybox-ui` / `copybox-app`）
 - **图形与排版引擎**：原生 **Win32 + Direct2D 1.1 + DirectWrite + WIC**（零 WebView2、零 `.NET` 运行时、零重型 UI 框架依赖）
@@ -316,13 +334,13 @@ CopyBox 3.0.0 拥有精心打磨的 Fluent 视觉系统，在双形态设置中�
   - `IAudioEndpointVolume` (WASAPI) & `PowrProf`：系统主音量/麦克风静音与硬件屏幕亮度双向控制
   - `GetProcessMemoryInfo(PROCESS_MEMORY_COUNTERS_EX2)` & `EmptyWorkingSet`：原生专用工作集实时读数与一键物理页回收
 - **本地存储**：`rusqlite (bundled)` 静态内嵌 SQLite 3（开启 **WAL 并发预写日志模式**，100% 兼容旧版 `clipboard.db` / `clipvault.db`）
-- **打包形态**：零外部 DLL 依赖的单文件原生可执行程序（`2.99 MB`）
+- **打包形态**：零外部 DLL 依赖的单文件原生可执行程序（`3.03 MB`）
 
 ---
 
 ## 🚀 快速上手与本地编译
 
-### 1. 编译 v4.0.0 Rust 原生版（推荐）
+### 1. 编译 v4.1.0 Rust 原生版（推荐）
 确保本机已安装 [Rust 工具链](https://rustup.rs/)（支持 `x86_64-pc-windows-gnu` 或 `x86_64-pc-windows-msvc`）：
 ```bash
 git clone https://github.com/1Than499/CopyBox.git
@@ -436,7 +454,7 @@ Windows' built-in clipboard history frequently suffers from sluggish popups, slo
 
 ---
 
-## 🚀 Build from Source (v4.0.0 Rust Native)
+## 🚀 Build from Source (v4.1.0 Rust Native)
 
 ```bash
 git clone https://github.com/1Than499/CopyBox.git
@@ -445,7 +463,7 @@ cargo test --workspace
 cargo build -p copybox-app --release
 ```
 
-The standalone zero-dependency executable (`2.99 MB`) is generated at `copybox-rs/target/release/CopyBox.exe` (and staged at `publish/CopyBox.exe`).
+The standalone zero-dependency executable (`3.03 MB`) is generated at `copybox-rs/target/release/CopyBox.exe` (and staged at `publish/CopyBox.exe`).
 
 ---
 

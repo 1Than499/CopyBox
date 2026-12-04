@@ -34,6 +34,8 @@ pub enum IconKind {
     Pause,
     Prev,
     Next,
+    CheckSquare,
+    LayersPlus,
 }
 
 /// Crisp 16x16 monochrome linear icons matching DesignSystem.xaml (zero font glyph fallback issues)
@@ -272,6 +274,19 @@ pub fn draw_icon(c: &Canvas<'_>, icon: IconKind, r: RectF, color: Rgba) {
             line(4.0, 4.0, 10.0, 8.0);
             line(10.0, 8.0, 4.0, 12.0);
             line(4.0, 12.0, 4.0, 4.0);
+        }
+        IconKind::CheckSquare => {
+            rect_s(2.6, 2.6, 10.8, 10.8, 2.2);
+            line(5.2, 8.2, 7.2, 10.4);
+            line(7.2, 10.4, 11.2, 5.8);
+        }
+        IconKind::LayersPlus => {
+            // Back stack corner + front card + top-right '+' badge (external batch accumulate)
+            rect_s(2.4, 5.8, 7.6, 7.6, 1.4);
+            line(5.0, 3.6, 8.4, 3.6);
+            line(12.2, 8.4, 12.2, 11.0);
+            line(11.8, 2.2, 11.8, 6.4);
+            line(9.7, 4.3, 13.9, 4.3);
         }
     }
 }

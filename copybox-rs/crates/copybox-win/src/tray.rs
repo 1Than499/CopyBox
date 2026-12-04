@@ -21,6 +21,7 @@ pub const TRAY_CMD_DND: u32 = 1003;
 pub const TRAY_CMD_CLEAR: u32 = 1004;
 pub const TRAY_CMD_SETTINGS: u32 = 1005;
 pub const TRAY_CMD_EXIT: u32 = 1006;
+pub const TRAY_CMD_EXT_BATCH: u32 = 1007;
 
 pub struct SingleInstanceGuard {
     handle: HANDLE,
@@ -90,7 +91,13 @@ impl TrayIcon {
         }
     }
 
-    pub fn show_context_menu(&self, lang: &str, is_paused: bool, is_dnd: bool) -> u32 {
+    pub fn show_context_menu(
+        &self,
+        lang: &str,
+        is_paused: bool,
+        is_dnd: bool,
+        is_ext_batch: bool,
+    ) -> u32 {
         unsafe {
             let Ok(menu) = CreatePopupMenu() else { return 0 };
             let add_item = |id: u32, text: &str, checked: Option<bool>| {
@@ -104,6 +111,11 @@ impl TrayIcon {
 
             add_item(TRAY_CMD_SHOW, tr(lang, "TrayShow"), None);
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+            add_item(
+                TRAY_CMD_EXT_BATCH,
+                tr(lang, "TrayExtBatch"),
+                Some(is_ext_batch),
+            );
             let pause_label = if is_paused {
                 tr(lang, "TrayResume")
             } else {

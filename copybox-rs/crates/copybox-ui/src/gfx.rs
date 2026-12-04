@@ -230,6 +230,25 @@ impl GfxContext {
         }
     }
 
+    pub fn measure_text_height(&self, text: &str, role: FontRole, max_width: f32) -> f32 {
+        if text.is_empty() {
+            return 18.0;
+        }
+        unsafe {
+            let wide: Vec<u16> = text.encode_utf16().collect();
+            if let Ok(layout) = self
+                .dwrite
+                .CreateTextLayout(&wide, self.format(role), max_width.max(40.0), 4000.0)
+            {
+                let mut metrics = Default::default();
+                if layout.GetMetrics(&mut metrics).is_ok() {
+                    return metrics.height.max(18.0);
+                }
+            }
+            20.0
+        }
+    }
+
     pub fn render_offscreen_png<F>(
         &self,
         dip_w: u32,

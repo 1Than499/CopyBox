@@ -6,6 +6,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 
 pub const MAIN_HOTKEY_ID: i32 = 9001;
 pub const SIDEBAR_HOTKEY_ID: i32 = 9002;
+pub const EXT_BATCH_HOTKEY_ID: i32 = 9003;
 pub const CUSTOM_ACTION_HOTKEY_BASE: i32 = 9100;
 
 pub fn try_parse_hotkey_gesture(gesture: &str) -> Option<(u32, u32)> {

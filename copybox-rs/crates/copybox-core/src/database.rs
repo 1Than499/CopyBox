@@ -221,6 +221,20 @@ impl DatabaseService {
         Ok(Some(item))
     }
 
+    pub fn get_item_by_id(&self, id: i64) -> rusqlite::Result<Option<ClipboardItem>> {
+        let guard = self.inner.lock().unwrap();
+        let mut stmt = guard.conn.prepare(
+            "SELECT Id, ItemType, Content, Summary, SourceApp, SourceProcess, CreatedAt, IsPinned, CharCount, Sha256, CustomTag, OcrText
+             FROM ClipboardItems WHERE Id = ?1 LIMIT 1",
+        )?;
+        let mut rows = stmt.query(params![id])?;
+        if let Some(row) = rows.next()? {
+            Ok(Some(read_item_row(row, &guard.storage_dir)?))
+        } else {
+            Ok(None)
+        }
+    }
+
     pub fn delete_item(&self, id: i64) -> rusqlite::Result<()> {
         let guard = self.inner.lock().unwrap();
         guard
@@ -599,15 +613,15 @@ fn seed_if_empty(conn: &Connection) -> rusqlite::Result<()> {
     let seeds = [
         (
             "Code",
-            "{\n  \"app\": \"CopyBox\",\n  \"version\": \"4.0.0\",\n  \"engine\": \"Rust + Direct2D\"\n}",
+            "{\n  \"app\": \"CopyBox\",\n  \"version\": \"4.1.0\",\n  \"engine\": \"Rust + Direct2D\"\n}",
             "[代码] JSON Config",
             "VS Code",
             "Code.exe",
         ),
         (
             "Text",
-            "欢迎使用 CopyBox v4.0.0 纯 Rust 原生版：极速启动、零运行时依赖、100% 本地离线。",
-            "欢迎使用 CopyBox v4.0.0 纯 Rust 原生版",
+            "欢迎使用 CopyBox v4.1.0 纯 Rust 原生版：极速启动、零运行时依赖、100% 本地离线。",
+            "欢迎使用 CopyBox v4.1.0 纯 Rust 原生版",
             "CopyBox",
             "CopyBox.exe",
         ),

@@ -438,7 +438,7 @@ fn build_mobile_web_app_html(token: &str) -> String {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
-<title>CopyBox v4.0.0 局域网双向快传</title>
+<title>CopyBox v4.1.0 局域网双向快传</title>
 <style>
 *{{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent;}}
 body{{background:#111114;color:#f4f4f5;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;padding:16px;max-width:560px;margin:0 auto;}}
@@ -463,7 +463,7 @@ textarea:focus{{border-color:#3b82f6;}}
 </head>
 <body>
 <div class="hdr">
-  <div class="brand">CopyBox 局域网快传 <span class="badge">v4.0.0 离线直连</span></div>
+  <div class="brand">CopyBox 局域网快传 <span class="badge">v4.1.0 离线直连</span></div>
   <button class="copy-btn" onclick="loadItems()">刷新</button>
 </div>
 <div class="card">

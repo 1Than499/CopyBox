@@ -474,13 +474,15 @@ pub fn draw_card(
     };
     let lang = st.lang().to_string();
     let is_selected = st.selected_index == idx;
+    let multi_pos = st.multi_select_position(item.id);
     let is_hovered = hover_pt.map(|(x, y)| rect.contains(x, y)).unwrap_or(false);
     if is_hovered {
         st.hovered_card_idx = Some(idx);
+        st.hovered_card_rect = Some(rect);
     }
 
     let bg = if is_hovered { th.card_hover } else { th.card_bg };
-    let border = if is_selected {
+    let border = if multi_pos.is_some() || is_selected {
         th.accent
     } else if item.is_pinned {
         th.accent.with_alpha_override(110)
@@ -488,7 +490,21 @@ pub fn draw_card(
         th.border
     };
     c.fill_rounded(rect, 8.0, bg);
-    c.stroke_rounded(rect.inset(0.5), 8.0, if is_selected { 1.3 } else { 1.0 }, border);
+    if multi_pos.is_some() {
+        c.fill_rounded(rect, 8.0, th.accent_soft);
+    }
+    c.stroke_rounded(
+        rect.inset(0.5),
+        8.0,
+        if multi_pos.is_some() {
+            1.6
+        } else if is_selected {
+            1.3
+        } else {
+            1.0
+        },
+        border,
+    );
 
     // Base card hit zone (added BEFORE top-right action buttons so buttons win hit-test)
     st.push_card_hit(rect, idx);
@@ -508,6 +524,29 @@ pub fn draw_card(
     let pad_x = 10.0;
     let top_y = rect.y + 7.0;
     let mut chip_x = rect.x + pad_x;
+
+    // Multi-select numbered badge or checkbox
+    if let Some(order) = multi_pos {
+        let bw = if order >= 10 { 22.0 } else { 17.0 };
+        let br = RectF::new(chip_x, top_y + 0.5, bw, 17.0);
+        c.fill_rounded(br, 4.5, th.accent);
+        c.draw_text(
+            &order.to_string(),
+            br,
+            FontRole::Mono10,
+            Rgba::new(255, 255, 255, 255),
+            TextAlign::Center,
+            true,
+        );
+        st.push_hit(br, UiAction::ToggleCardMultiSelect(idx), true);
+        chip_x += bw + 5.0;
+    } else if st.multi_select_mode {
+        let cb_r = RectF::new(chip_x, top_y + 1.0, 15.0, 15.0);
+        c.fill_rounded(cb_r, 4.0, th.input_bg);
+        c.stroke_rounded(cb_r.inset(0.5), 4.0, 1.1, th.border);
+        st.push_hit(cb_r, UiAction::ToggleCardMultiSelect(idx), true);
+        chip_x += 20.0;
+    }
 
     // Pinned accent dot
     if item.is_pinned {
@@ -760,6 +799,313 @@ pub fn draw_card(
             },
             TextAlign::Left,
             false,
+        );
+    }
+}
+
+pub fn multi_select_bar_height(width: f32) -> f32 {
+    if width >= 480.0 {
+        34.0
+    } else {
+        62.0
+    }
+}
+
+fn multi_sep_label<'a>(lang: &str, sep: &str) -> &'a str {
+    match sep {
+        " " => tr(lang, "MultiSepSpace"),
+        ", " => tr(lang, "MultiSepComma"),
+        _ => tr(lang, "MultiSepNewline"),
+    }
+}
+
+pub fn draw_external_batch_bar(
+    c: &Canvas<'_>,
+    st: &mut AppState,
+    th: &ThemeRuntime,
+    rect: RectF,
+    hover_pt: Option<(f32, f32)>,
+) {
+    let lang = st.lang().to_string();
+    let count = st.external_batch_items.len();
+    let emerald = Rgba::new(0x10, 0xB9, 0x81, 255);
+    c.fill_rounded(rect, 8.0, Rgba::new(0x10, 0xB9, 0x81, 28));
+    c.stroke_rounded(rect.inset(0.5), 8.0, 1.0, Rgba::new(0x10, 0xB9, 0x81, 125));
+
+    // Active green pulse dot + count title
+    c.fill_circle(rect.x + 12.0, rect.y + rect.h * 0.5, 4.0, emerald);
+    let title = tr_fmt1(&lang, "ExtBatchTitle", count);
+    let btns_w = if rect.w >= 480.0 { 200.0 } else { 148.0 };
+    c.draw_text(
+        &title,
+        RectF::new(rect.x + 22.0, rect.y, (rect.w - btns_w - 28.0).max(40.0), rect.h),
+        FontRole::Ui115Med,
+        emerald,
+        TextAlign::Left,
+        true,
+    );
+
+    let bh = 22.0;
+    let by = rect.y + (rect.h - bh) * 0.5;
+    let gap = 4.0;
+    let stop_w = if rect.w >= 480.0 { 54.0 } else { 44.0 };
+    let queue_w = if rect.w >= 480.0 { 56.0 } else { 44.0 };
+    let copy_w = if rect.w >= 480.0 { 74.0 } else { 48.0 };
+
+    let stop_r = RectF::new(rect.x + rect.w - 6.0 - stop_w, by, stop_w, bh);
+    let queue_r = RectF::new(stop_r.x - gap - queue_w, by, queue_w, bh);
+    let copy_r = RectF::new(queue_r.x - gap - copy_w, by, copy_w, bh);
+
+    draw_pill_btn(
+        c,
+        st,
+        th,
+        copy_r,
+        if rect.w >= 480.0 {
+            tr(&lang, "MultiCopyMerged")
+        } else {
+            tr(&lang, "MenuCopy")
+        },
+        false,
+        count > 0,
+        false,
+        hover_pt.map(|(x, y)| copy_r.contains(x, y)).unwrap_or(false),
+        UiAction::ExternalBatchCopyMerged,
+    );
+    draw_pill_btn(
+        c,
+        st,
+        th,
+        queue_r,
+        tr(&lang, "MultiQueueBtn"),
+        false,
+        false,
+        false,
+        hover_pt.map(|(x, y)| queue_r.contains(x, y)).unwrap_or(false),
+        UiAction::ExternalBatchQueue,
+    );
+    draw_pill_btn(
+        c,
+        st,
+        th,
+        stop_r,
+        tr(&lang, "ExtBatchStopBtn"),
+        false,
+        false,
+        false,
+        hover_pt.map(|(x, y)| stop_r.contains(x, y)).unwrap_or(false),
+        UiAction::ExternalBatchStop,
+    );
+}
+
+pub fn draw_multi_select_bar(
+    c: &Canvas<'_>,
+    st: &mut AppState,
+    th: &ThemeRuntime,
+    rect: RectF,
+    hover_pt: Option<(f32, f32)>,
+) {
+    let lang = st.lang().to_string();
+    let count = st.selected_card_ids.len();
+    let sep_lbl = multi_sep_label(&lang, &st.settings_mgr.settings.multi_copy_separator);
+    let count_lbl = tr_fmt1(&lang, "MultiSelectedCount", count);
+
+    c.fill_rounded(rect, 8.0, th.accent_soft);
+    c.stroke_rounded(rect.inset(0.5), 8.0, 1.0, th.accent.with_alpha_override(105));
+
+    if rect.w >= 480.0 {
+        // Wide single-row layout (Centered mode)
+        let bh = 22.0;
+        let by = rect.y + (rect.h - bh) * 0.5;
+        c.draw_text(
+            &count_lbl,
+            RectF::new(rect.x + 10.0, rect.y, 108.0, rect.h),
+            FontRole::Ui115Med,
+            th.accent,
+            TextAlign::Left,
+            true,
+        );
+        let sep_r = RectF::new(rect.x + 114.0, by, 54.0, bh);
+        draw_pill_btn(
+            c,
+            st,
+            th,
+            sep_r,
+            sep_lbl,
+            false,
+            false,
+            false,
+            hover_pt.map(|(x, y)| sep_r.contains(x, y)).unwrap_or(false),
+            UiAction::CycleMultiCopySeparator,
+        );
+
+        let gap = 5.0;
+        let cls_r = RectF::new(rect.x + rect.w - 6.0 - 22.0, by, 22.0, bh);
+        let del_r = RectF::new(cls_r.x - gap - 50.0, by, 50.0, bh);
+        let q_r = RectF::new(del_r.x - gap - 54.0, by, 54.0, bh);
+        let paste_r = RectF::new(q_r.x - gap - 78.0, by, 78.0, bh);
+        let copy_r = RectF::new(paste_r.x - gap - 78.0, by, 78.0, bh);
+
+        draw_pill_btn(
+            c,
+            st,
+            th,
+            copy_r,
+            tr(&lang, "MultiCopyMerged"),
+            false,
+            count > 0,
+            false,
+            hover_pt.map(|(x, y)| copy_r.contains(x, y)).unwrap_or(false),
+            UiAction::MultiCopyMerged,
+        );
+        draw_pill_btn(
+            c,
+            st,
+            th,
+            paste_r,
+            tr(&lang, "MultiPasteMerged"),
+            false,
+            false,
+            false,
+            hover_pt.map(|(x, y)| paste_r.contains(x, y)).unwrap_or(false),
+            UiAction::MultiPasteMerged,
+        );
+        draw_pill_btn(
+            c,
+            st,
+            th,
+            q_r,
+            tr(&lang, "MultiQueueBtn"),
+            false,
+            false,
+            false,
+            hover_pt.map(|(x, y)| q_r.contains(x, y)).unwrap_or(false),
+            UiAction::MultiAddToQueue,
+        );
+        draw_pill_btn(
+            c,
+            st,
+            th,
+            del_r,
+            tr(&lang, "MultiDeleteBtn"),
+            false,
+            false,
+            true,
+            hover_pt.map(|(x, y)| del_r.contains(x, y)).unwrap_or(false),
+            UiAction::MultiDeleteSelected,
+        );
+        draw_icon_btn(
+            c,
+            st,
+            th,
+            cls_r,
+            IconKind::Close,
+            false,
+            false,
+            hover_pt.map(|(x, y)| cls_r.contains(x, y)).unwrap_or(false),
+            UiAction::ClearMultiSelect,
+        );
+    } else {
+        // Compact 2-row layout (Sidebar mode, ~316px wide, zero clipping)
+        let row1_y = rect.y + 5.0;
+        let row1_h = 22.0;
+        c.draw_text(
+            &count_lbl,
+            RectF::new(rect.x + 10.0, row1_y, rect.w - 102.0, row1_h),
+            FontRole::Ui115Med,
+            th.accent,
+            TextAlign::Left,
+            true,
+        );
+        let cls_r = RectF::new(rect.x + rect.w - 6.0 - 22.0, row1_y, 22.0, row1_h);
+        let sep_r = RectF::new(cls_r.x - 5.0 - 52.0, row1_y, 52.0, row1_h);
+        draw_pill_btn(
+            c,
+            st,
+            th,
+            sep_r,
+            sep_lbl,
+            false,
+            false,
+            false,
+            hover_pt.map(|(x, y)| sep_r.contains(x, y)).unwrap_or(false),
+            UiAction::CycleMultiCopySeparator,
+        );
+        draw_icon_btn(
+            c,
+            st,
+            th,
+            cls_r,
+            IconKind::Close,
+            false,
+            false,
+            hover_pt.map(|(x, y)| cls_r.contains(x, y)).unwrap_or(false),
+            UiAction::ClearMultiSelect,
+        );
+
+        // Row 2: 4 proportional action buttons
+        let row2_y = rect.y + 32.0;
+        let row2_h = 24.0;
+        let pad = 6.0;
+        let gap = 5.0;
+        let iw = (rect.w - pad * 2.0 - gap * 3.0).max(120.0);
+        let w_copy = (iw * 0.30).round();
+        let w_paste = (iw * 0.30).round();
+        let w_queue = (iw * 0.20).round();
+        let w_del = (iw - w_copy - w_paste - w_queue).max(36.0);
+
+        let r_copy = RectF::new(rect.x + pad, row2_y, w_copy, row2_h);
+        let r_paste = RectF::new(r_copy.x + w_copy + gap, row2_y, w_paste, row2_h);
+        let r_queue = RectF::new(r_paste.x + w_paste + gap, row2_y, w_queue, row2_h);
+        let r_del = RectF::new(r_queue.x + w_queue + gap, row2_y, w_del, row2_h);
+
+        draw_pill_btn(
+            c,
+            st,
+            th,
+            r_copy,
+            tr(&lang, "MultiCopyMerged"),
+            false,
+            count > 0,
+            false,
+            hover_pt.map(|(x, y)| r_copy.contains(x, y)).unwrap_or(false),
+            UiAction::MultiCopyMerged,
+        );
+        draw_pill_btn(
+            c,
+            st,
+            th,
+            r_paste,
+            tr(&lang, "MultiPasteMerged"),
+            false,
+            false,
+            false,
+            hover_pt.map(|(x, y)| r_paste.contains(x, y)).unwrap_or(false),
+            UiAction::MultiPasteMerged,
+        );
+        draw_pill_btn(
+            c,
+            st,
+            th,
+            r_queue,
+            tr(&lang, "MultiQueueBtn"),
+            false,
+            false,
+            false,
+            hover_pt.map(|(x, y)| r_queue.contains(x, y)).unwrap_or(false),
+            UiAction::MultiAddToQueue,
+        );
+        draw_pill_btn(
+            c,
+            st,
+            th,
+            r_del,
+            tr(&lang, "MultiDeleteBtn"),
+            false,
+            false,
+            true,
+            hover_pt.map(|(x, y)| r_del.contains(x, y)).unwrap_or(false),
+            UiAction::MultiDeleteSelected,
         );
     }
 }
