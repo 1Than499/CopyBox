@@ -628,7 +628,14 @@ impl WindowHost {
                 .sidebar_height_percent
                 .clamp(45, 100);
             let h = ((work_h as f32 * pct as f32 / 100.0).round() as i32).clamp(320, work_h);
-            let y = wr.top + (work_h - h) / 2;
+            let align = &self.state.settings_mgr.settings.sidebar_vertical_align;
+            let y = if align.eq_ignore_ascii_case("Top") {
+                wr.top
+            } else if align.eq_ignore_ascii_case("Bottom") {
+                wr.bottom - h
+            } else {
+                wr.top + (work_h - h) / 2
+            };
 
             let edge = &self.state.settings_mgr.settings.dock_edge;
             if edge.eq_ignore_ascii_case("Left") {
@@ -1121,11 +1128,13 @@ impl WindowHost {
                 self.mouse_entered_after_show = true;
                 self.outside_hover_ticks = 0;
             } else {
-                let moved_outside = if self.active_dock_left {
+                let x_outside = if self.active_dock_left {
                     pt.x > wr.right + 28
                 } else {
                     pt.x < wr.left - 28
                 };
+                let y_outside = pt.y < wr.top - 28 || pt.y > wr.bottom + 28;
+                let moved_outside = x_outside || y_outside;
                 if self.mouse_entered_after_show && moved_outside {
                     self.outside_hover_ticks = self.outside_hover_ticks.saturating_add(1);
                     if self.outside_hover_ticks >= 7 {
@@ -1940,6 +1949,11 @@ impl WindowHost {
             }
             UiAction::SetSidebarHeight(pct) => {
                 self.state.settings_mgr.settings.sidebar_height_percent = pct.clamp(45, 100);
+                let _ = self.state.settings_mgr.save();
+                self.apply_sidebar_geometry_live();
+            }
+            UiAction::SetSidebarVerticalAlign(align) => {
+                self.state.settings_mgr.settings.sidebar_vertical_align = align.to_string();
                 let _ = self.state.settings_mgr.save();
                 self.apply_sidebar_geometry_live();
             }
@@ -3272,14 +3286,25 @@ pub fn run_app(
                 (0.0, 0, 0.0)
             };
 
-            // Live verification of custom sidebar height (75% centered vertically) & Auto dock edge
+            // Live verification of custom sidebar height (75%) across all 3 vertical align modes (Top / Center / Bottom)
             let orig_sb_pct = host.state.settings_mgr.settings.sidebar_height_percent;
+            let orig_sb_align = host.state.settings_mgr.settings.sidebar_vertical_align.clone();
             let orig_edge = host.state.settings_mgr.settings.dock_edge.clone();
-            let (mon_st, _, _, y100, _, h100) = host.compute_target_geometry();
+            let (mon_st, _, _, _, _, h100) = host.compute_target_geometry();
             host.state.settings_mgr.settings.sidebar_height_percent = 75;
-            let (_, _, _, y75, _, h75) = host.compute_target_geometry();
-            let sb_height_custom_ok = h75 < h100 && y75 > y100 && y75 >= mon_st.work_rect.top;
+            host.state.settings_mgr.settings.sidebar_vertical_align = "Top".to_string();
+            let (_, _, _, y_top, _, h75) = host.compute_target_geometry();
+            host.state.settings_mgr.settings.sidebar_vertical_align = "Center".to_string();
+            let (_, _, _, y_mid, _, _) = host.compute_target_geometry();
+            host.state.settings_mgr.settings.sidebar_vertical_align = "Bottom".to_string();
+            let (_, _, _, y_bot, _, _) = host.compute_target_geometry();
+            let sb_height_custom_ok = h75 < h100
+                && y_top == mon_st.work_rect.top
+                && y_mid > y_top
+                && y_bot > y_mid
+                && (y_bot + h75) == mon_st.work_rect.bottom;
             host.state.settings_mgr.settings.sidebar_height_percent = orig_sb_pct;
+            host.state.settings_mgr.settings.sidebar_vertical_align = orig_sb_align;
             host.state.settings_mgr.settings.dock_edge = orig_edge;
 
             // Live verification of Centered mode (Taskbar WS_EX_APPWINDOW, no WS_EX_TOOLWINDOW, UpdateLayeredWindow OK, stays visible on switch!)

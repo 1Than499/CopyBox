@@ -35,3 +35,9 @@ publish/*.zip
 ## Rust Workspace
 copybox-rs/target/
 copybox-rs/dist/
+
+## 仅保留当前版本内容（历史版本归档与旧版 C# 源码请查看对应 Tag / Branch）
+/CopyBox-v*-Windows-x64-Portable.zip
+!/CopyBox-v4.1.0-Windows-x64-Portable.zip
+/ClipVault/
+/promo_v*/

@@ -122,6 +122,7 @@ pub enum UiAction {
     SetMonitorStrategy(&'static str),
     SliderSidebarHeight,
     SetSidebarHeight(i32),
+    SetSidebarVerticalAlign(&'static str),
     ToggleHoverPreview,
     ToggleStartWithWindows,
     SetTheme(&'static str),

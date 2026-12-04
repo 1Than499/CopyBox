@@ -1092,6 +1092,36 @@ pub fn draw_settings_content(
     );
     y += 30.0;
 
+    // Sidebar vertical alignment (Top down / Center / Bottom up)
+    let is_align_top = s.sidebar_vertical_align.eq_ignore_ascii_case("Top");
+    let is_align_bottom = s.sidebar_vertical_align.eq_ignore_ascii_case("Bottom");
+    let is_align_center = !is_align_top && !is_align_bottom;
+    draw_segmented(
+        c,
+        st,
+        th,
+        RectF::new(area.x + pad, y, w, 26.0),
+        &[
+            (
+                tr(&lang, "SidebarAlignTop"),
+                is_align_top,
+                UiAction::SetSidebarVerticalAlign("Top"),
+            ),
+            (
+                tr(&lang, "SidebarAlignCenter"),
+                is_align_center,
+                UiAction::SetSidebarVerticalAlign("Center"),
+            ),
+            (
+                tr(&lang, "SidebarAlignBottom"),
+                is_align_bottom,
+                UiAction::SetSidebarVerticalAlign("Bottom"),
+            ),
+        ],
+        hover_in,
+    );
+    y += 32.0;
+
     draw_toggle_row(
         c,
         st,
