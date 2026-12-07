@@ -1,7 +1,8 @@
-pub const APP_VERSION: &str = "4.1.0";
+pub const APP_VERSION: &str = "4.2.0";
 
 pub mod card_meta;
 pub mod database;
+pub mod hotkeys;
 pub mod i18n;
 pub mod lan_crypto;
 pub mod lan_sync;
@@ -106,6 +107,31 @@ mod tests {
         );
         let toks = card_meta::tokenize_code_preview(raw_json);
         assert!(toks.iter().any(|t| t.kind == card_meta::CodeTokenKind::Key));
+
+        // File metadata, size formatting & missing detection
+        assert_eq!(card_meta::format_file_size(512), "512 B");
+        assert_eq!(card_meta::format_file_size(2048), "2.0 KB");
+        assert_eq!(card_meta::format_file_size(3 * 1024 * 1024), "3.0 MB");
+        let tmp = temp_dir("file_meta");
+        let sample_f = tmp.join("report_2026.pdf");
+        fs::write(&sample_f, vec![0u8; 4096]).unwrap();
+        let missing_f = tmp.join("deleted_old.zip");
+        let content = format!(
+            "{}\r\n{}\r\n{}",
+            sample_f.display(),
+            tmp.display(),
+            missing_f.display()
+        );
+        let fm = card_meta::inspect_file_paths(&content, 8).expect("file meta");
+        assert_eq!(fm.total_count, 3);
+        assert_eq!(fm.existing_count, 2);
+        assert_eq!(fm.first.name, "report_2026.pdf");
+        assert_eq!(fm.first.ext_upper, "PDF");
+        assert!(!fm.first.is_dir);
+        assert!(fm.entries[1].is_dir);
+        assert!(!fm.entries[2].exists);
+        assert_eq!(fm.total_size_bytes, Some(4096));
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
@@ -115,8 +141,14 @@ mod tests {
         assert!((theme::normalize_window_opacity(0.05) - 0.15).abs() < 1e-9);
         let a = theme::compute_alphas("Default", 1.0);
         assert_eq!(a.canvas_alpha, 255);
+        assert_eq!(a.header_alpha, 255);
+        assert_eq!(a.card_alpha, 255);
         let a_mica = theme::compute_alphas("Mica", 1.0);
         assert_eq!(a_mica.canvas_alpha, 230);
+        // At 75% transparency (op=0.25), background layers are genuinely translucent (>0 for hit-test, <100)
+        let a_tr = theme::compute_alphas("Default", 0.25);
+        assert!(a_tr.canvas_alpha >= 30 && a_tr.canvas_alpha <= 60);
+        assert!(a_tr.card_alpha > a_tr.canvas_alpha && a_tr.card_alpha <= 95);
     }
 
     #[test]

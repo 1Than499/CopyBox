@@ -2,13 +2,15 @@ use copybox_core::i18n::{tr, tr_fmt1};
 use copybox_core::theme::Rgba;
 
 use crate::gfx::{Canvas, FontRole, RectF, TextAlign};
-use crate::icons::IconKind;
-use crate::sidebar_view::{draw_active_overlay, draw_category_pills, draw_settings_content};
+use crate::icons::{draw_icon, IconKind};
+use crate::sidebar_view::{
+    draw_active_overlay, draw_category_pills, draw_hotkeys_content, draw_settings_content,
+};
 use crate::state::{ActiveOverlay, AppState, FocusedField, UiAction};
 use crate::widgets::{
-    draw_card, draw_external_batch_bar, draw_icon_btn, draw_multi_select_bar, draw_pill_btn,
-    draw_scrollbar, draw_text_input, draw_toast, draw_window_chrome, multi_select_bar_height,
-    ThemeRuntime,
+    draw_card, draw_drop_hover_overlay, draw_external_batch_bar, draw_icon_btn,
+    draw_multi_select_bar, draw_pill_btn, draw_scrollbar, draw_text_input, draw_toast,
+    draw_toolbar_icon_btn, draw_window_chrome, multi_select_bar_height, ThemeRuntime,
 };
 
 pub fn render_centered(
@@ -198,36 +200,33 @@ pub fn render_centered(
     let multi_r = RectF::new(ext_r.x - btn_gap - btn_w, y, btn_w, 32.0);
 
     let multi_active = st.multi_select_mode || !st.selected_card_ids.is_empty();
-    draw_icon_btn(
+    draw_toolbar_icon_btn(
         c,
         st,
         &th,
         multi_r,
         IconKind::CheckSquare,
         multi_active,
-        false,
         hover_pt.map(|(x, y)| multi_r.contains(x, y)).unwrap_or(false),
         UiAction::ToggleMultiSelectMode,
     );
-    draw_icon_btn(
+    draw_toolbar_icon_btn(
         c,
         st,
         &th,
         ext_r,
         IconKind::LayersPlus,
         st.external_batch_active,
-        false,
         hover_pt.map(|(x, y)| ext_r.contains(x, y)).unwrap_or(false),
         UiAction::ToggleExternalBatch,
     );
-    draw_icon_btn(
+    draw_toolbar_icon_btn(
         c,
         st,
         &th,
         note_r,
         IconKind::Note,
         st.scratchpad_expanded,
-        false,
         hover_pt.map(|(x, y)| note_r.contains(x, y)).unwrap_or(false),
         UiAction::ToggleScratchpad,
     );
@@ -359,7 +358,9 @@ pub fn render_centered(
     let cols = 2usize;
     let gap = 10.0;
     let col_w = (dip_w - pad * 2.0 - gap) * 0.5;
-    let card_h = 122.0;
+    let card_h = (122.0 * (1.0 + (c.gfx.font_scale - 1.0) * 0.65))
+        .clamp(108.0, 158.0)
+        .round();
     let rows = (st.cards.len() + cols - 1) / cols;
     let total_h = rows as f32 * (card_h + gap) + 12.0;
     st.list_max_scroll = (total_h - grid_r.h).max(0.0);
@@ -432,52 +433,111 @@ pub fn render_centered(
         true,
     );
 
-    // 5. Centered Settings Drawer Overlay (shares 100% of settings state & live preview!)
-    if st.overlay == ActiveOverlay::CenteredSettings {
-        c.fill_rounded(bounds, 12.0, Rgba::new(0, 0, 0, 115));
+    // 5. Centered Settings / Hotkeys Drawer Overlay (shares 100% of settings state & live preview!)
+    if st.overlay == ActiveOverlay::CenteredSettings || st.overlay == ActiveOverlay::CenteredHotkeys {
+        let is_hotkeys = st.overlay == ActiveOverlay::CenteredHotkeys;
+        let op = copybox_core::theme::normalize_window_opacity(st.settings_mgr.settings.window_opacity);
+        let dim_a = (36.0 + op * 79.0).round().clamp(36.0, 115.0) as u8;
+        let drawer_a = (176.0 + op * 74.0).round().clamp(176.0, 250.0) as u8;
+        c.fill_rounded(bounds, 12.0, Rgba::new(0, 0, 0, dim_a));
         st.push_hit(bounds, UiAction::CloseSettings, false);
 
-        let dw = 386.0;
+        let dw = if is_hotkeys { 430.0 } else { 386.0 };
         let dr = RectF::new(dip_w - dw - 10.0, 10.0, dw, dip_h - 20.0);
-        c.fill_rounded(dr, 10.0, th.spec.canvas.with_alpha(250));
+        c.fill_rounded(dr, 10.0, th.spec.canvas.with_alpha(drawer_a));
         c.stroke_rounded(dr.inset(0.5), 10.0, 1.0, th.border);
         st.push_hit(dr, UiAction::FocusField(FocusedField::None), false);
 
         // Drawer header
         let dh = 42.0;
-        c.draw_text(
-            tr(&lang, "SettingsTitle"),
-            RectF::new(dr.x + 16.0, dr.y, 140.0, dh),
-            FontRole::Title13Semi,
-            th.text_primary,
-            TextAlign::Left,
-            true,
-        );
-        let done_r = RectF::new(dr.x + dw - 66.0, dr.y + 8.0, 54.0, 26.0);
-        draw_pill_btn(
-            c,
-            st,
-            &th,
-            done_r,
-            tr(&lang, "BtnDone"),
-            false,
-            true,
-            false,
-            hover_pt.map(|(x, y)| done_r.contains(x, y)).unwrap_or(false),
-            UiAction::CloseSettings,
-        );
-        c.draw_line(dr.x, dr.y + dh, dr.x + dw, dr.y + dh, 1.0, th.border);
+        if is_hotkeys {
+            let back_lbl = if lang == "en-US" { "Back" } else { "返回" };
+            let back_r = RectF::new(dr.x + 10.0, dr.y + 8.0, 62.0, 26.0);
+            let back_h = hover_pt.map(|(x, y)| back_r.contains(x, y)).unwrap_or(false);
+            c.fill_rounded(back_r, 6.0, if back_h { th.card_hover } else { th.card_bg });
+            c.stroke_rounded(back_r.inset(0.5), 6.0, 1.0, th.border);
+            draw_icon(
+                c,
+                IconKind::Back,
+                RectF::new(back_r.x + 7.0, back_r.y + 6.0, 14.0, 14.0),
+                if back_h { th.accent } else { th.text_primary },
+            );
+            c.draw_text(
+                back_lbl,
+                RectF::new(back_r.x + 22.0, back_r.y, back_r.w - 26.0, back_r.h),
+                FontRole::Ui115Med,
+                if back_h { th.accent } else { th.text_primary },
+                TextAlign::Left,
+                true,
+            );
+            st.push_hit(back_r, UiAction::CloseHotkeysView, true);
 
-        draw_settings_content(
-            c,
-            st,
-            &th,
-            RectF::new(dr.x, dr.y + dh, dw, dr.h - dh),
-            hover_pt,
-        );
+            c.draw_text(
+                tr(&lang, "HotkeysSectionTitle"),
+                RectF::new(dr.x + 82.0, dr.y, 180.0, dh),
+                FontRole::Title13Semi,
+                th.text_primary,
+                TextAlign::Left,
+                true,
+            );
+            let rst_w = if lang == "en-US" { 58.0 } else { 68.0 };
+            let rst_r = RectF::new(dr.x + dw - 12.0 - rst_w, dr.y + 8.0, rst_w, 26.0);
+            draw_pill_btn(
+                c,
+                st,
+                &th,
+                rst_r,
+                tr(&lang, "HotkeysResetAll"),
+                false,
+                false,
+                false,
+                hover_pt.map(|(x, y)| rst_r.contains(x, y)).unwrap_or(false),
+                UiAction::ResetAllHotkeys,
+            );
+            c.draw_line(dr.x, dr.y + dh, dr.x + dw, dr.y + dh, 1.0, th.border);
+            draw_hotkeys_content(
+                c,
+                st,
+                &th,
+                RectF::new(dr.x, dr.y + dh, dw, dr.h - dh),
+                hover_pt,
+            );
+        } else {
+            c.draw_text(
+                tr(&lang, "SettingsTitle"),
+                RectF::new(dr.x + 16.0, dr.y, 140.0, dh),
+                FontRole::Title13Semi,
+                th.text_primary,
+                TextAlign::Left,
+                true,
+            );
+            let done_r = RectF::new(dr.x + dw - 66.0, dr.y + 8.0, 54.0, 26.0);
+            draw_pill_btn(
+                c,
+                st,
+                &th,
+                done_r,
+                tr(&lang, "BtnDone"),
+                false,
+                true,
+                false,
+                hover_pt.map(|(x, y)| done_r.contains(x, y)).unwrap_or(false),
+                UiAction::CloseSettings,
+            );
+            c.draw_line(dr.x, dr.y + dh, dr.x + dw, dr.y + dh, 1.0, th.border);
+
+            draw_settings_content(
+                c,
+                st,
+                &th,
+                RectF::new(dr.x, dr.y + dh, dw, dr.h - dh),
+                hover_pt,
+            );
+        }
     }
 
     draw_active_overlay(c, st, &th, bounds, hover_pt);
+    draw_drop_hover_overlay(c, st, &th, bounds, corner_r);
     draw_toast(c, st, &th, bounds);
 
     if masked {

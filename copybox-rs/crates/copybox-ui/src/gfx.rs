@@ -29,10 +29,11 @@ use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout,
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_WEIGHT_SEMI_BOLD,
-    DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TRIMMING,
-    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
+    DWRITE_LINE_SPACING_METHOD_UNIFORM, DWRITE_MEASURING_MODE_NATURAL,
+    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
+    DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_EMERGENCY_BREAK,
+    DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Imaging::{
@@ -101,6 +102,8 @@ pub struct GfxContext {
     pub d2d: ID2D1Factory,
     pub dwrite: IDWriteFactory,
     pub wic: IWICImagingFactory,
+    pub font_scale: f32,
+    pub ui_font_scale: f32,
     pub fmt_title_13: IDWriteTextFormat,
     pub fmt_ui_12: IDWriteTextFormat,
     pub fmt_ui_115: IDWriteTextFormat,
@@ -111,6 +114,81 @@ pub struct GfxContext {
     pub fmt_mono_10: IDWriteTextFormat,
 }
 
+struct FontFormats {
+    title_13: IDWriteTextFormat,
+    ui_12: IDWriteTextFormat,
+    ui_115: IDWriteTextFormat,
+    ui_115_med: IDWriteTextFormat,
+    ui_105: IDWriteTextFormat,
+    ui_10: IDWriteTextFormat,
+    mono_11: IDWriteTextFormat,
+    mono_10: IDWriteTextFormat,
+}
+
+fn compute_font_scales(percent: i32) -> (f32, f32) {
+    let content_scale = (percent.clamp(85, 140) as f32) / 100.0;
+    // Damped harmonic chrome curve keeps headers, badges & pills legible without clipping
+    let ui_scale = (1.0 + (content_scale - 1.0) * 0.60).clamp(0.88, 1.24);
+    (content_scale, ui_scale)
+}
+
+unsafe fn build_font_formats(
+    dwrite: &IDWriteFactory,
+    content_scale: f32,
+    ui_scale: f32,
+) -> windows::core::Result<FontFormats> {
+    let mk = |family: PCWSTR,
+              weight,
+              size: f32,
+              wrap: bool,
+              line_ratio: Option<f32>|
+     -> windows::core::Result<IDWriteTextFormat> {
+        let f = dwrite.CreateTextFormat(
+            family,
+            None,
+            weight,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            size,
+            w!("zh-CN"),
+        )?;
+        let _ = f.SetWordWrapping(if wrap {
+            // Emergency break wraps unbroken long URLs/tokens cleanly inside cards & previews
+            DWRITE_WORD_WRAPPING_EMERGENCY_BREAK
+        } else {
+            DWRITE_WORD_WRAPPING_NO_WRAP
+        });
+        if let Some(ratio) = line_ratio {
+            let line_h = (size * ratio).max(size + 3.0);
+            let baseline = line_h * 0.78;
+            let _ = f.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, line_h, baseline);
+        }
+        let trim = DWRITE_TRIMMING {
+            granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+            delimiter: 0,
+            delimiterCount: 0,
+        };
+        if let Ok(ellipsis) = dwrite.CreateEllipsisTrimmingSign(&f) {
+            let _ = f.SetTrimming(&trim, &ellipsis);
+        }
+        Ok(f)
+    };
+
+    let ui = w!("Microsoft YaHei UI");
+    let mono = w!("Cascadia Mono");
+
+    Ok(FontFormats {
+        title_13: mk(ui, DWRITE_FONT_WEIGHT_SEMI_BOLD, 13.0 * ui_scale, false, None)?,
+        ui_12: mk(ui, DWRITE_FONT_WEIGHT_REGULAR, 12.0 * content_scale, true, Some(1.42))?,
+        ui_115: mk(ui, DWRITE_FONT_WEIGHT_REGULAR, 11.5 * ui_scale, false, None)?,
+        ui_115_med: mk(ui, DWRITE_FONT_WEIGHT_MEDIUM, 11.5 * ui_scale, false, None)?,
+        ui_105: mk(ui, DWRITE_FONT_WEIGHT_REGULAR, 10.5 * ui_scale, false, None)?,
+        ui_10: mk(ui, DWRITE_FONT_WEIGHT_REGULAR, 10.0 * ui_scale, false, None)?,
+        mono_11: mk(mono, DWRITE_FONT_WEIGHT_REGULAR, 11.0 * content_scale, true, Some(1.38))?,
+        mono_10: mk(mono, DWRITE_FONT_WEIGHT_REGULAR, 10.0 * ui_scale, false, None)?,
+    })
+}
+
 impl GfxContext {
     pub fn new() -> windows::core::Result<Self> {
         unsafe {
@@ -118,49 +196,46 @@ impl GfxContext {
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let wic: IWICImagingFactory =
                 CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_ALL)?;
-
-            let mk = |family: PCWSTR, weight, size: f32, wrap: bool| -> windows::core::Result<IDWriteTextFormat> {
-                let f = dwrite.CreateTextFormat(
-                    family,
-                    None,
-                    weight,
-                    DWRITE_FONT_STYLE_NORMAL,
-                    DWRITE_FONT_STRETCH_NORMAL,
-                    size,
-                    w!("zh-CN"),
-                )?;
-                let _ = f.SetWordWrapping(if wrap {
-                    DWRITE_WORD_WRAPPING_WRAP
-                } else {
-                    DWRITE_WORD_WRAPPING_NO_WRAP
-                });
-                let trim = DWRITE_TRIMMING {
-                    granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-                    delimiter: 0,
-                    delimiterCount: 0,
-                };
-                if let Ok(ellipsis) = dwrite.CreateEllipsisTrimmingSign(&f) {
-                    let _ = f.SetTrimming(&trim, &ellipsis);
-                }
-                Ok(f)
-            };
-
-            let ui = w!("Microsoft YaHei UI");
-            let mono = w!("Cascadia Mono");
+            let (content_scale, ui_scale) = compute_font_scales(100);
+            let f = build_font_formats(&dwrite, content_scale, ui_scale)?;
 
             Ok(Self {
-                fmt_title_13: mk(ui, DWRITE_FONT_WEIGHT_SEMI_BOLD, 13.0, false)?,
-                fmt_ui_12: mk(ui, DWRITE_FONT_WEIGHT_REGULAR, 12.0, true)?,
-                fmt_ui_115: mk(ui, DWRITE_FONT_WEIGHT_REGULAR, 11.5, false)?,
-                fmt_ui_115_med: mk(ui, DWRITE_FONT_WEIGHT_MEDIUM, 11.5, false)?,
-                fmt_ui_105: mk(ui, DWRITE_FONT_WEIGHT_REGULAR, 10.5, false)?,
-                fmt_ui_10: mk(ui, DWRITE_FONT_WEIGHT_REGULAR, 10.0, false)?,
-                fmt_mono_11: mk(mono, DWRITE_FONT_WEIGHT_REGULAR, 11.0, true)?,
-                fmt_mono_10: mk(mono, DWRITE_FONT_WEIGHT_REGULAR, 10.0, false)?,
+                font_scale: content_scale,
+                ui_font_scale: ui_scale,
+                fmt_title_13: f.title_13,
+                fmt_ui_12: f.ui_12,
+                fmt_ui_115: f.ui_115,
+                fmt_ui_115_med: f.ui_115_med,
+                fmt_ui_105: f.ui_105,
+                fmt_ui_10: f.ui_10,
+                fmt_mono_11: f.mono_11,
+                fmt_mono_10: f.mono_10,
                 d2d,
                 dwrite,
                 wic,
             })
+        }
+    }
+
+    /// Updates all DirectWrite font formats when `font_size_percent` changes (zero cost if unchanged).
+    pub fn set_font_size_percent(&mut self, percent: i32) {
+        let (c_sc, u_sc) = compute_font_scales(percent);
+        if (self.font_scale - c_sc).abs() < 0.004 {
+            return;
+        }
+        unsafe {
+            if let Ok(f) = build_font_formats(&self.dwrite, c_sc, u_sc) {
+                self.font_scale = c_sc;
+                self.ui_font_scale = u_sc;
+                self.fmt_title_13 = f.title_13;
+                self.fmt_ui_12 = f.ui_12;
+                self.fmt_ui_115 = f.ui_115;
+                self.fmt_ui_115_med = f.ui_115_med;
+                self.fmt_ui_105 = f.ui_105;
+                self.fmt_ui_10 = f.ui_10;
+                self.fmt_mono_11 = f.mono_11;
+                self.fmt_mono_10 = f.mono_10;
+            }
         }
     }
 
@@ -370,6 +445,78 @@ impl GfxContext {
                 alpha_at(dip_w - 1, dip_h - 1),
                 alpha_at(dip_w / 2, dip_h / 2),
             ])
+        }
+    }
+
+    /// Renders offscreen at 1.0x scale and inspects pixel alphas inside `region`,
+    /// returning `(min_alpha, max_alpha, opaque_pixel_count)` to verify background translucency
+    /// paired with 100% opaque (alpha == 255) foreground text/icons.
+    pub fn sample_offscreen_region_alpha_stats<F>(
+        &self,
+        dip_w: u32,
+        dip_h: u32,
+        region: RectF,
+        draw_fn: F,
+    ) -> windows::core::Result<(u8, u8, usize)>
+    where
+        F: FnOnce(&mut Canvas<'_>),
+    {
+        unsafe {
+            let bmp = self.wic.CreateBitmap(
+                dip_w,
+                dip_h,
+                &GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapCacheOnDemand,
+            )?;
+            let props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                ..Default::default()
+            };
+            let rt = self.d2d.CreateWicBitmapRenderTarget(&bmp, &props)?;
+            rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            let mut thumbs = ThumbCache::new();
+            rt.BeginDraw();
+            {
+                let mut canvas = Canvas::new(self, &rt, &mut thumbs);
+                draw_fn(&mut canvas);
+            }
+            rt.EndDraw(None, None)?;
+
+            let stride = dip_w * 4;
+            let mut buf = vec![0u8; (stride * dip_h) as usize];
+            bmp.CopyPixels(ptr::null(), stride, &mut buf)?;
+
+            let x0 = (region.x.max(0.0).floor() as u32).min(dip_w);
+            let y0 = (region.y.max(0.0).floor() as u32).min(dip_h);
+            let x1 = ((region.x + region.w).ceil().max(0.0) as u32).min(dip_w);
+            let y1 = ((region.y + region.h).ceil().max(0.0) as u32).min(dip_h);
+
+            let mut min_a = 255u8;
+            let mut max_a = 0u8;
+            let mut opaque_count = 0usize;
+            for y in y0..y1 {
+                let row_off = (y * stride) as usize;
+                for x in x0..x1 {
+                    let a = buf[row_off + (x * 4 + 3) as usize];
+                    if a < min_a {
+                        min_a = a;
+                    }
+                    if a > max_a {
+                        max_a = a;
+                    }
+                    if a == 255 {
+                        opaque_count += 1;
+                    }
+                }
+            }
+            Ok((min_a, max_a, opaque_count))
         }
     }
 }
@@ -810,6 +957,16 @@ impl<'a> Canvas<'a> {
     }
 
     pub fn draw_image_cover(&mut self, path: &str, dest: RectF, max_decode_w: u32) -> bool {
+        self.draw_image_cover_alpha(path, dest, max_decode_w, 1.0)
+    }
+
+    pub fn draw_image_cover_alpha(
+        &mut self,
+        path: &str,
+        dest: RectF,
+        max_decode_w: u32,
+        opacity: f32,
+    ) -> bool {
         let Some((bmp, bw, bh)) = self.thumbs.get_or_load(self.gfx, self.rt, path, max_decode_w)
         else {
             return false;
@@ -827,7 +984,7 @@ impl<'a> Canvas<'a> {
             self.rt.DrawBitmap(
                 &bmp,
                 Some(&draw_rect),
-                1.0,
+                opacity.clamp(0.0, 1.0),
                 D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
                 None,
             );

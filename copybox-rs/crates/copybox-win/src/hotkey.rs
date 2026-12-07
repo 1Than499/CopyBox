@@ -1,3 +1,4 @@
+use copybox_core::hotkeys::parse_gesture;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
@@ -7,36 +8,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 pub const MAIN_HOTKEY_ID: i32 = 9001;
 pub const SIDEBAR_HOTKEY_ID: i32 = 9002;
 pub const EXT_BATCH_HOTKEY_ID: i32 = 9003;
-pub const CUSTOM_ACTION_HOTKEY_BASE: i32 = 9100;
+pub const BUILTIN_GLOBAL_HOTKEY_BASE: i32 = 9010;
+pub const CUSTOM_ACTION_HOTKEY_BASE: i32 = 9200;
 
 pub fn try_parse_hotkey_gesture(gesture: &str) -> Option<(u32, u32)> {
-    let parts: Vec<&str> = gesture
-        .split('+')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
-    if parts.len() < 2 {
+    let g = parse_gesture(gesture)?;
+    if !g.has_modifier() && !g.is_function_key() {
         return None;
     }
-
-    let mut mods: u32 = 0;
-    for &m in &parts[..parts.len() - 1] {
-        if m.eq_ignore_ascii_case("Ctrl") || m.eq_ignore_ascii_case("Control") {
-            mods |= MOD_CONTROL.0;
-        } else if m.eq_ignore_ascii_case("Alt") {
-            mods |= MOD_ALT.0;
-        } else if m.eq_ignore_ascii_case("Shift") {
-            mods |= MOD_SHIFT.0;
-        } else if m.eq_ignore_ascii_case("Win") || m.eq_ignore_ascii_case("Windows") {
-            mods |= MOD_WIN.0;
-        }
-    }
-    if mods == 0 {
-        return None;
-    }
-
-    let vk = vk_from_key_name(parts[parts.len() - 1])?;
-    Some((mods, vk))
+    Some((g.win32_mods(), g.vk))
 }
 
 pub fn parse_main_hotkey(modifiers_str: &str, key_str: &str) -> (u32, u32) {

@@ -613,15 +613,15 @@ fn seed_if_empty(conn: &Connection) -> rusqlite::Result<()> {
     let seeds = [
         (
             "Code",
-            "{\n  \"app\": \"CopyBox\",\n  \"version\": \"4.1.0\",\n  \"engine\": \"Rust + Direct2D\"\n}",
+            "{\n  \"app\": \"CopyBox\",\n  \"version\": \"4.2.0\",\n  \"engine\": \"Rust + Direct2D\"\n}",
             "[代码] JSON Config",
             "VS Code",
             "Code.exe",
         ),
         (
             "Text",
-            "欢迎使用 CopyBox v4.1.0 纯 Rust 原生版：极速启动、零运行时依赖、100% 本地离线。",
-            "欢迎使用 CopyBox v4.1.0 纯 Rust 原生版",
+            "欢迎使用 CopyBox v4.2.0 纯 Rust 原生版：极速启动、零运行时依赖、100% 本地离线。",
+            "欢迎使用 CopyBox v4.2.0 纯 Rust 原生版",
             "CopyBox",
             "CopyBox.exe",
         ),

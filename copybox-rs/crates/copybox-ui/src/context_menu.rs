@@ -23,6 +23,9 @@ pub enum CardMenuChoice {
     Copy,
     PastePlain,
     OpenUrl,
+    OpenFile,
+    RevealInExplorer,
+    CopyFilePath,
     FormatJson,
     PinScreen,
     ExtractOcr,
@@ -47,6 +50,9 @@ const CMD_TOGGLE_PIN: u32 = 1009;
 const CMD_CLEAR_TAG: u32 = 1010;
 const CMD_NEW_TAG: u32 = 1011;
 const CMD_DELETE: u32 = 1012;
+const CMD_OPEN_FILE: u32 = 1013;
+const CMD_REVEAL_FILE: u32 = 1014;
+const CMD_COPY_FILE_PATH: u32 = 1015;
 const CMD_TAG_BASE: u32 = 2000;
 
 fn to_wide(s: &str) -> Vec<u16> {
@@ -81,6 +87,11 @@ pub fn show_card_context_menu(
         add(CMD_COPY, tr(lang, "MenuCopy"));
         if !item.is_image() && !item.is_file() {
             add(CMD_PASTE_PLAIN, tr(lang, "MenuPastePlainText"));
+        }
+        if item.is_file() {
+            add(CMD_COPY_FILE_PATH, tr(lang, "MenuCopyFilePath"));
+            add(CMD_OPEN_FILE, tr(lang, "MenuOpenFile"));
+            add(CMD_REVEAL_FILE, tr(lang, "MenuRevealInExplorer"));
         }
         if meta.extracted_url.is_some() {
             add(CMD_OPEN_URL, tr(lang, "MenuOpenUrl"));
@@ -173,6 +184,9 @@ pub fn show_card_context_menu(
             CMD_COPY => Some(CardMenuChoice::Copy),
             CMD_PASTE_PLAIN => Some(CardMenuChoice::PastePlain),
             CMD_OPEN_URL => Some(CardMenuChoice::OpenUrl),
+            CMD_OPEN_FILE => Some(CardMenuChoice::OpenFile),
+            CMD_REVEAL_FILE => Some(CardMenuChoice::RevealInExplorer),
+            CMD_COPY_FILE_PATH => Some(CardMenuChoice::CopyFilePath),
             CMD_FORMAT_JSON => Some(CardMenuChoice::FormatJson),
             CMD_PIN_SCREEN => Some(CardMenuChoice::PinScreen),
             CMD_OCR => Some(CardMenuChoice::ExtractOcr),

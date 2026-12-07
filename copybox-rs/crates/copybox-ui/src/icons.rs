@@ -36,6 +36,9 @@ pub enum IconKind {
     Next,
     CheckSquare,
     LayersPlus,
+    FileDoc,
+    Folder,
+    FolderOpen,
 }
 
 /// Crisp 16x16 monochrome linear icons matching DesignSystem.xaml (zero font glyph fallback issues)
@@ -287,6 +290,41 @@ pub fn draw_icon(c: &Canvas<'_>, icon: IconKind, r: RectF, color: Rgba) {
             line(12.2, 8.4, 12.2, 11.0);
             line(11.8, 2.2, 11.8, 6.4);
             line(9.7, 4.3, 13.9, 4.3);
+        }
+        IconKind::FileDoc => {
+            // Clean document page with folded top-right dog-ear + 2 subtle content lines
+            line(3.6, 2.2, 9.4, 2.2);
+            line(9.4, 2.2, 12.6, 5.4);
+            line(12.6, 5.4, 12.6, 13.8);
+            line(12.6, 13.8, 3.6, 13.8);
+            line(3.6, 13.8, 3.6, 2.2);
+            line(9.2, 2.4, 9.2, 5.6);
+            line(9.2, 5.6, 12.4, 5.6);
+            line(5.6, 8.4, 10.6, 8.4);
+            line(5.6, 11.0, 9.2, 11.0);
+        }
+        IconKind::Folder => {
+            // Classic Windows folder outline with top-left tab
+            line(2.2, 4.2, 2.2, 13.0);
+            line(2.2, 13.0, 13.8, 13.0);
+            line(13.8, 13.0, 13.8, 5.4);
+            line(13.8, 5.4, 7.6, 5.4);
+            line(7.6, 5.4, 6.2, 3.6);
+            line(6.2, 3.6, 2.8, 3.6);
+            line(2.8, 3.6, 2.2, 4.2);
+        }
+        IconKind::FolderOpen => {
+            // Open folder silhouette for "Show in Explorer"
+            line(2.0, 4.2, 2.0, 12.6);
+            line(2.0, 4.2, 2.6, 3.6);
+            line(2.6, 3.6, 6.0, 3.6);
+            line(6.0, 3.6, 7.4, 5.2);
+            line(7.4, 5.2, 12.6, 5.2);
+            line(12.6, 5.2, 12.6, 7.2);
+            line(2.0, 12.6, 12.6, 12.6);
+            line(12.6, 12.6, 14.2, 7.4);
+            line(14.2, 7.4, 4.4, 7.4);
+            line(4.4, 7.4, 2.0, 12.6);
         }
     }
 }

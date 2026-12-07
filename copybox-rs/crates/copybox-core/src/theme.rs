@@ -199,7 +199,7 @@ pub fn compute_alphas(backdrop_material: &str, raw_opacity: f64) -> ComputedAlph
     let is_mica = backdrop_material.eq_ignore_ascii_case("Mica");
     let is_acrylic = backdrop_material.eq_ignore_ascii_case("Acrylic");
 
-    if is_mica || is_acrylic {
+    if (is_mica || is_acrylic) && op >= 0.99 {
         let base_alpha = (op * 255.0).round() as i32;
         let canvas_a = if is_acrylic {
             (base_alpha - 60).clamp(38, 255) as u8
@@ -213,14 +213,27 @@ pub fn compute_alphas(backdrop_material: &str, raw_opacity: f64) -> ComputedAlph
             header_alpha: header_a,
             card_alpha: card_a,
         }
-    } else {
-        let canvas_a = (op * 255.0).round().clamp(38.0, 255.0) as u8;
-        let header_a = ((op * 0.96).min(1.0) * 255.0).round().clamp(45.0, 255.0) as u8;
-        let card_a = ((op + 0.08).min(1.0) * 255.0).round().clamp(96.0, 255.0) as u8;
+    } else if op >= 0.995 {
         ComputedAlphas {
-            canvas_alpha: canvas_a,
-            header_alpha: header_a,
-            card_alpha: card_a,
+            canvas_alpha: 255,
+            header_alpha: 255,
+            card_alpha: 255,
+        }
+    } else {
+        // Per-pixel background-only translucency with Porter-Duff SRC_OVER compensation:
+        // Header and cards composite on top of canvas_bg, so solving each layer's alpha
+        // against a linear target composite opacity prevents heavy double-alpha stacking
+        // while keeping clean glass backing behind 100% opaque (alpha=255) text & icons.
+        let a_canvas = (0.08 + 0.92 * op.powf(1.6)).clamp(0.12, 0.98);
+        let eff_header = (0.22 + 0.78 * op).clamp(0.28, 0.99);
+        let eff_card = (0.24 + 0.76 * op).clamp(0.30, 0.99);
+        let inv = (1.0 - a_canvas).max(0.01);
+        let a_header = ((eff_header - a_canvas) / inv).clamp(0.20, 0.95);
+        let a_card = ((eff_card - a_canvas) / inv).clamp(0.24, 0.96);
+        ComputedAlphas {
+            canvas_alpha: (a_canvas * 255.0).round().clamp(30.0, 255.0) as u8,
+            header_alpha: (a_header * 255.0).round().clamp(48.0, 255.0) as u8,
+            card_alpha: (a_card * 255.0).round().clamp(60.0, 255.0) as u8,
         }
     }
 }

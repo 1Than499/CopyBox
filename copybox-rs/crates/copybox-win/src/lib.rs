@@ -50,8 +50,22 @@ mod tests {
 
         assert!(ole_dnd::verify_data_object_roundtrip(
             "CopyBox OLE test",
-            r"C:\test.png"
+            r"C:\nonexistent_copybox_fallback_test.png"
         ));
+
+        // Verify real Windows Explorer-identical SHCreateDataObject on an existing temp file + integrity RID API
+        assert!(sys_ctrl::get_current_process_integrity_rid() >= 0x1000);
+        let tmp_file = std::env::temp_dir().join("copybox_ole_shell_test.txt");
+        let _ = std::fs::write(&tmp_file, b"copybox-shell-dnd-test");
+        unsafe {
+            let _ = windows::Win32::System::Ole::OleInitialize(None);
+        }
+        let shell_ok = ole_dnd::verify_shell_data_object_on_real_file(&tmp_file);
+        unsafe {
+            windows::Win32::System::Ole::OleUninitialize();
+        }
+        let _ = std::fs::remove_file(&tmp_file);
+        assert!(shell_ok);
     }
 
     #[test]

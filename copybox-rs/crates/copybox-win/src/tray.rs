@@ -10,8 +10,8 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, LoadIconW, SetForegroundWindow,
-    TrackPopupMenuEx, HICON, IDI_APPLICATION, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, WM_APP,
+    TrackPopupMenuEx, HICON, IDI_APPLICATION, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING,
+    MF_UNCHECKED, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, WM_APP,
 };
 
 pub const WM_TRAY_ICON: u32 = WM_APP + 101;
@@ -22,6 +22,7 @@ pub const TRAY_CMD_CLEAR: u32 = 1004;
 pub const TRAY_CMD_SETTINGS: u32 = 1005;
 pub const TRAY_CMD_EXIT: u32 = 1006;
 pub const TRAY_CMD_EXT_BATCH: u32 = 1007;
+pub const TRAY_CMD_ELEVATE: u32 = 1008;
 
 pub struct SingleInstanceGuard {
     handle: HANDLE,
@@ -97,36 +98,46 @@ impl TrayIcon {
         is_paused: bool,
         is_dnd: bool,
         is_ext_batch: bool,
+        is_elevated: bool,
     ) -> u32 {
         unsafe {
             let Ok(menu) = CreatePopupMenu() else { return 0 };
-            let add_item = |id: u32, text: &str, checked: Option<bool>| {
+            let add_item = |id: u32, text: &str, checked: Option<bool>, disabled: bool| {
                 let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
                 let mut flags = MF_STRING;
                 if let Some(c) = checked {
                     flags |= if c { MF_CHECKED } else { MF_UNCHECKED };
                 }
+                if disabled {
+                    flags |= MF_GRAYED;
+                }
                 let _ = AppendMenuW(menu, flags, id as usize, PCWSTR(wide.as_ptr()));
             };
 
-            add_item(TRAY_CMD_SHOW, tr(lang, "TrayShow"), None);
+            add_item(TRAY_CMD_SHOW, tr(lang, "TrayShow"), None, false);
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
             add_item(
                 TRAY_CMD_EXT_BATCH,
                 tr(lang, "TrayExtBatch"),
                 Some(is_ext_batch),
+                false,
             );
             let pause_label = if is_paused {
                 tr(lang, "TrayResume")
             } else {
                 tr(lang, "TrayPause")
             };
-            add_item(TRAY_CMD_PAUSE, pause_label, Some(is_paused));
-            add_item(TRAY_CMD_DND, tr(lang, "TrayDndMode"), Some(is_dnd));
-            add_item(TRAY_CMD_CLEAR, tr(lang, "TrayClear"), None);
-            add_item(TRAY_CMD_SETTINGS, tr(lang, "TraySettings"), None);
+            add_item(TRAY_CMD_PAUSE, pause_label, Some(is_paused), false);
+            add_item(TRAY_CMD_DND, tr(lang, "TrayDndMode"), Some(is_dnd), false);
+            add_item(TRAY_CMD_CLEAR, tr(lang, "TrayClear"), None, false);
+            add_item(TRAY_CMD_SETTINGS, tr(lang, "TraySettings"), None, false);
+            if is_elevated {
+                add_item(0, tr(lang, "TrayAlreadyAdmin"), Some(true), true);
+            } else {
+                add_item(TRAY_CMD_ELEVATE, tr(lang, "TrayRestartAsAdmin"), None, false);
+            }
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-            add_item(TRAY_CMD_EXIT, tr(lang, "TrayExit"), None);
+            add_item(TRAY_CMD_EXIT, tr(lang, "TrayExit"), None, false);
 
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);

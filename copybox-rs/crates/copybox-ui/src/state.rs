@@ -1,9 +1,11 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Instant;
 
+use copybox_core::card_meta::{inspect_file_paths, FileCardMeta};
 use copybox_core::database::DatabaseService;
+use copybox_core::hotkeys::HotkeyAction;
 use copybox_core::lan_sync::LanSyncServer;
 use copybox_core::models::{ClipboardItem, CustomTagItem, DbStats};
 use copybox_core::qrcode::QrMatrix;
@@ -20,6 +22,7 @@ pub enum SidebarView {
     Clipboard,
     Actions,
     Settings,
+    Hotkeys,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,6 +32,7 @@ pub enum ActiveOverlay {
     AddTag,
     AddAction,
     CenteredSettings,
+    CenteredHotkeys,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,6 +94,9 @@ pub enum UiAction {
     CardExtractOcr(i64),
     CardPinScreen(i64),
     CardOpenUrl(i64),
+    CardOpenFile(i64),
+    CardRevealFile(i64),
+    CardCopyFilePath(i64),
     CardCopy(i64),
     CardTogglePin(i64),
     CardAssignTagMenu(i64),
@@ -117,6 +124,11 @@ pub enum UiAction {
     // Settings Controls
     SetWindowMode(&'static str),
     SetMainHotkey(&'static str, &'static str),
+    OpenHotkeysView,
+    CloseHotkeysView,
+    StartRecordHotkey(HotkeyAction),
+    ClearHotkey(HotkeyAction),
+    ResetAllHotkeys,
     SetLanguage(&'static str),
     SetDockEdge(&'static str),
     SetMonitorStrategy(&'static str),
@@ -128,6 +140,8 @@ pub enum UiAction {
     SetTheme(&'static str),
     BrowseWallpaper,
     SliderOpacity,
+    SliderFontSize,
+    SetFontSizePercent(i32),
     SetBackdrop(&'static str),
     ToggleSoundEffects,
     ToggleFullscreenDnd,
@@ -145,6 +159,7 @@ pub enum UiAction {
     ExportBackup,
     ImportBackup,
     ClearHistoryConfirm,
+    RestartAsAdmin,
     ExitApp,
 
     // Overlays
@@ -174,6 +189,7 @@ pub struct AppState {
     pub clip_guard: Arc<ClipboardGuard>,
 
     pub cards: Vec<ClipboardItem>,
+    pub file_meta_cache: HashMap<i64, FileCardMeta>,
     pub custom_tags: Vec<CustomTagItem>,
     pub paste_queue: Vec<ClipboardItem>,
     pub revealed_masks: HashSet<i64>,
@@ -218,7 +234,12 @@ pub struct AppState {
     pub list_max_scroll: f32,
     pub settings_scroll_y: f32,
     pub settings_max_scroll: f32,
+    pub hotkeys_scroll_y: f32,
+    pub hotkeys_max_scroll: f32,
     pub pills_scroll_x: f32,
+
+    // Interactive shortcut recorder
+    pub recording_hotkey: Option<HotkeyAction>,
 
     // Active drag slider
     pub dragging_slider: Option<UiAction>,
@@ -243,6 +264,8 @@ pub struct AppState {
 
     // Window focus & interaction state
     pub target_hwnd: HWND,
+    pub drag_drop_hover: bool,
+    pub is_elevated: bool,
     pub caret_anchor_dip: (f32, f32),
     pub hit_zones: Vec<HitZone>,
     pub hit_clip_stack: Vec<RectF>,
@@ -263,6 +286,7 @@ impl AppState {
             db,
             clip_guard,
             cards: Vec::new(),
+            file_meta_cache: HashMap::new(),
             custom_tags: Vec::new(),
             paste_queue: Vec::new(),
             revealed_masks: HashSet::new(),
@@ -296,7 +320,10 @@ impl AppState {
             list_max_scroll: 0.0,
             settings_scroll_y: 0.0,
             settings_max_scroll: 0.0,
+            hotkeys_scroll_y: 0.0,
+            hotkeys_max_scroll: 0.0,
             pills_scroll_x: 0.0,
+            recording_hotkey: None,
             dragging_slider: None,
             slider_track_rect: RectF::default(),
             brightness: 100,
@@ -311,6 +338,8 @@ impl AppState {
             ocr_backfill_progress: None,
             ocr_backfill_cancel: Arc::new(AtomicBool::new(false)),
             target_hwnd: HWND::default(),
+            drag_drop_hover: false,
+            is_elevated: copybox_win::sys_ctrl::is_current_process_elevated(),
             caret_anchor_dip: (24.0, 110.0),
             hit_zones: Vec::with_capacity(128),
             hit_clip_stack: Vec::with_capacity(4),
@@ -334,6 +363,14 @@ impl AppState {
             .db
             .get_recent_items(&self.search_input.text, &self.active_category, 150)
             .unwrap_or_default();
+        self.file_meta_cache.clear();
+        for card in &self.cards {
+            if card.is_file() {
+                if let Some(meta) = inspect_file_paths(&card.content, 8) {
+                    self.file_meta_cache.insert(card.id, meta);
+                }
+            }
+        }
         if self.selected_index >= self.cards.len() {
             self.selected_index = 0;
         }

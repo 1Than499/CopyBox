@@ -1,20 +1,49 @@
 <div align="center">
 
-# CopyBox 📦 v4.1.0
+# CopyBox 📦 v4.2.0
 
 **纯 Rust 原生打造的 Windows 10 / 11 极简贴边效率抽屉 & 100% 本地离线隐私剪贴板管理器。**  
 *A blazingly fast, zero-dependency, 100% offline clipboard manager & productivity drawer for Windows 10/11 rewritten in pure Rust + Win32 / Direct2D 1.1 / DirectWrite.*
 
 [![Rust](https://img.shields.io/badge/Rust-Native%20Win32%20%2F%20Direct2D-DEA584?logo=rust&logoColor=white)](https://www.rust-lang.org/)
-[![Zero Dependencies](https://img.shields.io/badge/Single--File-3.03%20MB%20%7C%20Zero%20Runtime-10B981)](#)
+[![Zero Dependencies](https://img.shields.io/badge/Single--File-3.12%20MB%20%7C%20Zero%20Runtime-10B981)](#)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011-0078D4?logo=windows&logoColor=white)](https://microsoft.com/windows)
-[![Release](https://img.shields.io/badge/Release-v4.1.0-success?logo=github&logoColor=white)](https://github.com/1Than499/CopyBox/releases)
+[![Release](https://img.shields.io/badge/Release-v4.2.0-success?logo=github&logoColor=white)](https://github.com/1Than499/CopyBox/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Offline First](https://img.shields.io/badge/Privacy-100%25%20Offline-success.svg)](#)
 
-[ **✨ v4.1.0 体验进化** ](#-v410-版本更新说明-whats-new-in-v410) | [ **🦀 v4.0.0 Rust 原生重写** ](#-v400-纯-rust-原生重写大版本更新说明-whats-new-in-v400) | [ **⚡ v3.9.0 极简重构** ](#-v390-版本更新说明-whats-new-in-v390) | [ **🔥 v3.0.0 旗舰模块** ](#-v300-版本更新说明-whats-new-in-v300) | [ **🇨🇳 简体中文** ](#-简体中文) | [ **🇺🇸 English** ](#-english)
+[ **🚀 v4.2.0 全面进化** ](#-v420-版本更新说明-whats-new-in-v420) | [ **✨ v4.1.0 体验进化** ](#-v410-版本更新说明-whats-new-in-v410) | [ **🦀 v4.0.0 Rust 原生重写** ](#-v400-纯-rust-原生重写大版本更新说明-whats-new-in-v400) | [ **⚡ v3.9.0 极简重构** ](#-v390-版本更新说明-whats-new-in-v390) | [ **🇨🇳 简体中文** ](#-简体中文) | [ **🇺🇸 English** ](#-english)
 
 </div>
+
+---
+
+## 🚀 v4.2.0 版本更新说明 (What's New in v4.2.0)
+
+基于真实用户的密集反馈，**CopyBox v4.2.0** 带来八项深度底层体验升级与痛点修复，全面打通快捷键定制、视觉清晰度、零抢焦点交互、文件管理与全场景拖放体验：
+
+1. **⌨️ 全功能自定义快捷键（33 项动作随心绑定）**：
+   - 在 **设置 → 快捷键设置** 新增独立快捷键管理页（侧边栏与居中模式同源互通），覆盖 **16 项全局热键**（呼出/隐藏、外部连选、队列下一条、纯文本贴入、切换形态、免打扰、暂停监听、随手记、局域网快传、偏好设置、屏幕贴图、OCR 识图、系统截图、系统深浅色、麦克风静音、清空剪贴板）与 **17 项窗口内快捷键**；
+   - 支持点击按键块实时录入组合键、系统级注册与内部冲突自动校验、单项 `×` 清除与一键恢复默认。
+2. **🔠 全局字体大小缩放（`85%`–`140%`）**：
+   - 在 **设置 → 外观** 新增字体大小调节滑块与四档预设（`偏小` / `标准` / `偏大` / `特大`），并支持软件内 **`Ctrl + 滚轮`**、`Ctrl + =` / `Ctrl + -` / `Ctrl + 0` 实时无级缩放；
+   - 采用 DirectWrite 双曲线缩放引擎（正文强缩放、界面微缩放）并联动卡片高度、顶栏芯片与悬浮预览窗自适应排版，不裁切、不溢出。
+3. **💧 背景透明而文字始终 100% 清晰（彻底解决透明发虚）**：
+   - 彻底移除整窗变透的 `SetLayeredWindowAttributes(LWA_ALPHA)`，将侧边栏与居中模式统一至 **32-bit 逐像素预乘 Alpha 渲染管线（`UpdateLayeredWindow(ULW_ALPHA)`）**，配合 Porter-Duff `SRC_OVER` 双层透明度补偿算法与自定义壁纸独立 Alpha 渲染；
+   - 高透明度下自动提升次要文本对比度并为顶部/工具栏图标添加磨砂玻璃底座，背景可通透至 `85%` 而所有前景文字、图标与边框始终保持 `Alpha = 255` 锐利可读。
+4. **📌 居中模式失焦保活至 Windows 任务栏**：
+   - 修复居中模式下点击外部空白处自动缩回系统托盘的问题：开启「失焦隐藏」后，点击外部、`Esc`、贴入或快捷键收起时自动通过 `SW_SHOWMINNOACTIVE` **最小化驻留至任务栏**，随时一键还原；仅点击关闭按钮 `×` 遵循关闭行为设置。
+5. **🎯 零抢焦点呼出（修复资源管理器 `F2` 重命名断焦点）**：
+   - 引入 `WS_EX_NOACTIVATE` + `WM_MOUSEACTIVATE => MA_NOACTIVATE` 无激活呼出机制与按需激活策略（仅点击搜索框、随手记、弹窗输入框或录制快捷键时才主动获取焦点），配合仅在热键呼出时挂载的超轻量低级键盘钩子，在资源管理器中 `F2` 重命名或编辑器打字期间打开剪贴板、悬停或贴入条目均**绝不打断原窗口输入焦点**。
+6. **📁 文件深度识别与专属富信息文件卡片**：
+   - 优化剪贴板格式捕获优先级，优先识别本地与局域网 UNC 文件/文件夹（`CF_HDROP`），新增专属 **`文件`** 分类筛选药丸、矢量文件/文件夹图标、格式化文件体积、所在目录与 **`已失效`** 红色徽标；
+   - 文件卡片支持右键「打开文件 / 在资源管理器中显示 / 复制路径」，`Shift + Enter` 纯路径贴入，并同步升级悬浮预览窗的多文件清单展示。
+7. **🖱️ 原生 COM 双向拖放全面补齐（Explorer 同源协议）**：
+   - **向外拖出全面升级**：文件/图片卡片采用 Windows 原生 **`SHCreateDataObject`**（与资源管理器 100% 同源，自带 `CF_HDROP`、`Shell IDList Array`、`FileNameW`、`Preferred DropEffect` 与图片 `CF_DIB`），完整实现 `IEnumFORMATETC`、`IDataObject::SetData`、`CF_TEXT` 兜底与多选批量拖出，全面兼容资源管理器、桌面、微信/QQ、Chrome/Edge、VS Code、Antigravity、Word、画图、Photoshop 等软件；
+   - **向内拖入采集**：主窗口注册原生 `IDropTarget`（`RegisterDragDrop`），支持直接从桌面/资源管理器拖入文件或从浏览器/编辑器拖入选中文本收入 CopyBox（自带拖拽高亮蒙层与内部拖放防回环保护）。
+8. **🛡️ 跨权限 UIPI 感知 + 一键管理员重启 + `Alt + 拖拽` 落点直贴**：
+   - 自动检测 Windows UIPI 双向跨权限拦截并弹出清晰提示，在 **托盘右键菜单与偏好设置** 中提供标准 UAC **「以管理员身份重启」** 入口（`--wait-mutex` 平滑接管单实例）；
+   - 新增 **按住 `Alt` + 左键拖拽卡片直贴**：拖动离开窗口变为十字准星 (`✚`)，松手自动聚焦并点击鼠标落点输入框执行 `Ctrl+V`（内置 `Alt` 菜单遮罩防误触，`Esc`/右键随时取消），完美支持 Antigravity / VS Code 聊天面板、Windows Terminal、CMD/PowerShell、微信等不接收纯文本 OLE 拖放的输入框！
 
 ---
 
@@ -192,8 +221,8 @@
 ### 📥 绿色便携免安装版下载 (零依赖，双击即用)
 无需安装 `.NET Runtime`、Git 或任何第三方运行库，解压即用，数据默认随程序根目录便携存储，不写系统注册表：
 
-[![Download Portable Zip](https://img.shields.io/badge/下载便携压缩包-CopyBox--v4.1.0--Portable.zip-0078D4?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/1Than499/CopyBox/releases/download/v4.1.0/CopyBox-v4.1.0-Windows-x64-Portable.zip)  
-[![Direct EXE](https://img.shields.io/badge/直接下载单文件-CopyBox.exe%20(v4.1.0%20·%203.03MB)-10B981?style=for-the-badge&logo=rust&logoColor=white)](https://github.com/1Than499/CopyBox/releases/download/v4.1.0/CopyBox.exe)
+[![Download Portable Zip](https://img.shields.io/badge/下载便携压缩包-CopyBox--v4.2.0--Portable.zip-0078D4?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/1Than499/CopyBox/releases/download/v4.2.0/CopyBox-v4.2.0-Windows-x64-Portable.zip)  
+[![Direct EXE](https://img.shields.io/badge/直接下载单文件-CopyBox.exe%20(v4.2.0%20·%203.12MB)-10B981?style=for-the-badge&logo=rust&logoColor=white)](https://github.com/1Than499/CopyBox/releases/download/v4.2.0/CopyBox.exe)
 
 *(历史版本可通过顶部 **Branches** 切换查看对应分支，或查阅右侧 [📦 GitHub Releases 发行版列表](https://github.com/1Than499/CopyBox/releases))*
 
@@ -318,7 +347,7 @@ CopyBox 3.0.0 拥有精心打磨的 Fluent 视觉系统，在双形态设置中�
 
 ---
 
-## 🛠️ 技术栈与底层架构 (v4.1.0 Rust Native)
+## 🛠️ 技术栈与底层架构 (v4.2.0 Rust Native)
 
 - **核心语言与工具链**：[Rust](https://www.rust-lang.org/)（Cargo Workspace：`copybox-core` / `copybox-win` / `copybox-ui` / `copybox-app`）
 - **图形与排版引擎**：原生 **Win32 + Direct2D 1.1 + DirectWrite + WIC**（零 WebView2、零 `.NET` 运行时、零重型 UI 框架依赖）
@@ -334,13 +363,13 @@ CopyBox 3.0.0 拥有精心打磨的 Fluent 视觉系统，在双形态设置中�
   - `IAudioEndpointVolume` (WASAPI) & `PowrProf`：系统主音量/麦克风静音与硬件屏幕亮度双向控制
   - `GetProcessMemoryInfo(PROCESS_MEMORY_COUNTERS_EX2)` & `EmptyWorkingSet`：原生专用工作集实时读数与一键物理页回收
 - **本地存储**：`rusqlite (bundled)` 静态内嵌 SQLite 3（开启 **WAL 并发预写日志模式**，100% 兼容旧版 `clipboard.db` / `clipvault.db`）
-- **打包形态**：零外部 DLL 依赖的单文件原生可执行程序（`3.03 MB`）
+- **打包形态**：零外部 DLL 依赖的单文件原生可执行程序（`3.12 MB`）
 
 ---
 
 ## 🚀 快速上手与本地编译
 
-### 1. 编译 v4.1.0 Rust 原生版（推荐）
+### 1. 编译 v4.2.0 Rust 原生版（推荐）
 确保本机已安装 [Rust 工具链](https://rustup.rs/)（支持 `x86_64-pc-windows-gnu` 或 `x86_64-pc-windows-msvc`）：
 ```bash
 git clone https://github.com/1Than499/CopyBox.git
@@ -455,7 +484,7 @@ Windows' built-in clipboard history frequently suffers from sluggish popups, slo
 
 ---
 
-## 🚀 Build from Source (v4.1.0 Rust Native)
+## 🚀 Build from Source (v4.2.0 Rust Native)
 
 ```bash
 git clone https://github.com/1Than499/CopyBox.git
@@ -464,7 +493,7 @@ cargo test --workspace
 cargo build -p copybox-app --release
 ```
 
-The standalone zero-dependency executable (`3.03 MB`) is generated at `copybox-rs/target/release/CopyBox.exe` (and staged at `publish/CopyBox.exe`).
+The standalone zero-dependency executable (`3.12 MB`) is generated at `copybox-rs/target/release/CopyBox.exe` (and staged at `publish/CopyBox.exe`).
 
 ---
 

@@ -33,7 +33,7 @@ fn install_crash_hook() {
     std::panic::set_hook(Box::new(|info| {
         let log_path = get_app_root_directory().join("crash.log");
         let entry = format!(
-            "[CopyBox v4.1.0 Panic]\n{info}\n----------------------------------------\n"
+            "[CopyBox v4.2.0 Panic]\n{info}\n----------------------------------------\n"
         );
         let _ = std::fs::OpenOptions::new()
             .create(true)
@@ -53,6 +53,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let self_test = args.iter().any(|a| a == "--self-test");
     let start_silent = args.iter().any(|a| a == "--silent");
+    let wait_mutex = args.iter().any(|a| a == "--wait-mutex");
     let custom_dir: Option<PathBuf> = args
         .windows(2)
         .find(|w| w[0] == "--data-dir")
@@ -67,7 +68,17 @@ fn main() {
     let _single_guard = if self_test {
         None
     } else {
-        match SingleInstanceGuard::try_acquire() {
+        let mut acquired = SingleInstanceGuard::try_acquire();
+        if acquired.is_none() && wait_mutex {
+            for _ in 0..70 {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                acquired = SingleInstanceGuard::try_acquire();
+                if acquired.is_some() {
+                    break;
+                }
+            }
+        }
+        match acquired {
             Some(g) => Some(g),
             None => {
                 show_info_box(

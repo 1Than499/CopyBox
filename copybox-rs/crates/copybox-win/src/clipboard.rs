@@ -238,45 +238,55 @@ pub fn set_clipboard_file_drop(paths: &[String]) -> bool {
     }
 }
 
-/// Decodes a local PNG/JPG image via WIC and puts a standard bottom-up 32bpp CF_DIB on the clipboard.
-pub fn set_clipboard_image_file(path: &Path) -> Option<(i32, i32)> {
+/// Decodes a local PNG/JPG image via WIC into standard bottom-up 32bpp CF_DIB bytes
+/// (BITMAPINFOHEADER + bottom-up BGRA pixels), ready for clipboard or OLE Drag & Drop.
+pub fn encode_image_file_to_dib_bytes(path: &Path) -> Option<(i32, i32, Vec<u8>)> {
     let (w, h, bgra) = decode_image_file_bgra(path)?;
     if w <= 0 || h <= 0 {
         return None;
     }
+    let stride = (w as usize) * 4;
+    let pixel_bytes = stride * (h as usize);
+    let hdr_sz = size_of::<BITMAPINFOHEADER>();
+    let mut out = vec![0u8; hdr_sz + pixel_bytes];
+    let bih = BITMAPINFOHEADER {
+        biSize: hdr_sz as u32,
+        biWidth: w,
+        biHeight: h, // positive = bottom-up DIB (maximally compatible with WeChat/Office/Paint/PS)
+        biPlanes: 1,
+        biBitCount: 32,
+        biCompression: BI_RGB.0,
+        biSizeImage: pixel_bytes as u32,
+        ..Default::default()
+    };
+    unsafe {
+        ptr::write(out.as_mut_ptr() as *mut BITMAPINFOHEADER, bih);
+        let pix_dst = out.as_mut_ptr().add(hdr_sz);
+        for row in 0..(h as usize) {
+            let src_row = (h as usize - 1 - row) * stride;
+            ptr::copy_nonoverlapping(
+                bgra.as_ptr().add(src_row),
+                pix_dst.add(row * stride),
+                stride,
+            );
+        }
+    }
+    Some((w, h, out))
+}
+
+/// Decodes a local PNG/JPG image via WIC and puts a standard bottom-up 32bpp CF_DIB on the clipboard.
+pub fn set_clipboard_image_file(path: &Path) -> Option<(i32, i32)> {
+    let (w, h, dib_bytes) = encode_image_file_to_dib_bytes(path)?;
     if !open_clipboard_retry(None) {
         return None;
     }
     unsafe {
         let _ = EmptyClipboard();
-        let stride = (w as usize) * 4;
-        let pixel_bytes = stride * (h as usize);
-        let total = size_of::<BITMAPINFOHEADER>() + pixel_bytes;
-
-        let ok = match GlobalAlloc(GMEM_MOVEABLE, total) {
+        let ok = match GlobalAlloc(GMEM_MOVEABLE, dib_bytes.len()) {
             Ok(hmem) => {
                 let dst = GlobalLock(hmem) as *mut u8;
                 if !dst.is_null() {
-                    let bih = BITMAPINFOHEADER {
-                        biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                        biWidth: w,
-                        biHeight: h, // positive = bottom-up DIB (maximally compatible with WeChat/Office/Paint)
-                        biPlanes: 1,
-                        biBitCount: 32,
-                        biCompression: BI_RGB.0,
-                        biSizeImage: pixel_bytes as u32,
-                        ..Default::default()
-                    };
-                    ptr::write(dst as *mut BITMAPINFOHEADER, bih);
-                    let pix_dst = dst.add(size_of::<BITMAPINFOHEADER>());
-                    for row in 0..(h as usize) {
-                        let src_row = (h as usize - 1 - row) * stride;
-                        ptr::copy_nonoverlapping(
-                            bgra.as_ptr().add(src_row),
-                            pix_dst.add(row * stride),
-                            stride,
-                        );
-                    }
+                    ptr::copy_nonoverlapping(dib_bytes.as_ptr(), dst, dib_bytes.len());
                     let _ = GlobalUnlock(hmem);
                     SetClipboardData(CF_DIB.0 as u32, HANDLE(hmem.0)).is_ok()
                 } else {
@@ -338,15 +348,31 @@ pub fn capture_current_clipboard(
             } else {
                 RawClip::None
             }
-        } else if has_dib {
-            extract_dib_locked().map_or(RawClip::None, |(w, h, bgra)| RawClip::Image { w, h, bgra })
         } else if has_files {
             let files = read_hdrop_locked();
-            if files.is_empty() {
-                RawClip::None
-            } else {
+            // When chat/browser apps copy an inline image they may place BOTH CF_DIB and a transient
+            // temp image file in CF_HDROP; prefer Image (permanent local cache + OCR) ONLY for that case.
+            // For all real file copies (Explorer, Everything, folders, docs, multi-file, etc.), keep File!
+            if has_dib && is_transient_chat_image_file(&files, &source_proc) {
+                extract_dib_locked().map_or_else(
+                    || {
+                        if files.is_empty() {
+                            RawClip::None
+                        } else {
+                            RawClip::Files(files)
+                        }
+                    },
+                    |(w, h, bgra)| RawClip::Image { w, h, bgra },
+                )
+            } else if !files.is_empty() {
                 RawClip::Files(files)
+            } else if has_dib {
+                extract_dib_locked().map_or(RawClip::None, |(w, h, bgra)| RawClip::Image { w, h, bgra })
+            } else {
+                RawClip::None
             }
+        } else if has_dib {
+            extract_dib_locked().map_or(RawClip::None, |(w, h, bgra)| RawClip::Image { w, h, bgra })
         } else if has_text {
             read_unicode_text_locked()
                 .and_then(|t| filter_text_candidate(&t, &source_proc, false))
@@ -415,14 +441,20 @@ pub fn capture_current_clipboard(
         RawClip::Files(files) => {
             let content = files.join("\r\n");
             let hash = sha256_hex(content.as_bytes());
-            let first_name = Path::new(&files[0])
+            let first_path = Path::new(&files[0]);
+            let first_name = first_path
                 .file_name()
                 .map(|s| s.to_string_lossy().into_owned())
+                .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| files[0].clone());
             let summary = if files.len() == 1 {
-                format!("[文件] {first_name}")
+                if first_path.is_dir() {
+                    format!("[文件夹] {first_name}")
+                } else {
+                    format!("[文件] {first_name}")
+                }
             } else {
-                format!("[文件列表] {first_name} 等 {} 个文件", files.len())
+                format!("[文件列表] {first_name} 等 {} 项", files.len())
             };
             Some(ClipboardItem {
                 item_type: "File".to_string(),
@@ -438,6 +470,31 @@ pub fn capture_current_clipboard(
         }
         RawClip::None => None,
     }
+}
+
+fn is_transient_chat_image_file(files: &[String], source_proc: &str) -> bool {
+    if files.len() != 1 {
+        return false;
+    }
+    let proc_l = source_proc.to_ascii_lowercase();
+    let is_chat_or_browser = [
+        "wechat", "weixin", "qq", "tim", "dingtalk", "feishu", "lark", "telegram", "discord",
+        "msedge", "chrome", "firefox",
+    ]
+    .iter()
+    .any(|k| proc_l.contains(k));
+    if !is_chat_or_browser {
+        return false;
+    }
+    let p_low = files[0].to_ascii_lowercase();
+    let is_img = [".png", ".jpg", ".jpeg", ".bmp", ".webp", ".gif"]
+        .iter()
+        .any(|ext| p_low.ends_with(ext));
+    let is_temp = p_low.contains(r"\temp\")
+        || p_low.contains(r"\cache\")
+        || p_low.contains(r"\msgattach\")
+        || p_low.contains(r"\filestorage\image\");
+    is_img && is_temp
 }
 
 fn filter_text_candidate(raw: &str, source_proc: &str, has_bitmap: bool) -> Option<String> {

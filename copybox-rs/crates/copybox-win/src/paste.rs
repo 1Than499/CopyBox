@@ -8,7 +8,9 @@ use copybox_core::macros::{contains_macro, expand_macros};
 use copybox_core::models::{AppSettings, ClipboardItem};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_CONTROL, VK_V,
+    GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
+    KEYEVENTF_KEYUP, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEINPUT, VK_CONTROL,
+    VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_V,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SetForegroundWindow};
 
@@ -68,6 +70,114 @@ pub fn simulate_ctrl_v() {
     }
 }
 
+/// Releases any physically held Alt/Shift/Ctrl modifiers cleanly before synthetic click + Ctrl+V.
+/// Uses the standard Win32 Ctrl menu-mask around Alt keyup so Windows never activates the target's menu bar.
+fn release_held_modifiers_for_paste() {
+    unsafe {
+        let alt_l = (GetAsyncKeyState(VK_LMENU.0 as i32) as u16 & 0x8000) != 0;
+        let alt_r = (GetAsyncKeyState(VK_RMENU.0 as i32) as u16 & 0x8000) != 0;
+        let shift_l = (GetAsyncKeyState(VK_LSHIFT.0 as i32) as u16 & 0x8000) != 0;
+        let shift_r = (GetAsyncKeyState(VK_RSHIFT.0 as i32) as u16 & 0x8000) != 0;
+        let ctrl_l = (GetAsyncKeyState(VK_LCONTROL.0 as i32) as u16 & 0x8000) != 0;
+        let ctrl_r = (GetAsyncKeyState(VK_RCONTROL.0 as i32) as u16 & 0x8000) != 0;
+
+        let mut inputs: Vec<INPUT> = Vec::with_capacity(8);
+        let push_key = |vec: &mut Vec<INPUT>, vk, up: bool| {
+            vec.push(INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: vk,
+                        dwFlags: if up {
+                            KEYEVENTF_KEYUP
+                        } else {
+                            Default::default()
+                        },
+                        ..Default::default()
+                    },
+                },
+            });
+        };
+
+        if alt_l || alt_r {
+            if !ctrl_l && !ctrl_r {
+                push_key(&mut inputs, VK_CONTROL, false);
+            }
+            if alt_l {
+                push_key(&mut inputs, VK_LMENU, true);
+            }
+            if alt_r {
+                push_key(&mut inputs, VK_RMENU, true);
+            }
+            push_key(&mut inputs, VK_CONTROL, true);
+        }
+        if shift_l {
+            push_key(&mut inputs, VK_LSHIFT, true);
+        }
+        if shift_r {
+            push_key(&mut inputs, VK_RSHIFT, true);
+        }
+        if ctrl_l {
+            push_key(&mut inputs, VK_LCONTROL, true);
+        }
+        if ctrl_r {
+            push_key(&mut inputs, VK_RCONTROL, true);
+        }
+        if !inputs.is_empty() {
+            SendInput(&inputs, size_of::<INPUT>() as i32);
+        }
+    }
+}
+
+/// Focuses the exact input control under the current mouse cursor (via foreground activation + left-click)
+/// and sends a clean `Ctrl+V` paste. Enables Alt+Drag Drop-Paste into apps whose `onDrop` swallows text
+/// (e.g. Antigravity / VS Code webview chats, Windows Terminal, CMD, PowerShell, games).
+pub fn drop_paste_at_cursor(target_hwnd: HWND, settings: &AppSettings) {
+    let already_fg = unsafe { !target_hwnd.0.is_null() && GetForegroundWindow() == target_hwnd };
+    let target_raw = target_hwnd.0 as isize;
+    let settings_clone = settings.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(18));
+        release_held_modifiers_for_paste();
+        let target = HWND(target_raw as *mut _);
+        if !target.0.is_null() {
+            unsafe {
+                if GetForegroundWindow() != target {
+                    let _ = SetForegroundWindow(target);
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(if already_fg { 22 } else { 48 }));
+        unsafe {
+            let clicks = [
+                INPUT {
+                    r#type: INPUT_MOUSE,
+                    Anonymous: INPUT_0 {
+                        mi: MOUSEINPUT {
+                            dwFlags: MOUSEEVENTF_LEFTDOWN,
+                            ..Default::default()
+                        },
+                    },
+                },
+                INPUT {
+                    r#type: INPUT_MOUSE,
+                    Anonymous: INPUT_0 {
+                        mi: MOUSEINPUT {
+                            dwFlags: MOUSEEVENTF_LEFTUP,
+                            ..Default::default()
+                        },
+                    },
+                },
+            ];
+            SendInput(&clicks, size_of::<INPUT>() as i32);
+        }
+        std::thread::sleep(Duration::from_millis(48));
+        release_held_modifiers_for_paste();
+        play_paste_cue(&settings_clone);
+        simulate_ctrl_v();
+    });
+}
+
 pub fn copy_item_to_clipboard(
     item: &ClipboardItem,
     settings: &AppSettings,
@@ -92,7 +202,23 @@ pub fn copy_item_to_clipboard(
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .collect();
-        return set_clipboard_file_drop(&files);
+        if files.is_empty() {
+            return false;
+        }
+        if plain_text_only {
+            return set_clipboard_text(&files.join("\r\n"));
+        }
+        // Only write existing local paths (plus UNC paths) to CF_HDROP; if all local files vanished,
+        // return false so caller can notify the user cleanly instead of silently pasting nothing.
+        let valid: Vec<String> = files
+            .iter()
+            .filter(|p| p.starts_with(r"\\") || Path::new(p).exists())
+            .cloned()
+            .collect();
+        if valid.is_empty() {
+            return false;
+        }
+        return set_clipboard_file_drop(&valid);
     }
 
     let prior = if contains_macro(&item.content) {
@@ -127,15 +253,17 @@ pub fn paste_item_to_target(
 
     on_hide();
 
-    if !target_hwnd.0.is_null() {
+    let already_fg = unsafe { !target_hwnd.0.is_null() && GetForegroundWindow() == target_hwnd };
+    if !target_hwnd.0.is_null() && !already_fg {
         unsafe {
             let _ = SetForegroundWindow(target_hwnd);
         }
     }
 
+    let delay_ms = if already_fg { 25 } else { 65 };
     let settings_clone = settings.clone();
     std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(65));
+        std::thread::sleep(Duration::from_millis(delay_ms));
         play_paste_cue(&settings_clone);
         simulate_ctrl_v();
     });
@@ -244,14 +372,16 @@ pub fn paste_multiple_items_to_target(
         return (false, as_files);
     }
     on_hide();
-    if !target_hwnd.0.is_null() {
+    let already_fg = unsafe { !target_hwnd.0.is_null() && GetForegroundWindow() == target_hwnd };
+    if !target_hwnd.0.is_null() && !already_fg {
         unsafe {
             let _ = SetForegroundWindow(target_hwnd);
         }
     }
+    let delay_ms = if already_fg { 25 } else { 65 };
     let settings_clone = settings.clone();
     std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(65));
+        std::thread::sleep(Duration::from_millis(delay_ms));
         play_paste_cue(&settings_clone);
         simulate_ctrl_v();
     });

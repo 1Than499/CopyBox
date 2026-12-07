@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::sync::OnceLock;
 
 use regex::Regex;
@@ -282,4 +283,156 @@ pub fn tokenize_code_with_limit(raw: &str, max_chars: usize) -> Vec<CodeToken> {
         }
     }
     out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileEntryInfo {
+    pub path: String,
+    pub name: String,
+    pub parent_dir: String,
+    pub ext_upper: String,
+    pub is_dir: bool,
+    pub exists: bool,
+    pub size_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileCardMeta {
+    pub total_count: usize,
+    pub existing_count: usize,
+    pub all_dirs: bool,
+    pub total_size_bytes: Option<u64>,
+    pub first: FileEntryInfo,
+    pub entries: Vec<FileEntryInfo>,
+}
+
+pub fn format_file_size(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let b = bytes as f64;
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if b < MB {
+        let v = b / KB;
+        if v >= 100.0 {
+            format!("{v:.0} KB")
+        } else {
+            format!("{v:.1} KB")
+        }
+    } else if b < GB {
+        let v = b / MB;
+        if v >= 100.0 {
+            format!("{v:.0} MB")
+        } else {
+            format!("{v:.1} MB")
+        }
+    } else {
+        format!("{:.2} GB", b / GB)
+    }
+}
+
+pub fn shorten_dir_path(dir: &str, max_chars: usize) -> String {
+    let trimmed = dir.trim();
+    let count = trimmed.chars().count();
+    if count <= max_chars || max_chars < 10 {
+        return trimmed.to_string();
+    }
+    let keep_tail = max_chars.saturating_sub(6);
+    let prefix: String = trimmed.chars().take(3).collect();
+    let tail: String = trimmed
+        .chars()
+        .rev()
+        .take(keep_tail)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    format!("{prefix}...{tail}")
+}
+
+/// Inspects newline-separated file/folder paths stored in a `File` clipboard item.
+/// Skips slow network UNC stat calls (`\\server\...`) and caps `fs::metadata` probes to `max_stat`.
+pub fn inspect_file_paths(content: &str, max_stat: usize) -> Option<FileCardMeta> {
+    let paths: Vec<&str> = content
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if paths.is_empty() {
+        return None;
+    }
+
+    let mut entries = Vec::with_capacity(paths.len().min(max_stat.max(1)));
+    let mut existing_count = 0usize;
+    let mut all_dirs = true;
+    let mut size_sum = 0u64;
+    let mut any_file_size = false;
+
+    for (idx, raw) in paths.iter().enumerate() {
+        let p = Path::new(raw);
+        let name = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(raw)
+            .to_string();
+        let parent_dir = p
+            .parent()
+            .and_then(|d| d.to_str())
+            .unwrap_or("")
+            .to_string();
+        let ext_upper = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.trim().to_ascii_uppercase())
+            .filter(|e| !e.is_empty() && e.len() <= 8)
+            .unwrap_or_default();
+
+        let is_unc = raw.starts_with(r"\\");
+        let (exists, is_dir, size_bytes) = if !is_unc && idx < max_stat {
+            match std::fs::metadata(p) {
+                Ok(md) => {
+                    let dir = md.is_dir();
+                    let sz = if dir { None } else { Some(md.len()) };
+                    (true, dir, sz)
+                }
+                Err(_) => (false, ext_upper.is_empty(), None),
+            }
+        } else {
+            (true, ext_upper.is_empty(), None)
+        };
+
+        if exists {
+            existing_count += 1;
+        }
+        if !is_dir {
+            all_dirs = false;
+        }
+        if let Some(sz) = size_bytes {
+            size_sum = size_sum.saturating_add(sz);
+            any_file_size = true;
+        }
+        if idx < max_stat.max(1) {
+            entries.push(FileEntryInfo {
+                path: (*raw).to_string(),
+                name,
+                parent_dir,
+                ext_upper,
+                is_dir,
+                exists,
+                size_bytes,
+            });
+        }
+    }
+
+    let first = entries[0].clone();
+    Some(FileCardMeta {
+        total_count: paths.len(),
+        existing_count,
+        all_dirs,
+        total_size_bytes: if any_file_size { Some(size_sum) } else { None },
+        first,
+        entries,
+    })
 }

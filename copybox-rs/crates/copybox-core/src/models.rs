@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, Local, NaiveDateTime, TimeZone};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -10,6 +12,7 @@ pub struct AppSettings {
 
     pub hotkey_modifiers: String,
     pub hotkey_key: String,
+    pub hotkey_bindings: BTreeMap<String, String>,
 
     pub window_mode: String,
     pub close_action: String,
@@ -20,6 +23,7 @@ pub struct AppSettings {
     pub custom_background_image_path: String,
     pub background_overlay_opacity: f64,
     pub window_opacity: f64,
+    pub font_size_percent: i32,
 
     pub language: String,
 
@@ -55,6 +59,7 @@ impl Default for AppSettings {
             storage_directory: String::new(),
             hotkey_modifiers: "Alt".to_string(),
             hotkey_key: "V".to_string(),
+            hotkey_bindings: BTreeMap::new(),
             window_mode: "Sidebar".to_string(),
             close_action: "MinimizeToTray".to_string(),
             double_click_action: "CopyOnly".to_string(),
@@ -63,6 +68,7 @@ impl Default for AppSettings {
             custom_background_image_path: String::new(),
             background_overlay_opacity: 0.75,
             window_opacity: 0.92,
+            font_size_percent: 100,
             language: "zh-CN".to_string(),
             ignore_password_managers: true,
             custom_privacy_blacklist: String::new(),

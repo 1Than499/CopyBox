@@ -1,7 +1,10 @@
 use std::path::Path;
 use std::sync::Once;
 
-use copybox_core::card_meta::{analyze_card_meta, tokenize_code_with_limit, CodeTokenKind};
+use copybox_core::card_meta::{
+    analyze_card_meta, format_file_size, inspect_file_paths, shorten_dir_path,
+    tokenize_code_with_limit, CodeTokenKind,
+};
 use copybox_core::i18n::{tr, tr_fmt1, tr_fmt2};
 use copybox_core::models::ClipboardItem;
 use copybox_core::sensitive::inspect_and_mask;
@@ -19,6 +22,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::gfx::{Canvas, FontRole, GfxContext, LayeredSurface, RectF, TextAlign, ThumbCache};
+use crate::icons::{draw_icon, IconKind};
 use crate::state::AppState;
 use crate::widgets::{format_relative_time, RgbaAlphaExt, ThemeRuntime};
 
@@ -302,6 +306,9 @@ pub fn compute_preview_dip_size(
     item: &ClipboardItem,
     is_masked: bool,
 ) -> (f32, f32) {
+    let fs = gfx.font_scale.clamp(0.85, 1.40);
+    let ui_sc = gfx.ui_font_scale.clamp(0.88, 1.24);
+    let width_grow = 1.0 + (fs - 1.0).max(0.0) * 0.22;
     let chrome_overhead = 34.0 + 24.0 + SHADOW_PAD * 2.0;
     let meta = analyze_card_meta(&item.content, item.is_image(), item.is_file());
 
@@ -313,18 +320,22 @@ pub fn compute_preview_dip_size(
         let scale = (max_img_w / iw as f32).min(max_img_h / ih as f32).min(1.0);
         let disp_w = (iw as f32 * scale).clamp(220.0, max_img_w);
         let disp_h = (ih as f32 * scale).clamp(110.0, max_img_h);
-        let ocr_h = if item.has_ocr_text() { 54.0 } else { 0.0 };
+        let ocr_h = if item.has_ocr_text() {
+            (54.0 * ui_sc).round()
+        } else {
+            0.0
+        };
         let w = (disp_w + 24.0 + SHADOW_PAD * 2.0).clamp(280.0, 440.0);
-        let h = (chrome_overhead + disp_h + 20.0 + ocr_h).clamp(170.0, 468.0);
+        let h = (chrome_overhead + disp_h + 20.0 + ocr_h).clamp(170.0, 488.0);
         return (w.round(), h.round());
     }
 
     if meta.color_swatch.is_some() {
-        return (292.0, 154.0);
+        return ((292.0 * width_grow).round(), (154.0 + (fs - 1.0).max(0.0) * 26.0).round());
     }
 
     if is_masked {
-        return (350.0, 134.0);
+        return ((350.0 * width_grow).round(), (134.0 + (fs - 1.0).max(0.0) * 28.0).round());
     }
 
     if item.is_file() {
@@ -334,18 +345,20 @@ pub fn compute_preview_dip_size(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .count();
-        let visible = lines.min(14).max(1) + usize::from(lines > 14);
-        let h = (chrome_overhead + 18.0 + visible as f32 * 19.0).clamp(124.0, 410.0);
-        return (392.0, h.round());
+        let extra_path_row = usize::from(lines == 1);
+        let visible = lines.min(14).max(1) + usize::from(lines > 14) + extra_path_row;
+        let row_pitch = (21.0 * ui_sc).max(19.0);
+        let h = (chrome_overhead + 20.0 + visible as f32 * row_pitch).clamp(124.0, 456.0);
+        return ((408.0 * width_grow).min(480.0).round(), h.round());
     }
 
     if item.is_code() || meta.is_json {
         let snippet = truncate_chars(&item.content, 1800);
-        let dip_w = 424.0;
+        let dip_w = (424.0 * width_grow).min(488.0).round();
         let text_w = dip_w - SHADOW_PAD * 2.0 - 38.0;
         let measured = gfx.measure_text_height(&snippet, FontRole::Mono11, text_w);
-        // Account for body vertical margin (18px) + code box inset (14px) + bottom breathing room (8px)
-        let h = (chrome_overhead + 42.0 + measured).clamp(132.0, 468.0);
+        // Account for body vertical margin (18px) + code box inset (14px) + bottom breathing room (10px)
+        let h = (chrome_overhead + 44.0 + measured).clamp(132.0, 496.0);
         return (dip_w, h.round());
     }
 
@@ -353,14 +366,15 @@ pub fn compute_preview_dip_size(
     let snippet = truncate_chars(&item.content, 2000);
     let char_cnt = item.content.chars().count();
     let line_cnt = item.content.lines().count();
-    let dip_w = if char_cnt < 90 && line_cnt <= 2 {
+    let base_w = if char_cnt < 90 && line_cnt <= 2 {
         328.0
     } else {
         408.0
     };
+    let dip_w = (base_w * width_grow).min(476.0).round();
     let text_w = dip_w - SHADOW_PAD * 2.0 - 28.0;
     let measured = gfx.measure_text_height(&snippet, FontRole::Ui12, text_w);
-    let h = (chrome_overhead + 28.0 + measured).clamp(116.0, 468.0);
+    let h = (chrome_overhead + 30.0 + measured).clamp(116.0, 496.0);
     (dip_w, h.round())
 }
 
@@ -422,7 +436,7 @@ pub fn render_preview_card(
     let type_label = if item.is_image() {
         tr(lang, "SidebarFilterImage")
     } else if item.is_file() {
-        if lang == "en-US" { "Files" } else { "文件" }
+        tr(lang, "SidebarFilterFile")
     } else if meta.color_swatch.is_some() {
         if lang == "en-US" { "Color" } else { "色值" }
     } else if item.is_code() || meta.is_json {
@@ -562,47 +576,99 @@ pub fn render_preview_card(
             false,
         );
     } else if item.is_file() {
-        let files: Vec<&str> = item
-            .content
-            .lines()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect();
         let max_show = 14usize;
+        let row_pitch = (21.0 * c.gfx.ui_font_scale).max(19.0);
         let mut fy = body.y;
-        for path_str in files.iter().take(max_show) {
-            let file_name = Path::new(path_str)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(path_str);
-            c.fill_circle(body.x + 4.0, fy + 8.5, 2.2, th.accent);
-            c.draw_text(
-                file_name,
-                RectF::new(body.x + 12.0, fy, (body.w - 12.0).max(20.0), 18.0),
-                FontRole::Ui115,
-                th.text_primary,
-                TextAlign::Left,
-                true,
-            );
-            fy += 19.0;
-            if fy + 16.0 > body.y + body.h {
-                break;
+        if let Some(fm) = inspect_file_paths(&item.content, max_show) {
+            for entry in fm.entries.iter().take(max_show) {
+                let ic = if entry.is_dir {
+                    IconKind::Folder
+                } else {
+                    IconKind::FileDoc
+                };
+                let ic_col = if !entry.exists {
+                    th.danger
+                } else if entry.is_dir {
+                    Rgba::new(0xF5, 0x9E, 0x0B, 255)
+                } else {
+                    th.accent
+                };
+                draw_icon(
+                    c,
+                    ic,
+                    RectF::new(body.x, fy + (row_pitch - 13.0) * 0.5, 13.0, 13.0),
+                    ic_col,
+                );
+                let right_lbl = if !entry.exists {
+                    tr(lang, "FileBadgeMissing").to_string()
+                } else if entry.is_dir {
+                    tr(lang, "FileBadgeFolder").to_string()
+                } else if let Some(sz) = entry.size_bytes {
+                    format_file_size(sz)
+                } else {
+                    entry.ext_upper.clone()
+                };
+                let rw = if right_lbl.is_empty() {
+                    0.0
+                } else {
+                    (c.gfx.measure_text_width(&right_lbl, FontRole::Mono10) + 8.0).clamp(36.0, 82.0)
+                };
+                c.draw_text(
+                    &entry.name,
+                    RectF::new(body.x + 18.0, fy, (body.w - 22.0 - rw).max(30.0), row_pitch),
+                    FontRole::Ui115,
+                    if entry.exists {
+                        th.text_primary
+                    } else {
+                        th.text_secondary
+                    },
+                    TextAlign::Left,
+                    true,
+                );
+                if rw > 0.0 {
+                    c.draw_text(
+                        &right_lbl,
+                        RectF::new(body.x + body.w - rw, fy, rw, row_pitch),
+                        FontRole::Mono10,
+                        if !entry.exists {
+                            th.danger
+                        } else {
+                            th.text_secondary
+                        },
+                        TextAlign::Right,
+                        true,
+                    );
+                }
+                fy += row_pitch;
+                if fy + row_pitch * 0.7 > body.y + body.h {
+                    break;
+                }
             }
-        }
-        if files.len() > max_show && fy + 16.0 <= body.y + body.h + 4.0 {
-            let more = if lang == "en-US" {
-                format!("+{} more files...", files.len() - max_show)
-            } else {
-                format!("以及另外 {} 个文件...", files.len() - max_show)
-            };
-            c.draw_text(
-                &more,
-                RectF::new(body.x + 12.0, fy, body.w - 12.0, 16.0),
-                FontRole::Ui105,
-                th.text_secondary,
-                TextAlign::Left,
-                true,
-            );
+            if fm.total_count == 1 && !fm.first.parent_dir.is_empty() && fy + 16.0 <= body.y + body.h + 4.0 {
+                let dir_str = shorten_dir_path(&fm.first.parent_dir, 46);
+                c.draw_text(
+                    &dir_str,
+                    RectF::new(body.x + 18.0, fy + 2.0, (body.w - 18.0).max(20.0), 16.0),
+                    FontRole::Mono10,
+                    th.text_secondary,
+                    TextAlign::Left,
+                    true,
+                );
+            } else if fm.total_count > max_show && fy + 16.0 <= body.y + body.h + 4.0 {
+                let more = if lang == "en-US" {
+                    format!("+{} more items...", fm.total_count - max_show)
+                } else {
+                    format!("以及另外 {} 项...", fm.total_count - max_show)
+                };
+                c.draw_text(
+                    &more,
+                    RectF::new(body.x + 18.0, fy, (body.w - 18.0).max(20.0), 16.0),
+                    FontRole::Ui105,
+                    th.text_secondary,
+                    TextAlign::Left,
+                    true,
+                );
+            }
         }
     } else if item.is_code() || meta.is_json {
         c.fill_rounded(body, 7.0, th.code_bg);
