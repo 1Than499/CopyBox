@@ -70,17 +70,17 @@
 
 # 🇨🇳 简体中文
 
-## 🌟 为什么选择 CopyBox 3.0.0？
+## 🌟 为什么选择 CopyBox 4.9.0？
 
 在日常使用 Windows 时，自带的剪贴板历史经常呼出迟缓、图片加载卡顿、缺少快速搜索和常用内容置顶功能；而市面上大多数第三方剪贴板工具不仅体积臃肿（基于 Electron 动辄占用几百兆内存），甚至强制捆绑云端同步，让密码、API Token、私信记录等极度敏感的数据面临泄露风险。
 
-**CopyBox 3.0.0 全面进化**，它不仅是一个极速轻量的离线隐私剪贴板，更是 Windows 桌面边缘优雅的 **多屏自适应生产力抽屉**：
+**CopyBox 4.9.0 全面进化**，它不仅是一个极速轻量的离线隐私剪贴板，更是 Windows 桌面边缘优雅的 **多屏自适应生产力抽屉**：
 1. **绝对隐私，100% 纯本地离线 + 敏感信息自动遮罩**：不发起任何网络请求、不收集任何用户遥测，所有历史数据物理留存在本地磁盘；自动识别 API Key、密码、银行卡、身份证、手机号并在卡片上安全打码，防止录屏、投屏或旁人窥屏泄密；
 2. **多显示器智能跨屏 & 左右贴边自由定制**：支持 **跟随鼠标所在显示器唤醒（智能多屏）** 或 **固定主显示器唤醒**，内置 Per-Monitor DPI 独立缩放适配；支持 **屏幕右侧贴边** 与 **屏幕左侧贴边** 一键切换；
 3. **全屏防误触与游戏“免打扰模式”**：自动感知 Direct3D 独占全屏游戏、无边框全屏游戏/视频/演示并暂停鼠标边缘唤醒，杜绝打游戏甩鼠标误触弹窗，同时支持托盘与设置面板一键开启强制免打扰；
 4. **开箱即用真便携，数据默认存放在程序根目录**：默认将配置与数据库保存在程序所在根目录，拷入移动硬盘随插随用；同时也支持自由绑定到 **OneDrive / Dropbox / 坚果云** 目录实现零成本私有云同步；
 5. **双重视图架构 & 双形态 100% 同源互通**：集成 `[ 📋 剪贴板中心 ]` 与 `[ ⚡ 快捷看板 ]` 药丸切换，支持 v2.0 侧边栏抽屉与 v1.0 经典居中浮窗无缝切换，所有设置实时双向同步；
-6. **原生 120FPS 极速性能与刀锋级画质**：100% 纯原生 .NET 8 + WPF 矢量渲染引擎，无第三方重型 UI 库累赘，冷启动飞快，常驻内存极低，毫秒级响应。
+6. **原生 120FPS 极速性能与刀锋级画质**：100% 纯原生 Rust + Win32 / Direct2D 1.1 / DirectWrite 矢量渲染引擎，零运行时依赖，冷启动仅数毫秒，后台静默内存极低。
 
 ---
 
@@ -183,7 +183,7 @@ CopyBox 3.0.0 拥有精心打磨的 Fluent 视觉系统，在双形态设置中�
   - `IAudioEndpointVolume` (WASAPI) & `PowrProf`：系统主音量/麦克风静音与硬件屏幕亮度双向控制
   - `GetProcessMemoryInfo(PROCESS_MEMORY_COUNTERS_EX2)` & `EmptyWorkingSet`：原生专用工作集实时读数与一键物理页回收
 - **本地存储**：`rusqlite (bundled)` 静态内嵌 SQLite 3（开启 **WAL 并发预写日志模式**，100% 兼容旧版 `clipboard.db` / `clipvault.db`）
-- **打包形态**：零外部 DLL 依赖的单文件原生可执行程序（`3.12 MB`）
+- **打包形态**：零外部 DLL 依赖的单文件原生可执行程序（`3.22 MB`）
 
 ---
 
@@ -210,7 +210,7 @@ dotnet publish -c Release -r win-x64 --self-contained false -p:PublishSingleFile
 
 ## 📁 本地数据目录规范
 
-CopyBox v3.0.0 默认采用便携式根目录存储（与 `CopyBox.exe` 同目录），当你使用默认路径或自定义保存路径后，会在本地维护清晰的数据拓扑：
+CopyBox v4.9.0 默认采用便携式根目录存储（与 `CopyBox.exe` 同目录），当你使用默认路径或自定义保存路径后，会在本地维护清晰的数据拓扑：
 
 ```text
 CopyBox/
@@ -229,11 +229,37 @@ CopyBox/
 
 # 🇺🇸 English
 
-## 🌟 Why CopyBox 3.0.0?
+## 🔥 What's New in v4.9.0
+
+**CopyBox v4.9.0** is a flagship milestone release for the pure Rust native engine—bringing on-demand cursor wakeup, borderless resizing & blank-area moving, zero-spike memory rendering, native multiline inline editing, drag-to-reorder cards, and instant settings search:
+
+1. **🖱️ New 3rd Window Mode: "Follow Cursor" (Beta)**:
+   - **Settings → General → Window Mode** expands to 3 modes: **`Sidebar` | `Centered` | `Follow Cursor (Beta)`** (with 3-way global mode-cycle hotkey).
+   - **Zero Edge-Hover Mistouch**: Disables screen-edge hover triggers completely; appears right at your mouse cursor—or **follows your active text caret** (`GetGUIThreadInfo`)—only when summoned via hotkey (`Alt + V`) or tray icon.
+   - **Dual Panel Styles (`Compact` / `Wide`)**: Switch effortlessly between 1-column Compact list and multi-column Wide grid via Settings or the one-click header layout button, with **`Near Cursor`** / **`Center on Cursor`** alignment, Per-Monitor DPI scaling, and smart screen-edge flipping.
+2. **📐 All-Modes Borderless Edge Resize + Zero-Focus-Steal Blank-Area Move + Zero-Spike Software D2D**:
+   - **Native Edge/Corner Resizing**: Drag any of the 4 edges or 4 corners in **Centered** & **Follow Cursor** modes, or drag the inner edge in **Sidebar** mode (`320–560px`). Per-mode/style dimensions persist independently; Wide layouts adapt responsively between **`1 col (<540px)` / `2 cols (540–960px)` / `3 cols (≥960px)`** with synced arrow navigation, a live bottom-right dimension pill, and one-click **Reset Window Sizes**.
+   - **Drag Any Blank Area to Move**: In Centered & Follow Cursor modes, drag the header or any empty canvas area (card gaps, margins, footer blanks, or empty modal/settings background) to reposition the window via `SWP_NOACTIVATE` with **zero focus theft** and zero repaint overhead (`Esc` / right-click cancels back).
+   - **Eliminated Resize Memory Spikes**: Migrated `LayeredSurface` to pure `D2D1_RENDER_TARGET_TYPE_SOFTWARE` (eliminating GPU/DXGI driver staging pool leaks), added 256px-bucketed DIB pooling, zero-`ID2D1Layer` rounded corners, and 60FPS drag throttling—slashing 80-frame continuous resize peak delta from `+40 MB` down to `+3–8 MB` with instant trim on release.
+3. **✨ 120FPS Hardware Open/Close Micro-Animations**:
+   - Powered by `UpdateLayeredWindow` hardware `SourceConstantAlpha` and `DwmFlush()` VSync (`110ms` lift-in fade, `80ms` dismiss fade), zero text scaling blur, instant `0ms` interrupt on any click/key, toggleable in **Settings → Appearance**.
+4. **📝 Native Direct2D Multiline Inline Text Editor + Custom Card Titles + Search Highlighting**:
+   - Click the hover Edit icon, choose **Edit Content** in the context menu, or press **`E` / `F2`** on any text/code card to edit in-place: word wrap, smooth scrolling, mouse drag & double-click word select, `Ctrl+A/C/X/V`, 64-level `Ctrl+Z / Ctrl+Y` undo/redo, accurate IMM32 Chinese IME caret tracking, and live line/char counts.
+   - Includes 4 one-click transforms (**`Format JSON`**, **`Strip Blank Lines`**, **`Trim Lines`**, **`Restore Original`**), optional custom card titles displayed prominently on cards, and **Save (`Ctrl+S`) / Save as New / Save & Paste (`Ctrl+Enter`)**—plus accent keyword highlighting across text, code, titles, filenames, and OCR text when searching.
+5. **🔀 Drag-to-Reorder Cards In-App (with Seamless External OLE Handoff)**:
+   - Drag any card inside CopyBox to reorder/swap positions live across 1/2/3-column layouts (2D directional anti-oscillation, 60FPS edge auto-scroll, mouse-wheel scrolling mid-drag, `Esc`/right-click cancel, live `#from → #to` floating ghost + landing slot), persisted atomically to SQLite `SortOrder` while keeping Pinned/Regular partitions safe and filtered subsets intact.
+   - Dragging a card past the CopyBox window border automatically reverts the temporary preview and **hands off seamlessly to native Windows OLE Drag & Drop** for external apps.
+6. **🎯 Optional Auto-Focus Search on Open + Pinned Real-Time Settings Search**:
+   - Added **Settings → General → `Auto-focus search box on open`** (off by default to preserve zero-focus-steal; when enabled, opening CopyBox focuses Search immediately with `↑ / ↓` card selection and `Enter` paste right from the search box).
+   - Added a pinned **`Search settings...`** bar at the top of Settings (`Ctrl + F` to focus, `Esc` to clear) with bilingual & synonym fuzzy filtering across all sections.
+
+---
+
+## 🌟 Why CopyBox 4.9.0?
 
 Windows' built-in clipboard history frequently suffers from sluggish popups, slow thumbnail loading, and a lack of quick search or pinning capabilities. Most third-party alternatives are bloated Electron apps that consume hundreds of megabytes of RAM while forcing mandatory cloud synchronization—exposing sensitive credentials, private notes, and source code tokens to potential data leaks.
 
-**CopyBox 3.0.0 is a major milestone release**: combining a lightweight, 100% offline privacy clipboard manager with **Native Offline OCR**, **Phone-to-PC QR LAN Quick Drop**, **Dynamic Tag Pills & Smart Template Macros**, and **Windows 11 Native Mica/Acrylic Backdrops**.
+**CopyBox 4.9.0 is a major milestone release**: combining a lightweight, 100% offline privacy clipboard manager with **Native Offline OCR**, **Phone-to-PC QR LAN Quick Drop**, **Dynamic Tag Pills & Smart Template Macros**, and **Windows 11 Native Mica/Acrylic Backdrops**.
 
 1. **🖼️ Native Offline OCR & Visual Image Search**: Powered by Windows' built-in `Windows.Media.Ocr` engine (0MB extra binary size, 100% offline). Automatically indexes text inside copied screenshots so you can search for images by typing any word inside them, or click **`[ 📝 Extract Text ]`** on any image card to copy its text;
 2. **📱 Phone-to-PC QR Code LAN Quick Drop & AES-256-GCM Sync**: Click **`📱`** in the top bar to display an offline QR code generated in-memory. Scan with your phone camera/browser on the same Wi-Fi to send text or photos directly to your PC clipboard or copy PC items to your phone—zero app install required on mobile, zero cloud servers;
