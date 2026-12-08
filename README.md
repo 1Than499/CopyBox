@@ -46,12 +46,22 @@
 ---
 
 <p align="center">
-  <img src="assets/v3_clipboard_ocr.jpg" alt="CopyBox v3.0.0 剪贴板中心与离线OCR提取" width="31%" style="border-radius: 12px; margin-right: 1.5%; box-shadow: 0 8px 30px rgba(0,0,0,0.18);" />
-  <img src="assets/v3_lan_sync_qr.png" alt="CopyBox v3.0.0 局域网离线双向快传" width="31%" style="border-radius: 12px; margin-right: 1.5%; box-shadow: 0 8px 30px rgba(0,0,0,0.18);" />
-  <img src="assets/v3_settings_mica.jpg" alt="CopyBox v3.0.0 偏好设置与Win11云母/亚克力材质" width="31%" style="border-radius: 12px; box-shadow: 0 8px 30px rgba(0,0,0,0.18);" />
+  <img src="assets/v49_wide_dark.png" alt="CopyBox v4.9.0 跟随鼠标宽屏三列界面 (Cursor Follow Wide 3-Column UI)" width="49%" />
+  <img src="assets/v49_editor_dark.png" alt="CopyBox v4.9.0 原生 Direct2D 多行文本在线编辑器 (Native Multiline Inline Editor)" width="49%" />
 </p>
 <p align="center">
-  <em>左图：v3.0.0 剪贴板中心（离线 OCR 提取文字、手机快传卡片、自定义标签分组） &nbsp;|&nbsp; 中图：局域网离线双向快传（手机免安装扫码秒传文字与图片） &nbsp;|&nbsp; 右图：偏好设置（Win11 云母/亚克力原生材质、微触感音效、6 大主题与透明度）</em>
+  <em>上左：跟随鼠标 · 宽屏 3 列深色实机界面（Beta 徽标、自定义标题、JSON 高亮、文件与密钥遮罩、实时缩放胶囊） &nbsp;|&nbsp; 上右：原生 Direct2D 多行文本在线编辑器（格式化 JSON、选区高亮、保存并直贴）</em><br/>
+  <em>Top Left: Cursor Follow Wide 3-column dark UI (Beta badge, custom titles, JSON syntax highlighting, file &amp; masked secret cards, live resize pill) &nbsp;|&nbsp; Top Right: Native Direct2D multiline inline editor</em>
+</p>
+
+<p align="center">
+  <img src="assets/v49_compact_search.png" alt="CopyBox v4.9.0 跟随鼠标精简列表与搜索命中高亮 (Compact List & Search Highlight)" width="31.5%" />
+  <img src="assets/v49_settings_cursor.png" alt="CopyBox v4.9.0 偏好设置与顶部实时搜索 (Preferences & Real-Time Settings Search)" width="31.5%" />
+  <img src="assets/v49_actions_dark.png" alt="CopyBox v4.9.0 快捷看板与硬件控制 (Quick Dashboard & Hardware Sliders)" width="31.5%" />
+</p>
+<p align="center">
+  <em>下左：精简列表搜索命中高亮 &nbsp;|&nbsp; 下中：偏好设置（置顶实时搜索、三态窗口模式与自动聚焦开关） &nbsp;|&nbsp; 下右：快捷看板（媒体控制、系统磁贴、亮度/音量滑块与自定义动作）</em><br/>
+  <em>Bottom Left: Compact list with search keyword highlighting &nbsp;|&nbsp; Bottom Center: Settings with pinned live search &amp; 3-way window modes &nbsp;|&nbsp; Bottom Right: Quick Dashboard</em>
 </p>
 
 <div align="center">

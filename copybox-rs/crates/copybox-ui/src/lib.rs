@@ -50,7 +50,7 @@ mod tests {
 
         let mut i1 = ClipboardItem::default();
         i1.item_type = "Code".to_string();
-        i1.content = "{\n  \"app\": \"CopyBox\",\n  \"version\": \"4.2.0\",\n  \"engine\": \"Rust + Direct2D\",\n  \"memory_mb\": 4.2\n}".to_string();
+        i1.content = "{\n  \"app\": \"CopyBox\",\n  \"version\": \"4.9.0\",\n  \"engine\": \"Rust + Direct2D\",\n  \"memory_mb\": 4.8\n}".to_string();
         i1.source_app = "VS Code".to_string();
         i1.is_pinned = true;
         i1.custom_tag = "开发".to_string();
@@ -80,14 +80,14 @@ mod tests {
 
         let mut i5 = ClipboardItem::default();
         i5.item_type = "Text".to_string();
-        i5.content = "CopyBox v4.2.0 原生 Rust + Direct2D 版，支持全功能自定义快捷键、字体缩放、透明背景清晰文字、零抢焦点呼出、文件识别与全场景双向拖放。".to_string();
+        i5.content = "CopyBox v4.9.0 纯 Rust 原生版：跟随鼠标浮窗、自由拖拽缩放、空白移窗、多行在线编辑与卡片拖拽换位。".to_string();
         i5.source_app = "Notepad".to_string();
         i5.custom_tag = "常用短语".to_string();
         i5.sha256 = "text1".to_string();
         let _ = db.insert_item(&mut i5);
 
-        // File items for v4.2 rich File card & filter visual verification
-        let sample_zip = tmp_dir.join("CopyBox-v4.2.0-Portable.zip");
+        // File items for rich File card & filter visual verification
+        let sample_zip = tmp_dir.join("CopyBox-v4.9.0-Portable.zip");
         std::fs::write(&sample_zip, vec![0u8; 3 * 1024 * 1024]).unwrap();
         let sample_rs = tmp_dir.join("window_host.rs");
         std::fs::write(&sample_rs, b"fn main() {}").unwrap();
@@ -95,13 +95,21 @@ mod tests {
         std::fs::create_dir_all(&sample_sub).unwrap();
         let missing_doc = tmp_dir.join("old_removed_draft.docx");
 
-        let mut f1 = ClipboardItem::default();
-        f1.item_type = "File".to_string();
-        f1.content = sample_zip.to_string_lossy().into_owned();
-        f1.summary = "[文件] CopyBox-v4.2.0-Portable.zip".to_string();
-        f1.source_app = "Explorer".to_string();
-        f1.sha256 = "file1".to_string();
-        let _ = db.insert_item(&mut f1);
+        let mut f4 = ClipboardItem::default();
+        f4.item_type = "File".to_string();
+        f4.content = missing_doc.to_string_lossy().into_owned();
+        f4.summary = "[文件] old_removed_draft.docx".to_string();
+        f4.source_app = "Explorer".to_string();
+        f4.sha256 = "file4".to_string();
+        let _ = db.insert_item(&mut f4);
+
+        let mut f3 = ClipboardItem::default();
+        f3.item_type = "File".to_string();
+        f3.content = sample_sub.to_string_lossy().into_owned();
+        f3.summary = "[文件夹] Documents_2026".to_string();
+        f3.source_app = "Explorer".to_string();
+        f3.sha256 = "file3".to_string();
+        let _ = db.insert_item(&mut f3);
 
         let mut f2 = ClipboardItem::default();
         f2.item_type = "File".to_string();
@@ -116,21 +124,13 @@ mod tests {
         f2.sha256 = "file2".to_string();
         let _ = db.insert_item(&mut f2);
 
-        let mut f3 = ClipboardItem::default();
-        f3.item_type = "File".to_string();
-        f3.content = sample_sub.to_string_lossy().into_owned();
-        f3.summary = "[文件夹] Documents_2026".to_string();
-        f3.source_app = "Explorer".to_string();
-        f3.sha256 = "file3".to_string();
-        let _ = db.insert_item(&mut f3);
-
-        let mut f4 = ClipboardItem::default();
-        f4.item_type = "File".to_string();
-        f4.content = missing_doc.to_string_lossy().into_owned();
-        f4.summary = "[文件] old_removed_draft.docx".to_string();
-        f4.source_app = "Explorer".to_string();
-        f4.sha256 = "file4".to_string();
-        let _ = db.insert_item(&mut f4);
+        let mut f1 = ClipboardItem::default();
+        f1.item_type = "File".to_string();
+        f1.content = sample_zip.to_string_lossy().into_owned();
+        f1.summary = "[文件] CopyBox-v4.9.0-Portable.zip".to_string();
+        f1.source_app = "Explorer".to_string();
+        f1.sha256 = "file1".to_string();
+        let _ = db.insert_item(&mut f1);
 
         let guard = Arc::new(ClipboardGuard::new());
         let mut st = AppState::new(settings_mgr, db, guard);
@@ -509,18 +509,26 @@ mod tests {
 
         st.search_input.set_text("CopyBox");
         st.refresh_cards();
-        st.set_resize_badge(360, 560, None);
-        gfx.render_offscreen_png(360, 560, 1.5, &out_dir.join("v49_cursor_compact.png"), |c| {
-            render_sidebar(c, &mut st, 360.0, 560.0, Some((180.0, 150.0)));
+        st.set_resize_badge(360, 620, None);
+        gfx.render_offscreen_png(360, 620, 1.5, &out_dir.join("v49_cursor_compact.png"), |c| {
+            render_sidebar(c, &mut st, 360.0, 620.0, Some((180.0, 150.0)));
         })
         .unwrap();
 
         st.search_input.clear();
+        st.resize_badge = None;
+        st.sidebar_view = SidebarView::Actions;
+        gfx.render_offscreen_png(360, 620, 1.5, &out_dir.join("v49_actions_dark.png"), |c| {
+            render_sidebar(c, &mut st, 360.0, 620.0, None);
+        })
+        .unwrap();
+        st.sidebar_view = SidebarView::Clipboard;
+
         st.refresh_cards();
         st.settings_mgr.settings.cursor_panel_style = "Wide".to_string();
-        st.set_resize_badge(1040, 540, Some(3));
-        gfx.render_offscreen_png(1040, 540, 1.5, &out_dir.join("v49_cursor_wide_3col.png"), |c| {
-            render_centered(c, &mut st, 1040.0, 540.0, Some((200.0, 155.0)));
+        st.set_resize_badge(960, 540, Some(3));
+        gfx.render_offscreen_png(960, 540, 1.5, &out_dir.join("v49_cursor_wide_3col.png"), |c| {
+            render_centered(c, &mut st, 960.0, 540.0, Some((200.0, 155.0)));
         })
         .unwrap();
         assert_eq!(st.wide_cols, 3);
@@ -533,17 +541,17 @@ mod tests {
         assert_eq!(st.wide_cols, 1);
         st.resize_badge = None;
 
-        // Multiline Online Text Editor overlay (Wide & Compact)
+        // Multiline Online Text Editor overlay (Wide 960x540 & Compact)
         st.edit_card_id = Some(1);
         st.edit_card_is_code = true;
         st.edit_summary_input.set_text("生产环境配置 JSON");
-        st.edit_body_input.set_text("{\n  \"app\": \"CopyBox\",\n  \"version\": \"4.9.0\",\n  \"mode\": \"Cursor\",\n  \"features\": [\"EdgeResize\", \"120fpsAnim\", \"InlineEditor\"]\n}");
+        st.edit_body_input.set_text("{\n  \"app\": \"CopyBox\",\n  \"version\": \"4.9.0\",\n  \"mode\": \"Cursor\",\n  \"features\": [\"EdgeResize\", \"120fpsAnim\", \"InlineEditor\", \"DragReorder\"]\n}");
         st.edit_body_input.anchor = 16;
         st.edit_body_input.cursor = 25;
         st.overlay = crate::state::ActiveOverlay::EditCard;
         st.focused = crate::state::FocusedField::EditCardBody;
-        gfx.render_offscreen_png(780, 500, 1.5, &out_dir.join("v49_edit_card_wide.png"), |c| {
-            render_centered(c, &mut st, 780.0, 500.0, None);
+        gfx.render_offscreen_png(960, 540, 1.5, &out_dir.join("v49_edit_card_wide.png"), |c| {
+            render_centered(c, &mut st, 960.0, 540.0, None);
         })
         .unwrap();
         st.settings_mgr.settings.cursor_panel_style = "Compact".to_string();
@@ -552,14 +560,14 @@ mod tests {
         })
         .unwrap();
 
-        // Cursor Settings panel (3-way mode + Compact/Wide + Anchor + Caret + Auto-Focus + Pinned Settings Search)
+        // Cursor Settings panel (360x620 matching portrait row ratio)
         st.overlay = crate::state::ActiveOverlay::None;
         st.focused = crate::state::FocusedField::None;
         st.sidebar_view = SidebarView::Settings;
         st.settings_scroll_y = 0.0;
         st.settings_search_input.clear();
-        gfx.render_offscreen_png(360, 640, 1.5, &out_dir.join("v49_settings_cursor.png"), |c| {
-            render_sidebar(c, &mut st, 360.0, 640.0, None);
+        gfx.render_offscreen_png(360, 620, 1.5, &out_dir.join("v49_settings_cursor.png"), |c| {
+            render_sidebar(c, &mut st, 360.0, 620.0, None);
         })
         .unwrap();
 
