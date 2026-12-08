@@ -210,6 +210,21 @@ CopyBox/
 
 # 🇺🇸 English
 
+## 🆕 What's New in v2.2.1
+
+### 🛡️ Three Core Feature Upgrades
+1. **🎮 Fullscreen Anti-Mistouch & Gaming DND Mode**:
+   - **Automatic Fullscreen Detection**: Combines `SHQueryUserNotificationState` (Direct3D exclusive fullscreen games) with physical monitor bounds checks to automatically pause edge-hover wake during fullscreen games, videos, or presentations (`Alt + V` still opens CopyBox anytime).
+   - **Manual DND Toggle**: One-click **🔕 Force Do Not Disturb** toggle in Settings and the system tray context menu.
+2. **🖥️ Multi-Monitor Support & Custom Dock Edge**:
+   - **Left / Right Edge Switching**: Freely switch between **➡️ Right Edge** and **⬅️ Left Edge** docking with mirrored slide animations, edge hot-zones, and rounded corners.
+   - **Smart Multi-Monitor Wake**: Choose **🖱️ Follow Cursor Monitor** or **🖥️ Primary Monitor Only**, with Per-Monitor DPI (`GetDpiForMonitor`) scaling across mixed-resolution setups in both Sidebar and Centered modes.
+3. **🔒 Automatic Sensitive Data Masking**:
+   - **Detects 6 Sensitive Categories**: Automatically spots API Keys/Tokens/JWTs (`sk-...`, `ghp_...`, `Bearer ...`), password/connection-string credentials, private key blocks, 18-digit ID numbers, 16–19-digit bank cards, and phone numbers.
+   - **Masked on UI, Original on Paste**: Masks sensitive strings on cards with a golden shield badge (`🛡️ Key/Token`, etc.) to prevent screen-sharing leaks; click **`👁` / `🙈`** to toggle plaintext per card, while copy/paste always outputs 100% original unmasked text.
+
+---
+
 ## 🌟 Why CopyBox 2.2.1?
 
 Windows' built-in clipboard history frequently suffers from sluggish popups, slow thumbnail loading, and a lack of quick search or pinning capabilities. Most third-party alternatives are bloated Electron apps that consume hundreds of megabytes of RAM while forcing mandatory cloud synchronization—exposing sensitive credentials, private notes, and source code tokens to potential data leaks.
