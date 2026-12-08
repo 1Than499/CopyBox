@@ -39,6 +39,8 @@ pub enum IconKind {
     FileDoc,
     Folder,
     FolderOpen,
+    LayoutSwitch,
+    Edit,
 }
 
 /// Crisp 16x16 monochrome linear icons matching DesignSystem.xaml (zero font glyph fallback issues)
@@ -325,6 +327,28 @@ pub fn draw_icon(c: &Canvas<'_>, icon: IconKind, r: RectF, color: Rgba) {
             line(12.6, 12.6, 14.2, 7.4);
             line(14.2, 7.4, 4.4, 7.4);
             line(4.4, 7.4, 2.0, 12.6);
+        }
+        IconKind::LayoutSwitch => {
+            // Split-layout frame representing Compact <-> Wide quick toggle
+            rect_s(2.2, 2.8, 11.6, 10.4, 1.8);
+            line(6.6, 2.8, 6.6, 13.2);
+            line(8.6, 6.2, 11.8, 6.2);
+            line(8.6, 9.8, 11.8, 9.8);
+        }
+        IconKind::Edit => {
+            // Crisp square-with-pencil inline edit icon
+            line(8.8, 3.0, 3.4, 3.0);
+            line(3.4, 3.0, 2.6, 3.8);
+            line(2.6, 3.8, 2.6, 12.6);
+            line(2.6, 12.6, 3.4, 13.4);
+            line(3.4, 13.4, 12.2, 13.4);
+            line(12.2, 13.4, 13.0, 12.6);
+            line(13.0, 12.6, 13.0, 7.2);
+            line(11.6, 2.4, 13.6, 4.4);
+            line(13.6, 4.4, 7.8, 10.2);
+            line(7.8, 10.2, 5.6, 10.4);
+            line(5.6, 10.4, 5.8, 8.2);
+            line(5.8, 8.2, 11.6, 2.4);
         }
     }
 }

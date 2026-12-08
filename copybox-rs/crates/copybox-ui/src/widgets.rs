@@ -10,8 +10,36 @@ use copybox_core::theme::{compute_alphas, get_spec, normalize_window_opacity, Pa
 
 use crate::gfx::{Canvas, FontRole, RectF, TextAlign};
 use crate::icons::{draw_icon, IconKind};
+use crate::multiline_input::char_to_utf16;
 use crate::state::{AppState, FocusedField, UiAction};
 use crate::text_input::TextFieldState;
+use windows::Win32::Graphics::DirectWrite::{DWRITE_HIT_TEST_METRICS, DWRITE_TEXT_METRICS};
+
+/// Returns `Some(title)` when a Text/Code card carries a user-customized summary/note
+/// distinct from the auto-generated snippet prefix.
+pub fn custom_card_title(item: &ClipboardItem) -> Option<&str> {
+    if item.is_image() || item.is_file() {
+        return None;
+    }
+    let sum = item.summary.trim();
+    if sum.is_empty() {
+        return None;
+    }
+    let stripped = sum
+        .strip_prefix("[代码] ")
+        .or_else(|| sum.strip_prefix("[Code] "))
+        .unwrap_or(sum)
+        .trim();
+    let core = stripped.trim_end_matches("...").trim();
+    if core.is_empty() {
+        return None;
+    }
+    let norm_content: String = item.content.split_whitespace().collect::<Vec<_>>().join(" ");
+    if norm_content.starts_with(core) {
+        return None;
+    }
+    Some(sum)
+}
 
 pub struct ThemeRuntime {
     pub spec: PaletteSpec,
@@ -124,9 +152,21 @@ pub fn draw_window_chrome(
     c.clear(Rgba::new(0, 0, 0, 0));
 
     if is_custom {
-        c.push_clip(bounds);
-        let drew_img =
-            c.draw_image_cover_alpha(&s.custom_background_image_path, bounds, 1280, op as f32);
+        let drew_img = if radius > 0.5 {
+            c.draw_image_cover_rounded_alpha(
+                &s.custom_background_image_path,
+                bounds,
+                radius,
+                1280,
+                op as f32,
+            )
+        } else {
+            c.push_clip(bounds);
+            let ok =
+                c.draw_image_cover_alpha(&s.custom_background_image_path, bounds, 1280, op as f32);
+            c.pop_clip();
+            ok
+        };
         if !drew_img {
             if radius > 0.5 {
                 c.fill_rounded(bounds, radius, th.canvas_bg);
@@ -144,7 +184,6 @@ pub fn draw_window_chrome(
                 c.fill_rect(bounds, Rgba::new(0x10, 0x10, 0x14, ov_a));
             }
         }
-        c.pop_clip();
     } else if radius > 0.5 {
         c.fill_rounded(bounds, radius, th.canvas_bg);
     } else {
@@ -533,10 +572,47 @@ pub fn draw_card(
         Some(it) => it.clone(),
         None => return,
     };
+    st.card_rects.push((idx, rect));
     let lang = st.lang().to_string();
-    let is_selected = st.selected_index == idx;
+    let is_reordering = st.card_reorder.is_some();
+    let is_drag_slot = st
+        .card_reorder
+        .as_ref()
+        .map(|d| d.item_id == item.id)
+        .unwrap_or(false);
+    if is_drag_slot {
+        let slot_bg = th.accent.with_alpha_override(if th.spec.is_light { 28 } else { 38 });
+        c.fill_rounded(rect, 8.0, slot_bg);
+        c.stroke_rounded(rect.inset(1.0), 7.5, 1.6, th.accent);
+
+        let pos_lbl = format!("#{}", idx + 1);
+        let pos_w = (c.gfx.measure_text_width(&pos_lbl, FontRole::Mono10) + 12.0).max(24.0);
+        let pos_r = RectF::new(rect.x + 10.0, rect.y + 8.0, pos_w, 16.0);
+        c.fill_rounded(pos_r, 4.0, th.accent);
+        c.draw_text(
+            &pos_lbl,
+            pos_r,
+            FontRole::Mono10,
+            Rgba::new(255, 255, 255, 255),
+            TextAlign::Center,
+            true,
+        );
+
+        let drop_hint = tr_fmt1(&lang, "CardDragDropHere", idx + 1);
+        c.draw_text(
+            &drop_hint,
+            RectF::new(rect.x + 12.0, rect.y + 6.0, (rect.w - 24.0).max(20.0), rect.h - 12.0),
+            FontRole::Ui115Med,
+            th.accent,
+            TextAlign::Center,
+            true,
+        );
+        return;
+    }
+
+    let is_selected = !is_reordering && st.selected_index == idx;
     let multi_pos = st.multi_select_position(item.id);
-    let is_hovered = hover_pt.map(|(x, y)| rect.contains(x, y)).unwrap_or(false);
+    let is_hovered = !is_reordering && hover_pt.map(|(x, y)| rect.contains(x, y)).unwrap_or(false);
     if is_hovered {
         st.hovered_card_idx = Some(idx);
         st.hovered_card_rect = Some(rect);
@@ -762,10 +838,13 @@ pub fn draw_card(
         } else if item.is_file() {
             push_btn(c, st, IconKind::FolderOpen, false, false, UiAction::CardRevealFile(item.id));
             push_btn(c, st, IconKind::FileDoc, false, false, UiAction::CardOpenFile(item.id));
-        } else if meta.extracted_url.is_some() {
-            push_btn(c, st, IconKind::Link, false, false, UiAction::CardOpenUrl(item.id));
-        } else if sens.is_some() {
-            push_btn(c, st, IconKind::Eye, !is_masked, false, UiAction::CardToggleMask(item.id));
+        } else {
+            push_btn(c, st, IconKind::Edit, false, false, UiAction::CardEdit(item.id));
+            if meta.extracted_url.is_some() {
+                push_btn(c, st, IconKind::Link, false, false, UiAction::CardOpenUrl(item.id));
+            } else if sens.is_some() {
+                push_btn(c, st, IconKind::Eye, !is_masked, false, UiAction::CardToggleMask(item.id));
+            }
         }
     } else {
         let mut rx = rect.x + rect.w - 10.0;
@@ -796,13 +875,34 @@ pub fn draw_card(
     }
 
     // Body region (adapts top offset to font scale so chips never collide with body text)
+    let search_q = st.search_input.text.trim().to_string();
+    let hl_bg = th.accent.with_alpha_override(if th.spec.is_light { 58 } else { 84 });
+
     let body_top = 30.0 + extra_top;
-    let body = RectF::new(
+    let mut body = RectF::new(
         rect.x + pad_x,
         rect.y + body_top,
         rect.w - pad_x * 2.0,
         (rect.h - body_top - 8.0).max(20.0),
     );
+
+    // Optional user-customized card note / title rendered prominently above text/code body
+    if let Some(title) = custom_card_title(&item) {
+        let title_h = (17.0 * c.gfx.ui_font_scale).clamp(16.0, 22.0);
+        let title_r = RectF::new(body.x, body.y, body.w, title_h);
+        c.draw_text_highlighted(
+            title,
+            &search_q,
+            title_r,
+            FontRole::Ui115Med,
+            th.accent,
+            hl_bg,
+            TextAlign::Left,
+            true,
+        );
+        body.y += title_h + 2.0;
+        body.h = (body.h - title_h - 2.0).max(16.0);
+    }
 
     if item.is_image() {
         let has_ocr = item.has_ocr_text();
@@ -825,11 +925,13 @@ pub fn draw_card(
         }
         if has_ocr {
             let ocr_line = item.ocr_text.replace(['\r', '\n'], " ");
-            c.draw_text(
+            c.draw_text_highlighted(
                 &ocr_line,
+                &search_q,
                 RectF::new(body.x, img_rect.y + img_rect.h + 3.0, body.w, 15.0),
                 FontRole::Ui10,
                 th.text_secondary,
+                hl_bg,
                 TextAlign::Left,
                 true,
             );
@@ -883,8 +985,9 @@ pub fn draw_card(
         } else {
             fm.first.name.clone()
         };
-        c.draw_text(
+        c.draw_text_highlighted(
             &title_str,
+            &search_q,
             RectF::new(tx, body.y + 3.0, tw, line1_h),
             FontRole::Ui115Med,
             if fm.existing_count == 0 {
@@ -892,6 +995,7 @@ pub fn draw_card(
             } else {
                 th.text_primary
             },
+            hl_bg,
             TextAlign::Left,
             true,
         );
@@ -926,11 +1030,13 @@ pub fn draw_card(
         c.stroke_rounded(sw.inset(0.5), 8.0, 1.0, th.border);
         let line1_h = (20.0 * c.gfx.font_scale).clamp(18.0, 26.0);
         let line2_h = (16.0 * c.gfx.ui_font_scale).clamp(15.0, 22.0);
-        c.draw_text(
+        c.draw_text_highlighted(
             item.content.trim(),
+            &search_q,
             RectF::new(body.x + sw_s + 10.0, body.y + 3.0, body.w - sw_s - 10.0, line1_h),
             FontRole::Mono11,
             th.text_primary,
+            hl_bg,
             TextAlign::Left,
             true,
         );
@@ -972,7 +1078,7 @@ pub fn draw_card(
             };
             runs.push((tk.text.as_str(), col));
         }
-        c.draw_colored_runs(&runs, body.inset(6.0), FontRole::Mono11);
+        c.draw_colored_runs_highlighted(&runs, &search_q, body.inset(6.0), FontRole::Mono11, hl_bg);
     } else {
         let preview = if item.is_file() {
             if !item.summary.is_empty() {
@@ -990,8 +1096,9 @@ pub fn draw_card(
         } else {
             preview.to_string()
         };
-        c.draw_text(
+        c.draw_text_highlighted(
             &snippet,
+            &search_q,
             body,
             if compact_grid {
                 FontRole::Ui12
@@ -1003,6 +1110,7 @@ pub fn draw_card(
             } else {
                 th.text_primary
             },
+            hl_bg,
             TextAlign::Left,
             false,
         );
@@ -1382,6 +1490,312 @@ pub fn draw_drop_hover_overlay(
         TextAlign::Left,
         true,
     );
+}
+
+pub fn draw_multiline_editor(
+    c: &Canvas<'_>,
+    st: &mut AppState,
+    th: &ThemeRuntime,
+    rect: RectF,
+    role: FontRole,
+) {
+    let is_focused = st.focused == FocusedField::EditCardBody;
+    c.fill_rounded(rect, 8.0, th.input_bg);
+    c.stroke_rounded(
+        rect.inset(0.5),
+        8.0,
+        if is_focused { 1.4 } else { 1.0 },
+        if is_focused { th.accent } else { th.border },
+    );
+
+    let pad_x = 10.0;
+    let pad_y = 8.0;
+    let inner = RectF::new(
+        rect.x + pad_x,
+        rect.y + pad_y,
+        (rect.w - pad_x * 2.0 - 6.0).max(24.0),
+        (rect.h - pad_y * 2.0).max(24.0),
+    );
+    st.edit_body_input.last_viewport = rect;
+    st.edit_body_input.last_text_rect = inner;
+
+    let text = st.edit_body_input.text.clone();
+    let sel_range = st.edit_body_input.selection_range();
+    let cursor_ci = st.edit_body_input.cursor;
+
+    if let Some(layout) = c.gfx.create_multiline_layout(&text, role, inner.w) {
+        unsafe {
+            let mut tm = DWRITE_TEXT_METRICS::default();
+            if layout.GetMetrics(&mut tm).is_ok() {
+                st.edit_body_input.max_scroll_y = (tm.height + 10.0 - inner.h).max(0.0);
+            }
+        }
+        st.edit_body_input.scroll_y = st
+            .edit_body_input
+            .scroll_y
+            .clamp(0.0, st.edit_body_input.max_scroll_y);
+        let scroll_y = st.edit_body_input.scroll_y;
+        let origin_x = inner.x;
+        let origin_y = inner.y - scroll_y;
+
+        c.push_clip(inner);
+        if let Some((lo, hi)) = sel_range {
+            let s16 = char_to_utf16(&text, lo);
+            let e16 = char_to_utf16(&text, hi);
+            if e16 > s16 {
+                c.draw_layout_range_highlights(
+                    &layout,
+                    origin_x,
+                    origin_y,
+                    inner,
+                    &[(s16, e16 - s16)],
+                    th.accent.with_alpha_override(92),
+                );
+            }
+        }
+
+        c.draw_text_layout(&layout, origin_x, origin_y, th.text_primary);
+
+        if is_focused {
+            let u16_pos = char_to_utf16(&text, cursor_ci);
+            let mut cx = 0.0f32;
+            let mut cy = 0.0f32;
+            let mut hm = DWRITE_HIT_TEST_METRICS::default();
+            let caret_ok = unsafe {
+                layout
+                    .HitTestTextPosition(u16_pos, false, &mut cx, &mut cy, &mut hm)
+                    .is_ok()
+            };
+            let (draw_x, draw_y, caret_h) = if caret_ok {
+                (origin_x + cx, origin_y + cy, hm.height.max(15.0))
+            } else {
+                (origin_x, origin_y, 17.0)
+            };
+            if draw_y + caret_h >= inner.y && draw_y <= inner.y + inner.h {
+                c.fill_rect(RectF::new(draw_x, draw_y + 1.0, 1.8, (caret_h - 2.0).max(12.0)), th.accent);
+            }
+            st.caret_anchor_dip = (
+                draw_x.clamp(inner.x, inner.x + inner.w),
+                (draw_y + caret_h).clamp(inner.y, inner.y + inner.h),
+            );
+        }
+        c.pop_clip();
+    }
+
+    draw_scrollbar(
+        c,
+        th,
+        RectF::new(rect.x, rect.y + 4.0, rect.w - 1.0, rect.h - 8.0),
+        st.edit_body_input.scroll_y,
+        st.edit_body_input.max_scroll_y,
+    );
+    st.push_hit(rect, UiAction::FocusField(FocusedField::EditCardBody), false);
+}
+
+pub fn draw_beta_badge(c: &Canvas<'_>, th: &ThemeRuntime, rect: RectF) {
+    let (bg, border, fg) = if th.spec.is_light {
+        (
+            Rgba::new(0xF5, 0x9E, 0x0B, 245),
+            Rgba::new(0xD9, 0x77, 0x06, 255),
+            Rgba::new(255, 255, 255, 255),
+        )
+    } else {
+        (
+            Rgba::new(0x45, 0x2B, 0x08, 245),
+            Rgba::new(0xF5, 0x9E, 0x0B, 215),
+            Rgba::new(0xFC, 0xD3, 0x4D, 255),
+        )
+    };
+    let rad = (rect.h * 0.5).min(6.0);
+    c.fill_rounded(rect, rad, bg);
+    c.stroke_rounded(rect.inset(0.5), (rad - 0.5).max(1.5), 1.0, border);
+    c.draw_text("Beta", rect, FontRole::Ui10, fg, TextAlign::Center, true);
+}
+
+pub fn draw_resize_badge(c: &Canvas<'_>, st: &mut AppState, th: &ThemeRuntime, bounds: RectF) {
+    let Some((dip_w, dip_h, cols)) = st.active_resize_badge() else {
+        return;
+    };
+    let lang = st.lang();
+    let label = if let Some(n) = cols {
+        format!("{dip_w} × {dip_h} · {}", tr_fmt1(lang, "ResizeColsSuffix", n))
+    } else {
+        format!("{dip_w} × {dip_h}")
+    };
+    let tw = (c.gfx.measure_text_width(&label, FontRole::Mono10) + 18.0).clamp(74.0, bounds.w - 24.0);
+    let bh = 22.0;
+    let r = RectF::new(
+        bounds.x + bounds.w - tw - 10.0,
+        bounds.y + bounds.h - 36.0 - bh,
+        tw,
+        bh,
+    );
+    let bg = if th.spec.is_light {
+        Rgba::new(0x1D, 0x1D, 0x1F, 224)
+    } else {
+        Rgba::new(0x14, 0x16, 0x1C, 232)
+    };
+    let fg = Rgba::new(255, 255, 255, 245);
+    c.fill_rounded(r, 11.0, bg);
+    c.stroke_rounded(r.inset(0.5), 10.5, 1.0, th.accent.with_alpha_override(165));
+    c.draw_text(&label, r, FontRole::Mono10, fg, TextAlign::Center, true);
+}
+
+pub fn draw_card_drag_ghost(
+    c: &mut Canvas<'_>,
+    st: &AppState,
+    th: &ThemeRuntime,
+    bounds: RectF,
+) {
+    let Some(ref drag) = st.card_reorder else {
+        return;
+    };
+    let Some(item) = st
+        .cards
+        .get(drag.current_index)
+        .filter(|it| it.id == drag.item_id)
+        .or_else(|| drag.orig_cards.get(drag.orig_index))
+    else {
+        return;
+    };
+    let lang = st.lang();
+    let max_w = (bounds.w - 24.0).max(160.0).min(300.0);
+    let gw = drag.card_size_dip.0.clamp(192.0, max_w);
+    let gh = 60.0;
+    let gx = (drag.cursor_dip.0 - drag.grab_offset_dip.0.min(gw * 0.65))
+        .clamp(bounds.x + 8.0, (bounds.x + bounds.w - gw - 8.0).max(bounds.x + 8.0));
+    let gy = (drag.cursor_dip.1 - 24.0)
+        .clamp(bounds.y + 8.0, (bounds.y + bounds.h - gh - 8.0).max(bounds.y + 8.0));
+    let gr = RectF::new(gx, gy, gw, gh);
+
+    // Subtle 2-layer lift shadow
+    let sh_outer = Rgba::new(0, 0, 0, if th.spec.is_light { 34 } else { 84 });
+    let sh_inner = Rgba::new(0, 0, 0, if th.spec.is_light { 22 } else { 58 });
+    c.fill_rounded(RectF::new(gr.x, gr.y + 5.0, gr.w, gr.h), 10.0, sh_outer);
+    c.fill_rounded(RectF::new(gr.x, gr.y + 2.0, gr.w, gr.h), 9.5, sh_inner);
+
+    // Elevated frosted card body
+    let body_bg = th.spec.surface.with_alpha(244);
+    c.fill_rounded(gr, 9.0, body_bg);
+    c.fill_rounded(gr, 9.0, th.accent.with_alpha_override(if th.spec.is_light { 14 } else { 22 }));
+    c.stroke_rounded(gr.inset(0.6), 8.6, 1.6, th.accent);
+
+    // Top row: live position pill (#orig → #cur) + boundary / drag-out cue
+    let pad_x = 10.0;
+    let top_y = gr.y + 7.0;
+    let badge_lbl = if drag.current_index != drag.orig_index {
+        format!("#{} → #{}", drag.orig_index + 1, drag.current_index + 1)
+    } else {
+        format!("#{}", drag.current_index + 1)
+    };
+    let bw = (c.gfx.measure_text_width(&badge_lbl, FontRole::Mono10) + 12.0).max(26.0);
+    let br = RectF::new(gr.x + pad_x, top_y, bw, 16.0);
+    c.fill_rounded(br, 4.5, th.accent);
+    c.draw_text(
+        &badge_lbl,
+        br,
+        FontRole::Mono10,
+        Rgba::new(255, 255, 255, 255),
+        TextAlign::Center,
+        true,
+    );
+
+    let cue_x = br.x + br.w + 6.0;
+    let cue_w = (gr.x + gr.w - pad_x - cue_x).max(20.0);
+    if drag.blocked_cross_pin {
+        let warn_lbl = tr(lang, "CardDragPinBoundary");
+        let ww = (c.gfx.measure_text_width(warn_lbl, FontRole::Ui10) + 12.0).min(cue_w);
+        let wr = RectF::new(gr.x + gr.w - pad_x - ww, top_y, ww, 16.0);
+        c.fill_rounded(wr, 4.0, Rgba::new(0xF5, 0x9E, 0x0B, 42));
+        c.draw_text(
+            warn_lbl,
+            wr,
+            FontRole::Ui10,
+            Rgba::new(0xF5, 0x9E, 0x0B, 255),
+            TextAlign::Center,
+            true,
+        );
+    } else {
+        c.draw_text(
+            tr(lang, "CardDragHint"),
+            RectF::new(cue_x, top_y, cue_w, 16.0),
+            FontRole::Ui10,
+            th.text_secondary,
+            TextAlign::Right,
+            true,
+        );
+    }
+
+    // Bottom row: concise card content preview
+    let bot_y = gr.y + 28.0;
+    let bot_h = 24.0;
+    if item.is_image() {
+        let thumb_r = RectF::new(gr.x + pad_x, bot_y + 1.0, 28.0, 22.0);
+        c.fill_rounded(thumb_r, 4.0, th.input_bg);
+        let _ = c.draw_image_fit(&item.full_image_path, thumb_r.inset(1.0), 120);
+        let tx = thumb_r.x + thumb_r.w + 8.0;
+        let label = if item.has_ocr_text() {
+            item.ocr_text.replace(['\r', '\n'], " ")
+        } else {
+            item.summary.clone()
+        };
+        c.draw_text(
+            &label,
+            RectF::new(tx, bot_y, (gr.x + gr.w - pad_x - tx).max(20.0), bot_h),
+            FontRole::Ui115Med,
+            th.text_primary,
+            TextAlign::Left,
+            true,
+        );
+    } else if item.is_file() {
+        let ic_r = RectF::new(gr.x + pad_x, bot_y + 4.0, 15.0, 15.0);
+        draw_icon(c, IconKind::FileDoc, ic_r, th.accent);
+        let title = st
+            .file_meta_cache
+            .get(&item.id)
+            .map(|m| m.first.name.clone())
+            .unwrap_or_else(|| item.summary.clone());
+        c.draw_text(
+            &title,
+            RectF::new(ic_r.x + 20.0, bot_y, (gr.w - pad_x * 2.0 - 20.0).max(20.0), bot_h),
+            FontRole::Ui115Med,
+            th.text_primary,
+            TextAlign::Left,
+            true,
+        );
+    } else {
+        let sens = if st.settings_mgr.settings.auto_mask_sensitive_data {
+            let ins = inspect_and_mask(&item.content);
+            if ins.is_sensitive && !st.revealed_masks.contains(&item.id) {
+                Some(ins.masked_text)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let preview = if let Some(masked) = sens {
+            masked
+        } else if let Some(title) = custom_card_title(item) {
+            title.to_string()
+        } else {
+            item.content
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(72)
+                .collect()
+        };
+        c.draw_text(
+            &preview,
+            RectF::new(gr.x + pad_x, bot_y, (gr.w - pad_x * 2.0).max(20.0), bot_h),
+            FontRole::Ui115Med,
+            th.text_primary,
+            TextAlign::Left,
+            true,
+        );
+    }
 }
 
 pub fn draw_toast(c: &Canvas<'_>, st: &mut AppState, th: &ThemeRuntime, bounds: RectF) {

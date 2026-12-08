@@ -15,6 +15,7 @@ use copybox_win::media::MediaInfo;
 use windows::Win32::Foundation::HWND;
 
 use crate::gfx::RectF;
+use crate::multiline_input::MultilineTextField;
 use crate::text_input::TextFieldState;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,6 +32,7 @@ pub enum ActiveOverlay {
     LanSync,
     AddTag,
     AddAction,
+    EditCard,
     CenteredSettings,
     CenteredHotkeys,
 }
@@ -39,6 +41,7 @@ pub enum ActiveOverlay {
 pub enum FocusedField {
     None,
     Search,
+    SettingsSearch,
     Scratchpad,
     Blacklist,
     AddTagName,
@@ -47,6 +50,8 @@ pub enum FocusedField {
     AddActionName,
     AddActionCmd,
     AddActionHotkey,
+    EditCardSummary,
+    EditCardBody,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -98,6 +103,7 @@ pub enum UiAction {
     CardRevealFile(i64),
     CardCopyFilePath(i64),
     CardCopy(i64),
+    CardEdit(i64),
     CardTogglePin(i64),
     CardAssignTagMenu(i64),
     CardContextMenu(i64),
@@ -123,6 +129,14 @@ pub enum UiAction {
 
     // Settings Controls
     SetWindowMode(&'static str),
+    SetCursorPanelStyle(&'static str),
+    ToggleCursorPanelStyle,
+    SetCursorAnchor(&'static str),
+    TogglePreferTextCaret,
+    ToggleAutoFocusSearch,
+    ClearSettingsSearch,
+    ToggleWindowAnimations,
+    ResetWindowSizes,
     SetMainHotkey(&'static str, &'static str),
     OpenHotkeysView,
     CloseHotkeysView,
@@ -170,6 +184,13 @@ pub enum UiAction {
     AddTagSave,
     AddActionToggleActivate,
     AddActionSave,
+    EditCardFormatJson,
+    EditCardStripBlanks,
+    EditCardTrimLines,
+    EditCardRestore,
+    EditCardSave,
+    EditCardSaveAsNew,
+    EditCardSaveAndPaste,
 
     // Footer
     TrimMemoryNow,
@@ -181,6 +202,22 @@ pub struct HitZone {
     pub action: UiAction,
     pub hand_cursor: bool,
     pub card_idx: Option<usize>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CardReorderDrag {
+    pub item_id: i64,
+    pub is_pinned: bool,
+    pub orig_cards: Vec<ClipboardItem>,
+    pub orig_index: usize,
+    pub current_index: usize,
+    pub cursor_dip: (f32, f32),
+    pub grab_offset_dip: (f32, f32),
+    pub card_size_dip: (f32, f32),
+    pub suppress_swap_with_id: Option<i64>,
+    pub last_swap_cursor_dip: (f32, f32),
+    pub last_swap_move_dir: (f32, f32),
+    pub blocked_cross_pin: bool,
 }
 
 pub struct AppState {
@@ -214,6 +251,7 @@ pub struct AppState {
     pub is_pinned: bool,
 
     pub search_input: TextFieldState,
+    pub settings_search_input: TextFieldState,
     pub scratchpad_input: TextFieldState,
     pub scratchpad_expanded: bool,
     pub blacklist_input: TextFieldState,
@@ -228,6 +266,14 @@ pub struct AppState {
     pub add_action_cmd: TextFieldState,
     pub add_action_hotkey: TextFieldState,
     pub add_action_activate: bool,
+
+    // Inline Text Card Editor fields (v4.9.0)
+    pub edit_card_id: Option<i64>,
+    pub edit_card_is_code: bool,
+    pub edit_orig_content: String,
+    pub edit_orig_summary: String,
+    pub edit_summary_input: TextFieldState,
+    pub edit_body_input: MultilineTextField,
 
     // Scroll offsets
     pub list_scroll_y: f32,
@@ -265,7 +311,12 @@ pub struct AppState {
     // Window focus & interaction state
     pub target_hwnd: HWND,
     pub drag_drop_hover: bool,
+    pub card_reorder: Option<CardReorderDrag>,
+    pub card_rects: Vec<(usize, RectF)>,
+    pub list_viewport: RectF,
     pub is_elevated: bool,
+    pub wide_cols: usize,
+    pub resize_badge: Option<(i32, i32, Option<usize>, Instant)>,
     pub caret_anchor_dip: (f32, f32),
     pub hit_zones: Vec<HitZone>,
     pub hit_clip_stack: Vec<RectF>,
@@ -306,6 +357,7 @@ impl AppState {
             focused: FocusedField::None,
             is_pinned: false,
             search_input: TextFieldState::new(""),
+            settings_search_input: TextFieldState::new(""),
             scratchpad_input: TextFieldState::new(scratch),
             scratchpad_expanded: scratch_expanded,
             blacklist_input: TextFieldState::new(blacklist),
@@ -316,6 +368,12 @@ impl AppState {
             add_action_cmd: TextFieldState::new(""),
             add_action_hotkey: TextFieldState::new(""),
             add_action_activate: true,
+            edit_card_id: None,
+            edit_card_is_code: false,
+            edit_orig_content: String::new(),
+            edit_orig_summary: String::new(),
+            edit_summary_input: TextFieldState::new(""),
+            edit_body_input: MultilineTextField::new(""),
             list_scroll_y: 0.0,
             list_max_scroll: 0.0,
             settings_scroll_y: 0.0,
@@ -339,7 +397,12 @@ impl AppState {
             ocr_backfill_cancel: Arc::new(AtomicBool::new(false)),
             target_hwnd: HWND::default(),
             drag_drop_hover: false,
+            card_reorder: None,
+            card_rects: Vec::with_capacity(32),
+            list_viewport: RectF::default(),
             is_elevated: copybox_win::sys_ctrl::is_current_process_elevated(),
+            wide_cols: 2,
+            resize_badge: None,
             caret_anchor_dip: (24.0, 110.0),
             hit_zones: Vec::with_capacity(128),
             hit_clip_stack: Vec::with_capacity(4),
@@ -460,9 +523,25 @@ impl AppState {
         self.toast.as_ref().map(|(s, _)| s.as_str())
     }
 
+    pub fn set_resize_badge(&mut self, dip_w: i32, dip_h: i32, cols: Option<usize>) {
+        self.resize_badge = Some((dip_w, dip_h, cols, Instant::now()));
+    }
+
+    pub fn active_resize_badge(&mut self) -> Option<(i32, i32, Option<usize>)> {
+        if let Some((w, h, cols, t0)) = self.resize_badge {
+            if t0.elapsed().as_millis() > 900 {
+                self.resize_badge = None;
+                return None;
+            }
+            return Some((w, h, cols));
+        }
+        None
+    }
+
     pub fn active_text_field_mut(&mut self) -> Option<&mut TextFieldState> {
         match self.focused {
             FocusedField::Search => Some(&mut self.search_input),
+            FocusedField::SettingsSearch => Some(&mut self.settings_search_input),
             FocusedField::Scratchpad => Some(&mut self.scratchpad_input),
             FocusedField::Blacklist => Some(&mut self.blacklist_input),
             FocusedField::AddTagName => Some(&mut self.add_tag_name),
@@ -471,7 +550,8 @@ impl AppState {
             FocusedField::AddActionName => Some(&mut self.add_action_name),
             FocusedField::AddActionCmd => Some(&mut self.add_action_cmd),
             FocusedField::AddActionHotkey => Some(&mut self.add_action_hotkey),
-            FocusedField::None => None,
+            FocusedField::EditCardSummary => Some(&mut self.edit_summary_input),
+            FocusedField::EditCardBody | FocusedField::None => None,
         }
     }
 

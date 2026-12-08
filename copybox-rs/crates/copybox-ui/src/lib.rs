@@ -2,6 +2,7 @@ pub mod centered_view;
 pub mod context_menu;
 pub mod gfx;
 pub mod icons;
+pub mod multiline_input;
 pub mod pin_window;
 pub mod preview_window;
 pub mod sidebar_view;
@@ -14,7 +15,9 @@ pub mod window_host;
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
+
+    static TEST_MEM_LOCK: Mutex<()> = Mutex::new(());
 
     use copybox_core::database::DatabaseService;
     use copybox_core::models::ClipboardItem;
@@ -30,6 +33,7 @@ mod tests {
 
     #[test]
     fn render_all_views_offscreen_png() {
+        let _mem_guard = TEST_MEM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         }
@@ -475,6 +479,139 @@ mod tests {
             );
         }
 
+        // 8. v4.9.0 Visual Verification Suite: Cursor Compact (12px R-corners + custom title + search highlight + resize badge),
+        //    Cursor Wide 3-Column & 1-Column Responsive, Multiline Online Editor (Wide + Compact), and Cursor Settings!
+        st.settings_mgr.settings.theme_mode = "Dark".to_string();
+        st.settings_mgr.settings.window_mode = "Cursor".to_string();
+        st.settings_mgr.settings.cursor_panel_style = "Compact".to_string();
+        st.sidebar_view = SidebarView::Clipboard;
+        // Add a custom-titled card so we visually inspect both custom title & search keyword highlighting
+        let mut titled = ClipboardItem::default();
+        titled.item_type = "Text".to_string();
+        titled.summary = "🚀 v4.9.0 发布要点备忘".to_string();
+        titled.content = "CopyBox 跟随鼠标模式支持边缘拖拽缩放，内置多行在线编辑器与搜索命中高亮！".to_string();
+        titled.source_app = "Notepad".to_string();
+        titled.is_pinned = true;
+        titled.sha256 = "v49_titled_card".to_string();
+        let _ = st.db.insert_item(&mut titled);
+        st.reload_all();
+
+        let cursor_alphas = gfx
+            .sample_offscreen_corner_alphas(360, 560, |c| {
+                render_sidebar(c, &mut st, 360.0, 560.0, None);
+            })
+            .unwrap();
+        assert_eq!(
+            &cursor_alphas[0..4],
+            &[0, 0, 0, 0],
+            "Cursor Compact mode must have true alpha=0 on all 4 rounded outer corners, got {cursor_alphas:?}"
+        );
+
+        st.search_input.set_text("CopyBox");
+        st.refresh_cards();
+        st.set_resize_badge(360, 560, None);
+        gfx.render_offscreen_png(360, 560, 1.5, &out_dir.join("v49_cursor_compact.png"), |c| {
+            render_sidebar(c, &mut st, 360.0, 560.0, Some((180.0, 150.0)));
+        })
+        .unwrap();
+
+        st.search_input.clear();
+        st.refresh_cards();
+        st.settings_mgr.settings.cursor_panel_style = "Wide".to_string();
+        st.set_resize_badge(1040, 540, Some(3));
+        gfx.render_offscreen_png(1040, 540, 1.5, &out_dir.join("v49_cursor_wide_3col.png"), |c| {
+            render_centered(c, &mut st, 1040.0, 540.0, Some((200.0, 155.0)));
+        })
+        .unwrap();
+        assert_eq!(st.wide_cols, 3);
+
+        st.set_resize_badge(450, 520, Some(1));
+        gfx.render_offscreen_png(450, 520, 1.5, &out_dir.join("v49_cursor_wide_1col.png"), |c| {
+            render_centered(c, &mut st, 450.0, 520.0, None);
+        })
+        .unwrap();
+        assert_eq!(st.wide_cols, 1);
+        st.resize_badge = None;
+
+        // Multiline Online Text Editor overlay (Wide & Compact)
+        st.edit_card_id = Some(1);
+        st.edit_card_is_code = true;
+        st.edit_summary_input.set_text("生产环境配置 JSON");
+        st.edit_body_input.set_text("{\n  \"app\": \"CopyBox\",\n  \"version\": \"4.9.0\",\n  \"mode\": \"Cursor\",\n  \"features\": [\"EdgeResize\", \"120fpsAnim\", \"InlineEditor\"]\n}");
+        st.edit_body_input.anchor = 16;
+        st.edit_body_input.cursor = 25;
+        st.overlay = crate::state::ActiveOverlay::EditCard;
+        st.focused = crate::state::FocusedField::EditCardBody;
+        gfx.render_offscreen_png(780, 500, 1.5, &out_dir.join("v49_edit_card_wide.png"), |c| {
+            render_centered(c, &mut st, 780.0, 500.0, None);
+        })
+        .unwrap();
+        st.settings_mgr.settings.cursor_panel_style = "Compact".to_string();
+        gfx.render_offscreen_png(360, 560, 1.5, &out_dir.join("v49_edit_card_compact.png"), |c| {
+            render_sidebar(c, &mut st, 360.0, 560.0, None);
+        })
+        .unwrap();
+
+        // Cursor Settings panel (3-way mode + Compact/Wide + Anchor + Caret + Auto-Focus + Pinned Settings Search)
+        st.overlay = crate::state::ActiveOverlay::None;
+        st.focused = crate::state::FocusedField::None;
+        st.sidebar_view = SidebarView::Settings;
+        st.settings_scroll_y = 0.0;
+        st.settings_search_input.clear();
+        gfx.render_offscreen_png(360, 640, 1.5, &out_dir.join("v49_settings_cursor.png"), |c| {
+            render_sidebar(c, &mut st, 360.0, 640.0, None);
+        })
+        .unwrap();
+
+        // Settings Search filtered preview ("焦点")
+        st.settings_search_input.set_text("焦点");
+        st.focused = crate::state::FocusedField::SettingsSearch;
+        gfx.render_offscreen_png(360, 480, 1.5, &out_dir.join("v49_settings_search.png"), |c| {
+            render_sidebar(c, &mut st, 360.0, 480.0, None);
+        })
+        .unwrap();
+        st.settings_search_input.clear();
+        st.focused = crate::state::FocusedField::None;
+
+        // Card Drag-to-Reorder visual previews (Sidebar 1-col & Centered 2-col)
+        st.sidebar_view = SidebarView::Clipboard;
+        st.settings_mgr.settings.window_mode = "Sidebar".to_string();
+        st.settings_mgr.settings.theme_mode = "Dark".to_string();
+        st.refresh_cards();
+        if st.cards.len() >= 4 {
+            let drag_item = st.cards[2].clone();
+            st.card_reorder = Some(crate::state::CardReorderDrag {
+                item_id: drag_item.id,
+                is_pinned: drag_item.is_pinned,
+                orig_cards: st.cards.clone(),
+                orig_index: 3,
+                current_index: 2,
+                cursor_dip: (185.0, 310.0),
+                grab_offset_dip: (120.0, 26.0),
+                card_size_dip: (336.0, 80.0),
+                suppress_swap_with_id: None,
+                last_swap_cursor_dip: (185.0, 310.0),
+                last_swap_move_dir: (0.0, -1.0),
+                blocked_cross_pin: false,
+            });
+            gfx.render_offscreen_png(360, 620, 1.5, &out_dir.join("v49_card_drag_sidebar.png"), |c| {
+                render_sidebar(c, &mut st, 360.0, 620.0, Some((185.0, 310.0)));
+            })
+            .unwrap();
+
+            st.settings_mgr.settings.window_mode = "Centered".to_string();
+            st.settings_mgr.settings.theme_mode = "Light".to_string();
+            if let Some(ref mut d) = st.card_reorder {
+                d.cursor_dip = (410.0, 245.0);
+                d.card_size_dip = (400.0, 122.0);
+            }
+            gfx.render_offscreen_png(860, 560, 1.5, &out_dir.join("v49_card_drag_wide.png"), |c| {
+                render_centered(c, &mut st, 860.0, 560.0, Some((410.0, 245.0)));
+            })
+            .unwrap();
+            st.card_reorder = None;
+        }
+
         for name in [
             "sidebar_dark.png",
             "sidebar_light.png",
@@ -498,12 +635,146 @@ mod tests {
             "centered_transp_75.png",
             "sidebar_files.png",
             "preview_files.png",
+            "v49_cursor_compact.png",
+            "v49_cursor_wide_3col.png",
+            "v49_cursor_wide_1col.png",
+            "v49_edit_card_wide.png",
+            "v49_edit_card_compact.png",
+            "v49_settings_cursor.png",
+            "v49_settings_search.png",
+            "v49_card_drag_sidebar.png",
+            "v49_card_drag_wide.png",
         ] {
             let p = out_dir.join(name);
             assert!(p.exists() && std::fs::metadata(&p).unwrap().len() > 2000);
         }
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
+        unsafe {
+            CoUninitialize();
+        }
+    }
+
+    #[test]
+    fn test_resize_memory_stays_flat_across_80_frames() {
+        let _mem_guard = TEST_MEM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use crate::gfx::{LayeredSurface, ThumbCache};
+        use copybox_win::memory::get_private_working_set_bytes;
+        use windows::core::w;
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, ShowWindow, WNDCLASSW,
+            SW_SHOWNOACTIVATE, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+        };
+
+        let mb = || get_private_working_set_bytes() as f64 / (1024.0 * 1024.0);
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        {
+            let tmp_dir = std::env::temp_dir().join("copybox_resize_mem_test");
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            std::fs::create_dir_all(&tmp_dir).unwrap();
+            let settings_mgr = SettingsManager::load_with_root(tmp_dir.clone());
+            let db = Arc::new(DatabaseService::open(&tmp_dir).unwrap());
+            for i in 0..20 {
+                let mut it = ClipboardItem::default();
+                it.item_type = if i % 3 == 0 { "Code" } else { "Text" }.to_string();
+                it.content = format!(
+                    "Card #{i} sample clipboard text content with Chinese 中文测试 and code {{ \"k\": {i} }}"
+                );
+                it.summary = format!("Card #{i}");
+                it.sha256 = format!("hash_{i}");
+                let _ = db.insert_item(&mut it);
+            }
+            let guard = Arc::new(ClipboardGuard::new());
+            let mut st = AppState::new(settings_mgr, db, guard);
+            let gfx = GfxContext::new().unwrap();
+            let mut thumbs = ThumbCache::new();
+            let mut surf = LayeredSurface::new(&gfx, 1075, 725).unwrap();
+
+            unsafe extern "system" fn test_wnd_proc(
+                h: windows::Win32::Foundation::HWND,
+                m: u32,
+                w: windows::Win32::Foundation::WPARAM,
+                l: windows::Win32::Foundation::LPARAM,
+            ) -> windows::Win32::Foundation::LRESULT {
+                DefWindowProcW(h, m, w, l)
+            }
+            let hinst = unsafe { GetModuleHandleW(None).unwrap() };
+            let cls = w!("CopyBoxResizeMemTestCls");
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(test_wnd_proc),
+                hInstance: hinst.into(),
+                lpszClassName: cls,
+                ..Default::default()
+            };
+            unsafe {
+                let _ = RegisterClassW(&wc);
+            }
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                    cls,
+                    w!("ResizeMemTest"),
+                    WS_POPUP,
+                    -2400,
+                    0,
+                    1075,
+                    725,
+                    None,
+                    None,
+                    hinst,
+                    None,
+                )
+                .unwrap()
+            };
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
+
+            surf.render_only(&gfx, &mut thumbs, 1.25, |c| {
+                render_centered(c, &mut st, 1075.0 / 1.25, 725.0 / 1.25, None);
+            })
+            .unwrap();
+            surf.present_at(hwnd, Some(POINT { x: -2400, y: 0 }), 255)
+                .unwrap();
+            copybox_win::memory::trim_working_set();
+            // Warm 1 frame after trim to establish steady-state active working set
+            surf.render_only(&gfx, &mut thumbs, 1.25, |c| {
+                render_centered(c, &mut st, 1075.0 / 1.25, 725.0 / 1.25, None);
+            })
+            .unwrap();
+            surf.present_at(hwnd, Some(POINT { x: -2400, y: 0 }), 255)
+                .unwrap();
+            let base_mb = mb();
+            let mut peak_mb = base_mb;
+
+            for step in 1..=80u32 {
+                let t = if step <= 40 { step } else { 80 - step + 1 };
+                let w = 1075 + t * 10;
+                let h = 725 + t * 6;
+                surf.ensure_size_for_resize(w, h).unwrap();
+                surf.render_only(&gfx, &mut thumbs, 1.25, |c| {
+                    render_centered(c, &mut st, w as f32 / 1.25, h as f32 / 1.25, None);
+                })
+                .unwrap();
+                surf.present_at(hwnd, Some(POINT { x: -2400, y: 0 }), 255)
+                    .unwrap();
+                peak_mb = peak_mb.max(mb());
+            }
+
+            assert!(
+                peak_mb - base_mb < 10.0,
+                "80-frame drag-resize memory delta too high: base={base_mb:.2} MB, peak={peak_mb:.2} MB"
+            );
+
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+            let _ = std::fs::remove_dir_all(&tmp_dir);
         }
         unsafe {
             CoUninitialize();

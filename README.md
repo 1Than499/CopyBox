@@ -1,20 +1,47 @@
 <div align="center">
 
-# CopyBox 📦 v4.2.0
+# CopyBox 📦 v4.9.0
 
-**纯 Rust 原生打造的 Windows 10 / 11 极简贴边效率抽屉 & 100% 本地离线隐私剪贴板管理器。**  
+**纯 Rust 原生打造的 Windows 10 / 11 极简效率抽屉、跟随鼠标浮窗 & 100% 本地离线隐私剪贴板管理器。**  
 *A blazingly fast, zero-dependency, 100% offline clipboard manager & productivity drawer for Windows 10/11 rewritten in pure Rust + Win32 / Direct2D 1.1 / DirectWrite.*
 
 [![Rust](https://img.shields.io/badge/Rust-Native%20Win32%20%2F%20Direct2D-DEA584?logo=rust&logoColor=white)](https://www.rust-lang.org/)
-[![Zero Dependencies](https://img.shields.io/badge/Single--File-3.12%20MB%20%7C%20Zero%20Runtime-10B981)](#)
+[![Zero Dependencies](https://img.shields.io/badge/Single--File-3.22%20MB%20%7C%20Zero%20Runtime-10B981)](#)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011-0078D4?logo=windows&logoColor=white)](https://microsoft.com/windows)
-[![Release](https://img.shields.io/badge/Release-v4.2.0-success?logo=github&logoColor=white)](https://github.com/1Than499/CopyBox/releases)
+[![Release](https://img.shields.io/badge/Release-v4.9.0-success?logo=github&logoColor=white)](https://github.com/1Than499/CopyBox/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Offline First](https://img.shields.io/badge/Privacy-100%25%20Offline-success.svg)](#)
 
-[ **🚀 v4.2.0 全面进化** ](#-v420-版本更新说明-whats-new-in-v420) | [ **✨ v4.1.0 体验进化** ](#-v410-版本更新说明-whats-new-in-v410) | [ **🦀 v4.0.0 Rust 原生重写** ](#-v400-纯-rust-原生重写大版本更新说明-whats-new-in-v400) | [ **⚡ v3.9.0 极简重构** ](#-v390-版本更新说明-whats-new-in-v390) | [ **🇨🇳 简体中文** ](#-简体中文) | [ **🇺🇸 English** ](#-english)
+[ **🔥 v4.9.0 旗舰进化** ](#-v490-旗舰大版本更新说明-whats-new-in-v490) | [ **🚀 v4.2.0 全面进化** ](#-v420-版本更新说明-whats-new-in-v420) | [ **✨ v4.1.0 体验进化** ](#-v410-版本更新说明-whats-new-in-v410) | [ **🦀 v4.0.0 Rust 原生重写** ](#-v400-纯-rust-原生重写大版本更新说明-whats-new-in-v400) | [ **🇨🇳 简体中文** ](#-简体中文) | [ **🇺🇸 English** ](#-english)
 
 </div>
+
+---
+
+## 🔥 v4.9.0 旗舰大版本更新说明 (What's New in v4.9.0)
+
+**CopyBox v4.9.0** 是纯 Rust 原生引擎发布以来的重磅旗舰大版本，全面拓展“随叫随到、零误触、自由缩放、在线编辑、自由调序”的桌面剪贴板交互范式：
+
+1. **🖱️ 全新第三大窗口模式「跟随鼠标」(Cursor Follow · Beta)**：
+   - **设置 → 通用 → 窗口模式**升级为三态：**`侧边栏` | `居中` | `跟随鼠标 (Beta)`**（全局模式切换热键自动三态循环）；
+   - **彻底零边缘误触**：在「跟随鼠标」模式下完全禁用屏幕贴边滑触，仅在按下全局热键（默认 `Alt + V`）或点击托盘时，直接于鼠标当前位置（或**优先跟随文字输入光标 Caret**）瞬时浮现；
+   - **双样式随心切换**：同时提供 **「精简列表 (Compact)」** 与 **「宽屏网格 (Wide)」** 两种面板样式，设置页与顶栏一键布局按钮均可无缝实时切换，支持 **`光标旁`** / **`居中对准`** 两种对齐方式、多显示器 Per-Monitor DPI 适配与屏幕边缘智能翻转防遮挡。
+2. **📐 全形态自由边缘拖拽缩放 + 空白处零抢焦点拖移 + 极低内存纯软光栅管线**：
+   - **四边四角原生缩放**：**居中**与**跟随鼠标**模式支持全部四边与四角拖拽自由调节宽高，**侧边栏**模式支持拖动内侧边缘自由调节宽度（`320~560px`）并自动锁定贴边；各模式及精简/宽屏尺寸独立持久化，宽屏网格自动按宽度响应式切换 **`1 列 (<540px)` / `2 列 (540~960px)` / `3 列 (≥960px)`** 并联动方向键导航，缩放时右下角浮现实时尺寸胶囊，设置内提供一键 **「重置窗口尺寸」**；
+   - **空白处拖动移窗**：居中与跟随鼠标模式下，按住顶栏或界面任意空白处（卡片间隙、列表底空、边距、底栏空白及设置/弹窗内部空白背景）拖动即可平滑移动窗口，全程 `SWP_NOACTIVATE` **不抢占外部焦点**、零重绘开销（`Esc` / 右键还原原位）；
+   - **彻底根除缩放内存暴涨**：将 `LayeredSurface` 切换至纯软件零驱动滞留 `D2D1_RENDER_TARGET_TYPE_SOFTWARE` 管线 + 256px 分桶池化 + 主窗口零 `ID2D1Layer` 真圆角渲染 + 60FPS 拖拽节流，实测连续 80 帧剧烈缩放峰值内存增量从 `+40 MB` 直降至 `+3~8 MB`，松手即回落至轻盈常态。
+3. **✨ 120FPS 硬件级弹出/收起微动效**：
+   - 基于 `UpdateLayeredWindow` 硬件 `SourceConstantAlpha` 主透明通道与 `DwmFlush()` 垂直同步节拍，弹出 `110ms` 轻盈上浮渐显、收起 `80ms` 极速渐隐，文字零缩放发虚、任意点击/按键 `0ms` 瞬时打断响应（可在 **设置 → 外观 → `弹出与收起微动效`** 随时开关）。
+4. **📝 原生 Direct2D 多行文本在线编辑器 + 自定义卡片备注 + 搜索命中高亮**：
+   - 悬停文本/代码卡片点击编辑图标、右键选择 **「编辑内容」** 或选中后按 **`E` / `F2`** 即可打开原生 Direct2D 多行编辑器：支持自动换行与滚动、鼠标点击/划词/双击选词、`Ctrl+A/C/X/V`、64 级 `Ctrl+Z / Ctrl+Y` 撤销重做、中文输入法 IME 候选窗精准跟随与实时行/字统计；
+   - 内置四项一键文本整理工具（**`格式化 JSON`** / **`去空行`** / **`去首尾空格`** / **`还原原文`**），支持填写自定义短标题备注并醒目展示在卡片顶部，支持 **「保存 (`Ctrl+S`)」/「另存新卡片」/「保存并直贴 (`Ctrl+Enter`)」**；
+   - 搜索历史时在文本、代码、自定义标题、文件名及 OCR 文字中自动绘制柔和主题色命中高亮。
+5. **🔀 卡片拖拽自由换位排序（兼顾软件外 OLE 拖放）**：
+   - 选中或按住任意卡片在软件窗口内拖动即可实时与其他卡片交换位置（支持列表与 1/2/3 列网格双向换位、2D 方向防抖、列表边缘 60FPS 自动滚屏、拖动中滚轮翻页、`Esc`/右键取消），落位槽高亮 + 跟随浮卡实时显示 `#原位 → #新位`，松手原子持久化至 SQLite `SortOrder`（筛选视图调序不打乱隐藏卡片，新复制记录仍自动置顶，置顶区与普通区分区保护）；
+   - 若将卡片继续拖出软件窗口边界外，自动还原窗口内临时预览顺序并**无缝切换为 Windows 原生 OLE 拖放**，照常拖放文本、图片或文件至外部软件。
+6. **🎯 打开自动聚焦搜索框（可选开关）+ 设置页实时搜索**：
+   - **设置 → 通用** 新增 **`打开窗口时自动聚焦搜索框`** 开关（默认关闭以保持零抢焦点默认体验）：开启后呼出即自动激活并聚焦搜索框，且搜索框内直接支持 `↑ / ↓` 方向键选卡 + `Enter` 立即贴入，实现全键盘流盲打速贴；
+   - **设置页顶部常驻置顶搜索栏**（设置页内支持 `Ctrl + F` 快捷聚焦、`Esc` 优先清空），支持中英文与同义词实时模糊过滤全部设置分组。
 
 ---
 
@@ -221,8 +248,8 @@
 ### 📥 绿色便携免安装版下载 (零依赖，双击即用)
 无需安装 `.NET Runtime`、Git 或任何第三方运行库，解压即用，数据默认随程序根目录便携存储，不写系统注册表：
 
-[![Download Portable Zip](https://img.shields.io/badge/下载便携压缩包-CopyBox--v4.2.0--Portable.zip-0078D4?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/1Than499/CopyBox/releases/download/v4.2.0/CopyBox-v4.2.0-Windows-x64-Portable.zip)  
-[![Direct EXE](https://img.shields.io/badge/直接下载单文件-CopyBox.exe%20(v4.2.0%20·%203.12MB)-10B981?style=for-the-badge&logo=rust&logoColor=white)](https://github.com/1Than499/CopyBox/releases/download/v4.2.0/CopyBox.exe)
+[![Download Portable Zip](https://img.shields.io/badge/下载便携压缩包-CopyBox--v4.9.0--Portable.zip-0078D4?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/1Than499/CopyBox/releases/download/v4.9.0/CopyBox-v4.9.0-Windows-x64-Portable.zip)  
+[![Direct EXE](https://img.shields.io/badge/直接下载单文件-CopyBox.exe%20(v4.9.0%20·%203.22MB)-10B981?style=for-the-badge&logo=rust&logoColor=white)](https://github.com/1Than499/CopyBox/releases/download/v4.9.0/CopyBox.exe)
 
 *(历史版本可通过顶部 **Branches** 切换查看对应分支，或查阅右侧 [📦 GitHub Releases 发行版列表](https://github.com/1Than499/CopyBox/releases))*
 
@@ -484,7 +511,7 @@ Windows' built-in clipboard history frequently suffers from sluggish popups, slo
 
 ---
 
-## 🚀 Build from Source (v4.2.0 Rust Native)
+## 🚀 Build from Source (v4.9.0 Rust Native)
 
 ```bash
 git clone https://github.com/1Than499/CopyBox.git
@@ -493,7 +520,7 @@ cargo test --workspace
 cargo build -p copybox-app --release
 ```
 
-The standalone zero-dependency executable (`3.12 MB`) is generated at `copybox-rs/target/release/CopyBox.exe` (and staged at `publish/CopyBox.exe`).
+The standalone zero-dependency executable (`3.22 MB`) is generated at `copybox-rs/target/release/CopyBox.exe` (and staged at `publish/CopyBox.exe`).
 
 ---
 

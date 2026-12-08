@@ -15,6 +15,18 @@ pub struct AppSettings {
     pub hotkey_bindings: BTreeMap<String, String>,
 
     pub window_mode: String,
+    pub cursor_panel_style: String,
+    pub cursor_anchor: String,
+    pub prefer_text_caret: bool,
+    pub auto_focus_search_on_open: bool,
+    pub enable_window_animations: bool,
+    pub sidebar_width_dip: i32,
+    pub centered_width_dip: i32,
+    pub centered_height_dip: i32,
+    pub cursor_compact_width_dip: i32,
+    pub cursor_compact_height_dip: i32,
+    pub cursor_wide_width_dip: i32,
+    pub cursor_wide_height_dip: i32,
     pub close_action: String,
     pub double_click_action: String,
     pub hide_on_deactivate: bool,
@@ -61,6 +73,18 @@ impl Default for AppSettings {
             hotkey_key: "V".to_string(),
             hotkey_bindings: BTreeMap::new(),
             window_mode: "Sidebar".to_string(),
+            cursor_panel_style: "Compact".to_string(),
+            cursor_anchor: "NearCursor".to_string(),
+            prefer_text_caret: true,
+            auto_focus_search_on_open: false,
+            enable_window_animations: true,
+            sidebar_width_dip: 360,
+            centered_width_dip: 860,
+            centered_height_dip: 580,
+            cursor_compact_width_dip: 360,
+            cursor_compact_height_dip: 560,
+            cursor_wide_width_dip: 780,
+            cursor_wide_height_dip: 500,
             close_action: "MinimizeToTray".to_string(),
             double_click_action: "CopyOnly".to_string(),
             hide_on_deactivate: false,
@@ -116,6 +140,42 @@ impl Default for AppSettings {
                 },
             ],
         }
+    }
+}
+
+impl AppSettings {
+    pub fn is_sidebar_mode(&self) -> bool {
+        self.window_mode.eq_ignore_ascii_case("Sidebar")
+    }
+
+    pub fn is_centered_mode(&self) -> bool {
+        self.window_mode.eq_ignore_ascii_case("Centered")
+    }
+
+    pub fn is_cursor_mode(&self) -> bool {
+        self.window_mode.eq_ignore_ascii_case("Cursor")
+    }
+
+    pub fn cursor_uses_wide(&self) -> bool {
+        self.cursor_panel_style.eq_ignore_ascii_case("Wide")
+    }
+
+    pub fn uses_compact_layout(&self) -> bool {
+        self.is_sidebar_mode() || (self.is_cursor_mode() && !self.cursor_uses_wide())
+    }
+
+    pub fn uses_wide_layout(&self) -> bool {
+        !self.uses_compact_layout()
+    }
+
+    pub fn reset_window_sizes(&mut self) {
+        self.sidebar_width_dip = 360;
+        self.centered_width_dip = 860;
+        self.centered_height_dip = 580;
+        self.cursor_compact_width_dip = 360;
+        self.cursor_compact_height_dip = 560;
+        self.cursor_wide_width_dip = 780;
+        self.cursor_wide_height_dip = 500;
     }
 }
 

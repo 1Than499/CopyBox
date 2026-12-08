@@ -1,4 +1,4 @@
-pub const APP_VERSION: &str = "4.2.0";
+pub const APP_VERSION: &str = "4.9.0";
 
 pub mod card_meta;
 pub mod database;
@@ -238,6 +238,147 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn test_v49_settings_compat_and_in_place_card_update() {
+        // Legacy settings.json missing all v4.9.0 fields must deserialize cleanly with sensible defaults
+        let legacy_json = r#"{"WindowMode":"Sidebar","Language":"zh-CN","ThemeMode":"Dark"}"#;
+        let mut s: models::AppSettings = serde_json::from_str(legacy_json).expect("legacy json");
+        assert!(s.is_sidebar_mode());
+        assert_eq!(s.cursor_panel_style, "Compact");
+        assert_eq!(s.cursor_anchor, "NearCursor");
+        assert!(s.prefer_text_caret);
+        assert!(!s.auto_focus_search_on_open);
+        assert!(s.enable_window_animations);
+        assert_eq!(s.sidebar_width_dip, 360);
+        assert_eq!(s.centered_width_dip, 860);
+        assert_eq!(s.centered_height_dip, 580);
+        assert_eq!(s.cursor_compact_width_dip, 360);
+        assert_eq!(s.cursor_compact_height_dip, 560);
+        assert_eq!(s.cursor_wide_width_dip, 780);
+        assert_eq!(s.cursor_wide_height_dip, 500);
+
+        s.window_mode = "Cursor".to_string();
+        assert!(s.is_cursor_mode());
+        assert!(s.uses_compact_layout());
+        s.cursor_panel_style = "Wide".to_string();
+        assert!(s.uses_wide_layout());
+        s.sidebar_width_dip = 480;
+        s.cursor_wide_width_dip = 1040;
+        s.reset_window_sizes();
+        assert_eq!(s.sidebar_width_dip, 360);
+        assert_eq!(s.cursor_wide_width_dip, 780);
+
+        // In-place card content & summary edit preserves IsPinned and CustomTag
+        let dir = temp_dir("v49_edit");
+        let db = DatabaseService::open(&dir).unwrap();
+        let _ = db.add_custom_tag("开发", "#");
+        let mut it = ClipboardItem {
+            item_type: "Text".to_string(),
+            content: "old draft".to_string(),
+            summary: "old draft".to_string(),
+            is_pinned: true,
+            custom_tag: "开发".to_string(),
+            sha256: lan_crypto::sha256_hex(b"old draft"),
+            ..Default::default()
+        };
+        let id = db.insert_item(&mut it).unwrap();
+        let new_content = "{\n  \"env\": \"prod\"\n}";
+        let new_sha = lan_crypto::sha256_hex(new_content.as_bytes());
+        assert!(db
+            .update_item_content_and_summary(id, "Code", new_content, "生产环境配置", &new_sha)
+            .unwrap());
+        let fetched = db.get_item_by_id(id).unwrap().unwrap();
+        assert_eq!(fetched.item_type, "Code");
+        assert_eq!(fetched.content, new_content);
+        assert_eq!(fetched.summary, "生产环境配置");
+        assert_eq!(fetched.sha256, new_sha);
+        assert!(fetched.is_pinned);
+        assert_eq!(fetched.custom_tag, "开发");
+        // Search matches custom summary title too
+        let matched = db.get_recent_items("生产环境", "all", 10).unwrap();
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].id, id);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_card_reorder_persistence_and_filtered_subset() {
+        let dir = temp_dir("v49_reorder");
+        let db = DatabaseService::open(&dir).unwrap();
+        // Clear seeded items for clean ordering assertions
+        let _ = db.clear_all();
+
+        let make_item = |itype: &str, text: &str, pinned: bool| ClipboardItem {
+            item_type: itype.to_string(),
+            content: text.to_string(),
+            summary: text.to_string(),
+            is_pinned: pinned,
+            sha256: lan_crypto::sha256_hex(text.as_bytes()),
+            ..Default::default()
+        };
+
+        let mut p1 = make_item("Text", "pin-1", true);
+        let mut p2 = make_item("Text", "pin-2", true);
+        let mut t1 = make_item("Text", "text-1", false);
+        let mut c1 = make_item("Code", "code-1", false);
+        let mut t2 = make_item("Text", "text-2", false);
+        let mut t3 = make_item("Text", "text-3", false);
+        let p1_id = db.insert_item(&mut p1).unwrap();
+        let p2_id = db.insert_item(&mut p2).unwrap();
+        let t1_id = db.insert_item(&mut t1).unwrap();
+        let c1_id = db.insert_item(&mut c1).unwrap();
+        let t2_id = db.insert_item(&mut t2).unwrap();
+        let t3_id = db.insert_item(&mut t3).unwrap();
+
+        // Initial order: pinned newest-first [p2, p1], then unpinned newest-first [t3, t2, c1, t1]
+        let initial: Vec<i64> = db
+            .get_recent_items("", "all", 20)
+            .unwrap()
+            .into_iter()
+            .map(|x| x.id)
+            .collect();
+        assert_eq!(initial, vec![p2_id, p1_id, t3_id, t2_id, c1_id, t1_id]);
+
+        // 1. Reorder pinned cards: [p1, p2]
+        assert!(db.reorder_items_order(&[p1_id, p2_id]).unwrap());
+        // 2. Reorder only Text unpinned subset [t1, t3, t2] while Code card c1 is hidden!
+        assert!(db.reorder_items_order(&[t1_id, t3_id, t2_id]).unwrap());
+
+        // Verify filtered Text view order and full All view (c1 keeps its original slot!)
+        let text_only: Vec<i64> = db
+            .get_recent_items("", "Text", 20)
+            .unwrap()
+            .into_iter()
+            .map(|x| x.id)
+            .collect();
+        assert_eq!(text_only, vec![p1_id, p2_id, t1_id, t3_id, t2_id]);
+
+        let all_after: Vec<i64> = db
+            .get_recent_items("", "all", 20)
+            .unwrap()
+            .into_iter()
+            .map(|x| x.id)
+            .collect();
+        assert_eq!(all_after, vec![p1_id, p2_id, t1_id, t3_id, c1_id, t2_id]);
+
+        // 3. Persistence across DB reopen + brand new copy still lands at top of unpinned
+        drop(db);
+        let db2 = DatabaseService::open(&dir).unwrap();
+        let mut newest = make_item("Text", "fresh-new", false);
+        let newest_id = db2.insert_item(&mut newest).unwrap();
+        let after_reopen: Vec<i64> = db2
+            .get_recent_items("", "all", 20)
+            .unwrap()
+            .into_iter()
+            .map(|x| x.id)
+            .collect();
+        assert_eq!(
+            after_reopen,
+            vec![p1_id, p2_id, newest_id, t1_id, t3_id, c1_id, t2_id]
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

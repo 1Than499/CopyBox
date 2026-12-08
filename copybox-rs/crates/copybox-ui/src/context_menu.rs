@@ -22,6 +22,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 pub enum CardMenuChoice {
     Copy,
     PastePlain,
+    Edit,
     OpenUrl,
     OpenFile,
     RevealInExplorer,
@@ -53,6 +54,7 @@ const CMD_DELETE: u32 = 1012;
 const CMD_OPEN_FILE: u32 = 1013;
 const CMD_REVEAL_FILE: u32 = 1014;
 const CMD_COPY_FILE_PATH: u32 = 1015;
+const CMD_EDIT: u32 = 1016;
 const CMD_TAG_BASE: u32 = 2000;
 
 fn to_wide(s: &str) -> Vec<u16> {
@@ -87,6 +89,7 @@ pub fn show_card_context_menu(
         add(CMD_COPY, tr(lang, "MenuCopy"));
         if !item.is_image() && !item.is_file() {
             add(CMD_PASTE_PLAIN, tr(lang, "MenuPastePlainText"));
+            add(CMD_EDIT, tr(lang, "MenuEditCard"));
         }
         if item.is_file() {
             add(CMD_COPY_FILE_PATH, tr(lang, "MenuCopyFilePath"));
@@ -183,6 +186,7 @@ pub fn show_card_context_menu(
             0 => None,
             CMD_COPY => Some(CardMenuChoice::Copy),
             CMD_PASTE_PLAIN => Some(CardMenuChoice::PastePlain),
+            CMD_EDIT => Some(CardMenuChoice::Edit),
             CMD_OPEN_URL => Some(CardMenuChoice::OpenUrl),
             CMD_OPEN_FILE => Some(CardMenuChoice::OpenFile),
             CMD_REVEAL_FILE => Some(CardMenuChoice::RevealInExplorer),

@@ -47,9 +47,17 @@ impl DatabaseService {
         if item.created_at.trim().is_empty() {
             item.created_at = now_iso_string();
         }
+        let next_sort: i64 = guard
+            .conn
+            .query_row(
+                "SELECT COALESCE(MAX(SortOrder), 0) + 1000 FROM ClipboardItems",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(1000);
         guard.conn.execute(
-            "INSERT INTO ClipboardItems (ItemType, Content, Summary, SourceApp, SourceProcess, CreatedAt, IsPinned, CharCount, Sha256, CustomTag, OcrText)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            "INSERT INTO ClipboardItems (ItemType, Content, Summary, SourceApp, SourceProcess, CreatedAt, IsPinned, CharCount, Sha256, CustomTag, OcrText, SortOrder)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 item.item_type,
                 item.content,
@@ -62,6 +70,7 @@ impl DatabaseService {
                 item.sha256,
                 item.custom_tag,
                 item.ocr_text,
+                next_sort,
             ],
         )?;
         let id = guard.conn.last_insert_rowid();
@@ -120,7 +129,7 @@ impl DatabaseService {
             "SELECT Id, ItemType, Content, Summary, SourceApp, SourceProcess, CreatedAt, IsPinned, CharCount, Sha256, CustomTag, OcrText
              FROM ClipboardItems
              {where_clause}
-             ORDER BY IsPinned DESC, CreatedAt DESC, Id DESC
+             ORDER BY IsPinned DESC, SortOrder DESC, CreatedAt DESC, Id DESC
              LIMIT {limit}"
         );
 
@@ -210,9 +219,17 @@ impl DatabaseService {
             source_process.to_string()
         };
 
+        let next_sort: i64 = guard
+            .conn
+            .query_row(
+                "SELECT COALESCE(MAX(SortOrder), 0) + 1000 FROM ClipboardItems",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(1000);
         guard.conn.execute(
-            "UPDATE ClipboardItems SET CreatedAt = ?1, SourceApp = ?2, SourceProcess = ?3 WHERE Id = ?4",
-            params![now, next_app, next_proc, item.id],
+            "UPDATE ClipboardItems SET CreatedAt = ?1, SourceApp = ?2, SourceProcess = ?3, SortOrder = ?4 WHERE Id = ?5",
+            params![now, next_app, next_proc, next_sort, item.id],
         )?;
 
         item.created_at = now;
@@ -233,6 +250,90 @@ impl DatabaseService {
         } else {
             Ok(None)
         }
+    }
+
+    pub fn update_item_content_and_summary(
+        &self,
+        id: i64,
+        item_type: &str,
+        content: &str,
+        summary: &str,
+        sha256: &str,
+    ) -> rusqlite::Result<bool> {
+        let guard = self.inner.lock().unwrap();
+        let char_count = content.chars().count() as i64;
+        let changed = guard.conn.execute(
+            "UPDATE ClipboardItems
+             SET ItemType = ?1, Content = ?2, Summary = ?3, CharCount = ?4, Sha256 = ?5
+             WHERE Id = ?6",
+            params![item_type, content, summary, char_count, sha256, id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Persists a user-reordered sequence of card IDs (in top-to-bottom display order,
+    /// i.e. descending `SortOrder`) by reassigning their existing `SortOrder` slots cleanly
+    /// without disturbing hidden/filtered-out items.
+    pub fn reorder_items_order(&self, ordered_ids: &[i64]) -> rusqlite::Result<bool> {
+        if ordered_ids.len() < 2 {
+            return Ok(false);
+        }
+        let mut guard = self.inner.lock().unwrap();
+        let tx = guard.conn.transaction()?;
+
+        let mut valid_ids: Vec<i64> = Vec::with_capacity(ordered_ids.len());
+        let mut slots: Vec<i64> = Vec::with_capacity(ordered_ids.len());
+        {
+            let mut stmt = tx.prepare("SELECT COALESCE(SortOrder, 0) FROM ClipboardItems WHERE Id = ?1")?;
+            for &id in ordered_ids {
+                if let Some(s) = stmt.query_row(params![id], |r| r.get::<_, i64>(0)).optional()? {
+                    valid_ids.push(id);
+                    slots.push(s);
+                }
+            }
+        }
+        if valid_ids.len() < 2 {
+            return Ok(false);
+        }
+
+        slots.sort_unstable_by(|a, b| b.cmp(a));
+        let strictly_desc = slots.windows(2).all(|w| w[0] > w[1]);
+        if !strictly_desc {
+            // Renormalize entire table cleanly if any duplicate/zero SortOrder values existed
+            let all_ids: Vec<i64> = {
+                let mut stmt = tx.prepare(
+                    "SELECT Id FROM ClipboardItems ORDER BY COALESCE(SortOrder, 0) ASC, CreatedAt ASC, Id ASC",
+                )?;
+                let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
+                rows.filter_map(Result::ok).collect()
+            };
+            {
+                let mut upd = tx.prepare("UPDATE ClipboardItems SET SortOrder = ?1 WHERE Id = ?2")?;
+                for (i, id) in all_ids.into_iter().enumerate() {
+                    upd.execute(params![(i as i64 + 1) * 1000, id])?;
+                }
+            }
+            slots.clear();
+            {
+                let mut stmt = tx.prepare("SELECT COALESCE(SortOrder, 0) FROM ClipboardItems WHERE Id = ?1")?;
+                for &id in &valid_ids {
+                    if let Some(s) = stmt.query_row(params![id], |r| r.get::<_, i64>(0)).optional()? {
+                        slots.push(s);
+                    }
+                }
+            }
+            slots.sort_unstable_by(|a, b| b.cmp(a));
+        }
+
+        {
+            let mut upd = tx.prepare("UPDATE ClipboardItems SET SortOrder = ?1 WHERE Id = ?2")?;
+            for (&id, &slot) in valid_ids.iter().zip(slots.iter()) {
+                upd.execute(params![slot, id])?;
+            }
+        }
+
+        tx.commit()?;
+        Ok(true)
     }
 
     pub fn delete_item(&self, id: i64) -> rusqlite::Result<()> {
@@ -340,6 +441,15 @@ impl DatabaseService {
             )?;
         }
 
+        let mut next_sort: i64 = guard
+            .conn
+            .query_row(
+                "SELECT COALESCE(MAX(SortOrder), 0) FROM ClipboardItems",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+
         for s in snippets {
             if s.content.is_empty() || s.is_image() {
                 continue;
@@ -374,9 +484,10 @@ impl DatabaseService {
             } else {
                 s.content.chars().count() as i64
             };
+            next_sort += 1000;
             guard.conn.execute(
-                "INSERT INTO ClipboardItems (ItemType, Content, Summary, SourceApp, SourceProcess, CreatedAt, IsPinned, CharCount, Sha256, CustomTag, OcrText)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, '')",
+                "INSERT INTO ClipboardItems (ItemType, Content, Summary, SourceApp, SourceProcess, CreatedAt, IsPinned, CharCount, Sha256, CustomTag, OcrText, SortOrder)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, '', ?11)",
                 params![
                     itype,
                     s.content,
@@ -388,6 +499,7 @@ impl DatabaseService {
                     chars,
                     s.sha256,
                     s.custom_tag,
+                    next_sort,
                 ],
             )?;
             added += 1;
@@ -545,7 +657,8 @@ fn open_inner(storage_dir: &Path) -> rusqlite::Result<DbInner> {
              CharCount INTEGER DEFAULT 0,
              Sha256 TEXT,
              CustomTag TEXT DEFAULT '',
-             OcrText TEXT DEFAULT ''
+             OcrText TEXT DEFAULT '',
+             SortOrder INTEGER DEFAULT 0
          );
 
          CREATE TABLE IF NOT EXISTS CustomTags (
@@ -580,6 +693,7 @@ fn open_inner(storage_dir: &Path) -> rusqlite::Result<DbInner> {
 fn ensure_v3_columns(conn: &Connection) -> rusqlite::Result<()> {
     let mut has_tag = false;
     let mut has_ocr = false;
+    let mut has_sort_order = false;
     {
         let mut stmt = conn.prepare("PRAGMA table_info(ClipboardItems)")?;
         let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
@@ -588,6 +702,8 @@ fn ensure_v3_columns(conn: &Connection) -> rusqlite::Result<()> {
                 has_tag = true;
             } else if col.eq_ignore_ascii_case("OcrText") {
                 has_ocr = true;
+            } else if col.eq_ignore_ascii_case("SortOrder") {
+                has_sort_order = true;
             }
         }
     }
@@ -597,8 +713,32 @@ fn ensure_v3_columns(conn: &Connection) -> rusqlite::Result<()> {
     if !has_ocr {
         conn.execute("ALTER TABLE ClipboardItems ADD COLUMN OcrText TEXT DEFAULT ''", [])?;
     }
+    if !has_sort_order {
+        conn.execute("ALTER TABLE ClipboardItems ADD COLUMN SortOrder INTEGER DEFAULT 0", [])?;
+        let ids: Vec<i64> = {
+            let mut stmt =
+                conn.prepare("SELECT Id FROM ClipboardItems ORDER BY CreatedAt ASC, Id ASC")?;
+            let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
+            rows.filter_map(Result::ok).collect()
+        };
+        if !ids.is_empty() {
+            let tx = conn.unchecked_transaction()?;
+            {
+                let mut upd =
+                    tx.prepare("UPDATE ClipboardItems SET SortOrder = ?1 WHERE Id = ?2")?;
+                for (i, id) in ids.into_iter().enumerate() {
+                    upd.execute(params![(i as i64 + 1) * 1000, id])?;
+                }
+            }
+            tx.commit()?;
+        }
+    }
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_items_custom_tag ON ClipboardItems(CustomTag)",
+        [],
+    )?;
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_items_pinned_sort ON ClipboardItems(IsPinned DESC, SortOrder DESC, CreatedAt DESC, Id DESC)",
         [],
     )?;
     Ok(())
@@ -613,23 +753,23 @@ fn seed_if_empty(conn: &Connection) -> rusqlite::Result<()> {
     let seeds = [
         (
             "Code",
-            "{\n  \"app\": \"CopyBox\",\n  \"version\": \"4.2.0\",\n  \"engine\": \"Rust + Direct2D\"\n}",
+            "{\n  \"app\": \"CopyBox\",\n  \"version\": \"4.9.0\",\n  \"engine\": \"Rust + Direct2D\"\n}",
             "[代码] JSON Config",
             "VS Code",
             "Code.exe",
         ),
         (
             "Text",
-            "欢迎使用 CopyBox v4.2.0 纯 Rust 原生版：极速启动、零运行时依赖、100% 本地离线。",
-            "欢迎使用 CopyBox v4.2.0 纯 Rust 原生版",
+            "欢迎使用 CopyBox v4.9.0 纯 Rust 原生版：极速启动、跟随鼠标浮窗、自由缩放与在线文本编辑。",
+            "欢迎使用 CopyBox v4.9.0 纯 Rust 原生版",
             "CopyBox",
             "CopyBox.exe",
         ),
     ];
-    for (itype, content, summary, app, proc_name) in seeds {
+    for (idx, (itype, content, summary, app, proc_name)) in seeds.into_iter().enumerate() {
         conn.execute(
-            "INSERT INTO ClipboardItems (ItemType, Content, Summary, SourceApp, SourceProcess, CreatedAt, IsPinned, CharCount, Sha256, CustomTag, OcrText)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8, '', '')",
+            "INSERT INTO ClipboardItems (ItemType, Content, Summary, SourceApp, SourceProcess, CreatedAt, IsPinned, CharCount, Sha256, CustomTag, OcrText, SortOrder)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8, '', '', ?9)",
             params![
                 itype,
                 content,
@@ -639,6 +779,7 @@ fn seed_if_empty(conn: &Connection) -> rusqlite::Result<()> {
                 now,
                 content.chars().count() as i64,
                 Uuid::new_v4().simple().to_string(),
+                (idx as i64 + 1) * 1000,
             ],
         )?;
     }

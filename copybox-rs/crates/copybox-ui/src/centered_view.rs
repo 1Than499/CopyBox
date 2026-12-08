@@ -8,9 +8,10 @@ use crate::sidebar_view::{
 };
 use crate::state::{ActiveOverlay, AppState, FocusedField, UiAction};
 use crate::widgets::{
-    draw_card, draw_drop_hover_overlay, draw_external_batch_bar, draw_icon_btn,
-    draw_multi_select_bar, draw_pill_btn, draw_scrollbar, draw_text_input, draw_toast,
-    draw_toolbar_icon_btn, draw_window_chrome, multi_select_bar_height, ThemeRuntime,
+    draw_beta_badge, draw_card, draw_card_drag_ghost, draw_drop_hover_overlay,
+    draw_external_batch_bar, draw_icon_btn, draw_multi_select_bar, draw_pill_btn,
+    draw_resize_badge, draw_scrollbar, draw_text_input, draw_toast, draw_toolbar_icon_btn,
+    draw_window_chrome, multi_select_bar_height, ThemeRuntime,
 };
 
 pub fn render_centered(
@@ -22,6 +23,8 @@ pub fn render_centered(
 ) {
     st.hit_zones.clear();
     st.hit_clip_stack.clear();
+    st.card_rects.clear();
+    st.list_viewport = RectF::default();
     st.hovered_card_idx = None;
     st.hovered_card_rect = None;
     let th = ThemeRuntime::from_state(st);
@@ -29,18 +32,21 @@ pub fn render_centered(
     let lang = st.lang().to_string();
     let corner_r = 12.0;
 
-    // Clear outside R-corners to true alpha=0 transparency, then clip ALL content (every theme + wallpaper + header + footer + overlays!) to crisp 12px R-corners!
+    // Clear outside R-corners to true alpha=0 transparency; zero-layer rounded primitives
+    // (FillRoundedRectangle + top/bottom-rounded header/footer + BitmapBrush wallpaper) deliver
+    // razor-sharp anti-aliased 12px R-corners with ZERO ID2D1Layer offscreen bitmap allocations!
     c.clear(Rgba::new(0, 0, 0, 0));
-    let masked = c.push_rounded_clip(bounds, corner_r);
     draw_window_chrome(c, st, &th, bounds, corner_r);
+
+    let is_cursor = st.settings_mgr.settings.is_cursor_mode();
 
     // 1. Header bar (46px)
     let header_h = 46.0;
-    c.fill_rect(RectF::new(0.0, 0.0, dip_w, header_h), th.header_bg);
+    c.fill_top_rounded(RectF::new(0.0, 0.0, dip_w, header_h), corner_r, th.header_bg);
     c.draw_line(0.0, header_h - 0.5, dip_w, header_h - 0.5, 1.0, th.border);
 
     // Draggable header area (excluding right icon buttons)
-    let drag_r = RectF::new(0.0, 0.0, dip_w - 160.0, header_h);
+    let drag_r = RectF::new(0.0, 0.0, (dip_w - if is_cursor { 196.0 } else { 160.0 }).max(80.0), header_h);
     st.push_hit(drag_r, UiAction::DragWindowHeader, false);
 
     // Unified Concept-A layered glass clipboard logo mark + title
@@ -96,84 +102,185 @@ pub fn render_centered(
         true,
     );
 
-    // Right controls: LAN, Quick Theme, Settings, Minimize, Close
+    // Right controls:
+    // - Centered: [LAN] [Theme] [Settings] [Minimize] [Close]
+    // - Cursor (Wide): [LAN] [Theme] [LayoutSwitch] [Pin] [Settings] [Close]
     let by = 10.0;
     let bs = 26.0;
     let mut rx = dip_w - 12.0;
     let close_r = RectF::new(rx - bs, by, bs, bs);
     rx -= bs + 4.0;
-    let min_r = RectF::new(rx - bs, by, bs, bs);
-    rx -= bs + 4.0;
-    let set_r = RectF::new(rx - bs, by, bs, bs);
-    rx -= bs + 4.0;
-    let thm_r = RectF::new(rx - bs, by, bs, bs);
-    rx -= bs + 4.0;
-    let lan_r = RectF::new(rx - bs, by, bs, bs);
+    if is_cursor {
+        let set_r = RectF::new(rx - bs, by, bs, bs);
+        rx -= bs + 4.0;
+        let pin_r = RectF::new(rx - bs, by, bs, bs);
+        rx -= bs + 4.0;
+        let lay_r = RectF::new(rx - bs, by, bs, bs);
+        rx -= bs + 4.0;
+        let thm_r = RectF::new(rx - bs, by, bs, bs);
+        rx -= bs + 4.0;
+        let lan_r = RectF::new(rx - bs, by, bs, bs);
+        let beta_w = (c.gfx.measure_text_width("Beta", FontRole::Ui10) + 12.0).clamp(34.0, 48.0);
+        let beta_r = RectF::new(lan_r.x - 8.0 - beta_w, (header_h - 17.0) * 0.5, beta_w, 17.0);
+        draw_beta_badge(c, &th, beta_r);
 
-    draw_icon_btn(
-        c,
-        st,
-        &th,
-        lan_r,
-        IconKind::Phone,
-        st.lan_server.is_some(),
-        false,
-        hover_pt.map(|(x, y)| lan_r.contains(x, y)).unwrap_or(false),
-        UiAction::ToggleLanOverlay,
-    );
-    draw_icon_btn(
-        c,
-        st,
-        &th,
-        thm_r,
-        if th.spec.is_light {
-            IconKind::Moon
-        } else {
-            IconKind::Sun
-        },
-        false,
-        false,
-        hover_pt.map(|(x, y)| thm_r.contains(x, y)).unwrap_or(false),
-        UiAction::QuickToggleTheme,
-    );
-    draw_icon_btn(
-        c,
-        st,
-        &th,
-        set_r,
-        IconKind::Settings,
-        st.overlay == ActiveOverlay::CenteredSettings,
-        false,
-        hover_pt.map(|(x, y)| set_r.contains(x, y)).unwrap_or(false),
-        UiAction::OpenSettings,
-    );
-    draw_icon_btn(
-        c,
-        st,
-        &th,
-        min_r,
-        IconKind::Minimize,
-        false,
-        false,
-        hover_pt.map(|(x, y)| min_r.contains(x, y)).unwrap_or(false),
-        UiAction::MinimizeWindow,
-    );
-    draw_icon_btn(
-        c,
-        st,
-        &th,
-        close_r,
-        IconKind::Close,
-        false,
-        true,
-        hover_pt.map(|(x, y)| close_r.contains(x, y)).unwrap_or(false),
-        UiAction::CloseWindow,
-    );
+        draw_icon_btn(
+            c,
+            st,
+            &th,
+            lan_r,
+            IconKind::Phone,
+            st.lan_server.is_some(),
+            false,
+            hover_pt.map(|(x, y)| lan_r.contains(x, y)).unwrap_or(false),
+            UiAction::ToggleLanOverlay,
+        );
+        draw_icon_btn(
+            c,
+            st,
+            &th,
+            thm_r,
+            if th.spec.is_light {
+                IconKind::Moon
+            } else {
+                IconKind::Sun
+            },
+            false,
+            false,
+            hover_pt.map(|(x, y)| thm_r.contains(x, y)).unwrap_or(false),
+            UiAction::QuickToggleTheme,
+        );
+        draw_icon_btn(
+            c,
+            st,
+            &th,
+            lay_r,
+            IconKind::LayoutSwitch,
+            false,
+            false,
+            hover_pt.map(|(x, y)| lay_r.contains(x, y)).unwrap_or(false),
+            UiAction::ToggleCursorPanelStyle,
+        );
+        draw_icon_btn(
+            c,
+            st,
+            &th,
+            pin_r,
+            IconKind::Pin,
+            st.is_pinned,
+            false,
+            hover_pt.map(|(x, y)| pin_r.contains(x, y)).unwrap_or(false),
+            UiAction::TogglePinWindow,
+        );
+        draw_icon_btn(
+            c,
+            st,
+            &th,
+            set_r,
+            IconKind::Settings,
+            st.overlay == ActiveOverlay::CenteredSettings
+                || st.overlay == ActiveOverlay::CenteredHotkeys,
+            false,
+            hover_pt.map(|(x, y)| set_r.contains(x, y)).unwrap_or(false),
+            UiAction::OpenSettings,
+        );
+        draw_icon_btn(
+            c,
+            st,
+            &th,
+            close_r,
+            IconKind::Close,
+            false,
+            true,
+            hover_pt.map(|(x, y)| close_r.contains(x, y)).unwrap_or(false),
+            UiAction::CloseWindow,
+        );
+    } else {
+        let min_r = RectF::new(rx - bs, by, bs, bs);
+        rx -= bs + 4.0;
+        let set_r = RectF::new(rx - bs, by, bs, bs);
+        rx -= bs + 4.0;
+        let thm_r = RectF::new(rx - bs, by, bs, bs);
+        rx -= bs + 4.0;
+        let lan_r = RectF::new(rx - bs, by, bs, bs);
 
-    // 2. Toolbar: Search + Category Pills + Scratchpad
+        draw_icon_btn(
+            c,
+            st,
+            &th,
+            lan_r,
+            IconKind::Phone,
+            st.lan_server.is_some(),
+            false,
+            hover_pt.map(|(x, y)| lan_r.contains(x, y)).unwrap_or(false),
+            UiAction::ToggleLanOverlay,
+        );
+        draw_icon_btn(
+            c,
+            st,
+            &th,
+            thm_r,
+            if th.spec.is_light {
+                IconKind::Moon
+            } else {
+                IconKind::Sun
+            },
+            false,
+            false,
+            hover_pt.map(|(x, y)| thm_r.contains(x, y)).unwrap_or(false),
+            UiAction::QuickToggleTheme,
+        );
+        draw_icon_btn(
+            c,
+            st,
+            &th,
+            set_r,
+            IconKind::Settings,
+            st.overlay == ActiveOverlay::CenteredSettings
+                || st.overlay == ActiveOverlay::CenteredHotkeys,
+            false,
+            hover_pt.map(|(x, y)| set_r.contains(x, y)).unwrap_or(false),
+            UiAction::OpenSettings,
+        );
+        draw_icon_btn(
+            c,
+            st,
+            &th,
+            min_r,
+            IconKind::Minimize,
+            false,
+            false,
+            hover_pt.map(|(x, y)| min_r.contains(x, y)).unwrap_or(false),
+            UiAction::MinimizeWindow,
+        );
+        draw_icon_btn(
+            c,
+            st,
+            &th,
+            close_r,
+            IconKind::Close,
+            false,
+            true,
+            hover_pt.map(|(x, y)| close_r.contains(x, y)).unwrap_or(false),
+            UiAction::CloseWindow,
+        );
+    }
+
+    // 2. Toolbar: Search + Category Pills + Multi/Batch/Scratchpad (responsive 1-row or 2-row when narrow!)
     let pad = 16.0;
     let mut y = header_h + 12.0;
-    let search_w = (dip_w * 0.34).clamp(220.0, 310.0);
+    let btn_w = 30.0;
+    let btn_gap = 5.0;
+    let note_r = RectF::new(dip_w - pad - btn_w, y, btn_w, 32.0);
+    let ext_r = RectF::new(note_r.x - btn_gap - btn_w, y, btn_w, 32.0);
+    let multi_r = RectF::new(ext_r.x - btn_gap - btn_w, y, btn_w, 32.0);
+
+    let wide_toolbar = dip_w >= 580.0;
+    let search_w = if wide_toolbar {
+        (dip_w * 0.34).clamp(210.0, 310.0)
+    } else {
+        (multi_r.x - 8.0 - pad).max(120.0)
+    };
     let search_r = RectF::new(pad, y, search_w, 32.0);
     let search_state = st.search_input.clone();
     draw_text_input(
@@ -192,12 +299,6 @@ pub fn render_centered(
         let h = hover_pt.map(|(x, y)| clr_r.contains(x, y)).unwrap_or(false);
         draw_icon_btn(c, st, &th, clr_r, IconKind::Close, false, false, h, UiAction::ClearSearch);
     }
-
-    let btn_w = 30.0;
-    let btn_gap = 5.0;
-    let note_r = RectF::new(dip_w - pad - btn_w, y, btn_w, 32.0);
-    let ext_r = RectF::new(note_r.x - btn_gap - btn_w, y, btn_w, 32.0);
-    let multi_r = RectF::new(ext_r.x - btn_gap - btn_w, y, btn_w, 32.0);
 
     let multi_active = st.multi_select_mode || !st.selected_card_ids.is_empty();
     draw_toolbar_icon_btn(
@@ -231,10 +332,17 @@ pub fn render_centered(
         UiAction::ToggleScratchpad,
     );
 
-    let pills_x = search_r.x + search_r.w + 12.0;
-    let pills_r = RectF::new(pills_x, y + 4.0, (multi_r.x - 10.0 - pills_x).max(80.0), 24.0);
-    draw_category_pills(c, st, &th, pills_r, hover_pt);
-    y += 42.0;
+    if wide_toolbar {
+        let pills_x = search_r.x + search_r.w + 12.0;
+        let pills_r = RectF::new(pills_x, y + 4.0, (multi_r.x - 10.0 - pills_x).max(80.0), 24.0);
+        draw_category_pills(c, st, &th, pills_r, hover_pt);
+        y += 42.0;
+    } else {
+        y += 40.0;
+        let pills_r = RectF::new(pad, y, (dip_w - pad * 2.0).max(100.0), 24.0);
+        draw_category_pills(c, st, &th, pills_r, hover_pt);
+        y += 32.0;
+    }
 
     // External Batch Copy active status banner
     if st.external_batch_active {
@@ -352,12 +460,20 @@ pub fn render_centered(
         y += 38.0;
     }
 
-    // 3. 2-Column Virtualized Card Grid
+    // 3. Responsive 1/2/3-Column Virtualized Card Grid
     let footer_h = 30.0;
     let grid_r = RectF::new(0.0, y, dip_w, (dip_h - footer_h - y).max(60.0));
-    let cols = 2usize;
+    st.list_viewport = grid_r;
+    let cols = if dip_w < 540.0 {
+        1usize
+    } else if dip_w >= 960.0 {
+        3usize
+    } else {
+        2usize
+    };
+    st.wide_cols = cols;
     let gap = 10.0;
-    let col_w = (dip_w - pad * 2.0 - gap) * 0.5;
+    let col_w = ((dip_w - pad * 2.0 - gap * (cols as f32 - 1.0)) / cols as f32).max(160.0);
     let card_h = (122.0 * (1.0 + (c.gfx.font_scale - 1.0) * 0.65))
         .clamp(108.0, 158.0)
         .round();
@@ -394,17 +510,8 @@ pub fn render_centered(
 
     // 4. Footer Bar (30px)
     let footer_r = RectF::new(0.0, dip_h - footer_h, dip_w, footer_h);
-    c.fill_rect(footer_r, th.header_bg);
+    c.fill_bottom_rounded(footer_r, corner_r, th.header_bg);
     c.draw_line(0.0, footer_r.y + 0.5, dip_w, footer_r.y + 0.5, 1.0, th.border);
-
-    c.draw_text(
-        tr(&lang, "BottomTips"),
-        RectF::new(16.0, footer_r.y, dip_w - 200.0, footer_h),
-        FontRole::Ui105,
-        th.text_secondary,
-        TextAlign::Left,
-        true,
-    );
 
     let mem_str = st.memory_text.clone();
     let mem_w = c.gfx.measure_text_width(&mem_str, FontRole::Mono10) + 12.0;
@@ -433,6 +540,18 @@ pub fn render_centered(
         true,
     );
 
+    let tips_w = (mem_r.x - 96.0 - 16.0).max(0.0);
+    if tips_w >= 88.0 {
+        c.draw_text(
+            tr(&lang, "BottomTips"),
+            RectF::new(16.0, footer_r.y, tips_w, footer_h),
+            FontRole::Ui105,
+            th.text_secondary,
+            TextAlign::Left,
+            true,
+        );
+    }
+
     // 5. Centered Settings / Hotkeys Drawer Overlay (shares 100% of settings state & live preview!)
     if st.overlay == ActiveOverlay::CenteredSettings || st.overlay == ActiveOverlay::CenteredHotkeys {
         let is_hotkeys = st.overlay == ActiveOverlay::CenteredHotkeys;
@@ -442,7 +561,8 @@ pub fn render_centered(
         c.fill_rounded(bounds, 12.0, Rgba::new(0, 0, 0, dim_a));
         st.push_hit(bounds, UiAction::CloseSettings, false);
 
-        let dw = if is_hotkeys { 430.0 } else { 386.0 };
+        let base_dw: f32 = if is_hotkeys { 430.0 } else { 386.0 };
+        let dw = base_dw.min((dip_w - 20.0).max(260.0));
         let dr = RectF::new(dip_w - dw - 10.0, 10.0, dw, dip_h - 20.0);
         c.fill_rounded(dr, 10.0, th.spec.canvas.with_alpha(drawer_a));
         c.stroke_rounded(dr.inset(0.5), 10.0, 1.0, th.border);
@@ -538,11 +658,10 @@ pub fn render_centered(
 
     draw_active_overlay(c, st, &th, bounds, hover_pt);
     draw_drop_hover_overlay(c, st, &th, bounds, corner_r);
+    draw_resize_badge(c, st, &th, bounds);
+    draw_card_drag_ghost(c, st, &th, bounds);
     draw_toast(c, st, &th, bounds);
 
-    if masked {
-        c.pop_rounded_clip();
-    }
     // Crisp anti-aliased 1px outer border along the true 12px R-corner perimeter (concentric radius = corner_r - 0.5)
     c.stroke_rounded(bounds.inset(0.5), corner_r - 0.5, 1.0, th.border);
 }

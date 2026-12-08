@@ -80,4 +80,61 @@ mod tests {
         assert_eq!(fake_dib[3], 255);
         assert_eq!(fake_dib[7], 255);
     }
+
+    #[test]
+    fn test_cursor_popup_rect_flip_clamp_and_hidpi() {
+        use windows::Win32::Foundation::{POINT, RECT};
+        let mon = window_fx::MonitorBounds {
+            monitor_rect: RECT {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            },
+            work_rect: RECT {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1032, // 48px Taskbar at bottom
+            },
+            dpi_scale_x: 1.5,
+            dpi_scale_y: 1.5,
+        };
+
+        // 1. Center of monitor, NearCursor: places cleanly to bottom-right of cursor
+        let (x, y, w, h) = window_fx::compute_cursor_popup_rect_in_bounds(
+            POINT { x: 400, y: 200 },
+            mon,
+            360.0,
+            560.0,
+            false,
+        );
+        assert_eq!(w, 540); // 360 * 1.5
+        assert_eq!(h, 840); // 560 * 1.5
+        assert!(x > 400 && x + w <= 1920);
+        assert!(y >= 0 && y + h <= 1032);
+
+        // 2. Near bottom-right corner: flips left & clamps above Taskbar (never clips!)
+        let (x2, y2, w2, h2) = window_fx::compute_cursor_popup_rect_in_bounds(
+            POINT { x: 1880, y: 1000 },
+            mon,
+            360.0,
+            560.0,
+            false,
+        );
+        assert!(x2 < 1880 && x2 >= 0);
+        assert!(x2 + w2 <= 1920);
+        assert!(y2 >= 0 && y2 + h2 <= 1032);
+
+        // 3. CenterOnCursor near top-left edge: clamps cleanly inside work_rect
+        let (x3, y3, w3, h3) = window_fx::compute_cursor_popup_rect_in_bounds(
+            POINT { x: 20, y: 20 },
+            mon,
+            780.0,
+            500.0,
+            true,
+        );
+        assert!(x3 >= 0 && x3 + w3 <= 1920);
+        assert!(y3 >= 0 && y3 + h3 <= 1032);
+    }
 }

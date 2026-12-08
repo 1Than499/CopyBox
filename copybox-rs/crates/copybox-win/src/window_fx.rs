@@ -10,8 +10,8 @@ use windows::Win32::Graphics::Dwm::{
     DWMWCP_DONOTROUND, DWMWCP_ROUND,
 };
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-    MONITOR_DEFAULTTOPRIMARY,
+    ClientToScreen, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
 };
 use windows::Win32::System::Threading::{
     GetCurrentProcessId, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW,
@@ -23,9 +23,9 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, BringWindowToTop, GetClassNameW, GetCursorPos, GetForegroundWindow,
-    GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
-    SetForegroundWindow, SetWindowLongPtrW, ShowWindow, ASFW_ANY, GWL_EXSTYLE, SW_RESTORE, SW_SHOW,
-    WS_EX_NOACTIVATE,
+    GetGUIThreadInfo, GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
+    IsIconic, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, ASFW_ANY, GUITHREADINFO,
+    GWL_EXSTYLE, SW_RESTORE, SW_SHOW, WS_EX_NOACTIVATE,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -56,6 +56,144 @@ pub fn get_window_rect(hwnd: HWND) -> Option<RECT> {
             None
         }
     }
+}
+
+pub fn get_monitor_bounds_at_point(pt: POINT) -> MonitorBounds {
+    unsafe {
+        let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !hmon.is_invalid() && GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            let (mut dx, mut dy) = (96u32, 96u32);
+            let _ = GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+            let sx = if dx > 0 { dx as f64 / 96.0 } else { 1.0 };
+            let sy = if dy > 0 { dy as f64 / 96.0 } else { 1.0 };
+            return MonitorBounds {
+                monitor_rect: mi.rcMonitor,
+                work_rect: mi.rcWork,
+                dpi_scale_x: sx,
+                dpi_scale_y: sy,
+            };
+        }
+        get_target_monitor_bounds("Primary")
+    }
+}
+
+/// Fast (< 0.05ms), non-blocking probe for the active text caret screen position in the foreground app.
+/// Uses `GetGUIThreadInfo` + `ClientToScreen` (never attaches thread input or blocks on hung apps).
+/// Returns `None` for apps that do not expose a Win32 caret (e.g. games, some Electron/WebGL views).
+pub fn get_active_text_caret_screen_pos() -> Option<POINT> {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return None;
+        }
+        let mut pid = 0u32;
+        let tid = GetWindowThreadProcessId(fg, Some(&mut pid));
+        if tid == 0 || pid == GetCurrentProcessId() {
+            return None;
+        }
+        let mut gui = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        if GetGUIThreadInfo(tid, &mut gui).is_err() {
+            return None;
+        }
+        if gui.hwndCaret.0.is_null() {
+            return None;
+        }
+        let rc = gui.rcCaret;
+        if rc.left == 0 && rc.top == 0 && rc.right == 0 && rc.bottom == 0 {
+            return None;
+        }
+        let mut pt = POINT {
+            x: rc.left,
+            y: rc.bottom.max(rc.top),
+        };
+        if !ClientToScreen(gui.hwndCaret, &mut pt).as_bool() {
+            return None;
+        }
+        // Sanity check: caret must fall within (or closely near) the foreground window bounds
+        if let Some(fg_rc) = get_window_rect(fg) {
+            let pad = 64;
+            if pt.x < fg_rc.left - pad
+                || pt.x > fg_rc.right + pad
+                || pt.y < fg_rc.top - pad
+                || pt.y > fg_rc.bottom + pad
+            {
+                return None;
+            }
+        }
+        Some(pt)
+    }
+}
+
+/// Resolves the wakeup anchor point for `Cursor` mode: prefers active text caret if enabled and valid,
+/// falling back cleanly with zero delay to the current mouse cursor position.
+pub fn resolve_cursor_wakeup_anchor(prefer_caret: bool) -> (POINT, bool) {
+    if prefer_caret {
+        if let Some(caret) = get_active_text_caret_screen_pos() {
+            return (caret, true);
+        }
+    }
+    let pt = get_cursor_pos().unwrap_or(POINT { x: 400, y: 300 });
+    (pt, false)
+}
+
+/// Pure geometric placement for `Cursor` popup inside a monitor's `work_rect` with smart edge flipping
+/// and guaranteed anti-clip clamping.
+pub fn compute_cursor_popup_rect_in_bounds(
+    anchor_pt: POINT,
+    mon: MonitorBounds,
+    dip_w: f32,
+    dip_h: f32,
+    center_on_anchor: bool,
+) -> (i32, i32, i32, i32) {
+    let dpi = mon.dpi_scale_x.max(1.0) as f32;
+    let wr = mon.work_rect;
+    let margin = (8.0 * dpi).round() as i32;
+    let max_w = (wr.right - wr.left - margin * 2).max(260);
+    let max_h = (wr.bottom - wr.top - margin * 2).max(260);
+    let w = ((dip_w * dpi).round() as i32).clamp(260, max_w);
+    let h = ((dip_h * dpi).round() as i32).clamp(260, max_h);
+
+    let (mut x, mut y) = if center_on_anchor {
+        (anchor_pt.x - w / 2, anchor_pt.y - h / 2)
+    } else {
+        let off_x = (12.0 * dpi).round() as i32;
+        let off_y = (14.0 * dpi).round() as i32;
+        let mut px = anchor_pt.x + off_x;
+        let mut py = anchor_pt.y + off_y;
+        if px + w > wr.right - margin {
+            px = anchor_pt.x - w - off_x;
+        }
+        if py + h > wr.bottom - margin {
+            py = anchor_pt.y - h - off_y;
+        }
+        (px, py)
+    };
+
+    let min_x = wr.left + margin;
+    let max_x = (wr.right - margin - w).max(min_x);
+    let min_y = wr.top + margin;
+    let max_y = (wr.bottom - margin - h).max(min_y);
+    x = x.clamp(min_x, max_x);
+    y = y.clamp(min_y, max_y);
+    (x, y, w, h)
+}
+
+pub fn compute_cursor_popup_rect(
+    anchor_pt: POINT,
+    dip_w: f32,
+    dip_h: f32,
+    center_on_anchor: bool,
+) -> (MonitorBounds, i32, i32, i32, i32) {
+    let mon = get_monitor_bounds_at_point(anchor_pt);
+    let (x, y, w, h) = compute_cursor_popup_rect_in_bounds(anchor_pt, mon, dip_w, dip_h, center_on_anchor);
+    (mon, x, y, w, h)
 }
 
 pub fn get_target_monitor_bounds(strategy: &str) -> MonitorBounds {
