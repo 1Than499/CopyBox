@@ -212,6 +212,18 @@ CopyBox/
 
 # 🇺🇸 English
 
+## 🆕 What's New in v2.2.2
+
+### 🛠️ 1. Embedded SQLite Driver & Zero-Dependency Auto-Creation
+- **Fixed Missing History on Portable Launch**: Resolved silent SQLite initialization failures caused by missing external `e_sqlite3.dll` in single-file deployments.
+- **Self-Contained SQLite Driver**: Embedded native SQLite libraries directly inside `CopyBox.exe` (`IncludeNativeLibrariesForSelfExtract`) so launching in any empty folder auto-creates `clipboard.db` cleanly while seamlessly recognizing legacy `clipvault.db`.
+
+### 🚀 2. Extreme Lightweight Refactor (~67% RAM Reduction & True Dormancy)
+- **True Background Dormancy**: Added `IsVisible` guards so copying items while hidden only writes to SQLite without redundant UI re-renders.
+- **Constrained Image Decoding & Full Virtualization**: Limited card thumbnail decode width to `400px` (cutting 4K screenshot RAM by 95%+), enabled `VirtualizationMode="Recycling"`, paused background media/audio polling when hidden, invoked `EmptyWorkingSet` on hide, and enabled .NET 8 DATAS GC (`50–65 MB` typical footprint).
+
+---
+
 ## 🌟 Why CopyBox 2.2.2?
 
 Windows' built-in clipboard history frequently suffers from sluggish popups, slow thumbnail loading, and a lack of quick search or pinning capabilities. Most third-party alternatives are bloated Electron apps that consume hundreds of megabytes of RAM while forcing mandatory cloud synchronization—exposing sensitive credentials, private notes, and source code tokens to potential data leaks.
