@@ -219,6 +219,26 @@ CopyBox/
 
 # 🇺🇸 English
 
+## 🔥 What's New in v3.0.0
+
+### 1. 🖼️ Windows Native Offline OCR & Visual Image Search
+- **0 MB Extra Dependencies, 100% Offline**: Integrates Windows 10/11's built-in `Windows.Media.Ocr` engine to index screenshot text in ~20–50ms completely offline (with CJK spacing cleanup) and store it in SQLite.
+- **Search Text Inside Screenshots**: Typing any keyword in the search bar matches text inside saved screenshots with a **`🔍 OCR Match`** badge; click **`[ 📝 Extract Text ]`** on any image card to copy its plain text instantly.
+
+### 2. 📱 Offline LAN Quick Drop & Encrypted Cross-Device Sync
+- **Scan-to-Share Without Any Mobile App**: Click **`📱`** in the top bar to spin up an on-demand local HTTP server with an in-memory ISO/IEC 18004 QR code. Scan on the same Wi-Fi to send text/photos from phone to PC clipboard or copy PC history to your phone.
+- **AES-256-GCM Peer Sync & Standard User Safe**: Supports PBKDF2-SHA256 + AES-256-GCM encrypted LAN sync, masks sensitive items on the mobile page, runs on user-mode `TcpListener` (`28560–28575`) with one-time session tokens, and frees ports immediately when stopped.
+
+### 3. 🏷️ Dynamic Category Tag Pills & Smart Template Macros
+- **Horizontal Scrollable Tag Bar**: Scroll horizontally over category pills with your mouse wheel, click **`[ ＋ ]`** to create custom Emoji tag groups, and protect tagged & pinned items from Clear History.
+- **Single-Pass Template Macros**: Supports `{{date}}`, `{{time}}`, `{{datetime}}`, `{{year}}`, `{{weekday}}`, `{{guid}}`, and `{{clipboard}}` expanded safely in a single pass on copy/paste/drop.
+
+### 4. ✨ Windows 11 Native Mica/Acrylic & Micro-Audio Feedback
+- **Hardware DWM Backdrops**: Switch between Classic Acrylic, Windows 11 Native Mica, and Windows 11 Native Acrylic (with graceful Win10 fallback).
+- **0 KB In-Memory Synthesized Audio**: Soft procedural 16-bit PCM cues for capture, drawer open, and paste confirmation—automatically muted during fullscreen gaming DND.
+
+---
+
 ## 🌟 Why CopyBox 3.0.0?
 
 Windows' built-in clipboard history frequently suffers from sluggish popups, slow thumbnail loading, and a lack of quick search or pinning capabilities. Most third-party alternatives are bloated Electron apps that consume hundreds of megabytes of RAM while forcing mandatory cloud synchronization—exposing sensitive credentials, private notes, and source code tokens to potential data leaks.
