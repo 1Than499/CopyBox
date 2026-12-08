@@ -69,11 +69,11 @@
 
 # 🇨🇳 简体中文
 
-## 🌟 为什么选择 CopyBox 3.0.0？
+## 🌟 为什么选择 CopyBox 3.1.5？
 
 在日常使用 Windows 时，自带的剪贴板历史经常呼出迟缓、图片加载卡顿、缺少快速搜索和常用内容置顶功能；而市面上大多数第三方剪贴板工具不仅体积臃肿（基于 Electron 动辄占用几百兆内存），甚至强制捆绑云端同步，让密码、API Token、私信记录等极度敏感的数据面临泄露风险。
 
-**CopyBox 3.0.0 全面进化**，它不仅是一个极速轻量的离线隐私剪贴板，更是 Windows 桌面边缘优雅的 **多屏自适应生产力抽屉**：
+**CopyBox 3.1.5 全面进化**，它不仅是一个极速轻量的离线隐私剪贴板，更是 Windows 桌面边缘优雅的 **多屏自适应生产力抽屉**：
 1. **绝对隐私，100% 纯本地离线 + 敏感信息自动遮罩**：不发起任何网络请求、不收集任何用户遥测，所有历史数据物理留存在本地磁盘；自动识别 API Key、密码、银行卡、身份证、手机号并在卡片上安全打码，防止录屏、投屏或旁人窥屏泄密；
 2. **多显示器智能跨屏 & 左右贴边自由定制**：支持 **跟随鼠标所在显示器唤醒（智能多屏）** 或 **固定主显示器唤醒**，内置 Per-Monitor DPI 独立缩放适配；支持 **屏幕右侧贴边** 与 **屏幕左侧贴边** 一键切换；
 3. **全屏防误触与游戏“免打扰模式”**：自动感知 Direct3D 独占全屏游戏、无边框全屏游戏/视频/演示并暂停鼠标边缘唤醒，杜绝打游戏甩鼠标误触弹窗，同时支持托盘与设置面板一键开启强制免打扰；
@@ -204,7 +204,7 @@ dotnet publish -c Release -r win-x64 --self-contained false -p:PublishSingleFile
 
 ## 📁 本地数据目录规范
 
-CopyBox v3.0.0 默认采用便携式根目录存储（与 `CopyBox.exe` 同目录），当你使用默认路径或自定义保存路径后，会在本地维护清晰的数据拓扑：
+CopyBox v3.1.5 默认采用便携式根目录存储（与 `CopyBox.exe` 同目录），当你使用默认路径或自定义保存路径后，会在本地维护清晰的数据拓扑：
 
 ```text
 CopyBox/
@@ -223,11 +223,36 @@ CopyBox/
 
 # 🇺🇸 English
 
-## 🌟 Why CopyBox 3.0.0?
+## ✨ What's New in v3.1.5
+
+### 1. 🔄 Duplicate Auto-Promotion + Max History Limit & Orphan Image Cleanup
+- **Smart Deduplication**: Re-copying identical content (by `Sha256`) automatically promotes the existing entry to the top while preserving its Pin status and Custom Tag.
+- **Automatic History Pruning**: Configurable unpinned/untagged history cap (`200 / 500 / 1000 / 2000 / Unlimited`) that also cleans up unreferenced screenshot files in `images/`.
+
+### 2. 🔑 Customizable Privacy Blacklist
+- Exposed password-manager auto-ignore toggle plus a **custom excluded process list** (comma-separated) so sensitive apps are skipped completely.
+
+### 3. 🎨 Smart Card Enhancements & 📌 Floating Pin-to-Screen Window
+- **Color Swatches & One-Click URLs**: Renders rounded color previews for `#HEX` / `RGB(A)` values and adds a quick-open `🌐` button for HTTP(S) links.
+- **Plain-Text Paste & JSON Formatting**: Press `Shift + Enter` (or right-click) to strip formatting on paste; right-click JSON cards to pretty-format and copy.
+- **Pin Image to Screen**: Click `📍` on image cards to float a frameless, always-on-top overlay (drag to move, wheel to zoom `25%–350%`, `Ctrl + Wheel` for opacity, double-click / `Esc` to close and free memory).
+
+### 4. ⚡ Interactive Prompt Template Macros `{{input:Field}}`
+- Supports `{{input:FieldName}}` and `{{input:FieldName=Default}}` prompts that pop up a minimal parameter dialog on copy/paste and expand cleanly into the target window.
+
+### 5. ⌨️ Per-Action Global Hotkeys + System Quick Tiles
+- Bind independent global hotkeys to custom Quick Actions, plus three new system dashboard tiles: **Toggle Windows Dark/Light Theme**, **Mute/Unmute Microphone**, and **Clear System Clipboard**.
+
+### 6. 🔍 Batch Offline OCR Backfill + Portable Profile Export/Import
+- Added cancellable background OCR backfilling for older screenshots and `.copybox.json` selective backup/merge packages for tags, pinned/tagged snippets, custom actions, and core settings.
+
+---
+
+## 🌟 Why CopyBox 3.1.5?
 
 Windows' built-in clipboard history frequently suffers from sluggish popups, slow thumbnail loading, and a lack of quick search or pinning capabilities. Most third-party alternatives are bloated Electron apps that consume hundreds of megabytes of RAM while forcing mandatory cloud synchronization—exposing sensitive credentials, private notes, and source code tokens to potential data leaks.
 
-**CopyBox 3.0.0 is a major milestone release**: combining a lightweight, 100% offline privacy clipboard manager with **Native Offline OCR**, **Phone-to-PC QR LAN Quick Drop**, **Dynamic Tag Pills & Smart Template Macros**, and **Windows 11 Native Mica/Acrylic Backdrops**.
+**CopyBox 3.1.5 is a major milestone release**: combining a lightweight, 100% offline privacy clipboard manager with **Native Offline OCR**, **Phone-to-PC QR LAN Quick Drop**, **Dynamic Tag Pills & Smart Template Macros**, and **Windows 11 Native Mica/Acrylic Backdrops**.
 
 1. **🖼️ Native Offline OCR & Visual Image Search**: Powered by Windows' built-in `Windows.Media.Ocr` engine (0MB extra binary size, 100% offline). Automatically indexes text inside copied screenshots so you can search for images by typing any word inside them, or click **`[ 📝 Extract Text ]`** on any image card to copy its text;
 2. **📱 Phone-to-PC QR Code LAN Quick Drop & AES-256-GCM Sync**: Click **`📱`** in the top bar to display an offline QR code generated in-memory. Scan with your phone camera/browser on the same Wi-Fi to send text or photos directly to your PC clipboard or copy PC items to your phone—zero app install required on mobile, zero cloud servers;
