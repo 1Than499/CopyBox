@@ -72,17 +72,17 @@
 
 # 🇨🇳 简体中文
 
-## 🌟 为什么选择 CopyBox 3.0.0？
+## 🌟 为什么选择 CopyBox 4.2.0？
 
 在日常使用 Windows 时，自带的剪贴板历史经常呼出迟缓、图片加载卡顿、缺少快速搜索和常用内容置顶功能；而市面上大多数第三方剪贴板工具不仅体积臃肿（基于 Electron 动辄占用几百兆内存），甚至强制捆绑云端同步，让密码、API Token、私信记录等极度敏感的数据面临泄露风险。
 
-**CopyBox 3.0.0 全面进化**，它不仅是一个极速轻量的离线隐私剪贴板，更是 Windows 桌面边缘优雅的 **多屏自适应生产力抽屉**：
+**CopyBox 4.2.0 全面进化**，它不仅是一个极速轻量的离线隐私剪贴板，更是 Windows 桌面边缘优雅的 **多屏自适应生产力抽屉**：
 1. **绝对隐私，100% 纯本地离线 + 敏感信息自动遮罩**：不发起任何网络请求、不收集任何用户遥测，所有历史数据物理留存在本地磁盘；自动识别 API Key、密码、银行卡、身份证、手机号并在卡片上安全打码，防止录屏、投屏或旁人窥屏泄密；
 2. **多显示器智能跨屏 & 左右贴边自由定制**：支持 **跟随鼠标所在显示器唤醒（智能多屏）** 或 **固定主显示器唤醒**，内置 Per-Monitor DPI 独立缩放适配；支持 **屏幕右侧贴边** 与 **屏幕左侧贴边** 一键切换；
 3. **全屏防误触与游戏“免打扰模式”**：自动感知 Direct3D 独占全屏游戏、无边框全屏游戏/视频/演示并暂停鼠标边缘唤醒，杜绝打游戏甩鼠标误触弹窗，同时支持托盘与设置面板一键开启强制免打扰；
 4. **开箱即用真便携，数据默认存放在程序根目录**：默认将配置与数据库保存在程序所在根目录，拷入移动硬盘随插随用；同时也支持自由绑定到 **OneDrive / Dropbox / 坚果云** 目录实现零成本私有云同步；
 5. **双重视图架构 & 双形态 100% 同源互通**：集成 `[ 📋 剪贴板中心 ]` 与 `[ ⚡ 快捷看板 ]` 药丸切换，支持 v2.0 侧边栏抽屉与 v1.0 经典居中浮窗无缝切换，所有设置实时双向同步；
-6. **原生 120FPS 极速性能与刀锋级画质**：100% 纯原生 .NET 8 + WPF 矢量渲染引擎，无第三方重型 UI 库累赘，冷启动飞快，常驻内存极低，毫秒级响应。
+6. **原生 120FPS 极速性能与刀锋级画质**：100% 纯原生 Rust + Win32 / Direct2D 1.1 / DirectWrite 矢量渲染引擎，零运行时依赖，冷启动仅数毫秒，后台静默内存极低。
 
 ---
 
@@ -212,7 +212,7 @@ dotnet publish -c Release -r win-x64 --self-contained false -p:PublishSingleFile
 
 ## 📁 本地数据目录规范
 
-CopyBox v3.0.0 默认采用便携式根目录存储（与 `CopyBox.exe` 同目录），当你使用默认路径或自定义保存路径后，会在本地维护清晰的数据拓扑：
+CopyBox v4.2.0 默认采用便携式根目录存储（与 `CopyBox.exe` 同目录），当你使用默认路径或自定义保存路径后，会在本地维护清晰的数据拓扑：
 
 ```text
 CopyBox/
@@ -231,11 +231,32 @@ CopyBox/
 
 # 🇺🇸 English
 
-## 🌟 Why CopyBox 3.0.0?
+## 🚀 What's New in v4.2.0
+
+1. **⌨️ Full Custom Shortcut Manager (33 Bindable Actions)**:
+   - Dedicated **Settings → Hotkeys** panel (shared across Sidebar & Centered modes) covering **16 global hotkeys** and **17 in-app shortcuts**, with live keycap recording, OS/internal conflict checks, per-item clear, and one-click reset.
+2. **🔠 Global Font Size Scaling (`85%`–`140%`)**:
+   - Live slider & 4 presets in **Settings → Appearance** plus **`Ctrl + Wheel`**, `Ctrl + =`, `Ctrl + -`, and `Ctrl + 0` inside the window, using dual-curve DirectWrite scaling with adaptive card heights and preview sizing.
+3. **💧 Translucent Background with 100% Crisp Opaque Text**:
+   - Replaced whole-window `LWA_ALPHA` with unified **32-bit premultiplied per-pixel alpha (`UpdateLayeredWindow(ULW_ALPHA)`)**, double-layer opacity compensation, and high-contrast frosted toolbar chips so backgrounds can go up to `85%` transparent while text and icons remain `Alpha = 255` razor-sharp.
+4. **📌 Centered Mode Minimizes to Taskbar on Blur**:
+   - With `Hide on Deactivate` enabled in Centered mode, clicking outside, pressing `Esc`, or pasting cleanly minimizes to the Windows Taskbar (`SW_SHOWMINNOACTIVE`) instead of retracting to the tray.
+5. **🎯 Zero-Focus-Steal Wakeup (Fixes Explorer `F2` Rename Interruption)**:
+   - Uses `WS_EX_NOACTIVATE` + `MA_NOACTIVATE` with on-demand focus activation (only when clicking an input box or recording a hotkey) plus a lightweight hotkey-wake keyboard hook so opening CopyBox or pasting never steals focus from active inputs or Explorer rename fields.
+6. **📁 Rich File Cards & Dedicated `Files` Filter**:
+   - Prioritizes local & UNC file/folder capture (`CF_HDROP`), displaying vector file/folder icons, formatted sizes, parent folders, and **`Missing`** badges, with right-click Open / Reveal in Explorer / Copy Path and `Shift + Enter` path-only paste.
+7. **🖱️ Explorer-Grade Bidirectional COM Drag & Drop**:
+   - Outbound file/image drag uses Windows native **`SHCreateDataObject`** (`CF_HDROP`, `Shell IDList Array`, `FileNameW`, `Preferred DropEffect`, `CF_DIB`, plus multi-file batch drag); inbound `IDropTarget` (`RegisterDragDrop`) captures dropped files or text directly into CopyBox.
+8. **🛡️ UIPI Awareness, One-Click Admin Restart & `Alt + Drag` Drop-Paste**:
+   - Automatically detects Windows UIPI cross-privilege blocks with a one-click **Restart as Administrator** option in Tray/Settings; hold **`Alt` + Drag** any card to aim with a crosshair (`✚`) and release over any input (Electron/VS Code chat, Windows Terminal, WeChat, etc.) to auto-focus and paste.
+
+---
+
+## 🌟 Why CopyBox 4.2.0?
 
 Windows' built-in clipboard history frequently suffers from sluggish popups, slow thumbnail loading, and a lack of quick search or pinning capabilities. Most third-party alternatives are bloated Electron apps that consume hundreds of megabytes of RAM while forcing mandatory cloud synchronization—exposing sensitive credentials, private notes, and source code tokens to potential data leaks.
 
-**CopyBox 3.0.0 is a major milestone release**: combining a lightweight, 100% offline privacy clipboard manager with **Native Offline OCR**, **Phone-to-PC QR LAN Quick Drop**, **Dynamic Tag Pills & Smart Template Macros**, and **Windows 11 Native Mica/Acrylic Backdrops**.
+**CopyBox 4.2.0 is a major milestone release**: combining a lightweight, 100% offline privacy clipboard manager with **Native Offline OCR**, **Phone-to-PC QR LAN Quick Drop**, **Dynamic Tag Pills & Smart Template Macros**, and **Windows 11 Native Mica/Acrylic Backdrops**.
 
 1. **🖼️ Native Offline OCR & Visual Image Search**: Powered by Windows' built-in `Windows.Media.Ocr` engine (0MB extra binary size, 100% offline). Automatically indexes text inside copied screenshots so you can search for images by typing any word inside them, or click **`[ 📝 Extract Text ]`** on any image card to copy its text;
 2. **📱 Phone-to-PC QR Code LAN Quick Drop & AES-256-GCM Sync**: Click **`📱`** in the top bar to display an offline QR code generated in-memory. Scan with your phone camera/browser on the same Wi-Fi to send text or photos directly to your PC clipboard or copy PC items to your phone—zero app install required on mobile, zero cloud servers;
