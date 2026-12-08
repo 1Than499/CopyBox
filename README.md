@@ -204,6 +204,24 @@ CopyBox/
 
 # 🇺🇸 English
 
+## 🆕 What's New in v2.1
+
+### 🛠️ Core Fixes & UX Upgrades
+1. **🖱️ Right-Edge Hover Auto-Wake When Collapsed**:
+   - Added a millisecond-response right screen-edge hot-zone detector. When the sidebar is collapsed, simply move your cursor to the right edge of the screen to smoothly slide it out; when unpinned (`🔓`), moving the cursor away automatically hides it.
+2. **⚡ Fixed First-Time Settings Crash**:
+   - Removed third-party UI font-stream dependencies incompatible with single-file packaging, rebuilt with 100% native WPF vector Fluent styles, and hardened initialization lifecycle locks for zero-crash, instant Settings access.
+3. **📁 True Portable Root Storage by Default**:
+   - Stores `settings.json`, local SQLite database (`clipvault.db`), and image/wallpaper caches directly alongside `CopyBox.exe`, making the entire folder plug-and-play from any USB drive.
+4. **🔄 100% Shared Settings Between Classic Centered & Sidebar Modes**:
+   - Unified all preferences (6 themes, custom wallpaper, background transparency, storage path & SQLite stats, close behavior, double-click action) with real-time two-way sync across both window modes.
+5. **🎨 Fixed Background Transparency Semantics & 120FPS Smooth Dragging**:
+   - `0%` now means fully opaque and sliding right (`0% ~ 85%`) smoothly increases background translucency while keeping foreground text and icons 100% crisp, powered by in-place DirectX brush alpha updates and debounced disk writes.
+6. **🧩 Automatic Native `.exe` Icon Extraction for Quick Actions**:
+   - Adding an executable (`.exe`) to the Quick Dashboard automatically extracts and renders its crisp native system icon (custom Emoji still overrides when provided).
+
+---
+
 ## 🌟 Why CopyBox 2.1?
 
 Windows' built-in clipboard history frequently suffers from sluggish popups, slow thumbnail loading, and a lack of quick search or pinning capabilities. Most third-party alternatives are bloated Electron apps that consume hundreds of megabytes of RAM while forcing mandatory cloud synchronization—exposing sensitive credentials, private notes, and source code tokens to potential data leaks.
