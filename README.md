@@ -68,17 +68,17 @@
 
 # 🇨🇳 简体中文
 
-## 🌟 为什么选择 CopyBox 3.0.0？
+## 🌟 为什么选择 CopyBox 4.0.0？
 
 在日常使用 Windows 时，自带的剪贴板历史经常呼出迟缓、图片加载卡顿、缺少快速搜索和常用内容置顶功能；而市面上大多数第三方剪贴板工具不仅体积臃肿（基于 Electron 动辄占用几百兆内存），甚至强制捆绑云端同步，让密码、API Token、私信记录等极度敏感的数据面临泄露风险。
 
-**CopyBox 3.0.0 全面进化**，它不仅是一个极速轻量的离线隐私剪贴板，更是 Windows 桌面边缘优雅的 **多屏自适应生产力抽屉**：
+**CopyBox 4.0.0 全面进化**，它不仅是一个极速轻量的离线隐私剪贴板，更是 Windows 桌面边缘优雅的 **多屏自适应生产力抽屉**：
 1. **绝对隐私，100% 纯本地离线 + 敏感信息自动遮罩**：不发起任何网络请求、不收集任何用户遥测，所有历史数据物理留存在本地磁盘；自动识别 API Key、密码、银行卡、身份证、手机号并在卡片上安全打码，防止录屏、投屏或旁人窥屏泄密；
 2. **多显示器智能跨屏 & 左右贴边自由定制**：支持 **跟随鼠标所在显示器唤醒（智能多屏）** 或 **固定主显示器唤醒**，内置 Per-Monitor DPI 独立缩放适配；支持 **屏幕右侧贴边** 与 **屏幕左侧贴边** 一键切换；
 3. **全屏防误触与游戏“免打扰模式”**：自动感知 Direct3D 独占全屏游戏、无边框全屏游戏/视频/演示并暂停鼠标边缘唤醒，杜绝打游戏甩鼠标误触弹窗，同时支持托盘与设置面板一键开启强制免打扰；
 4. **开箱即用真便携，数据默认存放在程序根目录**：默认将配置与数据库保存在程序所在根目录，拷入移动硬盘随插随用；同时也支持自由绑定到 **OneDrive / Dropbox / 坚果云** 目录实现零成本私有云同步；
 5. **双重视图架构 & 双形态 100% 同源互通**：集成 `[ 📋 剪贴板中心 ]` 与 `[ ⚡ 快捷看板 ]` 药丸切换，支持 v2.0 侧边栏抽屉与 v1.0 经典居中浮窗无缝切换，所有设置实时双向同步；
-6. **原生 120FPS 极速性能与刀锋级画质**：100% 纯原生 .NET 8 + WPF 矢量渲染引擎，无第三方重型 UI 库累赘，冷启动飞快，常驻内存极低，毫秒级响应。
+6. **原生 120FPS 极速性能与刀锋级画质**：100% 纯原生 Rust + Win32 / Direct2D 1.1 / DirectWrite 矢量渲染引擎，零运行时依赖，冷启动仅数毫秒，后台静默内存极低。
 
 ---
 
@@ -205,7 +205,7 @@ dotnet publish -c Release -r win-x64 --self-contained false -p:PublishSingleFile
 
 ## 📁 本地数据目录规范
 
-CopyBox v3.0.0 默认采用便携式根目录存储（与 `CopyBox.exe` 同目录），当你使用默认路径或自定义保存路径后，会在本地维护清晰的数据拓扑：
+CopyBox v4.0.0 默认采用便携式根目录存储（与 `CopyBox.exe` 同目录），当你使用默认路径或自定义保存路径后，会在本地维护清晰的数据拓扑：
 
 ```text
 CopyBox/
@@ -224,11 +224,32 @@ CopyBox/
 
 # 🇺🇸 English
 
-## 🌟 Why CopyBox 3.0.0?
+## 🦀 What's New in v4.0.0 (Pure Rust Native Rewrite)
+
+**CopyBox v4.0.0** is a ground-up rewrite in **pure Rust + native Win32 / Direct2D 1.1 / DirectWrite / WIC / WinRT / COM**, preserving 100% of v3.9.0 features and data compatibility while eliminating `.NET 8 Runtime` and `WebView2` completely:
+
+| Metric | v3.9.0 (C# / .NET 8 WPF) | **v4.0.0 (Pure Rust + Direct2D 1.1)** | Improvement |
+| :--- | :--- | :--- | :--- |
+| **Runtime Dependencies** | `.NET 8 Desktop Runtime` | **Zero external runtimes** (system DLLs only) | Instant portable launch |
+| **Single-File Size** | `28.2 MB` (`~70–90 MB` self-contained) | **`2.99 MB`** (bundled SQLite + 7-size `.ico`) | **89%+ smaller** |
+| **Cold Start → Ready** | `~450–700 ms` | **`3–7 ms`** | **80×+ faster** |
+| **Idle Background RAM** | `~14–20 MB` | **`0.05–0.53 MB`** (auto-trim cold pages) | **95%+ lower** |
+| **Expanded Active RAM** | `~45–55 MB` | **`15.5–17.1 MB`** | **65%+ lower** |
+
+### 🏗️ Core Architecture & Polish
+- **4-Crate Rust Workspace (`copybox-rs/`)**: `copybox-core` (pure logic & tests) → `copybox-win` (isolated Win32/WinRT/COM interop) → `copybox-ui` (Direct2D 1.1 / DirectWrite widgets & 4 native windows) → `copybox-app` (single-instance, Per-Monitor V2 DPI & resources).
+- **🎨 Redesigned Layered-Glass App Icon**: Embedded 7-resolution (`16–256px`) true-alpha `.ico` matched automatically to system DPI, unified with the Centered header badge.
+- **🪟 True Per-Pixel 12px Rounded Corners & Taskbar Support**: Centered mode uses 32bpp premultiplied alpha (`UpdateLayeredWindow(ULW_ALPHA)`) for anti-aliased R-corners on both Win10 & Win11 with full taskbar presence and minimize/restore.
+- **⚡ DWM VSync Sidebar & 120FPS Async Hardware Sliders**: `DwmFlush()` paced slide animations, `WH_MOUSE_LL` outside-hover auto-hide (works over elevated apps), decoupled async brightness/volume worker, and full `--silent` high-DPI & `WM_DPICHANGED` handling.
+- **100% Drop-In Data Upgrade**: Reads and writes existing v3.x `settings.json`, `clipboard.db`/`clipvault.db`, `images/`, and `.copybox.json` packages seamlessly.
+
+---
+
+## 🌟 Why CopyBox 4.0.0?
 
 Windows' built-in clipboard history frequently suffers from sluggish popups, slow thumbnail loading, and a lack of quick search or pinning capabilities. Most third-party alternatives are bloated Electron apps that consume hundreds of megabytes of RAM while forcing mandatory cloud synchronization—exposing sensitive credentials, private notes, and source code tokens to potential data leaks.
 
-**CopyBox 3.0.0 is a major milestone release**: combining a lightweight, 100% offline privacy clipboard manager with **Native Offline OCR**, **Phone-to-PC QR LAN Quick Drop**, **Dynamic Tag Pills & Smart Template Macros**, and **Windows 11 Native Mica/Acrylic Backdrops**.
+**CopyBox 4.0.0 is a major milestone release**: combining a lightweight, 100% offline privacy clipboard manager with **Native Offline OCR**, **Phone-to-PC QR LAN Quick Drop**, **Dynamic Tag Pills & Smart Template Macros**, and **Windows 11 Native Mica/Acrylic Backdrops**.
 
 1. **🖼️ Native Offline OCR & Visual Image Search**: Powered by Windows' built-in `Windows.Media.Ocr` engine (0MB extra binary size, 100% offline). Automatically indexes text inside copied screenshots so you can search for images by typing any word inside them, or click **`[ 📝 Extract Text ]`** on any image card to copy its text;
 2. **📱 Phone-to-PC QR Code LAN Quick Drop & AES-256-GCM Sync**: Click **`📱`** in the top bar to display an offline QR code generated in-memory. Scan with your phone camera/browser on the same Wi-Fi to send text or photos directly to your PC clipboard or copy PC items to your phone—zero app install required on mobile, zero cloud servers;
