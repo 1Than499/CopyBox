@@ -13,6 +13,7 @@ pub struct AppSettings {
     pub hotkey_modifiers: String,
     pub hotkey_key: String,
     pub hotkey_bindings: BTreeMap<String, String>,
+    pub takeover_win_v: bool,
 
     pub window_mode: String,
     pub cursor_panel_style: String,
@@ -28,6 +29,7 @@ pub struct AppSettings {
     pub cursor_wide_width_dip: i32,
     pub cursor_wide_height_dip: i32,
     pub close_action: String,
+    pub single_click_paste: bool,
     pub double_click_action: String,
     pub hide_on_deactivate: bool,
 
@@ -50,11 +52,13 @@ pub struct AppSettings {
     pub enable_fullscreen_dnd: bool,
     pub is_manual_dnd_mode: bool,
     pub dock_edge: String,
+    pub sidebar_edge_delay_ms: i32,
     pub sidebar_height_percent: i32,
     pub sidebar_vertical_align: String,
     pub monitor_strategy: String,
     pub auto_mask_sensitive_data: bool,
     pub enable_hover_preview: bool,
+    pub show_actions_module: bool,
     pub multi_copy_separator: String,
 
     pub backdrop_material: String,
@@ -72,6 +76,7 @@ impl Default for AppSettings {
             hotkey_modifiers: "Alt".to_string(),
             hotkey_key: "V".to_string(),
             hotkey_bindings: BTreeMap::new(),
+            takeover_win_v: false,
             window_mode: "Sidebar".to_string(),
             cursor_panel_style: "Compact".to_string(),
             cursor_anchor: "NearCursor".to_string(),
@@ -86,6 +91,7 @@ impl Default for AppSettings {
             cursor_wide_width_dip: 780,
             cursor_wide_height_dip: 500,
             close_action: "MinimizeToTray".to_string(),
+            single_click_paste: true,
             double_click_action: "CopyOnly".to_string(),
             hide_on_deactivate: false,
             theme_mode: "Dark".to_string(),
@@ -104,11 +110,13 @@ impl Default for AppSettings {
             enable_fullscreen_dnd: true,
             is_manual_dnd_mode: false,
             dock_edge: "Right".to_string(),
+            sidebar_edge_delay_ms: 100,
             sidebar_height_percent: 100,
             sidebar_vertical_align: "Center".to_string(),
             monitor_strategy: "FollowCursor".to_string(),
             auto_mask_sensitive_data: true,
             enable_hover_preview: true,
+            show_actions_module: true,
             multi_copy_separator: "\n".to_string(),
             backdrop_material: "Default".to_string(),
             enable_sound_effects: false,
@@ -166,6 +174,10 @@ impl AppSettings {
 
     pub fn uses_wide_layout(&self) -> bool {
         !self.uses_compact_layout()
+    }
+
+    pub fn effective_sidebar_edge_delay_ms(&self) -> u32 {
+        self.sidebar_edge_delay_ms.clamp(0, 2000) as u32
     }
 
     pub fn reset_window_sizes(&mut self) {

@@ -1,3 +1,4 @@
+use copybox_core::card_meta::FileCardMeta;
 use copybox_core::hotkeys::{count_bound_hotkeys, effective_binding, HotkeyAction};
 use copybox_core::i18n::{tr, tr_fmt1, tr_fmt2, tr_fmt3};
 use copybox_core::models::ClipboardItem;
@@ -7,14 +8,19 @@ use crate::gfx::{Canvas, FontRole, RectF, TextAlign};
 use crate::icons::{draw_icon, IconKind};
 use crate::state::{ActiveOverlay, AppState, FocusedField, SidebarView, UiAction};
 use crate::widgets::{
-    custom_card_title, draw_beta_badge, draw_card, draw_card_drag_ghost, draw_drop_hover_overlay,
-    draw_external_batch_bar, draw_icon_btn, draw_multi_select_bar, draw_multiline_editor,
-    draw_pill_btn, draw_resize_badge, draw_scrollbar, draw_segmented, draw_slider_row,
-    draw_text_input, draw_toast, draw_toggle_row, draw_toolbar_icon_btn, draw_window_chrome,
-    multi_select_bar_height, RgbaAlphaExt, ThemeRuntime,
+    custom_card_title, draw_app_logo_mark, draw_beta_badge, draw_card, draw_card_drag_ghost,
+    draw_drop_hover_overlay, draw_external_batch_bar, draw_hover_tooltip, draw_icon_btn,
+    draw_multi_select_bar, draw_multiline_editor, draw_pill_btn, draw_resize_badge,
+    draw_scrollbar, draw_segmented, draw_slider_row, draw_text_input, draw_toast,
+    draw_toggle_row, draw_toolbar_icon_btn, draw_window_chrome, multi_select_bar_height,
+    tag_chip_colors, RgbaAlphaExt, ThemeRuntime,
 };
 
-pub fn card_height_sidebar(item: &ClipboardItem, font_scale: f32) -> f32 {
+pub fn card_height_sidebar(
+    item: &ClipboardItem,
+    file_meta: Option<&FileCardMeta>,
+    font_scale: f32,
+) -> f32 {
     let fs = font_scale.clamp(0.85, 1.40);
     let grow = (fs - 1.0).max(0.0);
     let shrink = (1.0 - fs).max(0.0);
@@ -26,6 +32,10 @@ pub fn card_height_sidebar(item: &ClipboardItem, font_scale: f32) -> f32 {
         } else {
             (118.0 + grow * 8.0).round()
         }
+    } else if file_meta.is_some_and(|fm| fm.is_single_local_image()) {
+        (134.0 + grow * 14.0 + title_bonus).round()
+    } else if file_meta.is_some_and(|fm| fm.total_count > 1 && fm.first_image_entry().is_some()) {
+        (94.0 + grow * 16.0 + title_bonus).round()
     } else if item.is_file() {
         (80.0 + grow * 22.0).round()
     } else if copybox_core::card_meta::parse_color_swatch(&item.content).is_some() {
@@ -57,6 +67,8 @@ pub fn render_sidebar(
     st.hit_clip_stack.clear();
     st.card_rects.clear();
     st.list_viewport = RectF::default();
+    st.pills_rect = RectF::default();
+    st.tags_rect = RectF::default();
     st.hovered_card_idx = None;
     st.hovered_card_rect = None;
     let th = ThemeRuntime::from_state(st);
@@ -156,9 +168,17 @@ pub fn render_sidebar(
             }
         }
     } else {
-        // Tactile segmented button capsule for [Clipboard | Actions] with full half-zone hitboxes
-        let bs = if is_cursor && dip_w < 380.0 { 22.0 } else { 24.0 };
-        let gap = if is_cursor && dip_w < 380.0 { 2.0 } else { 3.0 };
+        let show_actions = st.settings_mgr.settings.show_actions_module;
+        let bs = if is_cursor && dip_w < 380.0 && show_actions {
+            22.0
+        } else {
+            24.0
+        };
+        let gap = if is_cursor && dip_w < 380.0 && show_actions {
+            2.0
+        } else {
+            3.0
+        };
         let beta_w = if is_cursor {
             (c.gfx.measure_text_width("Beta", FontRole::Ui10) + 10.0).clamp(30.0, 42.0)
         } else {
@@ -169,88 +189,105 @@ pub fn render_sidebar(
             + (btn_cnt - 1.0) * gap
             + if is_cursor { beta_w + 6.0 } else { 0.0 }
             + 12.0;
-        let seg_r = RectF::new(10.0, 7.0, (dip_w - right_tools_w - 12.0).max(116.0), 32.0);
-        c.fill_rounded(seg_r, 8.0, th.input_bg);
-        c.stroke_rounded(seg_r.inset(0.5), 8.0, 1.0, th.border);
 
-        let inner_pad = 3.0;
-        let half_w = (seg_r.w - inner_pad * 2.0) * 0.5;
-        let btn_h = seg_r.h - inner_pad * 2.0;
+        if show_actions {
+            // Tactile segmented button capsule for [Clipboard | Actions] with full half-zone hitboxes
+            let seg_r = RectF::new(10.0, 7.0, (dip_w - right_tools_w - 12.0).max(116.0), 32.0);
+            c.fill_rounded(seg_r, 8.0, th.input_bg);
+            c.stroke_rounded(seg_r.inset(0.5), 8.0, 1.0, th.border);
 
-        let tab_defs = [
-            (
-                RectF::new(seg_r.x + inner_pad, seg_r.y + inner_pad, half_w, btn_h),
-                SidebarView::Clipboard,
-                IconKind::Clipboard,
-                tr(&lang, "SidebarClipboard"),
-            ),
-            (
-                RectF::new(seg_r.x + inner_pad + half_w, seg_r.y + inner_pad, half_w, btn_h),
-                SidebarView::Actions,
-                IconKind::Grid,
-                tr(&lang, "SidebarActions"),
-            ),
-        ];
+            let inner_pad = 3.0;
+            let half_w = (seg_r.w - inner_pad * 2.0) * 0.5;
+            let btn_h = seg_r.h - inner_pad * 2.0;
 
-        for (tr_rect, view, ic, label) in tab_defs {
-            let active = st.sidebar_view == view;
-            let hov = hover_pt.map(|(x, y)| tr_rect.contains(x, y)).unwrap_or(false);
-            if active {
-                c.fill_rounded(tr_rect, 6.0, th.card_bg);
-                c.stroke_rounded(
-                    tr_rect.inset(0.5),
-                    6.0,
-                    1.0,
-                    th.accent.with_alpha_override(125),
-                );
-            } else if hov {
-                c.fill_rounded(tr_rect, 6.0, th.card_hover);
+            let tab_defs = [
+                (
+                    RectF::new(seg_r.x + inner_pad, seg_r.y + inner_pad, half_w, btn_h),
+                    SidebarView::Clipboard,
+                    IconKind::Clipboard,
+                    tr(&lang, "SidebarClipboard"),
+                ),
+                (
+                    RectF::new(seg_r.x + inner_pad + half_w, seg_r.y + inner_pad, half_w, btn_h),
+                    SidebarView::Actions,
+                    IconKind::Grid,
+                    tr(&lang, "SidebarActions"),
+                ),
+            ];
+
+            for (tr_rect, view, ic, label) in tab_defs {
+                let active = st.sidebar_view == view;
+                let hov = hover_pt.map(|(x, y)| tr_rect.contains(x, y)).unwrap_or(false);
+                if active {
+                    c.fill_rounded(tr_rect, 6.0, th.card_bg);
+                    c.stroke_rounded(
+                        tr_rect.inset(0.5),
+                        6.0,
+                        1.0,
+                        th.accent.with_alpha_override(125),
+                    );
+                } else if hov {
+                    c.fill_rounded(tr_rect, 6.0, th.card_hover);
+                }
+                let fg = if active {
+                    th.accent
+                } else if hov {
+                    th.text_primary
+                } else {
+                    th.text_secondary
+                };
+                let tw = c.gfx.measure_text_width(label, FontRole::Ui115Med);
+                let show_icon = tr_rect.w >= tw + 24.0;
+                if show_icon {
+                    let total_w = 14.0 + 5.0 + tw;
+                    let sx = tr_rect.x + (tr_rect.w - total_w) * 0.5;
+                    draw_icon(
+                        c,
+                        ic,
+                        RectF::new(sx, tr_rect.y + (tr_rect.h - 14.0) * 0.5, 14.0, 14.0),
+                        fg,
+                    );
+                    c.draw_text(
+                        label,
+                        RectF::new(sx + 19.0, tr_rect.y, tw + 4.0, tr_rect.h),
+                        if active {
+                            FontRole::Ui115Med
+                        } else {
+                            FontRole::Ui115
+                        },
+                        if active { th.text_primary } else { fg },
+                        TextAlign::Left,
+                        true,
+                    );
+                } else {
+                    c.draw_text(
+                        label,
+                        tr_rect,
+                        if active {
+                            FontRole::Ui115Med
+                        } else {
+                            FontRole::Ui115
+                        },
+                        if active { th.text_primary } else { fg },
+                        TextAlign::Center,
+                        true,
+                    );
+                }
+                st.push_hit(tr_rect, UiAction::SwitchTab(view), true);
             }
-            let fg = if active {
-                th.accent
-            } else if hov {
-                th.text_primary
-            } else {
-                th.text_secondary
-            };
-            let tw = c.gfx.measure_text_width(label, FontRole::Ui115Med);
-            let show_icon = tr_rect.w >= tw + 24.0;
-            if show_icon {
-                let total_w = 14.0 + 5.0 + tw;
-                let sx = tr_rect.x + (tr_rect.w - total_w) * 0.5;
-                draw_icon(
-                    c,
-                    ic,
-                    RectF::new(sx, tr_rect.y + (tr_rect.h - 14.0) * 0.5, 14.0, 14.0),
-                    fg,
-                );
-                c.draw_text(
-                    label,
-                    RectF::new(sx + 19.0, tr_rect.y, tw + 4.0, tr_rect.h),
-                    if active {
-                        FontRole::Ui115Med
-                    } else {
-                        FontRole::Ui115
-                    },
-                    if active { th.text_primary } else { fg },
-                    TextAlign::Left,
-                    true,
-                );
-            } else {
-                c.draw_text(
-                    label,
-                    tr_rect,
-                    if active {
-                        FontRole::Ui115Med
-                    } else {
-                        FontRole::Ui115
-                    },
-                    if active { th.text_primary } else { fg },
-                    TextAlign::Center,
-                    true,
-                );
-            }
-            st.push_hit(tr_rect, UiAction::SwitchTab(view), true);
+        } else {
+            // Minimalist clipboard-only header: crisp Concept-A logo + title, leaving generous
+            // drag handle breathing room on the header bar (matching Centered / Wide chrome!).
+            draw_app_logo_mark(c, 12.0, 13.0);
+            let title_max_w = (dip_w - right_tools_w - 44.0).max(52.0);
+            c.draw_text(
+                tr(&lang, "AppTitle"),
+                RectF::new(38.0, 0.0, title_max_w, header_h),
+                FontRole::Title13Semi,
+                th.text_primary,
+                TextAlign::Left,
+                true,
+            );
         }
 
         // Right chrome buttons: [LayoutSwitch (Cursor only)], LAN Phone, Quick Theme, Pin, Settings
@@ -333,7 +370,10 @@ pub fn render_sidebar(
 
     match st.sidebar_view {
         SidebarView::Clipboard => draw_sidebar_clipboard(c, st, &th, content_r, hover_pt),
-        SidebarView::Actions => draw_sidebar_actions(c, st, &th, content_r, hover_pt),
+        SidebarView::Actions if st.settings_mgr.settings.show_actions_module => {
+            draw_sidebar_actions(c, st, &th, content_r, hover_pt)
+        }
+        SidebarView::Actions => draw_sidebar_clipboard(c, st, &th, content_r, hover_pt),
         SidebarView::Settings => draw_settings_content(c, st, &th, content_r, hover_pt),
         SidebarView::Hotkeys => draw_hotkeys_content(c, st, &th, content_r, hover_pt),
     }
@@ -406,6 +446,9 @@ pub fn render_sidebar(
 
     // Floating Toast
     draw_toast(c, st, &th, bounds);
+
+    // Edge-clamped hover tooltip for icon & action buttons
+    draw_hover_tooltip(c, st, &th, bounds, hover_pt);
 
     if is_cursor {
         c.stroke_rounded(bounds.inset(0.5), corner_r - 0.5, 1.0, th.border);
@@ -484,10 +527,15 @@ fn draw_sidebar_clipboard(
     );
     y += search_h + 8.0;
 
-    // Filter pills row
+    // Row 1: Built-in type category filters (分类)
     let pills_r = RectF::new(area.x + pad, y, area.w - pad * 2.0, 24.0);
     draw_category_pills(c, st, th, pills_r, hover_pt);
-    y += 32.0;
+    y += 29.0;
+
+    // Row 2: Dedicated custom tag groups bar (标签分组)
+    let tags_r = RectF::new(area.x + pad, y, area.w - pad * 2.0, 22.0);
+    draw_tag_group_bar(c, st, th, tags_r, hover_pt);
+    y += 29.0;
 
     // External Batch Copy active status banner
     if st.external_batch_active {
@@ -616,7 +664,7 @@ fn draw_sidebar_clipboard(
     let total_h: f32 = st
         .cards
         .iter()
-        .map(|it| card_height_sidebar(it, font_sc) + gap)
+        .map(|it| card_height_sidebar(it, st.file_meta_cache.get(&it.id), font_sc) + gap)
         .sum::<f32>()
         + 10.0;
     st.list_max_scroll = (total_h - list_r.h).max(0.0);
@@ -628,7 +676,11 @@ fn draw_sidebar_clipboard(
     let card_w = list_r.w - pad * 2.0;
     let count = st.cards.len();
     for idx in 0..count {
-        let ch = card_height_sidebar(&st.cards[idx], font_sc);
+        let ch = card_height_sidebar(
+            &st.cards[idx],
+            st.file_meta_cache.get(&st.cards[idx].id),
+            font_sc,
+        );
         let next_y = cur_y + ch + gap;
         if cur_y + ch >= list_r.y - 20.0 && cur_y <= list_r.y + list_r.h + 20.0 {
             let cr = RectF::new(list_r.x + pad, cur_y, card_w, ch);
@@ -642,6 +694,8 @@ fn draw_sidebar_clipboard(
     draw_scrollbar(c, th, list_r, st.list_scroll_y, st.list_max_scroll);
 }
 
+/// Row 1: Built-in system type filters (`全部 / 文本 / 图片 / 文件 / 代码 / 已置顶`),
+/// visually separated from user-created Tag Groups (`draw_tag_group_bar`).
 pub fn draw_category_pills(
     c: &Canvas<'_>,
     st: &mut AppState,
@@ -658,16 +712,45 @@ pub fn draw_category_pills(
         ("code", tr(&lang, "SidebarFilterCode").to_string()),
         ("pinned", tr(&lang, "SidebarFilterPinned").to_string()),
     ];
-    let tags: Vec<String> = st.custom_tags.iter().map(|t| t.tag_name.clone()).collect();
     let active_cat = st.active_category.clone();
+    st.pills_rect = area;
 
-    let plus_w = 24.0;
-    let clip_area = RectF::new(area.x, area.y, (area.w - plus_w - 4.0).max(40.0), area.h);
+    // Quiet leading section label ("分类" / "Type") + hairline divider
+    let lbl = tr(&lang, "FilterTypeLabel");
+    let lbl_w = (c.gfx.measure_text_width(lbl, FontRole::Ui10) + 2.0).max(24.0);
+    c.draw_text(
+        lbl,
+        RectF::new(area.x, area.y, lbl_w, area.h),
+        FontRole::Ui10,
+        th.text_secondary,
+        TextAlign::Left,
+        true,
+    );
+    let div_x = area.x + lbl_w + 5.0;
+    c.draw_line(
+        div_x,
+        area.y + 5.0,
+        div_x,
+        area.y + area.h - 5.0,
+        1.0,
+        th.border.with_alpha_override(170),
+    );
+
+    let clip_x = div_x + 6.0;
+    let clip_area = RectF::new(clip_x, area.y, (area.x + area.w - clip_x).max(40.0), area.h);
+    let total_w: f32 = built_ins
+        .iter()
+        .map(|(_, label)| (c.gfx.measure_text_width(label, FontRole::Ui115) + 16.0).max(38.0) + 5.0)
+        .sum::<f32>()
+        .saturating_sub_f32(5.0);
+    st.pills_max_scroll = (total_w - clip_area.w).max(0.0);
+    st.pills_scroll_x = st.pills_scroll_x.clamp(0.0, st.pills_max_scroll);
+
     c.push_clip(clip_area);
     st.push_hit_clip(clip_area);
     let mut x = clip_area.x - st.pills_scroll_x;
     for (cat_id, label) in built_ins {
-        let pw = (c.gfx.measure_text_width(&label, FontRole::Ui115) + 18.0).max(40.0);
+        let pw = (c.gfx.measure_text_width(&label, FontRole::Ui115) + 16.0).max(38.0);
         let r = RectF::new(x, clip_area.y, pw, clip_area.h);
         if r.x + r.w >= clip_area.x && r.x <= clip_area.x + clip_area.w {
             let hov = hover_pt
@@ -689,47 +772,172 @@ pub fn draw_category_pills(
         }
         x += pw + 5.0;
     }
+    st.pop_hit_clip();
+    c.pop_clip();
+}
 
-    for tag_name in tags {
+/// Row 2: Dedicated custom Tag Groups row (`🏷 标签 | (# 工作) (★ 常用) [+]`),
+/// with distinct violet full-capsule chips & custom tag icons so tags never blend with type filters.
+pub fn draw_tag_group_bar(
+    c: &Canvas<'_>,
+    st: &mut AppState,
+    th: &ThemeRuntime,
+    area: RectF,
+    hover_pt: Option<(f32, f32)>,
+) {
+    let lang = st.lang().to_string();
+    let tags: Vec<(String, String)> = st
+        .custom_tags
+        .iter()
+        .map(|t| {
+            let ic = t.tag_icon.trim();
+            (
+                t.tag_name.clone(),
+                if ic.is_empty() {
+                    "#".to_string()
+                } else {
+                    ic.to_string()
+                },
+            )
+        })
+        .collect();
+    let active_cat = st.active_category.clone();
+    st.tags_rect = area;
+
+    let (_, _, tag_accent) = tag_chip_colors(th.spec.is_light, false, false);
+
+    // Leading tag icon + "标签" / "Tags" section label + hairline divider
+    let ic_s = 11.0;
+    draw_icon(
+        c,
+        IconKind::Tag,
+        RectF::new(area.x, area.y + (area.h - ic_s) * 0.5, ic_s, ic_s),
+        tag_accent,
+    );
+    let lbl = tr(&lang, "FilterTagsLabel");
+    let lbl_w = (c.gfx.measure_text_width(lbl, FontRole::Ui10) + 2.0).max(22.0);
+    c.draw_text(
+        lbl,
+        RectF::new(area.x + ic_s + 3.0, area.y, lbl_w, area.h),
+        FontRole::Ui10,
+        tag_accent.with_alpha_override(220),
+        TextAlign::Left,
+        true,
+    );
+    let div_x = area.x + ic_s + 3.0 + lbl_w + 5.0;
+    c.draw_line(
+        div_x,
+        area.y + 4.0,
+        div_x,
+        area.y + area.h - 4.0,
+        1.0,
+        th.border.with_alpha_override(170),
+    );
+
+    let start_x = div_x + 6.0;
+    let rad = area.h * 0.5;
+
+    if tags.is_empty() {
+        st.tags_max_scroll = 0.0;
+        st.tags_scroll_x = 0.0;
+        let new_lbl = format!("+ {}", tr(&lang, "FilterNewTagPill"));
+        let nw = (c.gfx.measure_text_width(&new_lbl, FontRole::Ui105) + 16.0)
+            .clamp(64.0, (area.x + area.w - start_x).max(64.0));
+        let nr = RectF::new(start_x, area.y, nw, area.h);
+        let hov = hover_pt.map(|(hx, hy)| nr.contains(hx, hy)).unwrap_or(false);
+        let (bg, border, fg) = tag_chip_colors(th.spec.is_light, false, hov);
+        c.fill_rounded(nr, rad, bg);
+        c.stroke_rounded(nr.inset(0.5), (rad - 0.5).max(1.5), 1.0, border);
+        c.draw_text(
+            &new_lbl,
+            RectF::new(nr.x + 6.0, nr.y, (nr.w - 12.0).max(12.0), nr.h),
+            FontRole::Ui105,
+            fg,
+            TextAlign::Center,
+            true,
+        );
+        st.push_hit(nr, UiAction::OpenAddTagOverlay, true);
+        return;
+    }
+
+    let plus_w = 24.0;
+    let clip_area = RectF::new(
+        start_x,
+        area.y,
+        (area.x + area.w - start_x - plus_w - 5.0).max(40.0),
+        area.h,
+    );
+    let total_w: f32 = tags
+        .iter()
+        .map(|(name, ic)| {
+            let disp = format!("{ic} {name}");
+            (c.gfx.measure_text_width(&disp, FontRole::Ui115Med) + 18.0).clamp(48.0, 136.0) + 5.0
+        })
+        .sum::<f32>()
+        .saturating_sub_f32(5.0);
+    st.tags_max_scroll = (total_w - clip_area.w).max(0.0);
+    st.tags_scroll_x = st.tags_scroll_x.clamp(0.0, st.tags_max_scroll);
+
+    c.push_clip(clip_area);
+    st.push_hit_clip(clip_area);
+    let mut x = clip_area.x - st.tags_scroll_x;
+    for (tag_name, tag_icon) in tags {
         let cat_key = format!("tag:{tag_name}");
-        let pw = (c.gfx.measure_text_width(&tag_name, FontRole::Ui115) + 18.0).clamp(42.0, 110.0);
+        let disp = format!("{tag_icon} {tag_name}");
+        let pw = (c.gfx.measure_text_width(&disp, FontRole::Ui115Med) + 18.0).clamp(48.0, 136.0);
         let r = RectF::new(x, clip_area.y, pw, clip_area.h);
         if r.x + r.w >= clip_area.x && r.x <= clip_area.x + clip_area.w {
+            let active = active_cat == cat_key;
             let hov = hover_pt
                 .filter(|&(hx, hy)| clip_area.contains(hx, hy))
                 .map(|(hx, hy)| r.contains(hx, hy))
                 .unwrap_or(false);
-            draw_pill_btn(
-                c,
-                st,
-                th,
-                r,
-                &tag_name,
-                active_cat == cat_key,
-                false,
-                false,
-                hov,
-                UiAction::SelectCategory(cat_key),
+            let (bg, border, fg) = tag_chip_colors(th.spec.is_light, active, hov);
+            c.fill_rounded(r, rad, bg);
+            c.stroke_rounded(r.inset(0.5), (rad - 0.5).max(1.5), 1.0, border);
+            c.draw_text(
+                &disp,
+                RectF::new(r.x + 6.0, r.y, (r.w - 12.0).max(10.0), r.h),
+                if active {
+                    FontRole::Ui115Med
+                } else {
+                    FontRole::Ui105
+                },
+                fg,
+                TextAlign::Center,
+                true,
             );
+            st.push_hit(r, UiAction::SelectCategory(cat_key), true);
         }
         x += pw + 5.0;
     }
     st.pop_hit_clip();
     c.pop_clip();
 
-    // Pinned '+' add-group button on right edge (always accessible)
+    // Pinned '+' new-tag capsule button on the right edge of the Tag Groups row
     let plus_r = RectF::new(area.x + area.w - plus_w, area.y, plus_w, area.h);
     let plus_hov = hover_pt.map(|(hx, hy)| plus_r.contains(hx, hy)).unwrap_or(false);
-    draw_toolbar_icon_btn(
-        c,
-        st,
-        th,
-        plus_r,
-        IconKind::Plus,
-        false,
-        plus_hov,
-        UiAction::OpenAddTagOverlay,
+    let (pbg, pbd, pfg) = tag_chip_colors(th.spec.is_light, false, plus_hov);
+    c.fill_rounded(plus_r, rad, pbg);
+    c.stroke_rounded(plus_r.inset(0.5), (rad - 0.5).max(1.5), 1.0, pbd);
+    let ir = RectF::new(
+        plus_r.x + (plus_r.w - 12.0) * 0.5,
+        plus_r.y + (plus_r.h - 12.0) * 0.5,
+        12.0,
+        12.0,
     );
+    draw_icon(c, IconKind::Plus, ir, pfg);
+    st.push_hit(plus_r, UiAction::OpenAddTagOverlay, true);
+}
+
+trait F32SubClamp {
+    fn saturating_sub_f32(self, rhs: f32) -> f32;
+}
+
+impl F32SubClamp for f32 {
+    fn saturating_sub_f32(self, rhs: f32) -> f32 {
+        (self - rhs).max(0.0)
+    }
 }
 
 fn draw_sidebar_actions(
@@ -1160,7 +1368,8 @@ pub fn draw_settings_content(
         &[
             tr(&lang, "HotkeysSectionTitle"),
             tr(&lang, "HotkeysManageBtn"),
-            "快捷键 热键 alt+v ctrl+shift+v alt+q hotkey shortcut",
+            tr(&lang, "TakeoverWinVCheck"),
+            "快捷键 热键 win+v win v 接管 系统 剪贴板 alt+v ctrl+shift+v alt+q hotkey shortcut takeover",
         ],
     );
     let m_lang = settings_match(
@@ -1181,6 +1390,14 @@ pub fn draw_settings_content(
                 tr(&lang, "DockEdgeRight"),
                 tr(&lang, "DockEdgeAuto"),
                 "贴边 方向 左侧 右侧 边缘 dock edge left right auto",
+            ],
+        );
+    let m_sb_edge_delay = (s.is_sidebar_mode() || searching)
+        && settings_match(
+            &q,
+            &[
+                tr(&lang, "SidebarEdgeDelayLabel"),
+                "贴边 悬停 时长 延迟 停留 防误触 边缘 唤出 触发 毫秒 edge hover delay dwell duration ms sidebar",
             ],
         );
     let m_monitor = (!s.is_cursor_mode() || searching)
@@ -1209,6 +1426,15 @@ pub fn draw_settings_content(
         &[
             tr(&lang, "ChkHoverPreview"),
             "悬停 预览 浮窗 卡片 hover preview popup",
+        ],
+    );
+    let m_show_actions = settings_match(
+        &q,
+        &[
+            tr(&lang, "ShowActionsModuleCheck"),
+            tr(&lang, "ShowActionsModuleHint"),
+            tr(&lang, "SidebarActions"),
+            "快捷 看板 模块 页签 隐藏 显示 亮度 音量 媒体 quick actions module tab hide show",
         ],
     );
     let m_auto_focus = settings_match(
@@ -1336,8 +1562,17 @@ pub fn draw_settings_content(
         &q,
         &[
             tr(&lang, "MaxHistoryLabel"),
+            tr(&lang, "MaxHistoryItemsTitle"),
             tr(&lang, "MaxHistoryUnlimited"),
-            "历史 上限 条数 保留 无限 history limit count max",
+            "历史 上限 条数 保留 无限 200 500 1000 history limit count max items",
+        ],
+    );
+    let m_single_click = settings_match(
+        &q,
+        &[
+            tr(&lang, "SingleClickPasteCheck"),
+            tr(&lang, "SingleClickPasteHint"),
+            "单击 点击 卡片 直接 贴入 粘贴 焦点 光标 click card paste cursor focus",
         ],
     );
     let m_dblclick = settings_match(
@@ -1413,9 +1648,11 @@ pub fn draw_settings_content(
         || m_hotkeys
         || m_lang
         || m_dock
+        || m_sb_edge_delay
         || m_monitor
         || m_sb_height
         || m_hover_preview
+        || m_show_actions
         || m_auto_focus
         || m_startup
         || m_reset_size;
@@ -1423,6 +1660,7 @@ pub fn draw_settings_content(
     let any_privacy = m_fs_dnd || m_manual_dnd || m_auto_mask || m_ignore_pwd || m_blacklist;
     let any_storage = m_dedup
         || m_max_hist
+        || m_single_click
         || m_dblclick
         || m_close_act
         || m_deactivate
@@ -1599,6 +1837,27 @@ pub fn draw_settings_content(
             UiAction::OpenHotkeysView,
         );
         y += 34.0;
+
+        draw_toggle_row(
+            c,
+            st,
+            th,
+            RectF::new(scroll_area.x + pad, y, w, 28.0),
+            tr(&lang, "TakeoverWinVCheck"),
+            s.takeover_win_v,
+            hover_in,
+            UiAction::ToggleTakeoverWinV,
+        );
+        y += 28.0;
+        c.draw_text(
+            tr(&lang, "TakeoverWinVHint"),
+            RectF::new(scroll_area.x + pad + 4.0, y, (w - 8.0).max(40.0), 16.0),
+            FontRole::Ui10,
+            th.text_secondary,
+            TextAlign::Left,
+            true,
+        );
+        y += 22.0;
     }
 
     if m_lang {
@@ -1642,6 +1901,41 @@ pub fn draw_settings_content(
             hover_in,
         );
         y += 32.0;
+    }
+
+    if m_sb_edge_delay {
+        let delay_ms = s.effective_sidebar_edge_delay_ms() as i32;
+        let delay_txt = if delay_ms == 0 {
+            tr(&lang, "SidebarEdgeDelayInstant").to_string()
+        } else {
+            format!("{delay_ms} ms")
+        };
+        let _ = draw_slider_row(
+            c,
+            st,
+            th,
+            RectF::new(scroll_area.x + pad, y, w, 38.0),
+            None,
+            tr(&lang, "SidebarEdgeDelayLabel"),
+            &delay_txt,
+            (delay_ms as f32 / 2000.0).clamp(0.0, 1.0),
+            UiAction::SliderSidebarEdgeDelay,
+        );
+        y += 40.0;
+        draw_segmented(
+            c,
+            st,
+            th,
+            RectF::new(scroll_area.x + pad, y, w, 24.0),
+            &[
+                ("100ms", delay_ms == 100, UiAction::SetSidebarEdgeDelay(100)),
+                ("300ms", delay_ms == 300, UiAction::SetSidebarEdgeDelay(300)),
+                ("500ms", delay_ms == 500, UiAction::SetSidebarEdgeDelay(500)),
+                ("1000ms", delay_ms == 1000, UiAction::SetSidebarEdgeDelay(1000)),
+            ],
+            hover_in,
+        );
+        y += 30.0;
     }
 
     if m_monitor {
@@ -1747,6 +2041,29 @@ pub fn draw_settings_content(
             UiAction::ToggleHoverPreview,
         );
         y += 30.0;
+    }
+
+    if m_show_actions {
+        draw_toggle_row(
+            c,
+            st,
+            th,
+            RectF::new(scroll_area.x + pad, y, w, 28.0),
+            tr(&lang, "ShowActionsModuleCheck"),
+            s.show_actions_module,
+            hover_in,
+            UiAction::ToggleShowActionsModule,
+        );
+        y += 28.0;
+        c.draw_text(
+            tr(&lang, "ShowActionsModuleHint"),
+            RectF::new(scroll_area.x + pad, y, w, 16.0),
+            FontRole::Ui10,
+            th.text_secondary,
+            TextAlign::Left,
+            true,
+        );
+        y += 22.0;
     }
 
     if m_auto_focus {
@@ -2042,15 +2359,27 @@ pub fn draw_settings_content(
     }
 
     if m_max_hist {
+        c.draw_text(
+            tr(&lang, "MaxHistoryItemsTitle"),
+            RectF::new(scroll_area.x + pad, y, w, 18.0),
+            FontRole::Ui105,
+            th.text_secondary,
+            TextAlign::Left,
+            true,
+        );
+        y += 20.0;
+        let lbl_200 = tr_fmt1(&lang, "MaxHistoryCountFmt", 200);
+        let lbl_500 = tr_fmt1(&lang, "MaxHistoryCountFmt", 500);
+        let lbl_1000 = tr_fmt1(&lang, "MaxHistoryCountFmt", 1000);
         draw_segmented(
             c,
             st,
             th,
             RectF::new(scroll_area.x + pad, y, w, 26.0),
             &[
-                ("200", s.max_history_count == 200, UiAction::SetMaxHistory(200)),
-                ("500", s.max_history_count == 500, UiAction::SetMaxHistory(500)),
-                ("1000", s.max_history_count == 1000, UiAction::SetMaxHistory(1000)),
+                (&lbl_200, s.max_history_count == 200, UiAction::SetMaxHistory(200)),
+                (&lbl_500, s.max_history_count == 500, UiAction::SetMaxHistory(500)),
+                (&lbl_1000, s.max_history_count == 1000, UiAction::SetMaxHistory(1000)),
                 (
                     tr(&lang, "MaxHistoryUnlimited"),
                     s.max_history_count <= 0,
@@ -2060,6 +2389,29 @@ pub fn draw_settings_content(
             hover_in,
         );
         y += 34.0;
+    }
+
+    if m_single_click {
+        draw_toggle_row(
+            c,
+            st,
+            th,
+            RectF::new(scroll_area.x + pad, y, w, 28.0),
+            tr(&lang, "SingleClickPasteCheck"),
+            s.single_click_paste,
+            hover_in,
+            UiAction::ToggleSingleClickPaste,
+        );
+        y += 28.0;
+        c.draw_text(
+            tr(&lang, "SingleClickPasteHint"),
+            RectF::new(scroll_area.x + pad, y, w, 16.0),
+            FontRole::Ui10,
+            th.text_secondary,
+            TextAlign::Left,
+            true,
+        );
+        y += 22.0;
     }
 
     if m_dblclick {
@@ -2376,6 +2728,47 @@ pub fn draw_hotkeys_content(
 
     let start_y = scroll_area.y + 2.0 - st.hotkeys_scroll_y;
     let mut y = start_y;
+
+    // Dedicated Win + V dual-track takeover card right at top of Hotkeys settings
+    let winv_card_r = RectF::new(scroll_area.x + pad, y, w, 52.0);
+    if winv_card_r.y + winv_card_r.h >= scroll_area.y - 20.0
+        && winv_card_r.y <= scroll_area.y + scroll_area.h + 20.0
+    {
+        c.fill_rounded(
+            winv_card_r,
+            8.0,
+            if s.takeover_win_v {
+                th.accent_soft
+            } else {
+                th.card_bg
+            },
+        );
+        c.stroke_rounded(
+            winv_card_r.inset(0.5),
+            8.0,
+            1.0,
+            if s.takeover_win_v { th.accent } else { th.border },
+        );
+        draw_toggle_row(
+            c,
+            st,
+            th,
+            RectF::new(winv_card_r.x + 6.0, winv_card_r.y + 4.0, (winv_card_r.w - 12.0).max(40.0), 26.0),
+            tr(&lang, "TakeoverWinVCheck"),
+            s.takeover_win_v,
+            hover_in,
+            UiAction::ToggleTakeoverWinV,
+        );
+        c.draw_text(
+            tr(&lang, "TakeoverWinVHint"),
+            RectF::new(winv_card_r.x + 10.0, winv_card_r.y + 31.0, (winv_card_r.w - 20.0).max(40.0), 16.0),
+            FontRole::Ui10,
+            th.text_secondary,
+            TextAlign::Left,
+            true,
+        );
+    }
+    y += 60.0;
 
     let groups: [(&str, &[HotkeyAction]); 2] = [
         (tr(&lang, "HotkeysGlobalGroup"), HotkeyAction::ALL_GLOBAL),

@@ -25,8 +25,8 @@ use copybox_win::clipboard::{
     detach_clipboard_listener, get_clipboard_text, set_clipboard_text, ClipboardGuard,
 };
 use copybox_win::hotkey::{
-    register_hotkey, try_parse_hotkey_gesture, unregister_hotkey, BUILTIN_GLOBAL_HOTKEY_BASE,
-    CUSTOM_ACTION_HOTKEY_BASE,
+    register_hotkey, register_win_v_hotkey, try_parse_hotkey_gesture, unregister_hotkey,
+    BUILTIN_GLOBAL_HOTKEY_BASE, CUSTOM_ACTION_HOTKEY_BASE, WIN_V_HOTKEY_ID,
 };
 use copybox_win::media::{control_media, query_current_media, MediaAction, MediaInfo};
 use copybox_win::memory::{get_formatted_memory_usage, trim_working_set};
@@ -37,7 +37,7 @@ use copybox_win::ole_dnd::{
 use copybox_win::paste::{
     collect_multi_file_paths, copy_item_to_clipboard, copy_multiple_items_to_clipboard,
     drop_paste_at_cursor, merge_items_text, paste_item_to_target, paste_multiple_items_to_target,
-    record_foreground_window,
+    paste_plain_text_direct_to_target, record_foreground_window, send_win_menu_mask_key,
 };
 use copybox_win::sound::{play_copy_cue, play_pop_cue};
 use copybox_win::sys_ctrl::{
@@ -75,7 +75,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetAncestor,
     GetClassNameW, GetClientRect, GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindow,
-    GetWindowLongPtrW, IsIconic, IsWindowVisible, KillTimer, LoadCursorW, LoadImageW, PostMessageW,
+    GetWindowLongPtrW, IsIconic, IsWindow, IsWindowVisible, KillTimer, LoadCursorW, LoadImageW,
+    PostMessageW,
     PostQuitMessage, RegisterClassW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer,
     SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage,
     UnhookWindowsHookEx, WindowFromPoint, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GA_ROOT,
@@ -84,16 +85,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_CROSS, IDC_HAND,
     IDC_NO, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IMAGE_ICON,
     KBDLLHOOKSTRUCT,
-    LLKHF_ALTDOWN, LLKHF_INJECTED, LR_DEFAULTSIZE, LR_SHARED, MA_NOACTIVATE, MINMAXINFO, MSG,
-    MSLLHOOKSTRUCT, SIZE_MINIMIZED, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON,
+    LLKHF_ALTDOWN, LLKHF_INJECTED, LR_DEFAULTSIZE, LR_SHARED, MA_ACTIVATE, MA_NOACTIVATE,
+    MINMAXINFO, MSG,
+    MSLLHOOKSTRUCT, SIZE_MINIMIZED, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SM_SWAPBUTTON,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
     SW_MINIMIZE, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, WA_INACTIVE, WH_KEYBOARD_LL, WH_MOUSE_LL,
     WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_DESTROY,
     WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_HOTKEY,
-    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_NCLBUTTONDOWN,
     WM_NCRBUTTONDOWN, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETICON, WM_SIZE,
-    WM_SIZING, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW, WS_EX_APPWINDOW, WS_EX_LAYERED,
+    WM_SIZING, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW, WS_EX_APPWINDOW, WS_EX_LAYERED,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
 };
 
@@ -122,10 +124,14 @@ const WM_APP_OUTSIDE_CLICK: u32 = WM_APP + 15;
 const WM_APP_ANIM_TICK: u32 = WM_APP + 16;
 const WM_APP_NOACT_KEY: u32 = WM_APP + 17;
 const WM_APP_DROP_EVENT: u32 = WM_APP + 18;
+const WM_APP_WIN_V_TOGGLE: u32 = WM_APP + 19;
 
 static ACTIVE_HOOK_HWND: AtomicIsize = AtomicIsize::new(0);
 static ACTIVE_KB_HOOK_HWND: AtomicIsize = AtomicIsize::new(0);
 static KB_HOOK_ARMED: AtomicBool = AtomicBool::new(false);
+static WIN_V_HOOK_ARMED: AtomicBool = AtomicBool::new(false);
+static WIN_V_HELD: AtomicBool = AtomicBool::new(false);
+static WIN_V_SUPPRESS_START: AtomicBool = AtomicBool::new(false);
 static PENDING_BRIGHTNESS: AtomicI32 = AtomicI32::new(-1);
 static PENDING_VOLUME: AtomicI32 = AtomicI32::new(-1);
 static HW_SLIDER_WORKER_RUNNING: AtomicBool = AtomicBool::new(false);
@@ -270,6 +276,56 @@ unsafe extern "system" fn low_level_mouse_proc(
     CallNextHookEx(None, code, wparam, lparam)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WinVAction {
+    PassThrough,
+    SwallowOnly,
+    SwallowAndToggle,
+    PassWithMaskKey,
+}
+
+fn eval_win_v_hook_event(
+    msg: u32,
+    vk: u16,
+    injected: bool,
+    win_down: bool,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    held: &AtomicBool,
+    suppress_start: &AtomicBool,
+) -> WinVAction {
+    if injected {
+        return WinVAction::PassThrough;
+    }
+    let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+    let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+
+    if vk == b'V' as u16 {
+        if is_down {
+            if win_down && !ctrl && !alt && !shift {
+                if !held.swap(true, Ordering::SeqCst) {
+                    suppress_start.store(true, Ordering::SeqCst);
+                    return WinVAction::SwallowAndToggle;
+                }
+                return WinVAction::SwallowOnly;
+            }
+        } else if is_up && held.swap(false, Ordering::SeqCst) {
+            return WinVAction::SwallowOnly;
+        }
+        return WinVAction::PassThrough;
+    }
+
+    if (vk == VK_LWIN.0 || vk == VK_RWIN.0) && is_up {
+        held.store(false, Ordering::SeqCst);
+        if suppress_start.swap(false, Ordering::SeqCst) {
+            return WinVAction::PassWithMaskKey;
+        }
+    }
+
+    WinVAction::PassThrough
+}
+
 unsafe extern "system" fn low_level_keyboard_proc(
     code: i32,
     wparam: WPARAM,
@@ -277,10 +333,55 @@ unsafe extern "system" fn low_level_keyboard_proc(
 ) -> LRESULT {
     if code >= 0 && lparam.0 != 0 {
         let msg = wparam.0 as u32;
+        let kb = *(lparam.0 as *const KBDLLHOOKSTRUCT);
+        let injected = (kb.flags.0 & LLKHF_INJECTED.0) != 0;
+
+        // Track 2 of Scheme C: Optional Win + V takeover (works whether CopyBox has focus or not!)
+        if !injected && WIN_V_HOOK_ARMED.load(Ordering::Relaxed) {
+            let vk = kb.vkCode as u16;
+            if vk == b'V' as u16 || vk == VK_LWIN.0 || vk == VK_RWIN.0 {
+                let raw_hwnd = ACTIVE_KB_HOOK_HWND.load(Ordering::Relaxed);
+                if raw_hwnd != 0 {
+                    let ctrl = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+                    let shift = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+                    let alt = ((GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0)
+                        || ((kb.flags.0 & LLKHF_ALTDOWN.0) != 0);
+                    let win_down = ((GetAsyncKeyState(VK_LWIN.0 as i32)
+                        | GetAsyncKeyState(VK_RWIN.0 as i32))
+                        as u16
+                        & 0x8000)
+                        != 0;
+                    match eval_win_v_hook_event(
+                        msg,
+                        vk,
+                        injected,
+                        win_down,
+                        ctrl,
+                        alt,
+                        shift,
+                        &WIN_V_HELD,
+                        &WIN_V_SUPPRESS_START,
+                    ) {
+                        WinVAction::SwallowAndToggle => {
+                            let hwnd = HWND(raw_hwnd as *mut _);
+                            let _ = PostMessageW(hwnd, WM_APP_WIN_V_TOGGLE, WPARAM(0), LPARAM(0));
+                            return LRESULT(1);
+                        }
+                        WinVAction::SwallowOnly => {
+                            return LRESULT(1);
+                        }
+                        WinVAction::PassWithMaskKey => {
+                            send_win_menu_mask_key();
+                        }
+                        WinVAction::PassThrough => {}
+                    }
+                }
+            }
+        }
+
         if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
-            let kb = *(lparam.0 as *const KBDLLHOOKSTRUCT);
             // NEVER intercept synthetic SendInput keys (e.g. our own Ctrl+V paste!)
-            if (kb.flags.0 & LLKHF_INJECTED.0) == 0 && KB_HOOK_ARMED.load(Ordering::Relaxed) {
+            if !injected && KB_HOOK_ARMED.load(Ordering::Relaxed) {
                 let raw_hwnd = ACTIVE_KB_HOOK_HWND.load(Ordering::Relaxed);
                 if raw_hwnd != 0 {
                     let hwnd = HWND(raw_hwnd as *mut _);
@@ -343,6 +444,68 @@ fn is_window_above_foreground(hwnd: HWND) -> bool {
     }
 }
 
+unsafe fn is_primary_mouse_down() -> bool {
+    let vk = if GetSystemMetrics(SM_SWAPBUTTON) != 0 {
+        VK_RBUTTON.0 as i32
+    } else {
+        VK_LBUTTON.0 as i32
+    };
+    (GetAsyncKeyState(vk) as u16 & 0x8000) != 0
+}
+
+unsafe fn is_secondary_mouse_down() -> bool {
+    let vk = if GetSystemMetrics(SM_SWAPBUTTON) != 0 {
+        VK_LBUTTON.0 as i32
+    } else {
+        VK_RBUTTON.0 as i32
+    };
+    (GetAsyncKeyState(vk) as u16 & 0x8000) != 0
+}
+
+unsafe fn is_any_mouse_button_down() -> bool {
+    ((GetAsyncKeyState(VK_LBUTTON.0 as i32) | GetAsyncKeyState(VK_RBUTTON.0 as i32)) as u16
+        & 0x8000)
+        != 0
+}
+
+/// Returns true when the current foreground window belongs to a higher-integrity process (e.g.
+/// an elevated Administrator app) OR Windows UIPI is actively masking `GetAsyncKeyState` to 0
+/// during a physical button-down event.
+unsafe fn is_foreground_uipi_blocking_input(self_hwnd: HWND) -> bool {
+    let fg = GetForegroundWindow();
+    if fg == self_hwnd || fg.0.is_null() {
+        return false;
+    }
+    if !is_primary_mouse_down() {
+        return true;
+    }
+    check_window_uipi_mismatch(fg) == UipiMismatch::TargetHigher
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DragTickAction {
+    Continue,
+    Commit,
+    Cancel,
+}
+
+fn eval_drag_track_tick(
+    uipi_no_async_key: bool,
+    primary_down: bool,
+    esc_down: bool,
+    secondary_down: bool,
+) -> DragTickAction {
+    if !uipi_no_async_key {
+        if !primary_down {
+            return DragTickAction::Commit;
+        }
+        if esc_down || secondary_down {
+            return DragTickAction::Cancel;
+        }
+    }
+    DragTickAction::Continue
+}
+
 const TIMER_EDGE_POLL: usize = 1;
 const TIMER_MEM_REFRESH: usize = 2;
 const TIMER_HW_SYNC: usize = 3;
@@ -352,6 +515,7 @@ const TIMER_HOVER_PREVIEW: usize = 7;
 const TIMER_RESIZE_BADGE: usize = 8;
 const TIMER_DRAG_AUTOSCROLL: usize = 9;
 const TIMER_RESIZE_FLUSH: usize = 10;
+const TIMER_DRAG_TRACK: usize = 11;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HostWindowMode {
@@ -377,13 +541,16 @@ struct ActiveResize {
     last_rect: RECT,
     pending_rect: Option<RECT>,
     last_paint: Instant,
+    uipi_no_async_key: bool,
 }
 
 #[derive(Clone, Copy)]
 struct ActiveWindowMove {
     start_cursor: POINT,
     start_pos: POINT,
+    last_pos: POINT,
     moved: bool,
+    uipi_no_async_key: bool,
 }
 
 fn is_resize_ht(ht: u32) -> bool {
@@ -460,18 +627,21 @@ struct WindowHost {
     sizemove_start_rect: Option<RECT>,
     active_resize: Option<ActiveResize>,
     active_window_move: Option<ActiveWindowMove>,
+    drag_restore_fg: Option<HWND>,
     dpi_scale: f32,
     hover_pt: Option<(f32, f32)>,
     tracking_mouse: bool,
     drag_candidate: Option<(usize, i32, i32, RectF)>,
     alt_drag_paste: Option<usize>,
     pending_multi_toggle: Option<usize>,
-    edge_dwell_ticks: u8,
+    pending_single_click_paste: Option<usize>,
+    edge_hover_started_at: Option<(bool, Instant)>,
     outside_hover_ticks: u8,
     mouse_entered_after_show: bool,
     last_hide_at: Instant,
     last_slider_change: Instant,
     registered_custom_hotkeys: usize,
+    win_v_via_reg: bool,
     db_dirty: bool,
     chrome_dirty: bool,
     shown_at: Instant,
@@ -664,9 +834,11 @@ impl WindowHost {
 
             if keep_visible {
                 self.visible = true;
+                let exact_pos = Some(POINT { x: tx, y });
+                let exact_sz = Some((w.max(1) as u32, h.max(1) as u32));
                 match want_mode {
                     HostWindowMode::Centered => {
-                        self.paint();
+                        self.paint_with_opts(exact_pos, exact_sz, 255, false);
                         let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
                         let _ = SetWindowPos(
                             self.hwnd,
@@ -680,7 +852,7 @@ impl WindowHost {
                         let _ = ValidateRect(self.hwnd, None);
                     }
                     HostWindowMode::Cursor => {
-                        self.paint();
+                        self.paint_with_opts(exact_pos, exact_sz, 255, false);
                         let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
                         let _ = SetWindowPos(
                             self.hwnd,
@@ -697,7 +869,7 @@ impl WindowHost {
                     }
                     HostWindowMode::Sidebar => {
                         if self.uses_layered_surface() {
-                            self.paint();
+                            self.paint_with_opts(exact_pos, exact_sz, 255, false);
                             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
                         } else {
                             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
@@ -801,6 +973,11 @@ impl WindowHost {
     }
 
     fn unregister_all_hotkeys(&mut self) {
+        unregister_hotkey(self.hwnd, WIN_V_HOTKEY_ID);
+        self.win_v_via_reg = false;
+        WIN_V_HOOK_ARMED.store(false, Ordering::SeqCst);
+        WIN_V_HELD.store(false, Ordering::SeqCst);
+        WIN_V_SUPPRESS_START.store(false, Ordering::SeqCst);
         for i in 0..HotkeyAction::ALL_GLOBAL.len() {
             unregister_hotkey(self.hwnd, BUILTIN_GLOBAL_HOTKEY_BASE + i as i32);
         }
@@ -808,12 +985,14 @@ impl WindowHost {
             unregister_hotkey(self.hwnd, CUSTOM_ACTION_HOTKEY_BASE + i as i32);
         }
         self.registered_custom_hotkeys = 0;
+        self.sync_kb_hook();
     }
 
     fn register_all_hotkeys(&mut self) {
         self.unregister_all_hotkeys();
 
         let s = &self.state.settings_mgr.settings;
+        let want_win_v = s.takeover_win_v;
         for (i, &act) in HotkeyAction::ALL_GLOBAL.iter().enumerate() {
             let g_str = effective_binding(s, act);
             if let Some(g) = parse_gesture(&g_str) {
@@ -828,11 +1007,28 @@ impl WindowHost {
             }
         }
 
-        for (i, act) in s.custom_actions.iter().enumerate() {
-            if let Some((cm, cvk)) = try_parse_hotkey_gesture(&act.hotkey) {
-                let _ = register_hotkey(self.hwnd, CUSTOM_ACTION_HOTKEY_BASE + i as i32, cm, cvk);
+        if s.show_actions_module {
+            for (i, act) in s.custom_actions.iter().enumerate() {
+                if let Some((cm, cvk)) = try_parse_hotkey_gesture(&act.hotkey) {
+                    let _ =
+                        register_hotkey(self.hwnd, CUSTOM_ACTION_HOTKEY_BASE + i as i32, cm, cvk);
+                }
+                self.registered_custom_hotkeys = i + 1;
             }
-            self.registered_custom_hotkeys = i + 1;
+        }
+
+        // Scheme C dual-track Win + V takeover:
+        // Track 1: try standard RegisterHotKey first (zero-hook & works even over Admin windows if released).
+        // Track 2: fall back cleanly to lightweight WH_KEYBOARD_LL + 0xE8 Start-Menu mask key.
+        if want_win_v {
+            if register_win_v_hotkey(self.hwnd) {
+                self.win_v_via_reg = true;
+                WIN_V_HOOK_ARMED.store(false, Ordering::SeqCst);
+            } else {
+                self.win_v_via_reg = false;
+                WIN_V_HOOK_ARMED.store(true, Ordering::SeqCst);
+            }
+            self.sync_kb_hook();
         }
     }
 
@@ -948,15 +1144,36 @@ impl WindowHost {
                     self.state.reload_all();
                     self.db_dirty = false;
                 }
-                let latest = self.state.cards.first().cloned().or_else(|| {
-                    self.state
+                // Priority 1: Strip formatting from live Windows clipboard text right now!
+                // (Works even if you just copied formatted text in WPS/Chrome/Word and have pinned cards or active filters!)
+                if let Some(live_txt) = get_clipboard_text().filter(|t| !t.trim().is_empty()) {
+                    let target = self.state.target_hwnd;
+                    let settings = self.state.settings_mgr.settings.clone();
+                    let guard = self.state.clip_guard.clone();
+                    let keep_open = !self.is_centered_mode() && self.state.is_pinned;
+                    if self.visible && !keep_open {
+                        self.dismiss_window(false);
+                    }
+                    if paste_plain_text_direct_to_target(&live_txt, target, &settings, &guard)
+                        && self.visible
+                        && keep_open
+                    {
+                        let msg = tr(self.state.lang(), "ToastPlainPasted").to_string();
+                        self.state.set_toast(msg);
+                        self.invalidate();
+                    }
+                } else {
+                    // Fallback: genuinely most recently copied item from SQLite (never biased by pinned cards)
+                    let latest = self
+                        .state
                         .db
-                        .get_recent_items("", "all", 1)
+                        .get_most_recently_copied_item()
                         .ok()
-                        .and_then(|mut v| v.pop())
-                });
-                if let Some(it) = latest {
-                    self.paste_item(&it, true);
+                        .flatten()
+                        .or_else(|| self.state.cards.first().cloned());
+                    if let Some(it) = latest {
+                        self.paste_item(&it, true);
+                    }
                 }
             }
             HotkeyAction::ToggleWindowMode => {
@@ -1153,7 +1370,8 @@ impl WindowHost {
                 true
             }
             HotkeyAction::InAppSwitchTab => {
-                if self.uses_compact_layout() {
+                if self.uses_compact_layout() && self.state.settings_mgr.settings.show_actions_module
+                {
                     let next = if self.state.sidebar_view == SidebarView::Clipboard {
                         SidebarView::Actions
                     } else {
@@ -1191,10 +1409,15 @@ impl WindowHost {
             t.update_tooltip(&tip);
         } else {
             let hk = effective_binding(&self.state.settings_mgr.settings, HotkeyAction::ToggleWindow);
-            if hk.is_empty() {
-                t.update_tooltip("CopyBox");
-            } else {
-                t.update_tooltip(&format!("CopyBox ({hk})"));
+            let win_v = self.state.settings_mgr.settings.takeover_win_v;
+            match (win_v, hk.is_empty()) {
+                (true, true) => t.update_tooltip("CopyBox (Win+V)"),
+                (true, false) if !hk.eq_ignore_ascii_case("Win+V") => {
+                    t.update_tooltip(&format!("CopyBox (Win+V · {hk})"));
+                }
+                (true, false) => t.update_tooltip("CopyBox (Win+V)"),
+                (false, true) => t.update_tooltip("CopyBox"),
+                (false, false) => t.update_tooltip(&format!("CopyBox ({hk})")),
             }
         }
     }
@@ -1415,10 +1638,18 @@ impl WindowHost {
             };
             let (mon, x, y, w, h) = compute_cursor_popup_rect(anchor, dip_w as f32, dip_h as f32, true);
             self.dpi_scale = mon.dpi_scale_x.max(1.0) as f32;
+            self.state.pills_scroll_x = 0.0;
+            self.state.tags_scroll_x = 0.0;
+            self.hover_pt = None;
             unsafe {
                 let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
             }
-            self.paint();
+            self.paint_with_opts(
+                Some(POINT { x, y }),
+                Some((w.max(1) as u32, h.max(1) as u32)),
+                255,
+                false,
+            );
             unsafe {
                 let _ = ValidateRect(self.hwnd, None);
             }
@@ -1653,13 +1884,12 @@ impl WindowHost {
         };
         unsafe {
             let _ = KillTimer(self.hwnd, TIMER_RESIZE_FLUSH);
+            let _ = KillTimer(self.hwnd, TIMER_DRAG_TRACK);
             let _ = ReleaseCapture();
             if let Ok(cur) = LoadCursorW(None, IDC_ARROW) {
                 let _ = SetCursor(cur);
             }
         }
-        self.in_modal_dialog = false;
-        self.prev_mouse_down = false;
         if commit {
             if let Some(pending) = rz.pending_rect {
                 if pending != rz.last_rect {
@@ -1693,6 +1923,76 @@ impl WindowHost {
                 self.invalidate();
             }
         }
+        self.restore_after_uipi_drag();
+        self.in_modal_dialog = false;
+        self.prev_mouse_down = unsafe { is_any_mouse_button_down() };
+    }
+
+    fn is_cursor_on_window_drag_or_slider_area(&self) -> bool {
+        let Some(pt) = get_cursor_pos() else {
+            return false;
+        };
+        let Some(wr) = get_window_rect(self.hwnd) else {
+            return false;
+        };
+        let dip_x = (pt.x - wr.left) as f32 / self.dpi_scale;
+        let dip_y = (pt.y - wr.top) as f32 / self.dpi_scale;
+        match self.state.hit_test(dip_x, dip_y) {
+            None => !self.is_sidebar_mode(),
+            Some((_, z)) => match z.action {
+                UiAction::DragWindowHeader => !self.is_sidebar_mode(),
+                UiAction::FocusField(FocusedField::None) => !self.is_sidebar_mode(),
+                UiAction::SliderBrightness
+                | UiAction::SliderVolume
+                | UiAction::SliderOpacity
+                | UiAction::SliderSidebarEdgeDelay
+                | UiAction::SliderSidebarHeight
+                | UiAction::SliderFontSize => true,
+                _ => false,
+            },
+        }
+    }
+
+    /// Temporarily takes foreground during a physical drag/resize ONLY when an elevated foreground
+    /// window triggers Windows UIPI masking of `GetAsyncKeyState` / cross-window capture.
+    fn activate_for_uipi_drag_if_needed(&mut self) {
+        unsafe {
+            if !is_foreground_uipi_blocking_input(self.hwnd) {
+                return;
+            }
+            let fg = GetForegroundWindow();
+            if !fg.0.is_null() && fg != self.hwnd && self.drag_restore_fg.is_none() {
+                self.drag_restore_fg = Some(fg);
+            }
+            let cur_ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
+            if (cur_ex & (WS_EX_NOACTIVATE.0 as isize)) != 0 {
+                SetWindowLongPtrW(
+                    self.hwnd,
+                    GWL_EXSTYLE,
+                    cur_ex & !(WS_EX_NOACTIVATE.0 as isize),
+                );
+            }
+            if GetForegroundWindow() != self.hwnd {
+                let _ = SetForegroundWindow(self.hwnd);
+            }
+        }
+    }
+
+    /// Restores `WS_EX_NOACTIVATE` after a UIPI-assisted drag/resize/slider finishes, and in
+    /// topmost modes (Cursor Follow / Sidebar) yields foreground back to the elevated app cleanly
+    /// without hiding CopyBox.
+    fn restore_after_uipi_drag(&mut self) {
+        self.ensure_noactivate_style();
+        if let Some(prev_fg) = self.drag_restore_fg.take() {
+            self.shown_at = Instant::now();
+            if !self.is_centered_mode() && !prev_fg.0.is_null() && prev_fg != self.hwnd {
+                unsafe {
+                    if IsWindow(prev_fg).as_bool() && IsWindowVisible(prev_fg).as_bool() {
+                        let _ = SetForegroundWindow(prev_fg);
+                    }
+                }
+            }
+        }
     }
 
     fn start_window_move(&mut self, immediate: bool, fallback_client_px: (i32, i32)) {
@@ -1706,19 +2006,27 @@ impl WindowHost {
             x: wr.left + fallback_client_px.0,
             y: wr.top + fallback_client_px.1,
         });
+        let start_pos = POINT {
+            x: wr.left,
+            y: wr.top,
+        };
         self.snap_open_anim_if_active();
         self.cancel_hover_preview();
         self.in_modal_dialog = true;
+        self.activate_for_uipi_drag_if_needed();
+        let uipi_no_async_key = unsafe { !is_primary_mouse_down() };
         self.active_window_move = Some(ActiveWindowMove {
             start_cursor,
-            start_pos: POINT {
-                x: wr.left,
-                y: wr.top,
-            },
+            start_pos,
+            last_pos: start_pos,
             moved: immediate,
+            uipi_no_async_key,
         });
         unsafe {
             let _ = SetCapture(self.hwnd);
+            // WS_EX_NOACTIVATE background windows lose SetCapture outside their rect,
+            // so drive smooth 125Hz kernel GetCursorPos() tracking while drag is active!
+            let _ = SetTimer(self.hwnd, TIMER_DRAG_TRACK, 8, None);
             if immediate {
                 if let Ok(cur) = LoadCursorW(None, IDC_SIZEALL) {
                     let _ = SetCursor(cur);
@@ -1733,24 +2041,30 @@ impl WindowHost {
         };
         let dx = cur_pt.x - mv.start_cursor.x;
         let dy = cur_pt.y - mv.start_cursor.y;
-        if !mv.moved && (dx.abs() > 4 || dy.abs() > 4) {
+        if !mv.moved && (dx.abs() > 3 || dy.abs() > 3) {
             mv.moved = true;
             self.active_window_move = Some(mv);
         }
         if mv.moved {
-            unsafe {
-                if let Ok(cur) = LoadCursorW(None, IDC_SIZEALL) {
-                    let _ = SetCursor(cur);
+            let new_x = mv.start_pos.x + dx;
+            let new_y = mv.start_pos.y + dy;
+            if new_x != mv.last_pos.x || new_y != mv.last_pos.y {
+                mv.last_pos = POINT { x: new_x, y: new_y };
+                self.active_window_move = Some(mv);
+                unsafe {
+                    if let Ok(cur) = LoadCursorW(None, IDC_SIZEALL) {
+                        let _ = SetCursor(cur);
+                    }
+                    let _ = SetWindowPos(
+                        self.hwnd,
+                        None,
+                        new_x,
+                        new_y,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
                 }
-                let _ = SetWindowPos(
-                    self.hwnd,
-                    None,
-                    mv.start_pos.x + dx,
-                    mv.start_pos.y + dy,
-                    0,
-                    0,
-                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-                );
             }
         }
     }
@@ -1760,6 +2074,7 @@ impl WindowHost {
             return;
         };
         unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_DRAG_TRACK);
             let _ = ReleaseCapture();
             if let Ok(cur) = LoadCursorW(None, IDC_ARROW) {
                 let _ = SetCursor(cur);
@@ -1776,8 +2091,93 @@ impl WindowHost {
                 );
             }
         }
+        self.restore_after_uipi_drag();
         self.in_modal_dialog = false;
-        self.prev_mouse_down = false;
+        self.prev_mouse_down = unsafe { is_any_mouse_button_down() };
+    }
+
+    fn update_active_resize_at(&mut self, pt: POINT) {
+        let Some(mut rz) = self.active_resize else {
+            return;
+        };
+        unsafe {
+            if let Ok(cur) = LoadCursorW(None, cursor_for_resize_ht(rz.edge)) {
+                let _ = SetCursor(cur);
+            }
+        }
+        let next = self.compute_resized_rect(rz, pt);
+        if next != rz.last_rect {
+            if rz.last_paint.elapsed().as_millis() >= 15 {
+                rz.last_rect = next;
+                rz.pending_rect = None;
+                rz.last_paint = Instant::now();
+                self.active_resize = Some(rz);
+                unsafe {
+                    let _ = KillTimer(self.hwnd, TIMER_RESIZE_FLUSH);
+                }
+                self.apply_resize_rect(next, true);
+            } else {
+                rz.pending_rect = Some(next);
+                self.active_resize = Some(rz);
+                unsafe {
+                    let _ = SetTimer(self.hwnd, TIMER_RESIZE_FLUSH, 16, None);
+                }
+            }
+        }
+    }
+
+    fn tick_drag_track(&mut self) {
+        unsafe {
+            if let Some(mv) = self.active_window_move {
+                let esc = (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000) != 0;
+                match eval_drag_track_tick(
+                    mv.uipi_no_async_key,
+                    is_primary_mouse_down(),
+                    esc,
+                    is_secondary_mouse_down(),
+                ) {
+                    DragTickAction::Commit => {
+                        self.finish_window_move(true);
+                        return;
+                    }
+                    DragTickAction::Cancel => {
+                        self.finish_window_move(false);
+                        return;
+                    }
+                    DragTickAction::Continue => {}
+                }
+                if let Some(pt) = get_cursor_pos() {
+                    self.apply_window_move_pos(pt);
+                }
+                return;
+            }
+
+            if let Some(rz) = self.active_resize {
+                let esc = (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000) != 0;
+                match eval_drag_track_tick(
+                    rz.uipi_no_async_key,
+                    is_primary_mouse_down(),
+                    esc,
+                    is_secondary_mouse_down(),
+                ) {
+                    DragTickAction::Commit => {
+                        self.finish_active_resize(true);
+                        return;
+                    }
+                    DragTickAction::Cancel => {
+                        self.finish_active_resize(false);
+                        return;
+                    }
+                    DragTickAction::Continue => {}
+                }
+                if let Some(pt) = get_cursor_pos() {
+                    self.update_active_resize_at(pt);
+                }
+                return;
+            }
+
+            let _ = KillTimer(self.hwnd, TIMER_DRAG_TRACK);
+        }
     }
 
     fn cancel_hover_preview(&mut self) {
@@ -2421,35 +2821,54 @@ impl WindowHost {
         }
     }
 
+    fn sync_kb_hook(&mut self) {
+        let need_hook =
+            KB_HOOK_ARMED.load(Ordering::SeqCst) || WIN_V_HOOK_ARMED.load(Ordering::SeqCst);
+        if need_hook {
+            ACTIVE_KB_HOOK_HWND.store(self.hwnd.0 as isize, Ordering::SeqCst);
+            if self.kb_hook.is_some() {
+                return;
+            }
+            unsafe {
+                let hmod: windows::Win32::Foundation::HINSTANCE = GetModuleHandleW(None)
+                    .map(Into::into)
+                    .unwrap_or_default();
+                if let Ok(hh) =
+                    SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_keyboard_proc), hmod, 0)
+                {
+                    self.kb_hook = Some(hh);
+                }
+            }
+        } else {
+            ACTIVE_KB_HOOK_HWND.store(0, Ordering::SeqCst);
+            if let Some(hh) = self.kb_hook.take() {
+                unsafe {
+                    let _ = UnhookWindowsHookEx(hh);
+                }
+            }
+        }
+    }
+
     fn install_noactivate_kb_hook(&mut self) {
         if !self.is_centered_mode() && self.state.is_pinned {
             self.uninstall_noactivate_kb_hook();
             return;
         }
-        ACTIVE_KB_HOOK_HWND.store(self.hwnd.0 as isize, Ordering::SeqCst);
         KB_HOOK_ARMED.store(true, Ordering::SeqCst);
-        if self.kb_hook.is_some() {
-            return;
-        }
-        unsafe {
-            let hmod: windows::Win32::Foundation::HINSTANCE = GetModuleHandleW(None)
-                .map(Into::into)
-                .unwrap_or_default();
-            if let Ok(hh) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_keyboard_proc), hmod, 0)
-            {
-                self.kb_hook = Some(hh);
-            }
-        }
+        self.sync_kb_hook();
     }
 
     fn uninstall_noactivate_kb_hook(&mut self) {
         KB_HOOK_ARMED.store(false, Ordering::SeqCst);
-        ACTIVE_KB_HOOK_HWND.store(0, Ordering::SeqCst);
-        if let Some(hh) = self.kb_hook.take() {
-            unsafe {
-                let _ = UnhookWindowsHookEx(hh);
-            }
-        }
+        self.sync_kb_hook();
+    }
+
+    fn uninstall_all_kb_hooks(&mut self) {
+        KB_HOOK_ARMED.store(false, Ordering::SeqCst);
+        WIN_V_HOOK_ARMED.store(false, Ordering::SeqCst);
+        WIN_V_HELD.store(false, Ordering::SeqCst);
+        WIN_V_SUPPRESS_START.store(false, Ordering::SeqCst);
+        self.sync_kb_hook();
     }
 
     fn handle_noactivate_key(&mut self, vk: u16, mods: isize) {
@@ -2729,7 +3148,7 @@ impl WindowHost {
                 | GetAsyncKeyState(VK_RBUTTON.0 as i32)) as u16
                 & 0x8000)
                 != 0;
-            self.edge_dwell_ticks = 0;
+            self.edge_hover_started_at = None;
             let _ = SetTimer(self.hwnd, TIMER_MEM_REFRESH, 2000, None);
             if want_mode != HostWindowMode::Centered {
                 let _ = SetTimer(self.hwnd, TIMER_CLICK_OUTSIDE, 25, None);
@@ -2769,6 +3188,8 @@ impl WindowHost {
 
         self.uninstall_outside_mouse_hook();
         self.uninstall_noactivate_kb_hook();
+        self.drag_restore_fg = None;
+        self.pending_single_click_paste = None;
         self.ensure_noactivate_style();
         unsafe {
             let _ = KillTimer(self.hwnd, TIMER_MEM_REFRESH);
@@ -2820,6 +3241,8 @@ impl WindowHost {
         stop_vsync_anim_pacer();
         self.uninstall_outside_mouse_hook();
         self.uninstall_noactivate_kb_hook();
+        self.drag_restore_fg = None;
+        self.pending_single_click_paste = None;
         self.ensure_noactivate_style();
         self.visible = false;
         self.last_hide_at = Instant::now();
@@ -2891,6 +3314,8 @@ impl WindowHost {
         self.hover_pt = None;
         self.uninstall_outside_mouse_hook();
         self.uninstall_noactivate_kb_hook();
+        self.drag_restore_fg = None;
+        self.pending_single_click_paste = None;
         self.ensure_noactivate_style();
         unsafe {
             let _ = KillTimer(self.hwnd, TIMER_MEM_REFRESH);
@@ -2939,6 +3364,7 @@ impl WindowHost {
     fn sync_hw_timer(&mut self) {
         let need_hw = self.visible
             && self.uses_compact_layout()
+            && self.state.settings_mgr.settings.show_actions_module
             && self.state.sidebar_view == SidebarView::Actions;
         unsafe {
             if need_hw {
@@ -3095,7 +3521,7 @@ impl WindowHost {
             || self.drag_candidate.is_some()
             || self.state.card_reorder.is_some()
         {
-            self.edge_dwell_ticks = 0;
+            self.edge_hover_started_at = None;
             self.outside_hover_ticks = 0;
             return;
         }
@@ -3110,7 +3536,7 @@ impl WindowHost {
         if !self.visible {
             self.outside_hover_ticks = 0;
             if self.last_hide_at.elapsed().as_millis() < 350 || s.is_manual_dnd_mode {
-                self.edge_dwell_ticks = 0;
+                self.edge_hover_started_at = None;
                 return;
             }
             let mon = get_target_monitor_bounds(&s.monitor_strategy);
@@ -3135,9 +3561,13 @@ impl WindowHost {
 
             if in_y {
                 if let Some(side_left) = triggered_side {
-                    self.edge_dwell_ticks = self.edge_dwell_ticks.saturating_add(1);
-                    if self.edge_dwell_ticks >= 2 {
-                        self.edge_dwell_ticks = 0;
+                    let delay_ms = s.effective_sidebar_edge_delay_ms();
+                    if check_edge_dwell_ready(
+                        &mut self.edge_hover_started_at,
+                        side_left,
+                        delay_ms,
+                        Instant::now(),
+                    ) {
                         if s.enable_fullscreen_dnd && is_foreground_fullscreen_or_game() {
                             return;
                         }
@@ -3149,13 +3579,13 @@ impl WindowHost {
                     return;
                 }
             }
-            self.edge_dwell_ticks = 0;
+            self.edge_hover_started_at = None;
             return;
         }
 
         // Scenario 2 (matches v3.9.0 SidebarWindow.xaml.cs, works 100% even over Admin/UIPI windows!):
         // When Sidebar is visible & unpinned, retract automatically once cursor moves away from the drawer!
-        self.edge_dwell_ticks = 0;
+        self.edge_hover_started_at = None;
         if self.state.is_pinned
             || self.state.drag_drop_hover
             || self.state.sidebar_view == SidebarView::Settings
@@ -3416,21 +3846,36 @@ impl WindowHost {
         let settings = self.state.settings_mgr.settings.clone();
         let guard = self.state.clip_guard.clone();
         let keep_open = !self.is_centered_mode() && self.state.is_pinned;
+        let uipi_higher = check_window_uipi_mismatch(target) == UipiMismatch::TargetHigher;
 
-        let ok = paste_item_to_target(
-            item,
-            target,
-            &settings,
-            &guard,
-            inputs.as_ref(),
-            plain,
-            || {
-                if !keep_open {
-                    self.dismiss_window(false);
-                }
-            },
-        );
-        if ok && keep_open {
+        let ok = if uipi_higher {
+            // Windows UIPI blocks SendInput into an elevated target from a medium-integrity process;
+            // still copy cleanly to clipboard and inform the user so they can press Ctrl+V immediately.
+            let copied = copy_item_to_clipboard(item, &settings, &guard, inputs.as_ref(), plain);
+            if copied {
+                play_copy_cue(&settings);
+            }
+            copied
+        } else {
+            paste_item_to_target(
+                item,
+                target,
+                &settings,
+                &guard,
+                inputs.as_ref(),
+                plain,
+                || {
+                    if !keep_open {
+                        self.dismiss_window(false);
+                    }
+                },
+            )
+        };
+        if ok && uipi_higher {
+            let msg = tr(self.state.lang(), "ToastPasteBlockedByUipi").to_string();
+            self.state.set_toast(msg);
+            self.invalidate();
+        } else if ok && keep_open {
             let key = if plain {
                 "ToastPlainPasted"
             } else {
@@ -3641,6 +4086,15 @@ impl WindowHost {
                     self.invalidate();
                 }
             }
+            UiAction::SliderSidebarEdgeDelay => {
+                // Snap cleanly to 50 ms increments across 0..=2000 ms
+                let steps = (ratio * 40.0).round().clamp(0.0, 40.0) as i32;
+                let ms = steps * 50;
+                if ms != self.state.settings_mgr.settings.sidebar_edge_delay_ms {
+                    self.state.settings_mgr.settings.sidebar_edge_delay_ms = ms;
+                    self.invalidate();
+                }
+            }
             UiAction::SliderSidebarHeight => {
                 let pct = (45.0 + ratio * 55.0).round().clamp(45.0, 100.0) as i32;
                 if pct != self.state.settings_mgr.settings.sidebar_height_percent {
@@ -3785,6 +4239,11 @@ impl WindowHost {
         let lang = self.state.lang().to_string();
         match action {
             UiAction::SwitchTab(view) => {
+                if view == SidebarView::Actions
+                    && !self.state.settings_mgr.settings.show_actions_module
+                {
+                    return;
+                }
                 self.cancel_recording_hotkey();
                 self.state.sidebar_view = view;
                 self.state.focused = FocusedField::None;
@@ -4125,8 +4584,19 @@ impl WindowHost {
             }
             UiAction::CardPinScreen(id) => {
                 if let Some(it) = self.find_card_by_id(id) {
-                    if it.is_image() && spawn_pin_image_window(Path::new(&it.full_image_path)) {
-                        self.state.set_toast(tr(&lang, "ToastPinOpened"));
+                    let img_path = if it.is_image() {
+                        Some(it.full_image_path.clone())
+                    } else {
+                        self.state
+                            .file_meta_cache
+                            .get(&it.id)
+                            .and_then(|fm| fm.first_image_entry())
+                            .map(|e| e.path.clone())
+                    };
+                    if let Some(p) = img_path {
+                        if spawn_pin_image_window(Path::new(&p)) {
+                            self.state.set_toast(tr(&lang, "ToastPinOpened"));
+                        }
                     }
                 }
             }
@@ -4296,6 +4766,7 @@ impl WindowHost {
             UiAction::SliderBrightness
             | UiAction::SliderVolume
             | UiAction::SliderOpacity
+            | UiAction::SliderSidebarEdgeDelay
             | UiAction::SliderSidebarHeight
             | UiAction::SliderFontSize => {
                 self.handle_slider_at(&action, click_x);
@@ -4310,6 +4781,13 @@ impl WindowHost {
                     let _ = self.state.settings_mgr.save();
                     self.state.overlay = ActiveOverlay::None;
                     self.state.sidebar_view = SidebarView::Clipboard;
+                    self.state.pills_scroll_x = 0.0;
+                    self.state.tags_scroll_x = 0.0;
+                    self.hover_pt = None;
+                    if self.db_dirty {
+                        self.state.reload_all();
+                        self.db_dirty = false;
+                    }
                     self.sync_hw_timer();
                     self.sync_window_mode_styles(true);
                     return;
@@ -4374,6 +4852,22 @@ impl WindowHost {
                 self.register_all_hotkeys();
                 self.update_tray_tooltip();
             }
+            UiAction::ToggleTakeoverWinV => {
+                self.cancel_recording_hotkey();
+                let next = !self.state.settings_mgr.settings.takeover_win_v;
+                self.state.settings_mgr.settings.takeover_win_v = next;
+                let _ = self.state.settings_mgr.save();
+                self.register_all_hotkeys();
+                self.update_tray_tooltip();
+                self.state.set_toast(tr(
+                    &lang,
+                    if next {
+                        "TakeoverWinVOnToast"
+                    } else {
+                        "TakeoverWinVOffToast"
+                    },
+                ));
+            }
             UiAction::SetLanguage(l) => {
                 self.state.settings_mgr.settings.language = l.to_string();
                 let _ = self.state.settings_mgr.save();
@@ -4386,6 +4880,10 @@ impl WindowHost {
                 let mon = get_target_monitor_bounds(&strat);
                 self.resolve_dock_left_for_cursor(&mon);
                 self.apply_sidebar_geometry_live();
+            }
+            UiAction::SetSidebarEdgeDelay(ms) => {
+                self.state.settings_mgr.settings.sidebar_edge_delay_ms = ms.clamp(0, 2000);
+                let _ = self.state.settings_mgr.save();
             }
             UiAction::SetMonitorStrategy(strat) => {
                 self.state.settings_mgr.settings.monitor_strategy = strat.to_string();
@@ -4419,6 +4917,16 @@ impl WindowHost {
                 if !enabled {
                     self.cancel_hover_preview();
                 }
+            }
+            UiAction::ToggleShowActionsModule => {
+                let next = !self.state.settings_mgr.settings.show_actions_module;
+                self.state.settings_mgr.settings.show_actions_module = next;
+                let _ = self.state.settings_mgr.save();
+                if !next && self.state.sidebar_view == SidebarView::Actions {
+                    self.state.sidebar_view = SidebarView::Clipboard;
+                }
+                self.sync_hw_timer();
+                self.register_all_hotkeys();
             }
             UiAction::ToggleStartWithWindows => {
                 let next = !self.state.settings_mgr.settings.start_with_windows;
@@ -4488,6 +4996,11 @@ impl WindowHost {
             }
             UiAction::SetCloseAction(a) => {
                 self.state.settings_mgr.settings.close_action = a.to_string();
+                let _ = self.state.settings_mgr.save();
+            }
+            UiAction::ToggleSingleClickPaste => {
+                let s = &mut self.state.settings_mgr.settings;
+                s.single_click_paste = !s.single_click_paste;
                 let _ = self.state.settings_mgr.save();
             }
             UiAction::SetDoubleClickAction(a) => {
@@ -5035,6 +5548,8 @@ unsafe extern "system" fn main_wnd_proc(
                         h.snap_open_anim_if_active();
                         h.cancel_hover_preview();
                         h.in_modal_dialog = true;
+                        h.activate_for_uipi_drag_if_needed();
+                        let uipi_no_async_key = !is_primary_mouse_down();
                         h.active_resize = Some(ActiveResize {
                             edge: ht,
                             start_cursor: pt,
@@ -5042,8 +5557,10 @@ unsafe extern "system" fn main_wnd_proc(
                             last_rect: wr,
                             pending_rect: None,
                             last_paint: Instant::now() - Duration::from_millis(20),
+                            uipi_no_async_key,
                         });
                         let _ = SetCapture(hwnd);
+                        let _ = SetTimer(hwnd, TIMER_DRAG_TRACK, 8, None);
                         if let Ok(cur) = LoadCursorW(None, cursor_for_resize_ht(ht)) {
                             let _ = SetCursor(cur);
                         }
@@ -5145,9 +5662,36 @@ unsafe extern "system" fn main_wnd_proc(
             LRESULT(0)
         }
         WM_MOUSEACTIVATE => {
-            // NEVER steal foreground focus on click unless CopyBox is already foreground for typing/IME!
-            // Clicking a text input or hotkey keycap calls `activate_for_input()` explicitly in WM_LBUTTONDOWN.
-            if GetForegroundWindow() != hwnd {
+            // NEVER steal foreground focus on normal clicks unless CopyBox is already foreground!
+            // Exception: when an elevated foreground window (e.g. Admin IDE / Task Manager) triggers
+            // Windows UIPI masking of GetAsyncKeyState & background mouse capture, temporarily
+            // activate on drag/resize/slider clicks so capture & tracking work cleanly, then restore
+            // WS_EX_NOACTIVATE (and yield focus back in topmost modes) on mouse release!
+            let fg = GetForegroundWindow();
+            if fg != hwnd {
+                if let Some(h) = get_host(hwnd) {
+                    let ht = (lparam.0 & 0xFFFF) as u32;
+                    let mouse_msg = ((lparam.0 >> 16) & 0xFFFF) as u32;
+                    let is_lbtn_click = mouse_msg == WM_LBUTTONDOWN || mouse_msg == WM_NCLBUTTONDOWN;
+                    if is_lbtn_click
+                        && is_foreground_uipi_blocking_input(hwnd)
+                        && (is_resize_ht(ht)
+                            || (ht == HTCLIENT && h.is_cursor_on_window_drag_or_slider_area()))
+                    {
+                        if !fg.0.is_null() {
+                            h.drag_restore_fg = Some(fg);
+                        }
+                        let cur_ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                        if (cur_ex & (WS_EX_NOACTIVATE.0 as isize)) != 0 {
+                            SetWindowLongPtrW(
+                                hwnd,
+                                GWL_EXSTYLE,
+                                cur_ex & !(WS_EX_NOACTIVATE.0 as isize),
+                            );
+                        }
+                        return LRESULT(MA_ACTIVATE as isize);
+                    }
+                }
                 return LRESULT(MA_NOACTIVATE as isize);
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -5266,7 +5810,9 @@ unsafe extern "system" fn main_wnd_proc(
                 }
                 let id = wparam.0 as i32;
                 let global_end = BUILTIN_GLOBAL_HOTKEY_BASE + HotkeyAction::ALL_GLOBAL.len() as i32;
-                if id >= BUILTIN_GLOBAL_HOTKEY_BASE && id < global_end {
+                if id == WIN_V_HOTKEY_ID {
+                    h.execute_global_hotkey(HotkeyAction::ToggleWindow);
+                } else if id >= BUILTIN_GLOBAL_HOTKEY_BASE && id < global_end {
                     let idx = (id - BUILTIN_GLOBAL_HOTKEY_BASE) as usize;
                     if let Some(&act) = HotkeyAction::ALL_GLOBAL.get(idx) {
                         h.execute_global_hotkey(act);
@@ -5370,6 +5916,7 @@ unsafe extern "system" fn main_wnd_proc(
                             }
                         }
                     }
+                    TIMER_DRAG_TRACK => h.tick_drag_track(),
                     _ => {}
                 }
             }
@@ -5452,9 +5999,10 @@ unsafe extern "system" fn main_wnd_proc(
                 }
 
                 // Active native zero-focus-steal window move (header or any blank area in Centered/Cursor modes!)
+                // Check native wparam MK_LBUTTON (never blocked by UIPI!) instead of GetAsyncKeyState!
                 if h.active_window_move.is_some() {
-                    let lbtn = (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0;
-                    if !lbtn {
+                    let mk_lbtn = (wparam.0 & 0x0001) != 0;
+                    if !mk_lbtn {
                         h.finish_window_move(true);
                         return LRESULT(0);
                     }
@@ -5470,37 +6018,34 @@ unsafe extern "system" fn main_wnd_proc(
                 }
 
                 // Active native borderless edge/corner drag-resize (60Hz throttled, zero memory churn!)
-                if let Some(mut rz) = h.active_resize {
-                    let lbtn = (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0;
-                    if !lbtn {
+                if h.active_resize.is_some() {
+                    let mk_lbtn = (wparam.0 & 0x0001) != 0;
+                    if !mk_lbtn {
                         h.finish_active_resize(true);
                         return LRESULT(0);
                     }
-                    if let Ok(cur) = LoadCursorW(None, cursor_for_resize_ht(rz.edge)) {
-                        let _ = SetCursor(cur);
-                    }
                     if let Some(pt) = get_cursor_pos() {
-                        let next = h.compute_resized_rect(rz, pt);
-                        if next != rz.last_rect {
-                            if rz.last_paint.elapsed().as_millis() >= 15 {
-                                rz.last_rect = next;
-                                rz.pending_rect = None;
-                                rz.last_paint = Instant::now();
-                                h.active_resize = Some(rz);
-                                let _ = KillTimer(hwnd, TIMER_RESIZE_FLUSH);
-                                h.apply_resize_rect(next, true);
-                            } else {
-                                rz.pending_rect = Some(next);
-                                h.active_resize = Some(rz);
-                                let _ = SetTimer(hwnd, TIMER_RESIZE_FLUSH, 16, None);
-                            }
-                        }
+                        h.update_active_resize_at(pt);
                     }
                     return LRESULT(0);
                 }
 
                 if let Some(sl) = h.state.dragging_slider.clone() {
-                    h.handle_slider_at(&sl, dip_x);
+                    let mk_lbtn = (wparam.0 & 0x0001) != 0;
+                    if !mk_lbtn {
+                        h.state.dragging_slider = None;
+                        let _ = ReleaseCapture();
+                        if sl == UiAction::SliderOpacity
+                            || sl == UiAction::SliderSidebarEdgeDelay
+                            || sl == UiAction::SliderSidebarHeight
+                            || sl == UiAction::SliderFontSize
+                        {
+                            let _ = h.state.settings_mgr.save();
+                        }
+                        h.restore_after_uipi_drag();
+                    } else {
+                        h.handle_slider_at(&sl, dip_x);
+                    }
                     return LRESULT(0);
                 }
 
@@ -5544,7 +6089,7 @@ unsafe extern "system" fn main_wnd_proc(
 
                 // Active in-app card drag-to-reorder (seamless handoff to external OLE drag when leaving window!)
                 if h.state.card_reorder.is_some() {
-                    let lbtn = (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0;
+                    let lbtn = (wparam.0 & 0x0001) != 0;
                     if !lbtn {
                         h.finish_card_reorder(true);
                         return LRESULT(0);
@@ -5567,11 +6112,13 @@ unsafe extern "system" fn main_wnd_proc(
                     if !lbtn {
                         h.drag_candidate = None;
                         h.pending_multi_toggle = None;
+                        h.pending_single_click_paste = None;
                         let _ = ReleaseCapture();
                     } else if (raw_x - sx).abs() > 6 || (raw_y - sy).abs() > 6 {
                         let alt = (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
                         h.drag_candidate = None;
                         h.pending_multi_toggle = None;
+                        h.pending_single_click_paste = None;
                         if alt {
                             h.alt_drag_paste = Some(idx);
                             h.in_modal_dialog = true;
@@ -5619,6 +6166,7 @@ unsafe extern "system" fn main_wnd_proc(
             if let Some(h) = get_host(hwnd) {
                 h.tracking_mouse = false;
                 h.hover_pt = None;
+                h.pending_single_click_paste = None;
                 h.cancel_hover_preview();
                 h.invalidate();
             }
@@ -5646,8 +6194,10 @@ unsafe extern "system" fn main_wnd_proc(
                         UiAction::SliderBrightness
                         | UiAction::SliderVolume
                         | UiAction::SliderOpacity
+                        | UiAction::SliderSidebarEdgeDelay
                         | UiAction::SliderSidebarHeight
                         | UiAction::SliderFontSize => {
+                            h.activate_for_uipi_drag_if_needed();
                             h.state.dragging_slider = Some(act.clone());
                             h.state.slider_track_rect = zrect;
                             let _ = SetCapture(hwnd);
@@ -5686,16 +6236,22 @@ unsafe extern "system" fn main_wnd_proc(
                         }
                         UiAction::DragWindowHeader => {
                             h.state.focused = FocusedField::None;
-                            h.ensure_noactivate_style();
+                            if h.drag_restore_fg.is_none() {
+                                h.ensure_noactivate_style();
+                            }
                             h.start_window_move(true, (raw_x, raw_y));
                             h.invalidate();
                             return LRESULT(0);
                         }
                         UiAction::FocusField(FocusedField::None) => {
                             h.state.focused = FocusedField::None;
-                            h.ensure_noactivate_style();
                             if !h.is_sidebar_mode() {
+                                if h.drag_restore_fg.is_none() {
+                                    h.ensure_noactivate_style();
+                                }
                                 h.start_window_move(false, (raw_x, raw_y));
+                            } else {
+                                h.restore_after_uipi_drag();
                             }
                             h.invalidate();
                             return LRESULT(0);
@@ -5724,7 +6280,16 @@ unsafe extern "system" fn main_wnd_proc(
                                     .map(|(_, r)| *r)
                                     .unwrap_or(zrect);
                                 h.drag_candidate = Some((ci, raw_x, raw_y, card_rect));
+                                if matches!(act, UiAction::SelectCard(_))
+                                    && h.state.settings_mgr.settings.single_click_paste
+                                {
+                                    h.pending_single_click_paste = Some(ci);
+                                } else {
+                                    h.pending_single_click_paste = None;
+                                }
                                 let _ = SetCapture(hwnd);
+                            } else {
+                                h.pending_single_click_paste = None;
                             }
                             h.dispatch_action(act, dip_x);
                         }
@@ -5732,9 +6297,13 @@ unsafe extern "system" fn main_wnd_proc(
                 } else {
                     h.cancel_recording_hotkey();
                     h.state.focused = FocusedField::None;
-                    h.ensure_noactivate_style();
                     if !h.is_sidebar_mode() {
+                        if h.drag_restore_fg.is_none() {
+                            h.ensure_noactivate_style();
+                        }
                         h.start_window_move(false, (raw_x, raw_y));
+                    } else {
+                        h.restore_after_uipi_drag();
                     }
                     h.invalidate();
                 }
@@ -5764,6 +6333,7 @@ unsafe extern "system" fn main_wnd_proc(
                 let had_edit_sel = h.state.edit_body_input.dragging_selection;
                 h.state.edit_body_input.dragging_selection = false;
                 let had_drag_cap = h.drag_candidate.take().is_some();
+                let single_click_ci = h.pending_single_click_paste.take();
                 if let Some(ci) = h.pending_multi_toggle.take() {
                     h.state.toggle_multi_select_card(ci);
                     h.invalidate();
@@ -5771,6 +6341,7 @@ unsafe extern "system" fn main_wnd_proc(
                 if let Some(sl) = h.state.dragging_slider.take() {
                     let _ = ReleaseCapture();
                     if sl == UiAction::SliderOpacity
+                        || sl == UiAction::SliderSidebarEdgeDelay
                         || sl == UiAction::SliderSidebarHeight
                         || sl == UiAction::SliderFontSize
                     {
@@ -5779,11 +6350,31 @@ unsafe extern "system" fn main_wnd_proc(
                 } else if had_drag_cap || had_edit_sel {
                     let _ = ReleaseCapture();
                 }
+                if h.drag_restore_fg.is_some() {
+                    h.restore_after_uipi_drag();
+                }
+                if let Some(ci) = single_click_ci {
+                    let raw_x = (lparam.0 & 0xFFFF) as i16 as i32;
+                    let raw_y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                    let dip_x = raw_x as f32 / h.dpi_scale;
+                    let dip_y = raw_y as f32 / h.dpi_scale;
+                    let on_same_card = h
+                        .state
+                        .hit_test(dip_x, dip_y)
+                        .map(|(_, z)| matches!(z.action, UiAction::SelectCard(idx) if idx == ci))
+                        .unwrap_or(false);
+                    if on_same_card {
+                        if let Some(item) = h.state.cards.get(ci).cloned() {
+                            h.paste_item(&item, false);
+                        }
+                    }
+                }
             }
             LRESULT(0)
         }
         WM_RBUTTONDOWN => {
             if let Some(h) = get_host(hwnd) {
+                h.pending_single_click_paste = None;
                 if h.active_window_move.is_some() {
                     h.finish_window_move(false);
                     return LRESULT(0);
@@ -5806,18 +6397,28 @@ unsafe extern "system" fn main_wnd_proc(
         }
         WM_CAPTURECHANGED => {
             if let Some(h) = get_host(hwnd) {
-                if h.active_window_move.is_some() {
-                    h.finish_window_move(true);
+                // On WS_EX_NOACTIVATE background windows (e.g. Cursor Follow mode), Windows drops
+                // SetCapture as soon as the cursor leaves the window rect; keep move/resize alive via
+                // 125Hz TIMER_DRAG_TRACK as long as the left mouse button is still physically held!
+                let lbtn = is_primary_mouse_down();
+                if let Some(mv) = h.active_window_move {
+                    if !mv.uipi_no_async_key && !lbtn {
+                        h.finish_window_move(true);
+                    }
                 }
-                if h.active_resize.is_some() {
-                    h.finish_active_resize(true);
+                if let Some(rz) = h.active_resize {
+                    if !rz.uipi_no_async_key && !lbtn {
+                        h.finish_active_resize(true);
+                    }
                 }
                 if h.state.card_reorder.is_some() {
                     h.finish_card_reorder(false);
                 }
                 h.drag_candidate = None;
                 h.pending_multi_toggle = None;
-                h.state.dragging_slider = None;
+                if h.state.dragging_slider.take().is_some() {
+                    h.restore_after_uipi_drag();
+                }
                 h.state.edit_body_input.dragging_selection = false;
                 if h.alt_drag_paste.is_some() {
                     h.cancel_alt_drag_paste(false);
@@ -5828,8 +6429,10 @@ unsafe extern "system" fn main_wnd_proc(
         WM_LBUTTONDBLCLK => {
             if let Some(h) = get_host(hwnd) {
                 h.cancel_hover_preview();
-                let dip_x = (lparam.0 & 0xFFFF) as i16 as f32 / h.dpi_scale;
-                let dip_y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / h.dpi_scale;
+                let raw_x = (lparam.0 & 0xFFFF) as i16 as i32;
+                let raw_y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                let dip_x = raw_x as f32 / h.dpi_scale;
+                let dip_y = raw_y as f32 / h.dpi_scale;
                 if h.state.overlay == ActiveOverlay::EditCard
                     && h.state.edit_body_input.last_viewport.contains(dip_x, dip_y)
                 {
@@ -5843,10 +6446,15 @@ unsafe extern "system" fn main_wnd_proc(
                     return LRESULT(0);
                 }
                 if let Some((_, zone)) = h.state.hit_test(dip_x, dip_y) {
-                    if let Some(idx) = zone.card_idx {
+                    let act = zone.action.clone();
+                    let card_idx = zone.card_idx;
+                    if let Some(idx) = card_idx {
                         if h.state.multi_select_mode {
                             h.state.toggle_multi_select_card(idx);
                             h.invalidate();
+                        } else if h.state.settings_mgr.settings.single_click_paste {
+                            // Single-click paste already fires cleanly on WM_LBUTTONUP;
+                            // ignore duplicate double-click so rapid taps never paste twice.
                         } else if let Some(item) = h.state.cards.get(idx).cloned() {
                             if h.state
                                 .settings_mgr
@@ -5859,7 +6467,30 @@ unsafe extern "system" fn main_wnd_proc(
                                 h.copy_item(&item, false);
                             }
                         }
+                    } else if matches!(act, UiAction::DragWindowHeader) {
+                        h.state.focused = FocusedField::None;
+                        if h.drag_restore_fg.is_none() {
+                            h.ensure_noactivate_style();
+                        }
+                        h.start_window_move(true, (raw_x, raw_y));
+                        h.invalidate();
+                    } else if matches!(act, UiAction::FocusField(FocusedField::None))
+                        && !h.is_sidebar_mode()
+                    {
+                        h.state.focused = FocusedField::None;
+                        if h.drag_restore_fg.is_none() {
+                            h.ensure_noactivate_style();
+                        }
+                        h.start_window_move(false, (raw_x, raw_y));
+                        h.invalidate();
                     }
+                } else if !h.is_sidebar_mode() {
+                    h.state.focused = FocusedField::None;
+                    if h.drag_restore_fg.is_none() {
+                        h.ensure_noactivate_style();
+                    }
+                    h.start_window_move(false, (raw_x, raw_y));
+                    h.invalidate();
                 }
             }
             LRESULT(0)
@@ -5930,10 +6561,14 @@ unsafe extern "system" fn main_wnd_proc(
                 } else if in_settings {
                     h.state.settings_scroll_y = (h.state.settings_scroll_y + step)
                         .clamp(0.0, h.state.settings_max_scroll);
-                } else if let Some((_, py)) = h.hover_pt {
-                    // Horizontal scroll pills row when wheeling over y in [88..118]
-                    if h.uses_compact_layout() && (88.0..=120.0).contains(&py) {
-                        h.state.pills_scroll_x = (h.state.pills_scroll_x + step).clamp(0.0, 320.0);
+                } else if let Some((px, py)) = h.hover_pt {
+                    // Horizontal scroll built-in category row or custom tag-groups row when wheeling over either bar
+                    if h.state.pills_rect.contains(px, py) && h.state.pills_max_scroll > 0.0 {
+                        h.state.pills_scroll_x =
+                            (h.state.pills_scroll_x + step).clamp(0.0, h.state.pills_max_scroll);
+                    } else if h.state.tags_rect.contains(px, py) && h.state.tags_max_scroll > 0.0 {
+                        h.state.tags_scroll_x =
+                            (h.state.tags_scroll_x + step).clamp(0.0, h.state.tags_max_scroll);
                     } else {
                         h.state.list_scroll_y =
                             (h.state.list_scroll_y + step).clamp(0.0, h.state.list_max_scroll);
@@ -6526,6 +7161,17 @@ unsafe extern "system" fn main_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_APP_WIN_V_TOGGLE => {
+            if WIN_V_SUPPRESS_START.swap(false, Ordering::SeqCst) {
+                send_win_menu_mask_key();
+            }
+            if let Some(h) = get_host(hwnd) {
+                if h.state.recording_hotkey.is_none() {
+                    h.execute_global_hotkey(HotkeyAction::ToggleWindow);
+                }
+            }
+            LRESULT(0)
+        }
         WM_APP_DROP_EVENT => {
             if let Some(h) = get_host(hwnd) {
                 let events: Vec<DropTargetEvent> = {
@@ -6575,9 +7221,10 @@ unsafe extern "system" fn main_wnd_proc(
                 let _ = KillTimer(hwnd, TIMER_RESIZE_BADGE);
                 let _ = KillTimer(hwnd, TIMER_DRAG_AUTOSCROLL);
                 let _ = KillTimer(hwnd, TIMER_RESIZE_FLUSH);
+                let _ = KillTimer(hwnd, TIMER_DRAG_TRACK);
                 stop_vsync_anim_pacer();
                 h.uninstall_outside_mouse_hook();
-                h.uninstall_noactivate_kb_hook();
+                h.uninstall_all_kb_hooks();
                 h.preview_popup.destroy();
                 h.thumbs.clear();
                 h.rt = None;
@@ -6699,13 +7346,15 @@ pub fn run_app(
             sizemove_start_rect: None,
             active_resize: None,
             active_window_move: None,
+            drag_restore_fg: None,
             dpi_scale: init_dpi_scale,
             hover_pt: None,
             tracking_mouse: false,
             drag_candidate: None,
             alt_drag_paste: None,
             pending_multi_toggle: None,
-            edge_dwell_ticks: 0,
+            pending_single_click_paste: None,
+            edge_hover_started_at: None,
             outside_hover_ticks: 0,
             mouse_entered_after_show: false,
             last_hide_at: if start_silent {
@@ -6715,6 +7364,7 @@ pub fn run_app(
             },
             last_slider_change: Instant::now() - Duration::from_secs(10),
             registered_custom_hotkeys: 0,
+            win_v_via_reg: false,
             db_dirty: false,
             chrome_dirty: true,
             shown_at: Instant::now(),
@@ -6942,16 +7592,51 @@ pub fn run_app(
             let cursor_wide_ulw_ok = host.last_layered_ok && host.visible && host.uses_wide_layout();
             let (w_min_w, w_max_w, _, _) = host.resize_dip_limits();
             let resize_limits_ok = c_min_w == 320 && c_max_w == 560 && w_min_w == 420 && w_max_w == 1400;
+            // Live verification of Cursor Follow blank-area drag move (WS_EX_NOACTIVATE background window!)
+            let cursor_blank_drag_move_ok = if let Some(wr0) = get_window_rect(hwnd) {
+                host.start_window_move(false, (14, 14));
+                if let Some(mv) = host.active_window_move {
+                    host.apply_window_move_pos(POINT {
+                        x: mv.start_cursor.x + 65,
+                        y: mv.start_cursor.y + 42,
+                    });
+                }
+                let wr1 = get_window_rect(hwnd).unwrap_or(wr0);
+                let moved_ok = wr1.left == wr0.left + 65
+                    && wr1.top == wr0.top + 42
+                    && GetForegroundWindow() != hwnd;
+                host.finish_window_move(false);
+                let wr2 = get_window_rect(hwnd).unwrap_or(wr1);
+                moved_ok && wr2.left == wr0.left && wr2.top == wr0.top
+            } else {
+                false
+            };
             host.state.settings_mgr.settings.cursor_panel_style = orig_cstyle;
             host.state.settings_mgr.settings.window_mode = orig_mode;
 
             host.finish_hide_cleanup();
             std::thread::sleep(Duration::from_millis(40));
+
+            // Live verification of Scheme C dual-track Win + V takeover arming & clean teardown
+            let orig_win_v = host.state.settings_mgr.settings.takeover_win_v;
+            host.state.settings_mgr.settings.takeover_win_v = true;
+            host.register_all_hotkeys();
+            let win_v_armed_ok = host.win_v_via_reg
+                || (WIN_V_HOOK_ARMED.load(Ordering::SeqCst) && host.kb_hook.is_some());
+            host.state.settings_mgr.settings.takeover_win_v = false;
+            host.register_all_hotkeys();
+            let win_v_cleanup_ok = !host.win_v_via_reg
+                && !WIN_V_HOOK_ARMED.load(Ordering::SeqCst)
+                && host.kb_hook.is_none();
+            host.state.settings_mgr.settings.takeover_win_v = orig_win_v;
+            host.register_all_hotkeys();
+            let win_v_takeover_ok = win_v_armed_ok && win_v_cleanup_ok;
+
             let post_hide_mb =
                 copybox_win::memory::get_private_working_set_bytes() as f64 / (1024.0 * 1024.0);
 
             let report = format!(
-                "SELF_TEST_OK|cold_start_ms={cold_ms}|idle_mb={idle_mb:.2}|expanded_mb={expanded_mb:.2}|post_hide_mb={post_hide_mb:.2}|clip_listener={clip_ok}|drop_target_ok={drop_target_ok}|cards={}|tags={}|dpi_scale={:.2}|sb_dpi={sb_dpi_x:.1}|sb_px_w={sb_px_w}|sb_dip_w={sb_dip_w:.1}|sb_ulw_ok={sb_ulw_ok}|sb_transp_ulw_ok={sb_transp_ulw_ok}|sb_no_focus_steal={sb_no_focus_steal}|sb_h100={h100}|sb_h75={h75}|sb_height_custom_ok={sb_height_custom_ok}|centered_appwindow={centered_appwindow}|centered_toolwindow={centered_toolwindow}|centered_ulw_ok={centered_layered_ok}|centered_visible={centered_stayed_visible}|centered_no_focus_steal={centered_no_focus_steal}|centered_blur_taskbar_kept={centered_blur_taskbar_kept}|centered_restore_ok={centered_restore_ok}|centered_resize_ok={centered_resize_ok}|blank_drag_move_ok={blank_drag_move_ok}|resize_mem_before_mb={resize_mem_before_mb:.2}|resize_mem_peak_mb={resize_mem_peak_mb:.2}|resize_mem_after_mb={resize_mem_after_mb:.2}|resize_mem_ok={resize_mem_ok}|cursor_toolwindow={cursor_toolwindow}|cursor_topmost={cursor_topmost}|cursor_compact_ulw_ok={cursor_compact_ulw_ok}|cursor_wide_ulw_ok={cursor_wide_ulw_ok}|cursor_no_focus_steal={cursor_no_focus_steal}|resize_limits_ok={resize_limits_ok}",
+                "SELF_TEST_OK|cold_start_ms={cold_ms}|idle_mb={idle_mb:.2}|expanded_mb={expanded_mb:.2}|post_hide_mb={post_hide_mb:.2}|clip_listener={clip_ok}|drop_target_ok={drop_target_ok}|cards={}|tags={}|dpi_scale={:.2}|sb_dpi={sb_dpi_x:.1}|sb_px_w={sb_px_w}|sb_dip_w={sb_dip_w:.1}|sb_ulw_ok={sb_ulw_ok}|sb_transp_ulw_ok={sb_transp_ulw_ok}|sb_no_focus_steal={sb_no_focus_steal}|sb_h100={h100}|sb_h75={h75}|sb_height_custom_ok={sb_height_custom_ok}|centered_appwindow={centered_appwindow}|centered_toolwindow={centered_toolwindow}|centered_ulw_ok={centered_layered_ok}|centered_visible={centered_stayed_visible}|centered_no_focus_steal={centered_no_focus_steal}|centered_blur_taskbar_kept={centered_blur_taskbar_kept}|centered_restore_ok={centered_restore_ok}|centered_resize_ok={centered_resize_ok}|blank_drag_move_ok={blank_drag_move_ok}|resize_mem_before_mb={resize_mem_before_mb:.2}|resize_mem_peak_mb={resize_mem_peak_mb:.2}|resize_mem_after_mb={resize_mem_after_mb:.2}|resize_mem_ok={resize_mem_ok}|cursor_toolwindow={cursor_toolwindow}|cursor_topmost={cursor_topmost}|cursor_compact_ulw_ok={cursor_compact_ulw_ok}|cursor_wide_ulw_ok={cursor_wide_ulw_ok}|cursor_no_focus_steal={cursor_no_focus_steal}|resize_limits_ok={resize_limits_ok}|cursor_blank_drag_move_ok={cursor_blank_drag_move_ok}|win_v_takeover_ok={win_v_takeover_ok}",
                 host.state.cards.len(),
                 host.state.custom_tags.len(),
                 host.dpi_scale
@@ -6990,4 +7675,173 @@ pub fn run_app(
     }
 
     Ok(())
+}
+
+fn check_edge_dwell_ready(
+    started: &mut Option<(bool, Instant)>,
+    side_left: bool,
+    delay_ms: u32,
+    now: Instant,
+) -> bool {
+    if delay_ms == 0 {
+        *started = None;
+        return true;
+    }
+    match *started {
+        Some((prev_side, t0)) if prev_side == side_left => {
+            if now.saturating_duration_since(t0).as_millis() >= delay_ms as u128 {
+                *started = None;
+                true
+            } else {
+                false
+            }
+        }
+        _ => {
+            *started = Some((side_left, now));
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod edge_dwell_tests {
+    use super::*;
+
+    #[test]
+    fn test_edge_dwell_instant_zero_ms() {
+        let mut started = None;
+        let t0 = Instant::now();
+        assert!(check_edge_dwell_ready(&mut started, false, 0, t0));
+        assert!(started.is_none());
+    }
+
+    #[test]
+    fn test_edge_dwell_waits_for_duration_and_resets_on_edge_switch() {
+        let mut started = None;
+        let t0 = Instant::now();
+        // First hit arms timer without waking immediately
+        assert!(!check_edge_dwell_ready(&mut started, false, 500, t0));
+        assert!(started.is_some());
+        // Partial dwell below threshold must NOT wake
+        assert!(!check_edge_dwell_ready(
+            &mut started,
+            false,
+            500,
+            t0 + Duration::from_millis(450)
+        ));
+        // Switching to opposite edge resets the dwell start timestamp
+        assert!(!check_edge_dwell_ready(
+            &mut started,
+            true,
+            500,
+            t0 + Duration::from_millis(480)
+        ));
+        assert!(!check_edge_dwell_ready(
+            &mut started,
+            true,
+            500,
+            t0 + Duration::from_millis(900)
+        ));
+        // Reaching >= 500ms on the active edge triggers and clears state
+        assert!(check_edge_dwell_ready(
+            &mut started,
+            true,
+            500,
+            t0 + Duration::from_millis(980)
+        ));
+        assert!(started.is_none());
+    }
+
+    #[test]
+    fn test_win_v_hook_state_machine_and_start_menu_suppression() {
+        let held = AtomicBool::new(false);
+        let suppress = AtomicBool::new(false);
+
+        // 1. Plain Win press + release without V -> Start Menu works normally (PassThrough)
+        assert_eq!(
+            eval_win_v_hook_event(WM_KEYDOWN, VK_LWIN.0, false, true, false, false, false, &held, &suppress),
+            WinVAction::PassThrough
+        );
+        assert_eq!(
+            eval_win_v_hook_event(WM_KEYUP, VK_LWIN.0, false, false, false, false, false, &held, &suppress),
+            WinVAction::PassThrough
+        );
+
+        // 2. Win+Shift+V or Ctrl+Win+V or plain V -> untouched
+        assert_eq!(
+            eval_win_v_hook_event(WM_KEYDOWN, b'V' as u16, false, true, false, false, true, &held, &suppress),
+            WinVAction::PassThrough
+        );
+        assert_eq!(
+            eval_win_v_hook_event(WM_KEYDOWN, b'V' as u16, false, true, true, false, false, &held, &suppress),
+            WinVAction::PassThrough
+        );
+        assert_eq!(
+            eval_win_v_hook_event(WM_KEYDOWN, b'V' as u16, false, false, false, false, false, &held, &suppress),
+            WinVAction::PassThrough
+        );
+
+        // 3. Synthetic/injected Win+V -> ignored so SendInput never loops
+        assert_eq!(
+            eval_win_v_hook_event(WM_KEYDOWN, b'V' as u16, true, true, false, false, false, &held, &suppress),
+            WinVAction::PassThrough
+        );
+
+        // 4. Real Win+V down -> SwallowAndToggle once; key auto-repeat -> SwallowOnly
+        assert_eq!(
+            eval_win_v_hook_event(WM_KEYDOWN, b'V' as u16, false, true, false, false, false, &held, &suppress),
+            WinVAction::SwallowAndToggle
+        );
+        assert_eq!(
+            eval_win_v_hook_event(WM_KEYDOWN, b'V' as u16, false, true, false, false, false, &held, &suppress),
+            WinVAction::SwallowOnly
+        );
+        // Matching V up -> swallowed cleanly
+        assert_eq!(
+            eval_win_v_hook_event(WM_KEYUP, b'V' as u16, false, true, false, false, false, &held, &suppress),
+            WinVAction::SwallowOnly
+        );
+        // Fast Win release before UI thread consumed suppress flag -> PassWithMaskKey
+        assert_eq!(
+            eval_win_v_hook_event(WM_KEYUP, VK_LWIN.0, false, false, false, false, false, &held, &suppress),
+            WinVAction::PassWithMaskKey
+        );
+        // Subsequent plain Win release has suppress cleared -> PassThrough
+        assert_eq!(
+            eval_win_v_hook_event(WM_KEYUP, VK_LWIN.0, false, false, false, false, false, &held, &suppress),
+            WinVAction::PassThrough
+        );
+    }
+
+    #[test]
+    fn test_uipi_drag_track_tick_decisions() {
+        // Normal (non-UIPI-blocked): primary held -> Continue; released -> Commit; ESC/RMB -> Cancel
+        assert_eq!(
+            eval_drag_track_tick(false, true, false, false),
+            DragTickAction::Continue
+        );
+        assert_eq!(
+            eval_drag_track_tick(false, false, false, false),
+            DragTickAction::Commit
+        );
+        assert_eq!(
+            eval_drag_track_tick(false, true, true, false),
+            DragTickAction::Cancel
+        );
+        assert_eq!(
+            eval_drag_track_tick(false, true, false, true),
+            DragTickAction::Cancel
+        );
+
+        // UIPI-blocked fallback (GetAsyncKeyState masked to 0 by elevated foreground):
+        // Timer NEVER prematurely aborts drag/resize; WM_MOUSEMOVE MK_LBUTTON & WM_LBUTTONUP drive completion
+        assert_eq!(
+            eval_drag_track_tick(true, false, false, false),
+            DragTickAction::Continue
+        );
+        assert_eq!(
+            eval_drag_track_tick(true, false, true, true),
+            DragTickAction::Continue
+        );
+    }
 }

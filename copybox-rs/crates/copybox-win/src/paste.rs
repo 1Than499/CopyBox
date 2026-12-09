@@ -9,8 +9,9 @@ use copybox_core::models::{AppSettings, ClipboardItem};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
-    KEYEVENTF_KEYUP, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEINPUT, VK_CONTROL,
-    VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_V,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEINPUT,
+    VIRTUAL_KEY, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_RCONTROL, VK_RMENU,
+    VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_V,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SetForegroundWindow};
 
@@ -24,14 +25,18 @@ pub fn record_foreground_window() -> HWND {
     unsafe { GetForegroundWindow() }
 }
 
-pub fn simulate_ctrl_v() {
+/// Injects an unassigned dummy virtual key (`0xE8`, PowerToys/AHK `#MenuMaskKey` standard)
+/// down + up so Windows Shell cancels Start Menu activation when `Win` is released after
+/// intercepting `Win + V`. Never emits a character or triggers IME.
+pub fn send_win_menu_mask_key() {
     unsafe {
+        let vk_mask = VIRTUAL_KEY(0xE8);
         let inputs = [
             INPUT {
                 r#type: INPUT_KEYBOARD,
                 Anonymous: INPUT_0 {
                     ki: KEYBDINPUT {
-                        wVk: VK_CONTROL,
+                        wVk: vk_mask,
                         ..Default::default()
                     },
                 },
@@ -40,26 +45,7 @@ pub fn simulate_ctrl_v() {
                 r#type: INPUT_KEYBOARD,
                 Anonymous: INPUT_0 {
                     ki: KEYBDINPUT {
-                        wVk: VK_V,
-                        ..Default::default()
-                    },
-                },
-            },
-            INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: VK_V,
-                        dwFlags: KEYEVENTF_KEYUP,
-                        ..Default::default()
-                    },
-                },
-            },
-            INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: VK_CONTROL,
+                        wVk: vk_mask,
                         dwFlags: KEYEVENTF_KEYUP,
                         ..Default::default()
                     },
@@ -70,63 +56,138 @@ pub fn simulate_ctrl_v() {
     }
 }
 
-/// Releases any physically held Alt/Shift/Ctrl modifiers cleanly before synthetic click + Ctrl+V.
-/// Uses the standard Win32 Ctrl menu-mask around Alt keyup so Windows never activates the target's menu bar.
+pub fn simulate_ctrl_v() {
+    let send_one = |vk: VIRTUAL_KEY, up: bool| unsafe {
+        let input = [INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    dwFlags: if up {
+                        KEYEVENTF_KEYUP
+                    } else {
+                        Default::default()
+                    },
+                    ..Default::default()
+                },
+            },
+        }];
+        SendInput(&input, size_of::<INPUT>() as i32);
+    };
+    // Crisp staged keystroke cadence so WPS Office, MS Office, Electron & Win32 apps
+    // reliably register Ctrl+V even right after releasing Ctrl+Shift+V or Alt+V!
+    send_one(VK_CONTROL, false);
+    std::thread::sleep(Duration::from_millis(8));
+    send_one(VK_V, false);
+    std::thread::sleep(Duration::from_millis(12));
+    send_one(VK_V, true);
+    std::thread::sleep(Duration::from_millis(8));
+    send_one(VK_CONTROL, true);
+}
+
+/// Releases any physically held Alt/Shift/Ctrl/Win modifiers cleanly before synthetic Ctrl+V.
+/// Uses the standard Win32 Ctrl menu-mask around Alt keyup and 0xE8 mask around Win keyup
+/// so Windows never activates the target's menu bar or Start Menu, and apps like WPS Writer
+/// never receive a stray `Ctrl+Shift+V` (Format Painter) when pasting via global `Ctrl+Shift+V`!
 fn release_held_modifiers_for_paste() {
     unsafe {
         let alt_l = (GetAsyncKeyState(VK_LMENU.0 as i32) as u16 & 0x8000) != 0;
         let alt_r = (GetAsyncKeyState(VK_RMENU.0 as i32) as u16 & 0x8000) != 0;
         let shift_l = (GetAsyncKeyState(VK_LSHIFT.0 as i32) as u16 & 0x8000) != 0;
         let shift_r = (GetAsyncKeyState(VK_RSHIFT.0 as i32) as u16 & 0x8000) != 0;
+        let shift_any = shift_l || shift_r || (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
         let ctrl_l = (GetAsyncKeyState(VK_LCONTROL.0 as i32) as u16 & 0x8000) != 0;
         let ctrl_r = (GetAsyncKeyState(VK_RCONTROL.0 as i32) as u16 & 0x8000) != 0;
+        let win_l = (GetAsyncKeyState(VK_LWIN.0 as i32) as u16 & 0x8000) != 0;
+        let win_r = (GetAsyncKeyState(VK_RWIN.0 as i32) as u16 & 0x8000) != 0;
 
-        let mut inputs: Vec<INPUT> = Vec::with_capacity(8);
-        let push_key = |vec: &mut Vec<INPUT>, vk, up: bool| {
+        let mut inputs: Vec<INPUT> = Vec::with_capacity(14);
+        let push_key = |vec: &mut Vec<INPUT>, vk: VIRTUAL_KEY, up: bool, ext: bool| {
+            let mut flags = if up {
+                KEYEVENTF_KEYUP
+            } else {
+                Default::default()
+            };
+            if ext {
+                flags |= KEYEVENTF_EXTENDEDKEY;
+            }
             vec.push(INPUT {
                 r#type: INPUT_KEYBOARD,
                 Anonymous: INPUT_0 {
                     ki: KEYBDINPUT {
                         wVk: vk,
-                        dwFlags: if up {
-                            KEYEVENTF_KEYUP
-                        } else {
-                            Default::default()
-                        },
+                        dwFlags: flags,
                         ..Default::default()
                     },
                 },
             });
         };
 
+        if win_l || win_r {
+            let vk_mask = VIRTUAL_KEY(0xE8);
+            push_key(&mut inputs, vk_mask, false, false);
+            push_key(&mut inputs, vk_mask, true, false);
+            if win_l {
+                push_key(&mut inputs, VK_LWIN, true, true);
+            }
+            if win_r {
+                push_key(&mut inputs, VK_RWIN, true, true);
+            }
+        }
         if alt_l || alt_r {
             if !ctrl_l && !ctrl_r {
-                push_key(&mut inputs, VK_CONTROL, false);
+                push_key(&mut inputs, VK_CONTROL, false, false);
             }
             if alt_l {
-                push_key(&mut inputs, VK_LMENU, true);
+                push_key(&mut inputs, VK_LMENU, true, false);
             }
             if alt_r {
-                push_key(&mut inputs, VK_RMENU, true);
+                push_key(&mut inputs, VK_RMENU, true, true);
             }
-            push_key(&mut inputs, VK_CONTROL, true);
+            push_key(&mut inputs, VK_CONTROL, true, false);
         }
-        if shift_l {
-            push_key(&mut inputs, VK_LSHIFT, true);
-        }
-        if shift_r {
-            push_key(&mut inputs, VK_RSHIFT, true);
+        if shift_any {
+            if shift_l {
+                push_key(&mut inputs, VK_LSHIFT, true, false);
+            }
+            if shift_r {
+                push_key(&mut inputs, VK_RSHIFT, true, true);
+            }
+            push_key(&mut inputs, VK_SHIFT, true, false);
         }
         if ctrl_l {
-            push_key(&mut inputs, VK_LCONTROL, true);
+            push_key(&mut inputs, VK_LCONTROL, true, false);
         }
         if ctrl_r {
-            push_key(&mut inputs, VK_RCONTROL, true);
+            push_key(&mut inputs, VK_RCONTROL, true, true);
         }
         if !inputs.is_empty() {
             SendInput(&inputs, size_of::<INPUT>() as i32);
         }
     }
+}
+
+/// Waits briefly (up to ~140ms) for Shift/Alt/Win/V trigger keys to be released by the user's fingers,
+/// then synthesizes clean keyups for any still-held modifiers + short settle so target apps (e.g. WPS)
+/// receive a pure, uncontaminated `Ctrl+V`.
+fn wait_and_release_modifiers_for_paste() {
+    for _ in 0..14 {
+        let busy = unsafe {
+            let s = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+            let al = (GetAsyncKeyState(VK_LMENU.0 as i32) as u16 & 0x8000) != 0;
+            let ar = (GetAsyncKeyState(VK_RMENU.0 as i32) as u16 & 0x8000) != 0;
+            let wl = (GetAsyncKeyState(VK_LWIN.0 as i32) as u16 & 0x8000) != 0;
+            let wr = (GetAsyncKeyState(VK_RWIN.0 as i32) as u16 & 0x8000) != 0;
+            let v = (GetAsyncKeyState(VK_V.0 as i32) as u16 & 0x8000) != 0;
+            s || al || ar || wl || wr || v
+        };
+        if !busy {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    release_held_modifiers_for_paste();
+    std::thread::sleep(Duration::from_millis(15));
 }
 
 /// Focuses the exact input control under the current mouse cursor (via foreground activation + left-click)
@@ -260,10 +321,46 @@ pub fn paste_item_to_target(
         }
     }
 
-    let delay_ms = if already_fg { 25 } else { 65 };
+    let delay_ms = if already_fg { 20 } else { 60 };
     let settings_clone = settings.clone();
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(delay_ms));
+        wait_and_release_modifiers_for_paste();
+        play_paste_cue(&settings_clone);
+        simulate_ctrl_v();
+    });
+    true
+}
+
+/// Strips all rich formatting (HTML/RTF) from `raw_text`, writes pure `CF_UNICODETEXT` to the
+/// Windows clipboard, cleanly releases any held hotkey modifiers (such as `Ctrl+Shift+V`),
+/// and pastes plain text directly into `target_hwnd`.
+pub fn paste_plain_text_direct_to_target(
+    raw_text: &str,
+    target_hwnd: HWND,
+    settings: &AppSettings,
+    guard: &ClipboardGuard,
+) -> bool {
+    let plain = normalize_plain_text(raw_text);
+    if plain.is_empty() {
+        return false;
+    }
+    guard.suppress_internal(1200);
+    if !set_clipboard_text(&plain) {
+        return false;
+    }
+
+    let already_fg = unsafe { !target_hwnd.0.is_null() && GetForegroundWindow() == target_hwnd };
+    if !target_hwnd.0.is_null() && !already_fg {
+        unsafe {
+            let _ = SetForegroundWindow(target_hwnd);
+        }
+    }
+    let delay_ms = if already_fg { 20 } else { 60 };
+    let settings_clone = settings.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(delay_ms));
+        wait_and_release_modifiers_for_paste();
         play_paste_cue(&settings_clone);
         simulate_ctrl_v();
     });
@@ -378,10 +475,11 @@ pub fn paste_multiple_items_to_target(
             let _ = SetForegroundWindow(target_hwnd);
         }
     }
-    let delay_ms = if already_fg { 25 } else { 65 };
+    let delay_ms = if already_fg { 20 } else { 60 };
     let settings_clone = settings.clone();
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(delay_ms));
+        wait_and_release_modifiers_for_paste();
         play_paste_cue(&settings_clone);
         simulate_ctrl_v();
     });

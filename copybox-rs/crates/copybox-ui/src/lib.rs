@@ -788,4 +788,458 @@ mod tests {
             CoUninitialize();
         }
     }
+
+    #[test]
+    fn test_header_order_tag_separation_and_tooltips() {
+        let _mem_guard = TEST_MEM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        {
+            use crate::gfx::RectF;
+            use crate::state::UiAction;
+            use crate::widgets::{compute_tooltip_rect, tooltip_for_action};
+
+            // 1. Tooltip clamping & auto-flip geometry
+            let bounds = RectF::new(0.0, 0.0, 360.0, 560.0);
+            // Header button near top-right -> flips BELOW and clamps inside right margin
+            let hdr_btn = RectF::new(330.0, 10.0, 24.0, 24.0);
+            let tr_hdr = compute_tooltip_rect(hdr_btn, 120.0, 24.0, bounds);
+            assert!(tr_hdr.y >= hdr_btn.y + hdr_btn.h);
+            assert!(tr_hdr.x + tr_hdr.w <= bounds.w - 8.0 + 0.01);
+            assert!(tr_hdr.x >= 8.0 - 0.01);
+
+            // Footer button near bottom-left -> flips ABOVE and clamps inside left margin
+            let ftr_btn = RectF::new(10.0, 534.0, 40.0, 22.0);
+            let tr_ftr = compute_tooltip_rect(ftr_btn, 140.0, 24.0, bounds);
+            assert!(tr_ftr.y + tr_ftr.h <= ftr_btn.y);
+            assert!(tr_ftr.x >= 8.0 - 0.01);
+
+            // 2. Render Compact & Wide Cursor Follow views with custom tags and verify order + separation
+            let tmp_dir = std::env::temp_dir().join("copybox_v4_ux_order_test");
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            std::fs::create_dir_all(&tmp_dir).unwrap();
+
+            let mut settings_mgr = SettingsManager::load_with_root(tmp_dir.clone());
+            settings_mgr.settings.window_mode = "Cursor".to_string();
+            settings_mgr.settings.cursor_panel_style = "Compact".to_string();
+            settings_mgr.settings.theme_mode = "Dark".to_string();
+            settings_mgr.settings.window_opacity = 1.0;
+
+            let db = Arc::new(DatabaseService::open(&tmp_dir).unwrap());
+            let _ = db.add_custom_tag("工作", "#");
+            let _ = db.add_custom_tag("常用", "★");
+            let mut item = ClipboardItem::default();
+            item.item_type = "Text".to_string();
+            item.content = "验证宽窄页顶栏顺序一致性、分类/标签分组分离以及按钮悬停提示".to_string();
+            item.custom_tag = "工作".to_string();
+            item.sha256 = "ux1".to_string();
+            let _ = db.insert_item(&mut item);
+
+            let guard = Arc::new(ClipboardGuard::new());
+            let mut st = AppState::new(settings_mgr, db, guard);
+            st.memory_text = "5.2 MB".to_string();
+            let gfx = GfxContext::new().expect("GfxContext::new");
+            let out_dir = PathBuf::from(r"C:\Users\47389\AppData\Local\Temp\copybox_v4_previews");
+            std::fs::create_dir_all(&out_dir).unwrap();
+
+            let find_x = |st: &AppState, act: &UiAction| -> RectF {
+                st.hit_zones
+                    .iter()
+                    .find(|z| &z.action == act)
+                    .map(|z| z.rect)
+                    .unwrap_or_else(|| panic!("Missing hit zone for {act:?}"))
+            };
+
+            // Pass 1: Compact Cursor Follow (measure rects, then render hovering LayoutSwitch button!)
+            gfx.render_offscreen_png(360, 560, 1.5, &out_dir.join("cursor_compact_tooltip_tags.png"), |c| {
+                render_sidebar(c, &mut st, 360.0, 560.0, None);
+            })
+            .unwrap();
+            let c_lay = find_x(&st, &UiAction::ToggleCursorPanelStyle);
+            let c_lan = find_x(&st, &UiAction::ToggleLanOverlay);
+            let c_thm = find_x(&st, &UiAction::QuickToggleTheme);
+            let c_pin = find_x(&st, &UiAction::TogglePinWindow);
+            let c_set = find_x(&st, &UiAction::OpenSettings);
+            assert!(
+                c_lay.x < c_lan.x && c_lan.x < c_thm.x && c_thm.x < c_pin.x && c_pin.x < c_set.x,
+                "Compact header order mismatch: lay={} lan={} thm={} pin={} set={}",
+                c_lay.x, c_lan.x, c_thm.x, c_pin.x, c_set.x
+            );
+            assert!(
+                st.tags_rect.y >= st.pills_rect.y + st.pills_rect.h,
+                "Compact tags row must sit cleanly below category row: pills={:?} tags={:?}",
+                st.pills_rect, st.tags_rect
+            );
+            let c_cat_all = find_x(&st, &UiAction::SelectCategory("all".to_string()));
+            let c_tag_work = find_x(&st, &UiAction::SelectCategory("tag:工作".to_string()));
+            assert!(st.pills_rect.contains(c_cat_all.x + 4.0, c_cat_all.y + 4.0));
+            assert!(st.tags_rect.contains(c_tag_work.x + 4.0, c_tag_work.y + 4.0));
+
+            // Re-render Compact hovering LayoutSwitch so visual screenshot displays the tooltip!
+            let c_hover = Some((c_lay.x + c_lay.w * 0.5, c_lay.y + c_lay.h * 0.5));
+            gfx.render_offscreen_png(360, 560, 1.5, &out_dir.join("cursor_compact_tooltip_tags.png"), |c| {
+                render_sidebar(c, &mut st, 360.0, 560.0, c_hover);
+            })
+            .unwrap();
+
+            // Pass 2: Wide Cursor Follow (verify IDENTICAL left-to-right header order!)
+            st.settings_mgr.settings.cursor_panel_style = "Wide".to_string();
+            st.active_category = "tag:工作".to_string();
+            gfx.render_offscreen_png(820, 560, 1.5, &out_dir.join("cursor_wide_tooltip_tags.png"), |c| {
+                render_centered(c, &mut st, 820.0, 560.0, None);
+            })
+            .unwrap();
+            let w_lay = find_x(&st, &UiAction::ToggleCursorPanelStyle);
+            let w_lan = find_x(&st, &UiAction::ToggleLanOverlay);
+            let w_thm = find_x(&st, &UiAction::QuickToggleTheme);
+            let w_pin = find_x(&st, &UiAction::TogglePinWindow);
+            let w_set = find_x(&st, &UiAction::OpenSettings);
+            let w_cls = find_x(&st, &UiAction::CloseWindow);
+            assert!(
+                w_lay.x < w_lan.x
+                    && w_lan.x < w_thm.x
+                    && w_thm.x < w_pin.x
+                    && w_pin.x < w_set.x
+                    && w_set.x < w_cls.x,
+                "Wide header order mismatch: lay={} lan={} thm={} pin={} set={} cls={}",
+                w_lay.x, w_lan.x, w_thm.x, w_pin.x, w_set.x, w_cls.x
+            );
+            assert!(
+                st.tags_rect.y >= st.pills_rect.y + st.pills_rect.h,
+                "Wide tags row must sit cleanly below category row: pills={:?} tags={:?}",
+                st.pills_rect, st.tags_rect
+            );
+
+            // Re-render Wide hovering LayoutSwitch so screenshot displays tooltip + active violet tag!
+            let w_hover = Some((w_lay.x + w_lay.w * 0.5, w_lay.y + w_lay.h * 0.5));
+            gfx.render_offscreen_png(820, 560, 1.5, &out_dir.join("cursor_wide_tooltip_tags.png"), |c| {
+                render_centered(c, &mut st, 820.0, 560.0, w_hover);
+            })
+            .unwrap();
+
+            // Verify bilingual tooltips exist for key icon buttons
+            for lang in ["zh-CN", "en-US"] {
+                st.settings_mgr.settings.language = lang.to_string();
+                for act in [
+                    UiAction::ToggleCursorPanelStyle,
+                    UiAction::ToggleLanOverlay,
+                    UiAction::QuickToggleTheme,
+                    UiAction::TogglePinWindow,
+                    UiAction::OpenSettings,
+                    UiAction::ToggleMultiSelectMode,
+                    UiAction::ToggleExternalBatch,
+                    UiAction::ToggleScratchpad,
+                    UiAction::OpenAddTagOverlay,
+                    UiAction::SelectCategory("tag:工作".to_string()),
+                    UiAction::TrimMemoryNow,
+                ] {
+                    let tip = tooltip_for_action(&st, &act, RectF::new(0.0, 0.0, 24.0, 24.0));
+                    assert!(tip.is_some_and(|s| !s.is_empty()), "Missing tooltip ({lang}) for {act:?}");
+                }
+            }
+
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
+        unsafe {
+            CoUninitialize();
+        }
+    }
+
+    #[test]
+    fn test_history_limit_medium_wide_layout_and_most_recent_plain_paste() {
+        let _mem_guard = TEST_MEM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        {
+            let tmp_dir = std::env::temp_dir().join("copybox_v4_fixes_verify");
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            std::fs::create_dir_all(&tmp_dir).unwrap();
+
+            let mut settings_mgr = SettingsManager::load_with_root(tmp_dir.clone());
+            assert!(
+                settings_mgr.settings.single_click_paste,
+                "single_click_paste should default to true"
+            );
+            settings_mgr.settings.window_mode = "Cursor".to_string();
+            settings_mgr.settings.cursor_panel_style = "Wide".to_string();
+            settings_mgr.settings.max_history_count = 200;
+
+            let db = Arc::new(DatabaseService::open(&tmp_dir).unwrap());
+            let _ = db.add_custom_tag("自定义分组", "#");
+
+            // Insert an older pinned item and a newer unpinned item -> get_most_recently_copied_item
+            // MUST return the newer unpinned item (not the old pinned card)!
+            let mut old_pinned = ClipboardItem::default();
+            old_pinned.item_type = "Text".to_string();
+            old_pinned.content = "Old Pinned Note".to_string();
+            old_pinned.created_at = "2026-01-01T10:00:00+08:00".to_string();
+            old_pinned.is_pinned = true;
+            old_pinned.sha256 = "old_pin".to_string();
+            let _ = db.insert_item(&mut old_pinned);
+
+            let mut fresh = ClipboardItem::default();
+            fresh.item_type = "Text".to_string();
+            fresh.content = "Freshly Copied For WPS".to_string();
+            fresh.created_at = "2026-12-09T19:45:00+08:00".to_string();
+            fresh.is_pinned = false;
+            fresh.sha256 = "fresh_wps".to_string();
+            let _ = db.insert_item(&mut fresh);
+
+            let newest = db.get_most_recently_copied_item().unwrap().unwrap();
+            assert_eq!(newest.content, "Freshly Copied For WPS");
+
+            let guard = Arc::new(ClipboardGuard::new());
+            let mut st = AppState::new(settings_mgr, db, guard);
+            // Verify storage limit 200 / 500 / Unlimited are never truncated at 150
+            st.settings_mgr.settings.max_history_count = 200;
+            assert!(st.effective_list_limit() >= 200);
+            st.settings_mgr.settings.max_history_count = 500;
+            assert!(st.effective_list_limit() >= 500);
+            st.settings_mgr.settings.max_history_count = 0;
+            assert!(st.effective_list_limit() >= 2000);
+
+            // Verify 638px wide Cursor Follow window shows ALL 6 built-in categories + custom tag with 0 clipping!
+            let gfx = GfxContext::new().expect("GfxContext::new");
+            let out_dir = PathBuf::from(r"C:\Users\47389\AppData\Local\Temp\copybox_v4_previews");
+            std::fs::create_dir_all(&out_dir).unwrap();
+            gfx.render_offscreen_png(638, 521, 1.25, &out_dir.join("cursor_wide_638_verify.png"), |c| {
+                render_centered(c, &mut st, 638.0, 521.0, None);
+            })
+            .unwrap();
+            assert_eq!(
+                st.pills_max_scroll, 0.0,
+                "All 6 category pills must fit without clipping at 638px width!"
+            );
+            assert_eq!(
+                st.tags_max_scroll, 0.0,
+                "Custom tag group must fit without clipping at 638px width!"
+            );
+            assert!(st.tags_rect.y >= st.pills_rect.y + st.pills_rect.h);
+
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
+        unsafe {
+            CoUninitialize();
+        }
+    }
+
+    #[test]
+    fn test_local_image_file_and_path_thumbnails() {
+        let _mem_guard = TEST_MEM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        {
+            use crate::preview_window::{compute_preview_dip_size, render_preview_card};
+            use crate::widgets::ThemeRuntime;
+
+            let tmp_dir = std::env::temp_dir().join("copybox_v4_local_img_thumb_test");
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            std::fs::create_dir_all(&tmp_dir).unwrap();
+
+            // Create 3 distinct valid local PNG files via our offscreen D2D renderer
+            let gfx = GfxContext::new().expect("GfxContext::new");
+            let img1 = tmp_dir.join("banner_design.png");
+            let img2 = tmp_dir.join("shot_alpha.png");
+            let img3 = tmp_dir.join("shot_beta.png");
+            gfx.render_offscreen_png(320, 180, 1.0, &img1, |c| {
+                c.clear(copybox_core::theme::Rgba::new(0x1E, 0x3A, 0x8A, 255));
+                c.fill_rounded(
+                    crate::gfx::RectF::new(24.0, 24.0, 272.0, 132.0),
+                    14.0,
+                    copybox_core::theme::Rgba::new(0x3B, 0x82, 0xF6, 255),
+                );
+                c.draw_text(
+                    "LOCAL PNG",
+                    crate::gfx::RectF::new(0.0, 0.0, 320.0, 180.0),
+                    crate::gfx::FontRole::Title13Semi,
+                    copybox_core::theme::Rgba::new(255, 255, 255, 255),
+                    crate::gfx::TextAlign::Center,
+                    true,
+                );
+            })
+            .unwrap();
+            gfx.render_offscreen_png(240, 180, 1.0, &img2, |c| {
+                c.clear(copybox_core::theme::Rgba::new(0x06, 0x5F, 0x46, 255));
+                c.fill_circle(120.0, 90.0, 52.0, copybox_core::theme::Rgba::new(0x34, 0xD3, 0x99, 255));
+            })
+            .unwrap();
+            gfx.render_offscreen_png(240, 180, 1.0, &img3, |c| {
+                c.clear(copybox_core::theme::Rgba::new(0x5B, 0x21, 0xB6, 255));
+                c.fill_rounded(
+                    crate::gfx::RectF::new(50.0, 40.0, 140.0, 100.0),
+                    16.0,
+                    copybox_core::theme::Rgba::new(0xC0, 0x84, 0xFC, 255),
+                );
+            })
+            .unwrap();
+
+            let mut settings_mgr = SettingsManager::load_with_root(tmp_dir.clone());
+            settings_mgr.settings.theme_mode = "Light".to_string();
+            settings_mgr.settings.window_opacity = 1.0;
+            let db = Arc::new(DatabaseService::open(&tmp_dir).unwrap());
+
+            // 1. Single local copied image file (CF_HDROP)
+            let mut f_single = ClipboardItem::default();
+            f_single.item_type = "File".to_string();
+            f_single.content = img1.to_string_lossy().into_owned();
+            f_single.summary = "[文件] banner_design.png".to_string();
+            f_single.source_app = "Explorer".to_string();
+            f_single.sha256 = "loc_img_1".to_string();
+            let _ = db.insert_item(&mut f_single);
+
+            // 2. Multi local copied image files (CF_HDROP)
+            let mut f_multi = ClipboardItem::default();
+            f_multi.item_type = "File".to_string();
+            f_multi.content = format!(
+                "{}\r\n{}",
+                img2.to_string_lossy(),
+                img3.to_string_lossy()
+            );
+            f_multi.summary = "[文件列表] shot_alpha.png 等 2 项".to_string();
+            f_multi.source_app = "Explorer".to_string();
+            f_multi.sha256 = "loc_img_2".to_string();
+            let _ = db.insert_item(&mut f_multi);
+
+            // 3. Copied local image path as plain text ("Copy as path")
+            let mut t_path = ClipboardItem::default();
+            t_path.item_type = "Text".to_string();
+            t_path.content = format!("\"{}\"", img1.to_string_lossy());
+            t_path.source_app = "Explorer".to_string();
+            t_path.sha256 = "loc_img_3".to_string();
+            let _ = db.insert_item(&mut t_path);
+
+            let guard = Arc::new(ClipboardGuard::new());
+            let mut st = AppState::new(settings_mgr, db, guard);
+            for key in ["loc_img_1", "loc_img_2", "loc_img_3"] {
+                let c = st
+                    .cards
+                    .iter()
+                    .find(|it| it.sha256 == key)
+                    .unwrap_or_else(|| panic!("missing inserted test card {key}"));
+                let fm = st
+                    .file_meta_cache
+                    .get(&c.id)
+                    .expect("local image file/path must populate file_meta_cache");
+                assert!(fm.first_image_entry().is_some());
+                if key == "loc_img_2" {
+                    assert_eq!(fm.image_entries(3).len(), 2);
+                } else {
+                    assert!(fm.is_single_local_image());
+                }
+            }
+
+            let out_dir = PathBuf::from(r"C:\Users\47389\AppData\Local\Temp\copybox_v4_previews");
+            std::fs::create_dir_all(&out_dir).unwrap();
+            gfx.render_offscreen_png(360, 580, 1.5, &out_dir.join("local_img_thumbs_sidebar.png"), |c| {
+                render_sidebar(c, &mut st, 360.0, 580.0, None);
+            })
+            .unwrap();
+
+            // Render hover preview popup for single local image file card
+            let single_card = st
+                .cards
+                .iter()
+                .find(|c| c.sha256 == "loc_img_1")
+                .unwrap()
+                .clone();
+            let (pw, ph) = compute_preview_dip_size(&gfx, &single_card, false);
+            assert!(ph >= 210.0, "local image preview should size for image, got {pw}x{ph}");
+            let th = ThemeRuntime::from_state(&st);
+            gfx.render_offscreen_png(
+                pw as u32,
+                ph as u32,
+                1.5,
+                &out_dir.join("local_img_hover_preview.png"),
+                |c| {
+                    render_preview_card(c, &th, "zh-CN", &single_card, false, pw, ph);
+                },
+            )
+            .unwrap();
+
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
+        unsafe {
+            CoUninitialize();
+        }
+    }
+
+    #[test]
+    fn test_hide_actions_module_minimal_header() {
+        let _mem_guard = TEST_MEM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        {
+            use crate::state::UiAction;
+
+            let tmp_dir = std::env::temp_dir().join("copybox_v4_no_actions_test");
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            std::fs::create_dir_all(&tmp_dir).unwrap();
+
+            let mut settings_mgr = SettingsManager::load_with_root(tmp_dir.clone());
+            assert!(settings_mgr.settings.show_actions_module);
+            settings_mgr.settings.show_actions_module = false;
+            settings_mgr.settings.window_mode = "Cursor".to_string();
+            settings_mgr.settings.cursor_panel_style = "Compact".to_string();
+            settings_mgr.settings.theme_mode = "Dark".to_string();
+            settings_mgr.settings.window_opacity = 1.0;
+
+            let db = Arc::new(DatabaseService::open(&tmp_dir).unwrap());
+            let guard = Arc::new(ClipboardGuard::new());
+            let mut st = AppState::new(settings_mgr, db, guard);
+            st.memory_text = "4.6 MB".to_string();
+            // Even if sidebar_view were Actions, rendering must cleanly fall back to Clipboard
+            // and never emit SwitchTab(Actions) hit zones!
+            st.sidebar_view = SidebarView::Actions;
+
+            let gfx = GfxContext::new().expect("GfxContext::new");
+            let out_dir = PathBuf::from(r"C:\Users\47389\AppData\Local\Temp\copybox_v4_previews");
+            std::fs::create_dir_all(&out_dir).unwrap();
+
+            gfx.render_offscreen_png(
+                360,
+                520,
+                1.5,
+                &out_dir.join("cursor_compact_no_actions_dark.png"),
+                |c| {
+                    render_sidebar(c, &mut st, 360.0, 520.0, None);
+                },
+            )
+            .unwrap();
+            assert!(
+                !st.hit_zones
+                    .iter()
+                    .any(|z| matches!(z.action, UiAction::SwitchTab(_))),
+                "SwitchTab hit zones must be omitted when show_actions_module is false"
+            );
+            // DragWindowHeader must remain draggable on the left/middle brand area!
+            assert_eq!(
+                st.hit_test(110.0, 22.0).map(|(_, z)| z.action.clone()),
+                Some(UiAction::DragWindowHeader)
+            );
+
+            // Also render Sidebar Light without Actions module
+            st.settings_mgr.settings.window_mode = "Sidebar".to_string();
+            st.settings_mgr.settings.theme_mode = "Light".to_string();
+            st.sidebar_view = SidebarView::Clipboard;
+            gfx.render_offscreen_png(
+                350,
+                520,
+                1.5,
+                &out_dir.join("sidebar_no_actions_light.png"),
+                |c| {
+                    render_sidebar(c, &mut st, 350.0, 520.0, None);
+                },
+            )
+            .unwrap();
+
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
+        unsafe {
+            CoUninitialize();
+        }
+    }
 }

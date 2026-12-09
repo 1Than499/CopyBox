@@ -625,11 +625,14 @@ pub fn load_d2d_bitmap_scaled(
         }
 
         let conv = wic.CreateFormatConverter().ok()?;
-        if max_width > 0 && w > max_width {
-            let new_h = ((h as f64) * (max_width as f64 / w as f64)).round().max(1.0) as u32;
+        let max_side = w.max(h);
+        if max_width > 0 && max_side > max_width {
+            let scale = max_width as f64 / max_side as f64;
+            let new_w = ((w as f64) * scale).round().max(1.0) as u32;
+            let new_h = ((h as f64) * scale).round().max(1.0) as u32;
             let scaler = wic.CreateBitmapScaler().ok()?;
             scaler
-                .Initialize(&frame, max_width, new_h, WICBitmapInterpolationModeFant)
+                .Initialize(&frame, new_w, new_h, WICBitmapInterpolationModeFant)
                 .ok()?;
             conv.Initialize(
                 &scaler,
@@ -640,7 +643,7 @@ pub fn load_d2d_bitmap_scaled(
                 WICBitmapPaletteTypeCustom,
             )
             .ok()?;
-            w = max_width;
+            w = new_w;
             h = new_h;
         } else {
             conv.Initialize(

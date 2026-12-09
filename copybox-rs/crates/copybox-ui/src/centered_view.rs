@@ -5,13 +5,14 @@ use crate::gfx::{Canvas, FontRole, RectF, TextAlign};
 use crate::icons::{draw_icon, IconKind};
 use crate::sidebar_view::{
     draw_active_overlay, draw_category_pills, draw_hotkeys_content, draw_settings_content,
+    draw_tag_group_bar,
 };
 use crate::state::{ActiveOverlay, AppState, FocusedField, UiAction};
 use crate::widgets::{
-    draw_beta_badge, draw_card, draw_card_drag_ghost, draw_drop_hover_overlay,
-    draw_external_batch_bar, draw_icon_btn, draw_multi_select_bar, draw_pill_btn,
-    draw_resize_badge, draw_scrollbar, draw_text_input, draw_toast, draw_toolbar_icon_btn,
-    draw_window_chrome, multi_select_bar_height, ThemeRuntime,
+    draw_app_logo_mark, draw_beta_badge, draw_card, draw_card_drag_ghost, draw_drop_hover_overlay,
+    draw_external_batch_bar, draw_hover_tooltip, draw_icon_btn, draw_multi_select_bar,
+    draw_pill_btn, draw_resize_badge, draw_scrollbar, draw_text_input, draw_toast,
+    draw_toolbar_icon_btn, draw_window_chrome, multi_select_bar_height, ThemeRuntime,
 };
 
 pub fn render_centered(
@@ -25,6 +26,8 @@ pub fn render_centered(
     st.hit_clip_stack.clear();
     st.card_rects.clear();
     st.list_viewport = RectF::default();
+    st.pills_rect = RectF::default();
+    st.tags_rect = RectF::default();
     st.hovered_card_idx = None;
     st.hovered_card_rect = None;
     let th = ThemeRuntime::from_state(st);
@@ -45,54 +48,12 @@ pub fn render_centered(
     c.fill_top_rounded(RectF::new(0.0, 0.0, dip_w, header_h), corner_r, th.header_bg);
     c.draw_line(0.0, header_h - 0.5, dip_w, header_h - 0.5, 1.0, th.border);
 
-    // Draggable header area (excluding right icon buttons)
-    let drag_r = RectF::new(0.0, 0.0, (dip_w - if is_cursor { 196.0 } else { 160.0 }).max(80.0), header_h);
+    // Full header blank area draggable (all buttons pushed after this cleanly override their own rects)
+    let drag_r = RectF::new(0.0, 0.0, dip_w, header_h);
     st.push_hit(drag_r, UiAction::DragWindowHeader, false);
 
     // Unified Concept-A layered glass clipboard logo mark + title
-    let lx = 14.0;
-    let ly = 13.0;
-    let ls = 20.0;
-    c.fill_rounded(RectF::new(lx, ly, ls, ls), 5.5, Rgba::new(0x25, 0x63, 0xEB, 255));
-    c.stroke_rounded(
-        RectF::new(lx + 0.5, ly + 0.5, ls - 1.0, ls - 1.0),
-        5.0,
-        0.9,
-        Rgba::new(0x7D, 0xD3, 0xFC, 145),
-    );
-    // Frosted back card peeking to the left
-    c.fill_rounded(
-        RectF::new(lx + 3.4, ly + 6.0, 8.2, 10.2),
-        2.0,
-        Rgba::new(255, 255, 255, 115),
-    );
-    // Crisp pure-white front clipboard card + top pill clip + 2 minimal lines
-    c.fill_rounded(
-        RectF::new(lx + 6.4, ly + 4.8, 9.6, 11.4),
-        2.2,
-        Rgba::new(255, 255, 255, 250),
-    );
-    c.fill_rounded(
-        RectF::new(lx + 8.6, ly + 3.4, 5.2, 2.4),
-        1.2,
-        Rgba::new(0xBF, 0xDB, 0xFE, 255),
-    );
-    c.draw_line(
-        lx + 8.6,
-        ly + 9.4,
-        lx + 13.8,
-        ly + 9.4,
-        1.1,
-        Rgba::new(0x94, 0xA3, 0xB8, 175),
-    );
-    c.draw_line(
-        lx + 8.6,
-        ly + 12.2,
-        lx + 12.4,
-        ly + 12.2,
-        1.1,
-        Rgba::new(0x94, 0xA3, 0xB8, 150),
-    );
+    draw_app_logo_mark(c, 14.0, 13.0);
     c.draw_text(
         tr(&lang, "AppTitle"),
         RectF::new(42.0, 0.0, 120.0, header_h),
@@ -102,9 +63,9 @@ pub fn render_centered(
         true,
     );
 
-    // Right controls:
-    // - Centered: [LAN] [Theme] [Settings] [Minimize] [Close]
-    // - Cursor (Wide): [LAN] [Theme] [LayoutSwitch] [Pin] [Settings] [Close]
+    // Right controls (100% consistent left-to-right order between Compact & Wide!):
+    // - Centered:      [LAN] [Theme] [Settings] [Minimize] [Close]
+    // - Cursor (Wide): [Beta] [LayoutSwitch] [LAN] [Theme] [Pin] [Settings] [Close]
     let by = 10.0;
     let bs = 26.0;
     let mut rx = dip_w - 12.0;
@@ -115,15 +76,26 @@ pub fn render_centered(
         rx -= bs + 4.0;
         let pin_r = RectF::new(rx - bs, by, bs, bs);
         rx -= bs + 4.0;
-        let lay_r = RectF::new(rx - bs, by, bs, bs);
-        rx -= bs + 4.0;
         let thm_r = RectF::new(rx - bs, by, bs, bs);
         rx -= bs + 4.0;
         let lan_r = RectF::new(rx - bs, by, bs, bs);
+        rx -= bs + 4.0;
+        let lay_r = RectF::new(rx - bs, by, bs, bs);
         let beta_w = (c.gfx.measure_text_width("Beta", FontRole::Ui10) + 12.0).clamp(34.0, 48.0);
-        let beta_r = RectF::new(lan_r.x - 8.0 - beta_w, (header_h - 17.0) * 0.5, beta_w, 17.0);
+        let beta_r = RectF::new(lay_r.x - 8.0 - beta_w, (header_h - 17.0) * 0.5, beta_w, 17.0);
         draw_beta_badge(c, &th, beta_r);
 
+        draw_icon_btn(
+            c,
+            st,
+            &th,
+            lay_r,
+            IconKind::LayoutSwitch,
+            false,
+            false,
+            hover_pt.map(|(x, y)| lay_r.contains(x, y)).unwrap_or(false),
+            UiAction::ToggleCursorPanelStyle,
+        );
         draw_icon_btn(
             c,
             st,
@@ -149,17 +121,6 @@ pub fn render_centered(
             false,
             hover_pt.map(|(x, y)| thm_r.contains(x, y)).unwrap_or(false),
             UiAction::QuickToggleTheme,
-        );
-        draw_icon_btn(
-            c,
-            st,
-            &th,
-            lay_r,
-            IconKind::LayoutSwitch,
-            false,
-            false,
-            hover_pt.map(|(x, y)| lay_r.contains(x, y)).unwrap_or(false),
-            UiAction::ToggleCursorPanelStyle,
         );
         draw_icon_btn(
             c,
@@ -275,7 +236,9 @@ pub fn render_centered(
     let ext_r = RectF::new(note_r.x - btn_gap - btn_w, y, btn_w, 32.0);
     let multi_r = RectF::new(ext_r.x - btn_gap - btn_w, y, btn_w, 32.0);
 
-    let wide_toolbar = dip_w >= 580.0;
+    // Only share Search + Categories on 1 row when there is generous room (>= 740 DIP)
+    // so all 6 built-in category pills never get clipped on medium-width windows (e.g. 638px)!
+    let wide_toolbar = dip_w >= 740.0;
     let search_w = if wide_toolbar {
         (dip_w * 0.34).clamp(210.0, 310.0)
     } else {
@@ -336,12 +299,18 @@ pub fn render_centered(
         let pills_x = search_r.x + search_r.w + 12.0;
         let pills_r = RectF::new(pills_x, y + 4.0, (multi_r.x - 10.0 - pills_x).max(80.0), 24.0);
         draw_category_pills(c, st, &th, pills_r, hover_pt);
-        y += 42.0;
+        y += 38.0;
+        let tags_r = RectF::new(pad, y, (dip_w - pad * 2.0).max(100.0), 22.0);
+        draw_tag_group_bar(c, st, &th, tags_r, hover_pt);
+        y += 30.0;
     } else {
-        y += 40.0;
+        y += 38.0;
         let pills_r = RectF::new(pad, y, (dip_w - pad * 2.0).max(100.0), 24.0);
         draw_category_pills(c, st, &th, pills_r, hover_pt);
-        y += 32.0;
+        y += 29.0;
+        let tags_r = RectF::new(pad, y, (dip_w - pad * 2.0).max(100.0), 22.0);
+        draw_tag_group_bar(c, st, &th, tags_r, hover_pt);
+        y += 29.0;
     }
 
     // External Batch Copy active status banner
@@ -661,6 +630,7 @@ pub fn render_centered(
     draw_resize_badge(c, st, &th, bounds);
     draw_card_drag_ghost(c, st, &th, bounds);
     draw_toast(c, st, &th, bounds);
+    draw_hover_tooltip(c, st, &th, bounds, hover_pt);
 
     // Crisp anti-aliased 1px outer border along the true 12px R-corner perimeter (concentric radius = corner_r - 0.5)
     c.stroke_rounded(bounds.inset(0.5), corner_r - 0.5, 1.0, th.border);

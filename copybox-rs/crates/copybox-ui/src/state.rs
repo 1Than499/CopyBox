@@ -3,7 +3,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Instant;
 
-use copybox_core::card_meta::{inspect_file_paths, FileCardMeta};
+use copybox_core::card_meta::{inspect_file_paths, inspect_local_image_text_path, FileCardMeta};
 use copybox_core::database::DatabaseService;
 use copybox_core::hotkeys::HotkeyAction;
 use copybox_core::lan_sync::LanSyncServer;
@@ -138,6 +138,7 @@ pub enum UiAction {
     ToggleWindowAnimations,
     ResetWindowSizes,
     SetMainHotkey(&'static str, &'static str),
+    ToggleTakeoverWinV,
     OpenHotkeysView,
     CloseHotkeysView,
     StartRecordHotkey(HotkeyAction),
@@ -145,11 +146,14 @@ pub enum UiAction {
     ResetAllHotkeys,
     SetLanguage(&'static str),
     SetDockEdge(&'static str),
+    SliderSidebarEdgeDelay,
+    SetSidebarEdgeDelay(i32),
     SetMonitorStrategy(&'static str),
     SliderSidebarHeight,
     SetSidebarHeight(i32),
     SetSidebarVerticalAlign(&'static str),
     ToggleHoverPreview,
+    ToggleShowActionsModule,
     ToggleStartWithWindows,
     SetTheme(&'static str),
     BrowseWallpaper,
@@ -165,6 +169,7 @@ pub enum UiAction {
     ToggleDeduplicate,
     SetMaxHistory(i32),
     SetCloseAction(&'static str),
+    ToggleSingleClickPaste,
     SetDoubleClickAction(&'static str),
     ToggleHideOnDeactivate,
     ToggleFollowAppDir,
@@ -283,6 +288,11 @@ pub struct AppState {
     pub hotkeys_scroll_y: f32,
     pub hotkeys_max_scroll: f32,
     pub pills_scroll_x: f32,
+    pub pills_max_scroll: f32,
+    pub pills_rect: RectF,
+    pub tags_scroll_x: f32,
+    pub tags_max_scroll: f32,
+    pub tags_rect: RectF,
 
     // Interactive shortcut recorder
     pub recording_hotkey: Option<HotkeyAction>,
@@ -381,6 +391,11 @@ impl AppState {
             hotkeys_scroll_y: 0.0,
             hotkeys_max_scroll: 0.0,
             pills_scroll_x: 0.0,
+            pills_max_scroll: 0.0,
+            pills_rect: RectF::default(),
+            tags_scroll_x: 0.0,
+            tags_max_scroll: 0.0,
+            tags_rect: RectF::default(),
             recording_hotkey: None,
             dragging_slider: None,
             slider_track_rect: RectF::default(),
@@ -421,15 +436,32 @@ impl AppState {
         self.stats = self.db.get_stats();
     }
 
+    /// Computes how many rows to fetch from SQLite so selecting 200 / 500 / 1000 / Unlimited
+    /// in Settings is genuinely respected by the virtualized card list (never capped at 150!).
+    pub fn effective_list_limit(&self) -> usize {
+        let max_h = self.settings_mgr.settings.max_history_count;
+        if max_h <= 0 {
+            2000
+        } else {
+            // Add buffer (+100) so pinned/tagged protected items never push regular items out of view
+            (max_h as usize).saturating_add(100).clamp(200, 5000)
+        }
+    }
+
     pub fn refresh_cards(&mut self) {
+        let limit = self.effective_list_limit();
         self.cards = self
             .db
-            .get_recent_items(&self.search_input.text, &self.active_category, 150)
+            .get_recent_items(&self.search_input.text, &self.active_category, limit)
             .unwrap_or_default();
         self.file_meta_cache.clear();
         for card in &self.cards {
             if card.is_file() {
                 if let Some(meta) = inspect_file_paths(&card.content, 8) {
+                    self.file_meta_cache.insert(card.id, meta);
+                }
+            } else if !card.is_image() {
+                if let Some(meta) = inspect_local_image_text_path(&card.content) {
                     self.file_meta_cache.insert(card.id, meta);
                 }
             }

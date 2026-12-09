@@ -8,8 +8,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 pub const MAIN_HOTKEY_ID: i32 = 9001;
 pub const SIDEBAR_HOTKEY_ID: i32 = 9002;
 pub const EXT_BATCH_HOTKEY_ID: i32 = 9003;
+pub const WIN_V_HOTKEY_ID: i32 = 9004;
 pub const BUILTIN_GLOBAL_HOTKEY_BASE: i32 = 9010;
 pub const CUSTOM_ACTION_HOTKEY_BASE: i32 = 9200;
+
+pub fn register_win_v_hotkey(hwnd: HWND) -> bool {
+    register_hotkey(hwnd, WIN_V_HOTKEY_ID, MOD_WIN.0, b'V' as u32)
+}
 
 pub fn try_parse_hotkey_gesture(gesture: &str) -> Option<(u32, u32)> {
     let g = parse_gesture(gesture)?;

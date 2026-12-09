@@ -296,6 +296,20 @@ pub struct FileEntryInfo {
     pub size_bytes: Option<u64>,
 }
 
+/// Returns true when the uppercase extension is a WIC-decodable raster image format.
+pub fn is_previewable_image_ext(ext_upper: &str) -> bool {
+    matches!(
+        ext_upper,
+        "PNG" | "JPG" | "JPEG" | "BMP" | "GIF" | "WEBP" | "ICO" | "TIF" | "TIFF" | "JFIF"
+    )
+}
+
+impl FileEntryInfo {
+    pub fn is_previewable_image(&self) -> bool {
+        self.exists && !self.is_dir && is_previewable_image_ext(&self.ext_upper)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileCardMeta {
     pub total_count: usize,
@@ -304,6 +318,24 @@ pub struct FileCardMeta {
     pub total_size_bytes: Option<u64>,
     pub first: FileEntryInfo,
     pub entries: Vec<FileEntryInfo>,
+}
+
+impl FileCardMeta {
+    pub fn first_image_entry(&self) -> Option<&FileEntryInfo> {
+        self.entries.iter().find(|e| e.is_previewable_image())
+    }
+
+    pub fn image_entries(&self, max_n: usize) -> Vec<&FileEntryInfo> {
+        self.entries
+            .iter()
+            .filter(|e| e.is_previewable_image())
+            .take(max_n)
+            .collect()
+    }
+
+    pub fn is_single_local_image(&self) -> bool {
+        self.total_count == 1 && self.first.is_previewable_image()
+    }
 }
 
 pub fn format_file_size(bytes: u64) -> String {
@@ -435,4 +467,43 @@ pub fn inspect_file_paths(content: &str, max_stat: usize) -> Option<FileCardMeta
         first,
         entries,
     })
+}
+
+/// Detects a single-line local raster image path copied as plain text (e.g. Explorer "Copy as path"
+/// `"C:\Users\...\photo.png"` or `D:\pics\banner.jpg`), returning `FileCardMeta` only when the
+/// local file actually exists on disk. Never probes slow network UNC paths.
+pub fn inspect_local_image_text_path(content: &str) -> Option<FileCardMeta> {
+    let trimmed = content.trim();
+    if trimmed.is_empty() || trimmed.contains('\n') || trimmed.contains('\r') {
+        return None;
+    }
+    let unquoted = trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(trimmed)
+        .trim();
+    if unquoted.len() < 5 || unquoted.len() > 512 || unquoted.starts_with(r"\\") {
+        return None;
+    }
+    let bytes = unquoted.as_bytes();
+    let looks_drive = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/');
+    if !looks_drive {
+        return None;
+    }
+    let ext = Path::new(unquoted)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.trim().to_ascii_uppercase())?;
+    if !is_previewable_image_ext(&ext) {
+        return None;
+    }
+    let fm = inspect_file_paths(unquoted, 1)?;
+    if fm.is_single_local_image() {
+        Some(fm)
+    } else {
+        None
+    }
 }

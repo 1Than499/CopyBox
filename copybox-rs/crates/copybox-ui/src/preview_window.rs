@@ -2,8 +2,8 @@ use std::path::Path;
 use std::sync::Once;
 
 use copybox_core::card_meta::{
-    analyze_card_meta, format_file_size, inspect_file_paths, shorten_dir_path,
-    tokenize_code_with_limit, CodeTokenKind,
+    analyze_card_meta, format_file_size, inspect_file_paths, inspect_local_image_text_path,
+    shorten_dir_path, tokenize_code_with_limit, CodeTokenKind, FileCardMeta,
 };
 use copybox_core::i18n::{tr, tr_fmt1, tr_fmt2};
 use copybox_core::models::ClipboardItem;
@@ -300,6 +300,19 @@ fn truncate_chars(raw: &str, max_chars: usize) -> String {
     }
 }
 
+fn resolve_local_image_preview(item: &ClipboardItem) -> Option<(String, FileCardMeta)> {
+    if item.is_image() {
+        return None;
+    }
+    let fm = if item.is_file() {
+        inspect_file_paths(&item.content, 8)?
+    } else {
+        inspect_local_image_text_path(&item.content)?
+    };
+    let img = fm.first_image_entry()?.path.clone();
+    Some((img, fm))
+}
+
 /// Computes optimal DIP dimensions `(width, height)` including outer `SHADOW_PAD` for a preview popup.
 pub fn compute_preview_dip_size(
     gfx: &GfxContext,
@@ -327,6 +340,19 @@ pub fn compute_preview_dip_size(
         };
         let w = (disp_w + 24.0 + SHADOW_PAD * 2.0).clamp(280.0, 440.0);
         let h = (chrome_overhead + disp_h + 20.0 + ocr_h).clamp(170.0, 488.0);
+        return (w.round(), h.round());
+    }
+
+    if let Some((img_path, _)) = resolve_local_image_preview(item) {
+        let (iw, ih) = probe_image_dimensions(gfx, Path::new(&img_path)).unwrap_or((360, 240));
+        let max_img_w = 400.0f32;
+        let max_img_h = 296.0f32;
+        let scale = (max_img_w / iw as f32).min(max_img_h / ih as f32).min(1.0);
+        let disp_w = (iw as f32 * scale).clamp(240.0, max_img_w);
+        let disp_h = (ih as f32 * scale).clamp(110.0, max_img_h);
+        let cap_h = (32.0 * ui_sc).round();
+        let w = (disp_w + 24.0 + SHADOW_PAD * 2.0).clamp(300.0, 444.0);
+        let h = (chrome_overhead + disp_h + 22.0 + cap_h).clamp(190.0, 488.0);
         return (w.round(), h.round());
     }
 
@@ -489,6 +515,7 @@ pub fn render_preview_card(
     );
 
     let mut img_dims: Option<(u32, u32)> = None;
+    let local_img_preview = resolve_local_image_preview(item);
 
     if item.is_image() {
         img_dims = probe_image_dimensions(c.gfx, Path::new(&item.full_image_path));
@@ -530,6 +557,51 @@ pub fn render_preview_card(
                 th.text_primary,
                 TextAlign::Left,
                 false,
+            );
+        }
+    } else if let Some((ref img_path, ref fm)) = local_img_preview {
+        img_dims = probe_image_dimensions(c.gfx, Path::new(img_path));
+        let cap_h = 30.0;
+        let img_r = RectF::new(body.x, body.y, body.w, (body.h - cap_h - 6.0).max(60.0));
+        c.fill_rounded(img_r, 8.0, th.input_bg);
+        let ok = c.draw_image_fit(img_path, img_r.inset(3.0), 640);
+        if !ok {
+            c.draw_text(
+                &fm.first.name,
+                img_r,
+                FontRole::Ui115,
+                th.text_secondary,
+                TextAlign::Center,
+                true,
+            );
+        }
+        let cap_y = img_r.y + img_r.h + 5.0;
+        let title_str = if fm.total_count > 1 {
+            format!(
+                "{}  {}",
+                fm.first.name,
+                tr_fmt1(lang, "FileCountMore", fm.total_count)
+            )
+        } else {
+            fm.first.name.clone()
+        };
+        c.draw_text(
+            &title_str,
+            RectF::new(body.x, cap_y, body.w, 16.0),
+            FontRole::Ui115Med,
+            th.text_primary,
+            TextAlign::Left,
+            true,
+        );
+        if !fm.first.parent_dir.is_empty() {
+            let dir_str = shorten_dir_path(&fm.first.parent_dir, 54);
+            c.draw_text(
+                &dir_str,
+                RectF::new(body.x, cap_y + 15.0, body.w, 14.0),
+                FontRole::Mono10,
+                th.text_secondary,
+                TextAlign::Left,
+                true,
             );
         }
     } else if let Some(swatch) = meta.color_swatch {
@@ -720,6 +792,18 @@ pub fn render_preview_card(
         } else {
             item.summary.clone()
         }
+    } else if let Some((_, ref fm)) = local_img_preview {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some((w, h)) = img_dims {
+            parts.push(format!("{w} × {h} px"));
+        }
+        if let Some(sz) = fm.total_size_bytes {
+            parts.push(format_file_size(sz));
+        }
+        if fm.total_count > 1 {
+            parts.push(tr_fmt1(lang, "PreviewFilesCount", fm.total_count));
+        }
+        parts.join(" · ")
     } else if item.is_file() {
         let count = item
             .content
