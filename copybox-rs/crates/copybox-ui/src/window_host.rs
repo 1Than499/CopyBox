@@ -15,7 +15,7 @@ use copybox_core::i18n::{tr, tr_fmt1, tr_fmt2};
 use copybox_core::lan_crypto::sha256_hex;
 use copybox_core::lan_sync::{LanEvent, LanSyncServer, DEFAULT_HTTP_PORT};
 use copybox_core::macros::{extract_input_prompts, has_input_prompts};
-use copybox_core::models::{ClipboardItem, CustomActionItem};
+use copybox_core::models::{ClipboardItem, CustomActionItem, FileOutputMode};
 use copybox_core::profile_backup::{export_package, import_package};
 use copybox_core::qrcode::encode_to_matrix;
 use copybox_core::settings::SettingsManager;
@@ -35,8 +35,9 @@ use copybox_win::ole_dnd::{
     register_drop_target, revoke_drop_target, start_ole_drag_ex, DropTargetEvent, DroppedPayload,
 };
 use copybox_win::paste::{
-    collect_multi_file_paths, copy_item_to_clipboard, copy_multiple_items_to_clipboard,
-    drop_paste_at_cursor, merge_items_text, paste_item_to_target, paste_multiple_items_to_target,
+    collect_multi_file_paths, copy_item_to_clipboard_with_mode, copy_multiple_items_to_clipboard,
+    copy_multiple_items_to_clipboard_with_mode, drop_paste_at_cursor_with_followup,
+    merge_items_text, paste_item_to_target_with_mode, paste_multiple_items_to_target_with_mode,
     paste_plain_text_direct_to_target, record_foreground_window, send_win_menu_mask_key,
 };
 use copybox_win::sound::{play_copy_cue, play_pop_cue};
@@ -868,6 +869,7 @@ struct WindowHost {
     drag_restore_fg: Option<HWND>,
     dpi_scale: f32,
     hover_pt: Option<(f32, f32)>,
+    last_hover_sig: Option<(Option<usize>, Option<UiAction>, Option<ScrollbarTarget>)>,
     tracking_mouse: bool,
     drag_candidate: Option<(usize, i32, i32, RectF)>,
     alt_drag_paste: Option<usize>,
@@ -2620,17 +2622,30 @@ impl WindowHost {
 
             let outcome = if multi_items.len() >= 2 {
                 if let Some(paths) = collect_multi_file_paths(&multi_items) {
+                    let mode = self.effective_multi_file_mode(&multi_items);
+                    let joined = paths.join("\r\n");
                     let valid: Vec<String> = paths
                         .iter()
                         .filter(|p| p.starts_with(r"\\") || Path::new(p).exists())
                         .cloned()
                         .collect();
-                    if valid.is_empty() {
-                        let joined = paths.join("\r\n");
-                        start_ole_drag_ex(Some(&joined), None, None)
-                    } else {
-                        // Pure Windows Explorer-identical file drag (no CF_UNICODETEXT hijacking web chat drop handlers)
-                        start_ole_drag_ex(None, Some(&valid), None)
+                    match mode {
+                        FileOutputMode::Path => start_ole_drag_ex(Some(&joined), None, None),
+                        FileOutputMode::Both | FileOutputMode::Sequential => {
+                            if valid.is_empty() {
+                                start_ole_drag_ex(Some(&joined), None, None)
+                            } else {
+                                start_ole_drag_ex(Some(&joined), Some(&valid), None)
+                            }
+                        }
+                        FileOutputMode::File => {
+                            if valid.is_empty() {
+                                start_ole_drag_ex(Some(&joined), None, None)
+                            } else {
+                                // Pure Windows Explorer-identical file drag (no CF_UNICODETEXT hijacking web chat drop handlers)
+                                start_ole_drag_ex(None, Some(&valid), None)
+                            }
+                        }
                     }
                 } else {
                     let merged = merge_items_text(&multi_items, &self.state.settings_mgr.settings);
@@ -2640,6 +2655,7 @@ impl WindowHost {
                 let files = [item.full_image_path.clone()];
                 start_ole_drag_ex(None, Some(&files), Some(Path::new(&item.full_image_path)))
             } else if item.is_file() {
+                let mode = self.state.effective_file_mode(item.id);
                 let files: Vec<String> = item
                     .content
                     .lines()
@@ -2647,16 +2663,30 @@ impl WindowHost {
                     .filter(|s| !s.is_empty())
                     .map(str::to_string)
                     .collect();
+                let joined = files.join("\r\n");
                 let valid: Vec<String> = files
                     .iter()
                     .filter(|p| p.starts_with(r"\\") || Path::new(p).exists())
                     .cloned()
                     .collect();
-                if valid.is_empty() {
-                    start_ole_drag_ex(Some(&item.content), None, None)
-                } else {
-                    // Pure Explorer-identical Shell file drag so Electron/Antigravity/WeChat attach files cleanly
-                    start_ole_drag_ex(None, Some(&valid), None)
+                match mode {
+                    FileOutputMode::Path => start_ole_drag_ex(Some(&joined), None, None),
+                    FileOutputMode::Both | FileOutputMode::Sequential => {
+                        if valid.is_empty() {
+                            start_ole_drag_ex(Some(&joined), None, None)
+                        } else {
+                            // Dual-format IDataObject: file-aware targets receive CF_HDROP, text boxes receive CF_UNICODETEXT
+                            start_ole_drag_ex(Some(&joined), Some(&valid), None)
+                        }
+                    }
+                    FileOutputMode::File => {
+                        if valid.is_empty() {
+                            start_ole_drag_ex(Some(&joined), None, None)
+                        } else {
+                            // Pure Explorer-identical Shell file drag so Electron/Antigravity/WeChat attach files cleanly
+                            start_ole_drag_ex(None, Some(&valid), None)
+                        }
+                    }
                 }
             } else {
                 start_ole_drag_ex(Some(&item.content), None, None)
@@ -2740,6 +2770,7 @@ impl WindowHost {
                             let _ = ReleaseCapture();
                         }
                         self.state.cards = drag.orig_cards;
+                        self.state.bump_cards_version();
                         self.state.selected_index = drag.orig_index;
                         self.in_modal_dialog = false;
                         self.paint();
@@ -2861,6 +2892,7 @@ impl WindowHost {
                         let displaced_id = self.state.cards.get(target_idx).map(|c| c.id);
                         let moved = self.state.cards.remove(drag.current_index);
                         self.state.cards.insert(target_idx, moved);
+                        self.state.cards_version = self.state.cards_version.wrapping_add(1).max(1);
                         self.state.selected_index = target_idx;
                         drag.current_index = target_idx;
                         drag.suppress_swap_with_id = displaced_id;
@@ -2919,6 +2951,7 @@ impl WindowHost {
             }
         } else {
             self.state.cards = drag.orig_cards;
+            self.state.bump_cards_version();
             self.state.selected_index = drag.orig_index;
         }
 
@@ -3033,21 +3066,94 @@ impl WindowHost {
             Vec::new()
         };
 
+        let mut seq_followup: Option<String> = None;
         let copied = if multi_items.len() >= 2 {
-            copy_multiple_items_to_clipboard(
-                &multi_items,
-                &self.state.settings_mgr.settings,
-                &self.state.clip_guard,
-            )
-            .0
+            let mode = self.effective_multi_file_mode(&multi_items);
+            if mode == FileOutputMode::Sequential {
+                if let Some(paths) = collect_multi_file_paths(&multi_items) {
+                    let valid: Vec<String> = paths
+                        .iter()
+                        .filter(|p| p.starts_with(r"\\") || Path::new(p).exists())
+                        .cloned()
+                        .collect();
+                    if !valid.is_empty() {
+                        self.state.clip_guard.suppress_internal(2400);
+                        if copybox_win::clipboard::set_clipboard_file_drop(&valid) {
+                            seq_followup = Some(paths.join("\r\n"));
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        copy_multiple_items_to_clipboard_with_mode(
+                            &multi_items,
+                            &self.state.settings_mgr.settings,
+                            &self.state.clip_guard,
+                            FileOutputMode::Path,
+                        )
+                        .0
+                    }
+                } else {
+                    copy_multiple_items_to_clipboard_with_mode(
+                        &multi_items,
+                        &self.state.settings_mgr.settings,
+                        &self.state.clip_guard,
+                        mode,
+                    )
+                    .0
+                }
+            } else {
+                copy_multiple_items_to_clipboard_with_mode(
+                    &multi_items,
+                    &self.state.settings_mgr.settings,
+                    &self.state.clip_guard,
+                    mode,
+                )
+                .0
+            }
         } else {
-            copy_item_to_clipboard(
-                &item,
-                &self.state.settings_mgr.settings,
-                &self.state.clip_guard,
-                None,
-                false,
-            )
+            let mode = self.state.effective_file_mode(item.id);
+            if item.is_file() && mode == FileOutputMode::Sequential {
+                let files: Vec<String> = item
+                    .content
+                    .lines()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                let valid: Vec<String> = files
+                    .iter()
+                    .filter(|p| p.starts_with(r"\\") || Path::new(p).exists())
+                    .cloned()
+                    .collect();
+                if !valid.is_empty() {
+                    self.state.clip_guard.suppress_internal(2400);
+                    if copybox_win::clipboard::set_clipboard_file_drop(&valid) {
+                        seq_followup = Some(files.join("\r\n"));
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    copy_item_to_clipboard_with_mode(
+                        &item,
+                        &self.state.settings_mgr.settings,
+                        &self.state.clip_guard,
+                        None,
+                        false,
+                        FileOutputMode::Path,
+                    )
+                }
+            } else {
+                copy_item_to_clipboard_with_mode(
+                    &item,
+                    &self.state.settings_mgr.settings,
+                    &self.state.clip_guard,
+                    None,
+                    false,
+                    mode,
+                )
+            }
         };
         if !copied {
             if item.is_file() {
@@ -3068,7 +3174,11 @@ impl WindowHost {
             self.state.set_toast(tr(&lang, "ToastAltDragPasted"));
             self.invalidate();
         }
-        drop_paste_at_cursor(target_hwnd, &self.state.settings_mgr.settings);
+        drop_paste_at_cursor_with_followup(
+            target_hwnd,
+            &self.state.settings_mgr.settings,
+            seq_followup,
+        );
     }
 
     fn sync_hover_preview(&mut self) {
@@ -4323,30 +4433,65 @@ impl WindowHost {
         res.map(Some)
     }
 
+    fn effective_multi_file_mode(&self, items: &[ClipboardItem]) -> FileOutputMode {
+        let mut modes = items
+            .iter()
+            .filter(|it| it.is_file())
+            .map(|it| self.state.effective_file_mode(it.id));
+        let Some(first) = modes.next() else {
+            return self.state.settings_mgr.settings.effective_default_file_output_mode();
+        };
+        let mut all_same = true;
+        let mut any_seq = first == FileOutputMode::Sequential;
+        for m in modes {
+            if m != first {
+                all_same = false;
+            }
+            if m == FileOutputMode::Sequential {
+                any_seq = true;
+            }
+        }
+        if all_same {
+            first
+        } else if any_seq {
+            FileOutputMode::Sequential
+        } else {
+            FileOutputMode::Both
+        }
+    }
+
     fn copy_item(&mut self, item: &ClipboardItem, plain: bool) {
         let Some(inputs) = self.resolve_template_inputs(item) else {
             return;
         };
-        if copy_item_to_clipboard(
+        let file_mode = self.state.effective_file_mode(item.id);
+        let eff_mode = if plain {
+            FileOutputMode::Path
+        } else {
+            file_mode
+        };
+        if copy_item_to_clipboard_with_mode(
             item,
             &self.state.settings_mgr.settings,
             &self.state.clip_guard,
             inputs.as_ref(),
             plain,
+            file_mode,
         ) {
             play_copy_cue(&self.state.settings_mgr.settings);
-            let msg = tr(
-                self.state.lang(),
-                if item.is_file() && plain {
-                    "ToastPathCopied"
-                } else {
-                    "ToastCopied"
-                },
-            )
-            .to_string();
+            let toast_key = if item.is_file() {
+                match eff_mode {
+                    FileOutputMode::Path => "ToastPathCopied",
+                    FileOutputMode::Both | FileOutputMode::Sequential => "ToastCopiedFileBoth",
+                    FileOutputMode::File => "ToastCopied",
+                }
+            } else {
+                "ToastCopied"
+            };
+            let msg = tr(self.state.lang(), toast_key).to_string();
             self.state.set_toast(msg);
             self.invalidate();
-        } else if item.is_file() && !plain {
+        } else if item.is_file() && eff_mode == FileOutputMode::File {
             let msg = tr(self.state.lang(), "ToastFileMissing").to_string();
             self.state.set_toast(msg);
             self.invalidate();
@@ -4362,23 +4507,37 @@ impl WindowHost {
         let guard = self.state.clip_guard.clone();
         let keep_open = !self.is_centered_mode() && self.state.is_pinned;
         let uipi_higher = check_window_uipi_mismatch(target) == UipiMismatch::TargetHigher;
+        let file_mode = self.state.effective_file_mode(item.id);
+        let eff_mode = if plain {
+            FileOutputMode::Path
+        } else {
+            file_mode
+        };
 
         let ok = if uipi_higher {
             // Windows UIPI blocks SendInput into an elevated target from a medium-integrity process;
             // still copy cleanly to clipboard and inform the user so they can press Ctrl+V immediately.
-            let copied = copy_item_to_clipboard(item, &settings, &guard, inputs.as_ref(), plain);
+            let copied = copy_item_to_clipboard_with_mode(
+                item,
+                &settings,
+                &guard,
+                inputs.as_ref(),
+                plain,
+                file_mode,
+            );
             if copied {
                 play_copy_cue(&settings);
             }
             copied
         } else {
-            paste_item_to_target(
+            paste_item_to_target_with_mode(
                 item,
                 target,
                 &settings,
                 &guard,
                 inputs.as_ref(),
                 plain,
+                file_mode,
                 || {
                     if !keep_open {
                         self.dismiss_window(false);
@@ -4391,15 +4550,17 @@ impl WindowHost {
             self.state.set_toast(msg);
             self.invalidate();
         } else if ok && keep_open {
-            let key = if plain {
+            let key = if plain || (item.is_file() && eff_mode == FileOutputMode::Path) {
                 "ToastPlainPasted"
+            } else if item.is_file() && eff_mode == FileOutputMode::Sequential {
+                "ToastPastedFileSequential"
             } else {
                 "ToastPasted"
             };
             let msg = tr(self.state.lang(), key).to_string();
             self.state.set_toast(msg);
             self.invalidate();
-        } else if !ok && item.is_file() && !plain {
+        } else if !ok && item.is_file() && eff_mode == FileOutputMode::File {
             let msg = tr(self.state.lang(), "ToastFileMissing").to_string();
             self.state.set_toast(msg);
             self.invalidate();
@@ -4943,10 +5104,12 @@ impl WindowHost {
                 let items = self.state.selected_multi_items();
                 if !items.is_empty() {
                     let count = items.len();
-                    let (ok, as_files) = copy_multiple_items_to_clipboard(
+                    let mode = self.effective_multi_file_mode(&items);
+                    let (ok, as_files) = copy_multiple_items_to_clipboard_with_mode(
                         &items,
                         &self.state.settings_mgr.settings,
                         &self.state.clip_guard,
+                        mode,
                     );
                     if ok {
                         play_copy_cue(&self.state.settings_mgr.settings);
@@ -4967,11 +5130,13 @@ impl WindowHost {
                     let settings = self.state.settings_mgr.settings.clone();
                     let guard = self.state.clip_guard.clone();
                     let keep_open = !self.is_centered_mode() && self.state.is_pinned;
-                    let (ok, as_files) = paste_multiple_items_to_target(
+                    let mode = self.effective_multi_file_mode(&items);
+                    let (ok, as_files) = paste_multiple_items_to_target_with_mode(
                         &items,
                         target,
                         &settings,
                         &guard,
+                        mode,
                         || {
                             if !keep_open {
                                 self.dismiss_window(false);
@@ -5150,6 +5315,9 @@ impl WindowHost {
                 if let Some(it) = self.find_card_by_id(id) {
                     self.copy_item(&it, true);
                 }
+            }
+            UiAction::SetCardFileMode(id, mode) => {
+                self.state.file_card_modes.insert(id, mode);
             }
             UiAction::CardCopy(id) => {
                 if let Some(it) = self.find_card_by_id(id) {
@@ -5516,6 +5684,10 @@ impl WindowHost {
             UiAction::ToggleSingleClickPaste => {
                 let s = &mut self.state.settings_mgr.settings;
                 s.single_click_paste = !s.single_click_paste;
+                let _ = self.state.settings_mgr.save();
+            }
+            UiAction::SetDefaultFileOutputMode(mode) => {
+                self.state.settings_mgr.settings.default_file_output_mode = mode.to_string();
                 let _ = self.state.settings_mgr.save();
             }
             UiAction::SetDoubleClickAction(a) => {
@@ -6659,15 +6831,20 @@ unsafe extern "system" fn main_wnd_proc(
                     }
                 }
 
-                let hand = h
-                    .state
-                    .hit_test(dip_x, dip_y)
-                    .map(|(_, z)| z.hand_cursor)
-                    .unwrap_or(false);
+                let (hand, cur_card, cur_act) = match h.state.hit_test(dip_x, dip_y) {
+                    Some((_, z)) => (z.hand_cursor, z.card_idx, Some(z.action.clone())),
+                    None => (false, None, None),
+                };
+                let cur_sb = h.state.hit_test_scrollbar(dip_x, dip_y).map(|s| s.target);
                 if let Ok(cur) = LoadCursorW(None, if hand { IDC_HAND } else { IDC_ARROW }) {
                     let _ = SetCursor(cur);
                 }
-                h.invalidate();
+                // Skip 95%+ of redundant full-window Direct2D repaints while gliding inside the same card/zone!
+                let sig = (cur_card, cur_act, cur_sb);
+                if h.last_hover_sig.as_ref() != Some(&sig) {
+                    h.last_hover_sig = Some(sig);
+                    h.invalidate();
+                }
             }
             LRESULT(0)
         }
@@ -6675,6 +6852,7 @@ unsafe extern "system" fn main_wnd_proc(
             if let Some(h) = get_host(hwnd) {
                 h.tracking_mouse = false;
                 h.hover_pt = None;
+                h.last_hover_sig = None;
                 h.pending_single_click_paste = None;
                 h.cancel_hover_preview();
                 h.invalidate();
@@ -6683,6 +6861,7 @@ unsafe extern "system" fn main_wnd_proc(
         }
         WM_LBUTTONDOWN => {
             if let Some(h) = get_host(hwnd) {
+                h.last_hover_sig = None;
                 h.snap_open_anim_if_active();
                 h.cancel_hover_preview();
                 let raw_x = (lparam.0 & 0xFFFF) as i16 as i32;
@@ -7049,6 +7228,7 @@ unsafe extern "system" fn main_wnd_proc(
         }
         WM_MOUSEWHEEL => {
             if let Some(h) = get_host(hwnd) {
+                h.last_hover_sig = None;
                 h.cancel_hover_preview();
                 let delta = ((wparam.0 >> 16) as i16) as f32 / 120.0;
                 let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
@@ -7923,6 +8103,7 @@ pub fn run_app(
             drag_restore_fg: None,
             dpi_scale: init_dpi_scale,
             hover_pt: None,
+            last_hover_sig: None,
             tracking_mouse: false,
             drag_candidate: None,
             alt_drag_paste: None,

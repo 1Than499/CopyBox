@@ -211,4 +211,93 @@ mod tests {
             StartupSyncDecision::KeepAsIs
         );
     }
+
+    #[test]
+    fn test_file_output_mode_both_writes_hdrop_and_text_to_clipboard() {
+        use copybox_core::models::{ClipboardItem, FileOutputMode};
+        use windows::Win32::System::DataExchange::IsClipboardFormatAvailable;
+        use windows::Win32::System::Ole::{CF_HDROP, CF_UNICODETEXT};
+
+        let tmp_file = std::env::temp_dir().join("copybox_file_mode_both_test.txt");
+        std::fs::write(&tmp_file, b"copybox-dual-format-test").unwrap();
+        let path_str = tmp_file.to_string_lossy().into_owned();
+
+        let mut item = ClipboardItem::default();
+        item.item_type = "File".to_string();
+        item.content = path_str.clone();
+        let settings = AppSettings::default();
+        let guard = clipboard::ClipboardGuard::new();
+
+        // 1. Mode::Path -> CF_UNICODETEXT present, CF_HDROP absent
+        assert!(paste::copy_item_to_clipboard_with_mode(
+            &item,
+            &settings,
+            &guard,
+            None,
+            false,
+            FileOutputMode::Path
+        ));
+        unsafe {
+            assert!(IsClipboardFormatAvailable(CF_UNICODETEXT.0 as u32).is_ok());
+            assert!(IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_err());
+        }
+        assert_eq!(
+            clipboard::get_clipboard_text().as_deref(),
+            Some(path_str.as_str())
+        );
+
+        // 2. Mode::File -> CF_HDROP present, CF_UNICODETEXT absent
+        assert!(paste::copy_item_to_clipboard_with_mode(
+            &item,
+            &settings,
+            &guard,
+            None,
+            false,
+            FileOutputMode::File
+        ));
+        unsafe {
+            assert!(IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_ok());
+            assert!(IsClipboardFormatAvailable(CF_UNICODETEXT.0 as u32).is_err());
+        }
+
+        // 3. Mode::Both -> BOTH CF_HDROP and CF_UNICODETEXT present simultaneously!
+        assert!(paste::copy_item_to_clipboard_with_mode(
+            &item,
+            &settings,
+            &guard,
+            None,
+            false,
+            FileOutputMode::Both
+        ));
+        unsafe {
+            assert!(
+                IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_ok(),
+                "Both mode must provide CF_HDROP for file-aware apps"
+            );
+            assert!(
+                IsClipboardFormatAvailable(CF_UNICODETEXT.0 as u32).is_ok(),
+                "Both mode must also provide CF_UNICODETEXT for text editors/terminals"
+            );
+        }
+        assert_eq!(
+            clipboard::get_clipboard_text().as_deref(),
+            Some(path_str.as_str())
+        );
+
+        // 4. Mode::Sequential copy-only -> ALSO writes dual-format (CF_HDROP + CF_UNICODETEXT)
+        assert!(paste::copy_item_to_clipboard_with_mode(
+            &item,
+            &settings,
+            &guard,
+            None,
+            false,
+            FileOutputMode::Sequential
+        ));
+        unsafe {
+            assert!(IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_ok());
+            assert!(IsClipboardFormatAvailable(CF_UNICODETEXT.0 as u32).is_ok());
+        }
+
+        let _ = std::fs::remove_file(&tmp_file);
+    }
 }

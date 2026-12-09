@@ -1,7 +1,7 @@
 use copybox_core::card_meta::FileCardMeta;
 use copybox_core::hotkeys::{count_bound_hotkeys, effective_binding, HotkeyAction};
 use copybox_core::i18n::{tr, tr_fmt1, tr_fmt2, tr_fmt3};
-use copybox_core::models::ClipboardItem;
+use copybox_core::models::{ClipboardItem, FileOutputMode};
 use copybox_core::theme::Rgba;
 
 use crate::gfx::{Canvas, FontRole, RectF, TextAlign};
@@ -33,18 +33,25 @@ pub fn card_height_sidebar(
             (118.0 + grow * 8.0).round()
         }
     } else if file_meta.is_some_and(|fm| fm.is_single_local_image()) {
-        (134.0 + grow * 14.0 + title_bonus).round()
+        let mode_bar = if item.is_file() { 24.0 } else { 0.0 };
+        (134.0 + grow * 14.0 + title_bonus + mode_bar).round()
     } else if file_meta.is_some_and(|fm| fm.total_count > 1 && fm.first_image_entry().is_some()) {
-        (94.0 + grow * 16.0 + title_bonus).round()
+        let mode_bar = if item.is_file() { 24.0 } else { 0.0 };
+        (94.0 + grow * 16.0 + title_bonus + mode_bar).round()
     } else if item.is_file() {
-        (80.0 + grow * 22.0).round()
+        (104.0 + grow * 22.0).round()
     } else if copybox_core::card_meta::parse_color_swatch(&item.content).is_some() {
         (80.0 + grow * 22.0 + title_bonus).round()
     } else if item.is_code() {
         (98.0 * (1.0 + grow * 0.78 - shrink * 0.35) + title_bonus).round()
     } else {
-        let lines = item.content.lines().count();
-        let chars = item.content.chars().count();
+        // Strictly O(1) bounded inspection — NEVER scan 100KB+ strings end-to-end!
+        let lines = item.content.lines().take(3).count();
+        let chars = if item.char_count > 0 {
+            item.char_count as usize
+        } else {
+            item.content.chars().take(87).count()
+        };
         let base = if lines >= 3 || chars > 86 {
             92.0 * (1.0 + grow * 0.82 - shrink * 0.40)
         } else if lines == 2 || chars > 38 {
@@ -54,6 +61,32 @@ pub fn card_height_sidebar(
         };
         (base + title_bonus).round()
     }
+}
+
+fn ensure_sidebar_layout(st: &mut AppState, font_sc: f32, gap: f32) {
+    let fs_bits = font_sc.to_bits();
+    let count = st.cards.len();
+    if st.sidebar_layout_ver == st.cards_version
+        && st.sidebar_layout_fs_bits == fs_bits
+        && st.sidebar_card_heights.len() == count
+        && st.sidebar_card_offsets.len() == count
+    {
+        return;
+    }
+    st.sidebar_card_heights.clear();
+    st.sidebar_card_offsets.clear();
+    st.sidebar_card_heights.reserve(count);
+    st.sidebar_card_offsets.reserve(count);
+    let mut y = 0.0f32;
+    for it in &st.cards {
+        let ch = card_height_sidebar(it, st.file_meta_cache.get(&it.id), font_sc);
+        st.sidebar_card_offsets.push(y);
+        st.sidebar_card_heights.push(ch);
+        y += ch + gap;
+    }
+    st.sidebar_total_h = y + 10.0;
+    st.sidebar_layout_ver = st.cards_version;
+    st.sidebar_layout_fs_bits = fs_bits;
 }
 
 pub fn render_sidebar(
@@ -657,38 +690,49 @@ fn draw_sidebar_clipboard(
         y += q_h + 8.0;
     }
 
-    // Virtualized Card List (adapts card heights cleanly to live font_scale)
+    // Virtualized Card List: O(1) cached prefix-sum layout + O(log N) binary-search viewport slice!
     let list_r = RectF::new(area.x, y, area.w, (area.y + area.h - y).max(40.0));
     st.list_viewport = list_r;
     let font_sc = c.gfx.font_scale;
     let gap = 7.0;
-    let total_h: f32 = st
-        .cards
-        .iter()
-        .map(|it| card_height_sidebar(it, st.file_meta_cache.get(&it.id), font_sc) + gap)
-        .sum::<f32>()
-        + 10.0;
-    st.list_max_scroll = (total_h - list_r.h).max(0.0);
+    ensure_sidebar_layout(st, font_sc, gap);
+    st.list_max_scroll = (st.sidebar_total_h - list_r.h).max(0.0);
     st.list_scroll_y = st.list_scroll_y.clamp(0.0, st.list_max_scroll);
 
     c.push_clip(list_r);
     st.push_hit_clip(list_r);
-    let mut cur_y = list_r.y + 2.0 - st.list_scroll_y;
     let card_w = list_r.w - pad * 2.0;
     let count = st.cards.len();
-    for idx in 0..count {
-        let ch = card_height_sidebar(
-            &st.cards[idx],
-            st.file_meta_cache.get(&st.cards[idx].id),
-            font_sc,
-        );
-        let next_y = cur_y + ch + gap;
-        if cur_y + ch >= list_r.y - 20.0 && cur_y <= list_r.y + list_r.h + 20.0 {
-            let cr = RectF::new(list_r.x + pad, cur_y, card_w, ch);
-            let card_hover = hover_pt.filter(|&(hx, hy)| list_r.contains(hx, hy));
-            draw_card(c, st, th, cr, idx, card_hover, false);
+    let vis_top = (st.list_scroll_y - 22.0).max(0.0);
+    let vis_bot = st.list_scroll_y + list_r.h + 22.0;
+    let mut lo = 0usize;
+    let mut hi = count;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if st.sidebar_card_offsets[mid] + st.sidebar_card_heights[mid] < vis_top {
+            lo = mid + 1;
+        } else {
+            hi = mid;
         }
-        cur_y = next_y;
+    }
+    let card_hover = hover_pt.filter(|&(hx, hy)| list_r.contains(hx, hy));
+    for idx in lo..count {
+        // Lazily populate file/local-image metadata ONLY for visible cards (0 syscalls if cached)
+        let prev_ver = st.cards_version;
+        st.ensure_file_meta_for_card(idx);
+        if st.cards_version != prev_ver {
+            ensure_sidebar_layout(st, font_sc, gap);
+            st.list_max_scroll = (st.sidebar_total_h - list_r.h).max(0.0);
+            st.list_scroll_y = st.list_scroll_y.clamp(0.0, st.list_max_scroll);
+        }
+        let top = st.sidebar_card_offsets[idx];
+        let ch = st.sidebar_card_heights[idx];
+        if top > vis_bot {
+            break;
+        }
+        let cur_y = list_r.y + 2.0 + top - st.list_scroll_y;
+        let cr = RectF::new(list_r.x + pad, cur_y, card_w, ch);
+        draw_card(c, st, th, cr, idx, card_hover, false);
     }
     st.pop_hit_clip();
     c.pop_clip();
@@ -1589,6 +1633,18 @@ pub fn draw_settings_content(
             "单击 点击 卡片 直接 贴入 粘贴 焦点 光标 click card paste cursor focus",
         ],
     );
+    let m_file_mode = settings_match(
+        &q,
+        &[
+            tr(&lang, "DefaultFileModeTitle"),
+            tr(&lang, "DefaultFileModeHint"),
+            tr(&lang, "FileModeFile"),
+            tr(&lang, "FileModePath"),
+            tr(&lang, "FileModeBoth"),
+            tr(&lang, "FileModeSequential"),
+            "文件 路径 两者 共存 连贴 两次 双贴 双格式 输出 粘贴 默认 file path both dual seq sequential output mode",
+        ],
+    );
     let m_dblclick = settings_match(
         &q,
         &[
@@ -1675,6 +1731,7 @@ pub fn draw_settings_content(
     let any_storage = m_dedup
         || m_max_hist
         || m_single_click
+        || m_file_mode
         || m_dblclick
         || m_close_act
         || m_deactivate
@@ -1886,7 +1943,16 @@ pub fn draw_settings_content(
             ],
             hover_in,
         );
-        y += 34.0;
+        y += 29.0;
+        c.draw_text(
+            tr(&lang, "MaxHistoryItemsHint"),
+            RectF::new(scroll_area.x + pad, y, w, 16.0),
+            FontRole::Ui10,
+            th.text_secondary,
+            TextAlign::Left,
+            true,
+        );
+        y += 22.0;
     }
 
     if m_dock {
@@ -2402,7 +2468,16 @@ pub fn draw_settings_content(
             ],
             hover_in,
         );
-        y += 34.0;
+        y += 29.0;
+        c.draw_text(
+            tr(&lang, "MaxHistoryItemsHint"),
+            RectF::new(scroll_area.x + pad, y, w, 16.0),
+            FontRole::Ui10,
+            th.text_secondary,
+            TextAlign::Left,
+            true,
+        );
+        y += 22.0;
     }
 
     if m_single_click {
@@ -2419,6 +2494,58 @@ pub fn draw_settings_content(
         y += 28.0;
         c.draw_text(
             tr(&lang, "SingleClickPasteHint"),
+            RectF::new(scroll_area.x + pad, y, w, 16.0),
+            FontRole::Ui10,
+            th.text_secondary,
+            TextAlign::Left,
+            true,
+        );
+        y += 22.0;
+    }
+
+    if m_file_mode {
+        c.draw_text(
+            tr(&lang, "DefaultFileModeTitle"),
+            RectF::new(scroll_area.x + pad + 2.0, y, w, 16.0),
+            FontRole::Ui10,
+            th.text_secondary,
+            TextAlign::Left,
+            true,
+        );
+        y += 18.0;
+        let cur_fm = s.effective_default_file_output_mode();
+        draw_segmented(
+            c,
+            st,
+            th,
+            RectF::new(scroll_area.x + pad, y, w, 26.0),
+            &[
+                (
+                    tr(&lang, "FileModeFile"),
+                    cur_fm == FileOutputMode::File,
+                    UiAction::SetDefaultFileOutputMode("File"),
+                ),
+                (
+                    tr(&lang, "FileModePath"),
+                    cur_fm == FileOutputMode::Path,
+                    UiAction::SetDefaultFileOutputMode("Path"),
+                ),
+                (
+                    tr(&lang, "FileModeBoth"),
+                    cur_fm == FileOutputMode::Both,
+                    UiAction::SetDefaultFileOutputMode("Both"),
+                ),
+                (
+                    tr(&lang, "FileModeSequential"),
+                    cur_fm == FileOutputMode::Sequential,
+                    UiAction::SetDefaultFileOutputMode("Sequential"),
+                ),
+            ],
+            hover_in,
+        );
+        y += 29.0;
+        c.draw_text(
+            tr(&lang, "DefaultFileModeHint"),
             RectF::new(scroll_area.x + pad, y, w, 16.0),
             FontRole::Ui10,
             th.text_secondary,

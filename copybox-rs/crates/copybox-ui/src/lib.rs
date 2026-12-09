@@ -1333,4 +1333,363 @@ mod tests {
             CoUninitialize();
         }
     }
+
+    #[test]
+    fn test_file_card_three_way_output_mode_selector() {
+        let _mem_guard = TEST_MEM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use crate::state::UiAction;
+        use copybox_core::models::FileOutputMode;
+
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        {
+            let tmp_dir = std::env::temp_dir().join("copybox_file_mode_ui_test");
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            std::fs::create_dir_all(&tmp_dir).unwrap();
+
+            let gfx = GfxContext::new().expect("GfxContext::new");
+            let f_doc = tmp_dir.join("季度汇报PPT.pdf");
+            let f_zip = tmp_dir.join("CopyBox-v4.9.2-Portable.zip");
+            let f_img = tmp_dir.join("banner_demo.png");
+            std::fs::write(&f_doc, vec![b'A'; 48 * 1024]).unwrap();
+            std::fs::write(&f_zip, vec![b'B'; 128 * 1024]).unwrap();
+            gfx.render_offscreen_png(320, 180, 1.0, &f_img, |c| {
+                c.clear(copybox_core::theme::Rgba::new(0x31, 0x2E, 0x81, 255));
+                c.fill_rounded(
+                    crate::gfx::RectF::new(28.0, 28.0, 264.0, 124.0),
+                    14.0,
+                    copybox_core::theme::Rgba::new(0x7C, 0x3A, 0xED, 255),
+                );
+                c.draw_text(
+                    "BANNER.PNG",
+                    crate::gfx::RectF::new(0.0, 0.0, 320.0, 180.0),
+                    crate::gfx::FontRole::Title13Semi,
+                    copybox_core::theme::Rgba::new(255, 255, 255, 255),
+                    crate::gfx::TextAlign::Center,
+                    true,
+                );
+            })
+            .unwrap();
+
+            let db = Arc::new(DatabaseService::open(&tmp_dir).unwrap());
+            let mut c1 = ClipboardItem::default();
+            c1.item_type = "File".to_string();
+            c1.content = f_doc.to_string_lossy().into_owned();
+            c1.source_app = "Explorer".to_string();
+            c1.sha256 = "fmode_doc".to_string();
+            let id1 = db.insert_item(&mut c1).unwrap();
+
+            let mut c2 = ClipboardItem::default();
+            c2.item_type = "File".to_string();
+            c2.content = f_zip.to_string_lossy().into_owned();
+            c2.source_app = "Explorer".to_string();
+            c2.sha256 = "fmode_zip".to_string();
+            let id2 = db.insert_item(&mut c2).unwrap();
+
+            let mut c3 = ClipboardItem::default();
+            c3.item_type = "File".to_string();
+            c3.content = f_img.to_string_lossy().into_owned();
+            c3.source_app = "Explorer".to_string();
+            c3.sha256 = "fmode_img".to_string();
+            let id3 = db.insert_item(&mut c3).unwrap();
+
+            let mut settings_mgr = SettingsManager::load_with_root(tmp_dir.clone());
+            assert_eq!(
+                settings_mgr.settings.effective_default_file_output_mode(),
+                FileOutputMode::File
+            );
+            settings_mgr.settings.window_mode = "Cursor".to_string();
+            settings_mgr.settings.cursor_panel_style = "Compact".to_string();
+            settings_mgr.settings.theme_mode = "Light".to_string();
+            settings_mgr.settings.window_opacity = 1.0;
+
+            let guard = Arc::new(ClipboardGuard::new());
+            let mut st = AppState::new(settings_mgr, db, guard);
+
+            // Per-card independent selection: id1=File (default), id2=Path, id3=Sequential
+            st.file_card_modes.insert(id2, FileOutputMode::Path);
+            st.file_card_modes.insert(id3, FileOutputMode::Sequential);
+            assert_eq!(st.effective_file_mode(id1), FileOutputMode::File);
+            assert_eq!(st.effective_file_mode(id2), FileOutputMode::Path);
+            assert_eq!(st.effective_file_mode(id3), FileOutputMode::Sequential);
+
+            // Changing global default updates cards without per-card override, while preserving per-card overrides
+            st.settings_mgr.settings.default_file_output_mode = "Both".to_string();
+            assert_eq!(st.effective_file_mode(id1), FileOutputMode::Both);
+            assert_eq!(st.effective_file_mode(id2), FileOutputMode::Path);
+            assert_eq!(st.effective_file_mode(id3), FileOutputMode::Sequential);
+            st.settings_mgr.settings.default_file_output_mode = "Sequential".to_string();
+            assert_eq!(st.effective_file_mode(id1), FileOutputMode::Sequential);
+            // Set id1 to Both via global default so Compact Light shows Sequential + Path + Both!
+            st.settings_mgr.settings.default_file_output_mode = "Both".to_string();
+
+            let out_dir = PathBuf::from(r"C:\Users\47389\AppData\Local\Temp\copybox_v4_previews");
+            std::fs::create_dir_all(&out_dir).unwrap();
+
+            // Render Compact Light (3 cards: img=Both, zip=Path, doc=File)
+            gfx.render_offscreen_png(
+                360,
+                560,
+                1.5,
+                &out_dir.join("file_mode_compact_light.png"),
+                |c| {
+                    render_sidebar(c, &mut st, 360.0, 560.0, None);
+                },
+            )
+            .unwrap();
+
+            // Verify every file card emitted 4 SetCardFileMode hit zones with card_idx == None
+            // (so clicking them switches mode cleanly and NEVER triggers single-click paste!)
+            let mode_zones: Vec<_> = st
+                .hit_zones
+                .iter()
+                .filter(|z| matches!(z.action, UiAction::SetCardFileMode(_, _)))
+                .collect();
+            assert!(
+                mode_zones.len() >= 12,
+                "Expected 4 mode pills per file card (got {})",
+                mode_zones.len()
+            );
+            assert!(
+                mode_zones.iter().all(|z| z.card_idx.is_none()),
+                "SetCardFileMode hit zones must have card_idx = None"
+            );
+
+            // Render Wide Dark with hover tooltip on the 'Sequential' pill!
+            st.settings_mgr.settings.theme_mode = "Dark".to_string();
+            st.settings_mgr.settings.cursor_panel_style = "Wide".to_string();
+            gfx.render_offscreen_png(
+                760,
+                460,
+                1.5,
+                &out_dir.join("file_mode_wide_dark.png"),
+                |c| {
+                    render_centered(c, &mut st, 760.0, 460.0, None);
+                },
+            )
+            .unwrap();
+            let seq_pt = st
+                .hit_zones
+                .iter()
+                .find(|z| {
+                    matches!(
+                        z.action,
+                        UiAction::SetCardFileMode(_, FileOutputMode::Sequential)
+                    )
+                })
+                .map(|z| (z.rect.x + z.rect.w * 0.5, z.rect.y + z.rect.h * 0.5));
+            gfx.render_offscreen_png(
+                760,
+                460,
+                1.5,
+                &out_dir.join("file_mode_wide_dark.png"),
+                |c| {
+                    render_centered(c, &mut st, 760.0, 460.0, seq_pt);
+                },
+            )
+            .unwrap();
+
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
+        unsafe {
+            CoUninitialize();
+        }
+    }
+
+    #[test]
+    fn test_1000_items_virtualized_render_and_scroll_speed() {
+        let _mem_guard = TEST_MEM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        {
+            use crate::gfx::{LayeredSurface, ThumbCache};
+            use std::time::Instant;
+
+            let tmp_dir = std::env::temp_dir().join("copybox_1000_perf_test");
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            std::fs::create_dir_all(&tmp_dir).unwrap();
+
+            let db = Arc::new(DatabaseService::open(&tmp_dir).unwrap());
+            let _ = db.clear_all();
+
+            // Create a realistic heavy 1,000-item history (with 100 huge 24KB text/JSON/code items,
+            // 50 file items, 2 pinned items, 2 tagged items, and regular text/sensitive items)
+            let big_text = "CopyBox 高性能虚拟化渲染压力测试段落 — 包含中英文混排、日志与结构化文本。\n".repeat(320);
+            let big_json = format!(
+                "{{\"items\":[{}]}}",
+                (0..180)
+                    .map(|k| format!("{{\"id\":{k},\"name\":\"record_{k}\",\"ok\":true}}"))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            );
+            let sample_file = tmp_dir.join("sample_doc.txt");
+            std::fs::write(&sample_file, b"demo").unwrap();
+            let sample_file_str = sample_file.to_string_lossy().into_owned();
+
+            for i in 1..=1004usize {
+                let mut it = ClipboardItem::default();
+                if i <= 2 {
+                    it.item_type = "Text".to_string();
+                    it.content = format!("置顶保护条目 #{i}");
+                    it.summary = it.content.clone();
+                    it.is_pinned = true;
+                } else if i <= 4 {
+                    it.item_type = "Text".to_string();
+                    it.content = format!("标签保护条目 #{i}");
+                    it.summary = it.content.clone();
+                    it.custom_tag = "工作".to_string();
+                } else if i % 20 == 0 {
+                    it.item_type = "File".to_string();
+                    it.content = sample_file_str.clone();
+                    it.summary = "sample_doc.txt".to_string();
+                } else if i % 10 == 1 {
+                    it.item_type = "Code".to_string();
+                    it.content = big_json.clone();
+                    it.summary = format!("[代码] JSON #{i}");
+                } else if i % 10 == 2 {
+                    it.item_type = "Text".to_string();
+                    it.content = format!("超长日志 #{i}\n{big_text}");
+                    it.summary = format!("超长日志 #{i}");
+                } else {
+                    it.item_type = "Text".to_string();
+                    it.content = format!("普通剪贴板记录 #{i:04} — https://example.com/item/{i}");
+                    it.summary = it.content.clone();
+                }
+                it.char_count = it.content.chars().count() as i64;
+                it.source_app = "Benchmark".to_string();
+                it.sha256 = format!("perf1000_{i:05}");
+                let _ = db.insert_item(&mut it);
+            }
+
+            let mut settings_mgr = SettingsManager::load_with_root(tmp_dir.clone());
+            settings_mgr.settings.max_history_count = 1000;
+            settings_mgr.settings.window_opacity = 1.0;
+            let guard = Arc::new(ClipboardGuard::new());
+            let mut st = AppState::new(settings_mgr, db.clone(), guard);
+            assert!(
+                st.cards.len() >= 1000,
+                "Expected >= 1000 loaded cards, got {}",
+                st.cards.len()
+            );
+
+            // Verify lazy file_meta_cache: did NOT eagerly stat all 1,000 cards on startup!
+            assert!(
+                st.file_meta_checked.len() <= 40,
+                "refresh_cards must only eagerly inspect viewport window, not all 1000 rows (checked={})",
+                st.file_meta_checked.len()
+            );
+
+            let gfx = GfxContext::new().expect("GfxContext::new");
+            let mut thumbs = ThumbCache::new();
+            let mut sb_surf = LayeredSurface::new(&gfx, 450, 720).unwrap();
+
+            // Warm 1 frame to build prefix-sum layout cache
+            sb_surf
+                .render_only(&gfx, &mut thumbs, 1.25, |c| {
+                    render_sidebar(c, &mut st, 360.0, 576.0, None);
+                })
+                .unwrap();
+            assert!(st.list_max_scroll > 50_000.0);
+            assert!(
+                st.card_rects.len() <= 16,
+                "Virtualized sidebar should render only visible cards (got {})",
+                st.card_rects.len()
+            );
+
+            // Benchmark 60 scroll frames spanning 0% -> 100% of 1,000 items (Sidebar Compact, cold then warm)
+            let max_s = st.list_max_scroll;
+            let t0 = Instant::now();
+            for step in 0..60u32 {
+                st.list_scroll_y = max_s * (step as f32 / 59.0);
+                sb_surf
+                    .render_only(&gfx, &mut thumbs, 1.25, |c| {
+                        render_sidebar(c, &mut st, 360.0, 576.0, Some((180.0, 260.0)));
+                    })
+                    .unwrap();
+                assert!(
+                    st.card_rects.len() <= 16,
+                    "Sidebar frame {step} rendered too many cards: {}",
+                    st.card_rects.len()
+                );
+            }
+            let sb_cold_ms = t0.elapsed().as_secs_f64() * 1000.0 / 60.0;
+            let t0_warm = Instant::now();
+            for step in 0..60u32 {
+                st.list_scroll_y = max_s * (step as f32 / 59.0);
+                sb_surf
+                    .render_only(&gfx, &mut thumbs, 1.25, |c| {
+                        render_sidebar(c, &mut st, 360.0, 576.0, Some((180.0, 260.0)));
+                    })
+                    .unwrap();
+            }
+            let sb_warm_ms = t0_warm.elapsed().as_secs_f64() * 1000.0 / 60.0;
+            println!(
+                "1000-item Sidebar 60-frame scroll avg: cold={sb_cold_ms:.2} ms/frame, warm={sb_warm_ms:.2} ms/frame"
+            );
+
+            // Benchmark 60 scroll frames in Wide Grid mode (2 columns)
+            let mut wide_surf = LayeredSurface::new(&gfx, 950, 625).unwrap();
+            wide_surf
+                .render_only(&gfx, &mut thumbs, 1.25, |c| {
+                    render_centered(c, &mut st, 760.0, 500.0, None);
+                })
+                .unwrap();
+            let max_ws = st.list_max_scroll;
+            let t1 = Instant::now();
+            for step in 0..60u32 {
+                st.list_scroll_y = max_ws * (step as f32 / 59.0);
+                wide_surf
+                    .render_only(&gfx, &mut thumbs, 1.25, |c| {
+                        render_centered(c, &mut st, 760.0, 500.0, Some((240.0, 240.0)));
+                    })
+                    .unwrap();
+                assert!(
+                    st.card_rects.len() <= 20,
+                    "Wide grid frame {step} rendered too many cards: {}",
+                    st.card_rects.len()
+                );
+            }
+            let wide_avg_ms = t1.elapsed().as_secs_f64() * 1000.0 / 60.0;
+            println!("1000-item Wide Grid 60-frame scroll avg: {wide_avg_ms:.2} ms/frame");
+
+            // Even in unoptimized debug builds, warm virtualized 1,000-item scrolling must stay smooth!
+            let max_warm_ms = if cfg!(debug_assertions) { 30.0 } else { 14.0 };
+            assert!(
+                sb_warm_ms < max_warm_ms,
+                "1000-item sidebar warm scroll too slow: {sb_warm_ms:.2} ms/frame (limit {max_warm_ms})"
+            );
+            assert!(
+                wide_avg_ms < max_warm_ms + 8.0,
+                "1000-item wide grid scroll too slow: {wide_avg_ms:.2} ms/frame"
+            );
+
+            // Verify FIFO retention pruning: setting limit to 200 deletes oldest ~800 regular items,
+            // keeps the newest 200 regular items + all 4 pinned/tagged protected items!
+            let pruned = db.prune_old_items_and_orphan_images(200).unwrap();
+            assert!(pruned >= 800, "Expected >= 800 oldest regular items pruned, got {pruned}");
+            let remaining = db.get_recent_items("", "all", 500).unwrap();
+            assert_eq!(
+                remaining.len(),
+                204,
+                "Expected 200 newest regular + 2 pinned + 2 tagged = 204 items"
+            );
+            assert_eq!(remaining.iter().filter(|x| x.is_pinned).count(), 2);
+            assert_eq!(remaining.iter().filter(|x| x.custom_tag == "工作").count(), 2);
+            assert!(
+                remaining.iter().any(|x| x.sha256 == "perf1000_01004"),
+                "Newest regular item must be preserved"
+            );
+            assert!(
+                !remaining.iter().any(|x| x.sha256 == "perf1000_00005"),
+                "Oldest regular item must be pruned FIFO"
+            );
+
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
+        unsafe {
+            CoUninitialize();
+        }
+    }
 }

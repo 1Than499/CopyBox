@@ -231,7 +231,7 @@ pub fn tokenize_code_with_limit(raw: &str, max_chars: usize) -> Vec<CodeToken> {
     if raw.is_empty() {
         return Vec::new();
     }
-    let preview: String = if raw.chars().count() > max_chars {
+    let preview: String = if raw.chars().nth(max_chars).is_some() {
         let mut s: String = raw.chars().take(max_chars).collect();
         s.push_str("...");
         s
@@ -474,7 +474,7 @@ pub fn inspect_file_paths(content: &str, max_stat: usize) -> Option<FileCardMeta
 /// local file actually exists on disk. Never probes slow network UNC paths.
 pub fn inspect_local_image_text_path(content: &str) -> Option<FileCardMeta> {
     let trimmed = content.trim();
-    if trimmed.is_empty() || trimmed.contains('\n') || trimmed.contains('\r') {
+    if trimmed.is_empty() || trimmed.len() > 520 || trimmed.contains('\n') || trimmed.contains('\r') {
         return None;
     }
     let unquoted = trimmed

@@ -1,10 +1,7 @@
 use chrono::Local;
-use copybox_core::card_meta::{
-    analyze_card_meta, format_file_size, inspect_file_paths, shorten_dir_path,
-    tokenize_code_preview, CodeTokenKind,
-};
+use copybox_core::card_meta::{format_file_size, shorten_dir_path, CodeTokenKind};
 use copybox_core::i18n::{tr, tr_fmt1};
-use copybox_core::models::ClipboardItem;
+use copybox_core::models::{ClipboardItem, FileOutputMode};
 use copybox_core::sensitive::inspect_and_mask;
 use copybox_core::theme::{compute_alphas, get_spec, normalize_window_opacity, PaletteSpec, Rgb, Rgba};
 
@@ -34,8 +31,17 @@ pub fn custom_card_title(item: &ClipboardItem) -> Option<&str> {
     if core.is_empty() {
         return None;
     }
-    let norm_content: String = item.content.split_whitespace().collect::<Vec<_>>().join(" ");
-    if norm_content.starts_with(core) {
+    let mut norm = String::with_capacity(core.len() + 32);
+    for tok in item.content.split_whitespace() {
+        if !norm.is_empty() {
+            norm.push(' ');
+        }
+        norm.push_str(tok);
+        if norm.len() >= core.len() {
+            break;
+        }
+    }
+    if norm.starts_with(core) {
         return None;
     }
     Some(sum)
@@ -568,9 +574,47 @@ pub fn draw_card(
     hover_pt: Option<(f32, f32)>,
     compact_grid: bool,
 ) {
-    let item = match st.cards.get(idx) {
-        Some(it) => it.clone(),
-        None => return,
+    // Extract ONLY lightweight header fields — NEVER clone full `item.content` on every frame!
+    let (
+        item_id,
+        item_is_image,
+        item_is_file,
+        item_is_code,
+        item_is_pinned,
+        item_has_custom_tag,
+        item_custom_tag,
+        item_is_ocr_matched,
+        item_has_ocr_text,
+        item_source_app,
+        item_summary,
+        item_full_image_path,
+        item_ocr_text,
+        item_rel_time,
+    ) = {
+        let Some(it) = st.cards.get(idx) else {
+            return;
+        };
+        let rel = format_relative_time(st.lang(), it);
+        (
+            it.id,
+            it.is_image(),
+            it.is_file(),
+            it.is_code(),
+            it.is_pinned,
+            it.has_custom_tag(),
+            it.custom_tag.clone(),
+            it.is_ocr_keyword_matched,
+            it.has_ocr_text(),
+            it.source_app.clone(),
+            it.summary.clone(),
+            it.full_image_path.clone(),
+            if it.has_ocr_text() {
+                it.ocr_text.clone()
+            } else {
+                String::new()
+            },
+            rel,
+        )
     };
     st.card_rects.push((idx, rect));
     let lang = st.lang().to_string();
@@ -578,7 +622,7 @@ pub fn draw_card(
     let is_drag_slot = st
         .card_reorder
         .as_ref()
-        .map(|d| d.item_id == item.id)
+        .map(|d| d.item_id == item_id)
         .unwrap_or(false);
     if is_drag_slot {
         let slot_bg = th.accent.with_alpha_override(if th.spec.is_light { 28 } else { 38 });
@@ -611,7 +655,7 @@ pub fn draw_card(
     }
 
     let is_selected = !is_reordering && st.selected_index == idx;
-    let multi_pos = st.multi_select_position(item.id);
+    let multi_pos = st.multi_select_position(item_id);
     let is_hovered = !is_reordering && hover_pt.map(|(x, y)| rect.contains(x, y)).unwrap_or(false);
     if is_hovered {
         st.hovered_card_idx = Some(idx);
@@ -621,7 +665,7 @@ pub fn draw_card(
     let bg = if is_hovered { th.card_hover } else { th.card_bg };
     let border = if multi_pos.is_some() || is_selected {
         th.accent
-    } else if item.is_pinned {
+    } else if item_is_pinned {
         th.accent.with_alpha_override(110)
     } else {
         th.border
@@ -646,26 +690,20 @@ pub fn draw_card(
     // Base card hit zone (added BEFORE top-right action buttons so buttons win hit-test)
     st.push_card_hit(rect, idx);
 
-    // Smart metadata & sensitive detection
-    let meta = analyze_card_meta(&item.content, item.is_image(), item.is_file());
-    let file_meta = if item.is_file() {
-        st.file_meta_cache
-            .get(&item.id)
-            .cloned()
-            .or_else(|| inspect_file_paths(&item.content, 6))
-    } else if !item.is_image() {
-        st.file_meta_cache.get(&item.id).cloned()
-    } else {
-        None
+    // Cached smart metadata, sensitive masking, code tokens & preview snippet (O(1) Arc clone per frame!)
+    let Some(visual) = st.get_or_build_card_visual(idx) else {
+        return;
     };
-    let sens = if !item.is_image() && !item.is_file() && st.settings_mgr.settings.auto_mask_sensitive_data {
-        let ins = inspect_and_mask(&item.content);
-        if ins.is_sensitive { Some(ins) } else { None }
-    } else {
+    let meta = &visual.meta;
+    let file_meta = if item_is_image {
         None
+    } else {
+        st.ensure_file_meta_for_card(idx);
+        st.file_meta_cache.get(&item_id).cloned()
     };
-    let is_masked = sens.is_some() && !st.revealed_masks.contains(&item.id);
-    let in_queue = st.paste_queue.iter().any(|q| q.id == item.id);
+    let sens = visual.sensitive.as_ref();
+    let is_masked = sens.is_some() && !st.revealed_masks.contains(&item_id);
+    let in_queue = st.paste_queue.iter().any(|q| q.id == item_id);
 
     // Top metadata row (scales gently with ui_font_scale)
     let pad_x = 10.0;
@@ -699,21 +737,21 @@ pub fn draw_card(
     }
 
     // Pinned accent dot
-    if item.is_pinned {
+    if item_is_pinned {
         c.fill_circle(chip_x + 3.5, top_y + chip_h * 0.5 + 1.0, 3.0, th.accent);
         chip_x += 11.0;
     }
 
     // Tag capsule pill (matches dedicated violet Tag Groups row identity)
-    if item.has_custom_tag() {
+    if item_has_custom_tag {
         let icon_prefix = st
             .custom_tags
             .iter()
-            .find(|t| t.tag_name == item.custom_tag)
+            .find(|t| t.tag_name == item_custom_tag)
             .map(|t| t.tag_icon.trim())
             .filter(|s| !s.is_empty())
             .unwrap_or("#");
-        let tag_disp = format!("{icon_prefix} {}", item.custom_tag);
+        let tag_disp = format!("{icon_prefix} {item_custom_tag}");
         let tw = (c.gfx.measure_text_width(&tag_disp, FontRole::Ui10) + 14.0).min(112.0);
         let tr_rect = RectF::new(chip_x, top_y + 1.0, tw, chip_h);
         let (tbg, tbd, tfg) = tag_chip_colors(th.spec.is_light, false, false);
@@ -731,7 +769,7 @@ pub fn draw_card(
     }
 
     // OCR matched badge
-    if item.is_ocr_keyword_matched {
+    if item_is_ocr_matched {
         let badge = tr(&lang, "OcrMatchedBadge");
         let bw = (c.gfx.measure_text_width(badge, FontRole::Ui10) + 10.0).max(32.0);
         let br = RectF::new(chip_x, top_y + 1.0, bw, chip_h);
@@ -810,11 +848,11 @@ pub fn draw_card(
     }
 
     // Source app quiet label when room permits
-    if !item.source_app.is_empty() && !is_hovered {
+    if !item_source_app.is_empty() && !is_hovered {
         let avail = (rect.x + rect.w - 86.0 - chip_x).max(0.0);
         if avail > 36.0 {
             c.draw_text(
-                &item.source_app,
+                &item_source_app,
                 RectF::new(chip_x, top_y, avail, 18.0),
                 FontRole::Ui10,
                 th.text_secondary,
@@ -838,30 +876,30 @@ pub fn draw_card(
             bx -= 2.0;
         };
 
-        push_btn(c, st, IconKind::Trash, false, true, UiAction::CardDelete(item.id));
-        push_btn(c, st, IconKind::More, false, false, UiAction::CardContextMenu(item.id));
-        push_btn(c, st, IconKind::Tag, item.has_custom_tag(), false, UiAction::CardAssignTagMenu(item.id));
-        push_btn(c, st, IconKind::Pin, item.is_pinned, false, UiAction::CardTogglePin(item.id));
-        push_btn(c, st, IconKind::Copy, false, false, UiAction::CardCopy(item.id));
+        push_btn(c, st, IconKind::Trash, false, true, UiAction::CardDelete(item_id));
+        push_btn(c, st, IconKind::More, false, false, UiAction::CardContextMenu(item_id));
+        push_btn(c, st, IconKind::Tag, item_has_custom_tag, false, UiAction::CardAssignTagMenu(item_id));
+        push_btn(c, st, IconKind::Pin, item_is_pinned, false, UiAction::CardTogglePin(item_id));
+        push_btn(c, st, IconKind::Copy, false, false, UiAction::CardCopy(item_id));
 
-        if item.is_image() {
-            push_btn(c, st, IconKind::PinScreen, false, false, UiAction::CardPinScreen(item.id));
-            push_btn(c, st, IconKind::Ocr, item.has_ocr_text(), false, UiAction::CardExtractOcr(item.id));
-        } else if item.is_file() {
+        if item_is_image {
+            push_btn(c, st, IconKind::PinScreen, false, false, UiAction::CardPinScreen(item_id));
+            push_btn(c, st, IconKind::Ocr, item_has_ocr_text, false, UiAction::CardExtractOcr(item_id));
+        } else if item_is_file {
             if file_meta.as_ref().and_then(|fm| fm.first_image_entry()).is_some() {
-                push_btn(c, st, IconKind::PinScreen, false, false, UiAction::CardPinScreen(item.id));
+                push_btn(c, st, IconKind::PinScreen, false, false, UiAction::CardPinScreen(item_id));
             }
-            push_btn(c, st, IconKind::FolderOpen, false, false, UiAction::CardRevealFile(item.id));
-            push_btn(c, st, IconKind::FileDoc, false, false, UiAction::CardOpenFile(item.id));
+            push_btn(c, st, IconKind::FolderOpen, false, false, UiAction::CardRevealFile(item_id));
+            push_btn(c, st, IconKind::FileDoc, false, false, UiAction::CardOpenFile(item_id));
         } else {
             if file_meta.as_ref().and_then(|fm| fm.first_image_entry()).is_some() {
-                push_btn(c, st, IconKind::PinScreen, false, false, UiAction::CardPinScreen(item.id));
+                push_btn(c, st, IconKind::PinScreen, false, false, UiAction::CardPinScreen(item_id));
             }
-            push_btn(c, st, IconKind::Edit, false, false, UiAction::CardEdit(item.id));
+            push_btn(c, st, IconKind::Edit, false, false, UiAction::CardEdit(item_id));
             if meta.extracted_url.is_some() {
-                push_btn(c, st, IconKind::Link, false, false, UiAction::CardOpenUrl(item.id));
+                push_btn(c, st, IconKind::Link, false, false, UiAction::CardOpenUrl(item_id));
             } else if sens.is_some() {
-                push_btn(c, st, IconKind::Eye, !is_masked, false, UiAction::CardToggleMask(item.id));
+                push_btn(c, st, IconKind::Eye, !is_masked, false, UiAction::CardToggleMask(item_id));
             }
         }
     } else {
@@ -881,9 +919,8 @@ pub fn draw_card(
             );
             rx -= bw + 6.0;
         }
-        let rel = format_relative_time(&lang, &item);
         c.draw_text(
-            &rel,
+            &item_rel_time,
             RectF::new(rx - 68.0, top_y, 68.0, 18.0),
             FontRole::Ui10,
             th.text_secondary,
@@ -897,15 +934,16 @@ pub fn draw_card(
     let hl_bg = th.accent.with_alpha_override(if th.spec.is_light { 58 } else { 84 });
 
     let body_top = 30.0 + extra_top;
+    let file_mode_bar_h = if item_is_file { 24.0 } else { 0.0 };
     let mut body = RectF::new(
         rect.x + pad_x,
         rect.y + body_top,
         rect.w - pad_x * 2.0,
-        (rect.h - body_top - 8.0).max(20.0),
+        (rect.h - body_top - 8.0 - file_mode_bar_h).max(20.0),
     );
 
     // Optional user-customized card note / title rendered prominently above text/code body
-    if let Some(title) = custom_card_title(&item) {
+    if let Some(ref title) = visual.custom_title {
         let title_h = (17.0 * c.gfx.ui_font_scale).clamp(16.0, 22.0);
         let title_r = RectF::new(body.x, body.y, body.w, title_h);
         c.draw_text_highlighted(
@@ -922,18 +960,18 @@ pub fn draw_card(
         body.h = (body.h - title_h - 2.0).max(16.0);
     }
 
-    if item.is_image() {
-        let has_ocr = item.has_ocr_text();
+    if item_is_image {
+        let has_ocr = item_has_ocr_text;
         let img_rect = if has_ocr {
             RectF::new(body.x, body.y, body.w, (body.h - 18.0).max(32.0))
         } else {
             body
         };
         c.fill_rounded(img_rect, 6.0, th.input_bg);
-        let ok = c.draw_image_fit(&item.full_image_path, img_rect.inset(2.0), 420);
+        let ok = c.draw_image_fit(&item_full_image_path, img_rect.inset(2.0), 420);
         if !ok {
             c.draw_text(
-                &item.summary,
+                &item_summary,
                 img_rect,
                 FontRole::Ui115,
                 th.text_secondary,
@@ -942,7 +980,7 @@ pub fn draw_card(
             );
         }
         if has_ocr {
-            let ocr_line = item.ocr_text.replace(['\r', '\n'], " ");
+            let ocr_line = item_ocr_text.replace(['\r', '\n'], " ");
             c.draw_text_highlighted(
                 &ocr_line,
                 &search_q,
@@ -1196,6 +1234,117 @@ pub fn draw_card(
                 true,
             );
         }
+
+        // Per-card 4-way File output mode pill bar: [文件 | 路径 | 共存 | 连贴]
+        // Clicking any segment switches ONLY this card's mode (never triggers single-click paste or drag!)
+        if item_is_file {
+            let active_mode = st.effective_file_mode(item_id);
+            let modes = [
+                (FileOutputMode::File, tr(&lang, "FileModeFile")),
+                (FileOutputMode::Path, tr(&lang, "FileModePath")),
+                (FileOutputMode::Both, tr(&lang, "FileModeBoth")),
+                (FileOutputMode::Sequential, tr(&lang, "FileModeSequential")),
+            ];
+            let max_lbl_w = modes
+                .iter()
+                .map(|(_, l)| c.gfx.measure_text_width(l, FontRole::Ui10))
+                .fold(24.0f32, f32::max);
+            let bar_h = 20.0;
+            let bar_y = rect.y + rect.h - bar_h - 6.0;
+            let bar_x = rect.x + pad_x;
+            let bar_w = ((max_lbl_w + 11.0) * 4.0 + 4.0)
+                .clamp(134.0, (rect.w - pad_x * 2.0).min(182.0));
+            let bar_r = RectF::new(bar_x, bar_y, bar_w, bar_h);
+            c.fill_rounded(bar_r, 6.0, th.input_bg);
+            c.stroke_rounded(bar_r.inset(0.5), 5.5, 1.0, th.border.with_alpha_override(165));
+
+            let seg_w = (bar_w - 4.0) / 4.0;
+            for (mi, (mode, lbl)) in modes.iter().enumerate() {
+                let sr = RectF::new(
+                    bar_x + 2.0 + mi as f32 * seg_w,
+                    bar_y + 2.0,
+                    seg_w,
+                    bar_h - 4.0,
+                );
+                let active = active_mode == *mode;
+                let hovered = hover_pt.map(|(hx, hy)| sr.contains(hx, hy)).unwrap_or(false);
+                let (bg, bd, fg) = if active {
+                    match mode {
+                        FileOutputMode::File => (
+                            th.accent_soft,
+                            th.accent.with_alpha_override(135),
+                            th.accent,
+                        ),
+                        FileOutputMode::Path => (
+                            Rgba::new(0x10, 0xB9, 0x81, if th.spec.is_light { 36 } else { 48 }),
+                            Rgba::new(0x10, 0xB9, 0x81, 145),
+                            if th.spec.is_light {
+                                Rgba::new(0x05, 0x96, 0x69, 255)
+                            } else {
+                                Rgba::new(0x34, 0xD3, 0x99, 255)
+                            },
+                        ),
+                        FileOutputMode::Both => (
+                            Rgba::new(0x8B, 0x5C, 0xF6, if th.spec.is_light { 34 } else { 52 }),
+                            Rgba::new(0x8B, 0x5C, 0xF6, 150),
+                            if th.spec.is_light {
+                                Rgba::new(0x7C, 0x3A, 0xED, 255)
+                            } else {
+                                Rgba::new(0xA7, 0x8B, 0xFA, 255)
+                            },
+                        ),
+                        FileOutputMode::Sequential => (
+                            Rgba::new(0xF5, 0x9E, 0x0B, if th.spec.is_light { 36 } else { 52 }),
+                            Rgba::new(0xF5, 0x9E, 0x0B, 155),
+                            if th.spec.is_light {
+                                Rgba::new(0xB4, 0x53, 0x09, 255)
+                            } else {
+                                Rgba::new(0xFB, 0xBF, 0x24, 255)
+                            },
+                        ),
+                    }
+                } else if hovered {
+                    (
+                        th.card_hover,
+                        th.border.with_alpha_override(110),
+                        th.text_primary,
+                    )
+                } else {
+                    (
+                        Rgba::new(0, 0, 0, 0),
+                        Rgba::new(0, 0, 0, 0),
+                        th.text_secondary,
+                    )
+                };
+                if bg.a > 0 {
+                    c.fill_rounded(sr, 4.5, bg);
+                }
+                if bd.a > 0 {
+                    c.stroke_rounded(sr.inset(0.5), 4.0, 1.0, bd);
+                }
+                c.draw_text(lbl, sr, FontRole::Ui10, fg, TextAlign::Center, true);
+                st.push_hit(sr, UiAction::SetCardFileMode(item_id, *mode), true);
+            }
+
+            let hint_x = bar_r.x + bar_r.w + 8.0;
+            let hint_w = (rect.x + rect.w - pad_x - hint_x).max(0.0);
+            if hint_w >= 52.0 {
+                let hint_key = match active_mode {
+                    FileOutputMode::File => "FileModeHintFile",
+                    FileOutputMode::Path => "FileModeHintPath",
+                    FileOutputMode::Both => "FileModeHintBoth",
+                    FileOutputMode::Sequential => "FileModeHintSequential",
+                };
+                c.draw_text(
+                    tr(&lang, hint_key),
+                    RectF::new(hint_x, bar_y, hint_w, bar_h),
+                    FontRole::Ui10,
+                    th.text_secondary,
+                    TextAlign::Right,
+                    true,
+                );
+            }
+        }
     } else if let Some(swatch) = meta.color_swatch {
         let sw_s = (36.0 + ((c.gfx.font_scale - 1.0).max(0.0) * 14.0).round()).clamp(34.0, 44.0);
         let sw = RectF::new(body.x, body.y + 4.0, sw_s, sw_s);
@@ -1204,7 +1353,7 @@ pub fn draw_card(
         let line1_h = (20.0 * c.gfx.font_scale).clamp(18.0, 26.0);
         let line2_h = (16.0 * c.gfx.ui_font_scale).clamp(15.0, 22.0);
         c.draw_text_highlighted(
-            item.content.trim(),
+            &visual.color_label,
             &search_q,
             RectF::new(body.x + sw_s + 10.0, body.y + 3.0, body.w - sw_s - 10.0, line1_h),
             FontRole::Mono11,
@@ -1227,7 +1376,7 @@ pub fn draw_card(
             true,
         );
     } else if is_masked {
-        let masked = &sens.as_ref().unwrap().masked_text;
+        let masked = &sens.unwrap().masked_text;
         c.draw_text(
             masked,
             body,
@@ -1236,41 +1385,26 @@ pub fn draw_card(
             TextAlign::Left,
             false,
         );
-    } else if item.is_code() || meta.is_json {
+    } else if item_is_code || meta.is_json {
         c.fill_rounded(body, 6.0, th.code_bg);
         c.stroke_rounded(body.inset(0.5), 6.0, 1.0, th.border.with_alpha_override(120));
-        let tokens = tokenize_code_preview(&item.content);
-        let mut runs: Vec<(&str, Rgba)> = Vec::with_capacity(tokens.len());
-        for tk in &tokens {
-            let col = match tk.kind {
-                CodeTokenKind::Key => th.spec.code_key.with_alpha(255),
-                CodeTokenKind::Colon | CodeTokenKind::Brace => th.spec.code_brace.with_alpha(255),
-                CodeTokenKind::StringLit => th.spec.code_str.with_alpha(255),
-                CodeTokenKind::NumberOrKeyword => th.spec.code_num.with_alpha(255),
-                CodeTokenKind::Plain => th.spec.code_text.with_alpha(255),
-            };
-            runs.push((tk.text.as_str(), col));
-        }
-        c.draw_colored_runs_highlighted(&runs, &search_q, body.inset(6.0), FontRole::Mono11, hl_bg);
-    } else {
-        let preview = if item.is_file() {
-            if !item.summary.is_empty() {
-                item.summary.as_str()
-            } else {
-                item.content.as_str()
+        if let Some(ref tokens) = visual.code_tokens {
+            let mut runs: Vec<(&str, Rgba)> = Vec::with_capacity(tokens.len());
+            for tk in tokens {
+                let col = match tk.kind {
+                    CodeTokenKind::Key => th.spec.code_key.with_alpha(255),
+                    CodeTokenKind::Colon | CodeTokenKind::Brace => th.spec.code_brace.with_alpha(255),
+                    CodeTokenKind::StringLit => th.spec.code_str.with_alpha(255),
+                    CodeTokenKind::NumberOrKeyword => th.spec.code_num.with_alpha(255),
+                    CodeTokenKind::Plain => th.spec.code_text.with_alpha(255),
+                };
+                runs.push((tk.text.as_str(), col));
             }
-        } else {
-            item.content.as_str()
-        };
-        let snippet: String = if preview.chars().count() > 260 {
-            let mut s: String = preview.chars().take(260).collect();
-            s.push_str("...");
-            s
-        } else {
-            preview.to_string()
-        };
+            c.draw_colored_runs_highlighted(&runs, &search_q, body.inset(6.0), FontRole::Mono11, hl_bg);
+        }
+    } else {
         c.draw_text_highlighted(
-            &snippet,
+            &visual.preview_snippet,
             &search_q,
             body,
             if compact_grid {
@@ -2269,6 +2403,10 @@ pub fn tooltip_for_action(st: &AppState, action: &UiAction, zone_rect: RectF) ->
         UiAction::CardPinScreen(_) => "TipCardPinScreen",
         UiAction::CardOpenFile(_) => "TipCardOpenFile",
         UiAction::CardRevealFile(_) => "TipCardRevealFile",
+        UiAction::SetCardFileMode(_, FileOutputMode::File) => "TipFileModeFile",
+        UiAction::SetCardFileMode(_, FileOutputMode::Path) => "TipFileModePath",
+        UiAction::SetCardFileMode(_, FileOutputMode::Both) => "TipFileModeBoth",
+        UiAction::SetCardFileMode(_, FileOutputMode::Sequential) => "TipFileModeSequential",
         UiAction::MediaPrev => "TipMediaPrev",
         UiAction::MediaPlayPause => {
             if st.media.is_playing {

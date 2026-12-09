@@ -25,6 +25,7 @@ pub struct ProfileBackupPackage {
     pub enable_sound_effects: bool,
     pub auto_mask_sensitive_data: bool,
     pub show_actions_module: bool,
+    pub default_file_output_mode: String,
 }
 
 impl Default for ProfileBackupPackage {
@@ -43,6 +44,7 @@ impl Default for ProfileBackupPackage {
             enable_sound_effects: false,
             auto_mask_sensitive_data: true,
             show_actions_module: true,
+            default_file_output_mode: "File".to_string(),
         }
     }
 }
@@ -70,6 +72,7 @@ pub fn export_package(
         enable_sound_effects: s.enable_sound_effects,
         auto_mask_sensitive_data: s.auto_mask_sensitive_data,
         show_actions_module: s.show_actions_module,
+        default_file_output_mode: s.default_file_output_mode.clone(),
     };
 
     let counts = (
@@ -126,6 +129,9 @@ pub fn import_package(
     settings_mgr.settings.enable_sound_effects = pkg.enable_sound_effects;
     settings_mgr.settings.auto_mask_sensitive_data = pkg.auto_mask_sensitive_data;
     settings_mgr.settings.show_actions_module = pkg.show_actions_module;
+    if !pkg.default_file_output_mode.trim().is_empty() {
+        settings_mgr.settings.default_file_output_mode = pkg.default_file_output_mode;
+    }
     let _ = settings_mgr.save();
 
     Ok((pkg.custom_tags.len(), added_snippets, merged_actions))

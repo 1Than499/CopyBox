@@ -1,4 +1,4 @@
-pub const APP_VERSION: &str = "4.9.1";
+pub const APP_VERSION: &str = "4.9.2";
 
 pub mod card_meta;
 pub mod database;

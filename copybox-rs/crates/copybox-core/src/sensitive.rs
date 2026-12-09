@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::sync::OnceLock;
 
 use regex::{Captures, Regex};
@@ -85,26 +86,27 @@ fn has_digit_boundary(haystack: &str, start: usize, end: usize) -> bool {
     !prev_is_digit && !next_is_digit
 }
 
-fn replace_with_digit_boundary<F>(input: &str, re: &Regex, mut replacer: F) -> (bool, String)
+fn replace_with_digit_boundary<'a, F>(input: &'a str, re: &Regex, mut replacer: F) -> (bool, Cow<'a, str>)
 where
     F: FnMut(&str) -> String,
 {
-    let mut matched = false;
-    let mut out = String::with_capacity(input.len());
+    let mut out: Option<String> = None;
     let mut last = 0;
     for m in re.find_iter(input) {
         if has_digit_boundary(input, m.start(), m.end()) {
-            matched = true;
-            out.push_str(&input[last..m.start()]);
-            out.push_str(&replacer(m.as_str()));
+            let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+            buf.push_str(&input[last..m.start()]);
+            buf.push_str(&replacer(m.as_str()));
             last = m.end();
         }
     }
-    if !matched {
-        return (false, input.to_string());
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&input[last..]);
+            (true, Cow::Owned(buf))
+        }
+        None => (false, Cow::Borrowed(input)),
     }
-    out.push_str(&input[last..]);
-    (true, out)
 }
 
 fn mask_token_middle(token: &str, keep_start: usize, keep_end: usize) -> String {
@@ -134,74 +136,79 @@ fn mask_password_value(val: &str) -> String {
 }
 
 pub fn inspect_and_mask(input: &str) -> SensitiveInspection {
-    if input.trim().is_empty() {
-        return SensitiveInspection {
-            is_sensitive: false,
-            badge_key: "",
-            masked_text: input.to_string(),
-        };
-    }
+    inspect_if_sensitive(input).unwrap_or_else(|| SensitiveInspection {
+        is_sensitive: false,
+        badge_key: "",
+        masked_text: input.to_string(),
+    })
+}
 
-    let mut text = input.to_string();
+/// Fast-path inspection for card rendering: returns `None` with ZERO `String` allocations
+/// when no sensitive pattern matches!
+pub fn inspect_if_sensitive(input: &str) -> Option<SensitiveInspection> {
+    if input.trim().is_empty() {
+        return None;
+    }
+    let mut text: Cow<'_, str> = Cow::Borrowed(input);
     let mut detected = false;
     let mut badge_key: &'static str = "";
 
     if re_private_key().is_match(&text) {
         detected = true;
         badge_key = "MaskTagSecret";
-        text = re_private_key()
+        let replaced = re_private_key()
             .replace_all(
                 &text,
                 "-----BEGIN PRIVATE KEY-----\n••••••••••••••••••••••••••••••••\n-----END PRIVATE KEY-----",
             )
             .into_owned();
+        text = Cow::Owned(replaced);
     }
-
     if re_api_key().is_match(&text) {
         detected = true;
         if badge_key.is_empty() {
             badge_key = "MaskTagApiKey";
         }
-        text = re_api_key()
+        let replaced = re_api_key()
             .replace_all(&text, |c: &Captures| mask_token_middle(&c[0], 5, 4))
             .into_owned();
+        text = Cow::Owned(replaced);
     }
-
     if re_bearer().is_match(&text) {
         detected = true;
         if badge_key.is_empty() {
             badge_key = "MaskTagApiKey";
         }
-        text = re_bearer()
+        let replaced = re_bearer()
             .replace_all(&text, |c: &Captures| {
                 format!("{}{}", &c[1], mask_token_middle(&c[2], 5, 4))
             })
             .into_owned();
+        text = Cow::Owned(replaced);
     }
-
     if re_password_kv().is_match(&text) {
         detected = true;
         if badge_key.is_empty() {
             badge_key = "MaskTagPassword";
         }
-        text = re_password_kv()
+        let replaced = re_password_kv()
             .replace_all(&text, |c: &Captures| {
                 format!("{}{}", &c[1], mask_password_value(&c[2]))
             })
             .into_owned();
+        text = Cow::Owned(replaced);
     }
-
     if re_conn_secret().is_match(&text) {
         detected = true;
         if badge_key.is_empty() {
             badge_key = "MaskTagPassword";
         }
-        text = re_conn_secret()
+        let replaced = re_conn_secret()
             .replace_all(&text, |c: &Captures| format!("{}••••••••{}", &c[1], &c[3]))
             .into_owned();
+        text = Cow::Owned(replaced);
     }
-
-    let (id_hit, next_text) = replace_with_digit_boundary(&text, re_id_card(), |v| {
+    let (id_hit, next_id) = replace_with_digit_boundary(&text, re_id_card(), |v| {
         if v.len() == 18 {
             format!("{}••••••••{}", &v[..6], &v[14..18])
         } else {
@@ -213,10 +220,9 @@ pub fn inspect_and_mask(input: &str) -> SensitiveInspection {
         if badge_key.is_empty() {
             badge_key = "MaskTagIdCard";
         }
-        text = next_text;
+        text = Cow::Owned(next_id.into_owned());
     }
-
-    let (bank_hit, next_text) = replace_with_digit_boundary(&text, re_bank_card(), |v| {
+    let (bank_hit, next_bank) = replace_with_digit_boundary(&text, re_bank_card(), |v| {
         let digits: String = v.chars().filter(|c| c.is_ascii_digit()).collect();
         if digits.len() >= 16 {
             format!("{} •••• •••• {}", &digits[..4], &digits[digits.len() - 4..])
@@ -229,10 +235,9 @@ pub fn inspect_and_mask(input: &str) -> SensitiveInspection {
         if badge_key.is_empty() {
             badge_key = "MaskTagBankCard";
         }
-        text = next_text;
+        text = Cow::Owned(next_bank.into_owned());
     }
-
-    let (phone_hit, next_text) = replace_with_digit_boundary(&text, re_phone(), |v| {
+    let (phone_hit, next_phone) = replace_with_digit_boundary(&text, re_phone(), |v| {
         if v.len() == 11 {
             format!("{}••••{}", &v[..3], &v[7..11])
         } else {
@@ -244,12 +249,15 @@ pub fn inspect_and_mask(input: &str) -> SensitiveInspection {
         if badge_key.is_empty() {
             badge_key = "MaskTagPhone";
         }
-        text = next_text;
+        text = Cow::Owned(next_phone.into_owned());
     }
-
-    SensitiveInspection {
-        is_sensitive: detected,
-        badge_key,
-        masked_text: text,
+    if detected {
+        Some(SensitiveInspection {
+            is_sensitive: true,
+            badge_key,
+            masked_text: text.into_owned(),
+        })
+    } else {
+        None
     }
 }

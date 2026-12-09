@@ -456,13 +456,15 @@ pub fn render_centered(
     st.push_hit_clip(grid_r);
     let grid_hover = hover_pt.filter(|&(hx, hy)| grid_r.contains(hx, hy));
     let count = st.cards.len();
-    for idx in 0..count {
+    let row_stride = (card_h + gap).max(1.0);
+    let first_row = ((st.list_scroll_y - 22.0).max(0.0) / row_stride).floor() as usize;
+    let last_row = ((st.list_scroll_y + grid_r.h + 22.0).max(0.0) / row_stride).ceil() as usize;
+    let start_idx = first_row.saturating_mul(cols).min(count);
+    let end_idx = last_row.saturating_add(1).saturating_mul(cols).min(count);
+    for idx in start_idx..end_idx {
         let row = idx / cols;
         let col = idx % cols;
-        let cy = grid_r.y + 2.0 + row as f32 * (card_h + gap) - st.list_scroll_y;
-        if cy + card_h < grid_r.y - 20.0 || cy > grid_r.y + grid_r.h + 20.0 {
-            continue;
-        }
+        let cy = grid_r.y + 2.0 + row as f32 * row_stride - st.list_scroll_y;
         let cx = pad + col as f32 * (col_w + gap);
         draw_card(
             c,

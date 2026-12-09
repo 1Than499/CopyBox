@@ -3,12 +3,16 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Instant;
 
-use copybox_core::card_meta::{inspect_file_paths, inspect_local_image_text_path, FileCardMeta};
+use copybox_core::card_meta::{
+    analyze_card_meta, inspect_file_paths, inspect_local_image_text_path, tokenize_code_preview,
+    CardSmartMeta, CodeToken, FileCardMeta,
+};
 use copybox_core::database::DatabaseService;
 use copybox_core::hotkeys::HotkeyAction;
 use copybox_core::lan_sync::LanSyncServer;
-use copybox_core::models::{ClipboardItem, CustomTagItem, DbStats};
+use copybox_core::models::{ClipboardItem, CustomTagItem, DbStats, FileOutputMode};
 use copybox_core::qrcode::QrMatrix;
+use copybox_core::sensitive::{inspect_if_sensitive, SensitiveInspection};
 use copybox_core::settings::SettingsManager;
 use copybox_win::clipboard::ClipboardGuard;
 use copybox_win::media::MediaInfo;
@@ -119,6 +123,7 @@ pub enum UiAction {
     CardOpenFile(i64),
     CardRevealFile(i64),
     CardCopyFilePath(i64),
+    SetCardFileMode(i64, FileOutputMode),
     CardCopy(i64),
     CardEdit(i64),
     CardTogglePin(i64),
@@ -187,6 +192,7 @@ pub enum UiAction {
     SetMaxHistory(i32),
     SetCloseAction(&'static str),
     ToggleSingleClickPaste,
+    SetDefaultFileOutputMode(&'static str),
     SetDoubleClickAction(&'static str),
     ToggleHideOnDeactivate,
     ToggleFollowAppDir,
@@ -243,13 +249,56 @@ pub struct CardReorderDrag {
     pub blocked_cross_pin: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct CachedCardVisual {
+    pub fingerprint: u64,
+    pub auto_mask: bool,
+    pub meta: CardSmartMeta,
+    pub sensitive: Option<SensitiveInspection>,
+    pub code_tokens: Option<Vec<CodeToken>>,
+    pub preview_snippet: String,
+    pub color_label: String,
+    pub custom_title: Option<String>,
+}
+
+/// Fast O(1) fingerprint of a card's visual content (never scans huge strings end-to-end).
+pub fn card_content_fingerprint(item: &ClipboardItem) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+    };
+    mix(item.item_type.as_bytes());
+    mix(&(item.content.len() as u64).to_le_bytes());
+    mix(item.summary.as_bytes());
+    mix(item.sha256.as_bytes());
+    let cb = item.content.as_bytes();
+    let head = cb.len().min(64);
+    mix(&cb[..head]);
+    if cb.len() > 64 {
+        mix(&cb[cb.len() - 64..]);
+    }
+    h
+}
+
 pub struct AppState {
     pub settings_mgr: SettingsManager,
     pub db: Arc<DatabaseService>,
     pub clip_guard: Arc<ClipboardGuard>,
 
     pub cards: Vec<ClipboardItem>,
+    pub cards_version: u64,
     pub file_meta_cache: HashMap<i64, FileCardMeta>,
+    pub file_meta_checked: HashMap<i64, u64>,
+    pub card_visual_cache: HashMap<i64, Arc<CachedCardVisual>>,
+    pub sidebar_layout_ver: u64,
+    pub sidebar_layout_fs_bits: u32,
+    pub sidebar_card_heights: Vec<f32>,
+    pub sidebar_card_offsets: Vec<f32>,
+    pub sidebar_total_h: f32,
+    pub file_card_modes: HashMap<i64, FileOutputMode>,
     pub custom_tags: Vec<CustomTagItem>,
     pub paste_queue: Vec<ClipboardItem>,
     pub revealed_masks: HashSet<i64>,
@@ -368,7 +417,16 @@ impl AppState {
             db,
             clip_guard,
             cards: Vec::new(),
+            cards_version: 1,
             file_meta_cache: HashMap::new(),
+            file_meta_checked: HashMap::new(),
+            card_visual_cache: HashMap::new(),
+            sidebar_layout_ver: 0,
+            sidebar_layout_fs_bits: 0,
+            sidebar_card_heights: Vec::new(),
+            sidebar_card_offsets: Vec::new(),
+            sidebar_total_h: 10.0,
+            file_card_modes: HashMap::new(),
             custom_tags: Vec::new(),
             paste_queue: Vec::new(),
             revealed_masks: HashSet::new(),
@@ -454,6 +512,15 @@ impl AppState {
         &self.settings_mgr.settings.language
     }
 
+    /// Returns the effective output mode (`File` / `Path` / `Both`) for a File card:
+    /// per-card override takes precedence, falling back to `settings.default_file_output_mode`.
+    pub fn effective_file_mode(&self, item_id: i64) -> FileOutputMode {
+        self.file_card_modes
+            .get(&item_id)
+            .copied()
+            .unwrap_or_else(|| self.settings_mgr.settings.effective_default_file_output_mode())
+    }
+
     pub fn reload_all(&mut self) {
         self.custom_tags = self.db.get_custom_tags().unwrap_or_default();
         self.refresh_cards();
@@ -472,23 +539,173 @@ impl AppState {
         }
     }
 
+    pub fn bump_cards_version(&mut self) {
+        self.cards_version = self.cards_version.wrapping_add(1).max(1);
+    }
+
+    /// Lazily inspects and caches file/local-image metadata for a single card index.
+    /// Already-checked cards with matching content fingerprint return in O(1) with ZERO disk syscalls!
+    pub fn ensure_file_meta_for_card(&mut self, idx: usize) {
+        let Some(card) = self.cards.get(idx) else {
+            return;
+        };
+        if card.is_image() {
+            return;
+        }
+        let id = card.id;
+        let fp = card_content_fingerprint(card);
+        if self.file_meta_checked.get(&id) == Some(&fp) {
+            return;
+        }
+        let is_file = card.is_file();
+        let next_meta = if is_file {
+            inspect_file_paths(&card.content, 8)
+        } else {
+            inspect_local_image_text_path(&card.content)
+        };
+        self.file_meta_checked.insert(id, fp);
+        let prev_had_img = self
+            .file_meta_cache
+            .get(&id)
+            .is_some_and(|m| m.is_single_local_image() || (m.total_count > 1 && m.first_image_entry().is_some()));
+        let next_has_img = next_meta
+            .as_ref()
+            .is_some_and(|m| m.is_single_local_image() || (m.total_count > 1 && m.first_image_entry().is_some()));
+        if let Some(meta) = next_meta {
+            self.file_meta_cache.insert(id, meta);
+        } else {
+            self.file_meta_cache.remove(&id);
+        }
+        if prev_had_img != next_has_img {
+            self.bump_cards_version();
+        }
+    }
+
+    /// Returns a cheaply-cloned `Arc<CachedCardVisual>` for card `idx` (computing smart meta,
+    /// sensitive regex masking, code syntax tokens, custom title & preview snippet ONLY ONCE per card!).
+    pub fn get_or_build_card_visual(&mut self, idx: usize) -> Option<Arc<CachedCardVisual>> {
+        let item = self.cards.get(idx)?;
+        let id = item.id;
+        let fp = card_content_fingerprint(item);
+        let auto_mask = self.settings_mgr.settings.auto_mask_sensitive_data;
+        if let Some(hit) = self.card_visual_cache.get(&id) {
+            if hit.fingerprint == fp && hit.auto_mask == auto_mask {
+                return Some(Arc::clone(hit));
+            }
+        }
+
+        let is_img = item.is_image();
+        let is_file = item.is_file();
+        let is_code = item.is_code();
+        // Skip expensive serde_json::from_str when item is already typed as Code!
+        let meta = if is_img || is_file || item.content.trim().is_empty() {
+            CardSmartMeta {
+                color_swatch: None,
+                extracted_url: None,
+                is_json: false,
+            }
+        } else if is_code {
+            CardSmartMeta {
+                color_swatch: copybox_core::card_meta::parse_color_swatch(&item.content),
+                extracted_url: copybox_core::card_meta::extract_single_line_url(&item.content),
+                is_json: false,
+            }
+        } else {
+            analyze_card_meta(&item.content, false, false)
+        };
+        let sensitive = if !is_img && !is_file && auto_mask {
+            // Cap regex scan window at 8 KB on a safe UTF-8 boundary so mega-pastes never hitch UI
+            let slice = if item.content.len() > 8_192 {
+                let mut end = 8_192;
+                while end > 0 && !item.content.is_char_boundary(end) {
+                    end -= 1;
+                }
+                &item.content[..end]
+            } else {
+                item.content.as_str()
+            };
+            inspect_if_sensitive(slice).map(|mut ins| {
+                if ins.masked_text.chars().nth(320).is_some() {
+                    let mut trunc: String = ins.masked_text.chars().take(320).collect();
+                    trunc.push_str("...");
+                    ins.masked_text = trunc;
+                }
+                ins
+            })
+        } else {
+            None
+        };
+        let code_tokens = if !is_img && !is_file && (is_code || meta.is_json) {
+            Some(tokenize_code_preview(&item.content))
+        } else {
+            None
+        };
+        let preview_src = if is_file {
+            if !item.summary.is_empty() {
+                item.summary.as_str()
+            } else {
+                item.content.as_str()
+            }
+        } else {
+            item.content.as_str()
+        };
+        let preview_snippet = if is_img {
+            String::new()
+        } else if preview_src.chars().nth(260).is_some() {
+            let mut s: String = preview_src.chars().take(260).collect();
+            s.push_str("...");
+            s
+        } else {
+            preview_src.to_string()
+        };
+        let color_label = if meta.color_swatch.is_some() {
+            item.content.trim().to_string()
+        } else {
+            String::new()
+        };
+        let custom_title = crate::widgets::custom_card_title(item).map(str::to_string);
+
+        if self.card_visual_cache.len() > 2048 {
+            let live_ids: HashSet<i64> = self.cards.iter().map(|c| c.id).collect();
+            self.card_visual_cache.retain(|k, _| live_ids.contains(k));
+        }
+
+        let built = Arc::new(CachedCardVisual {
+            fingerprint: fp,
+            auto_mask,
+            meta,
+            sensitive,
+            code_tokens,
+            preview_snippet,
+            color_label,
+            custom_title,
+        });
+        self.card_visual_cache.insert(id, Arc::clone(&built));
+        Some(built)
+    }
+
     pub fn refresh_cards(&mut self) {
         let limit = self.effective_list_limit();
         self.cards = self
             .db
             .get_recent_items(&self.search_input.text, &self.active_category, limit)
             .unwrap_or_default();
-        self.file_meta_cache.clear();
-        for card in &self.cards {
-            if card.is_file() {
-                if let Some(meta) = inspect_file_paths(&card.content, 8) {
-                    self.file_meta_cache.insert(card.id, meta);
-                }
-            } else if !card.is_image() {
-                if let Some(meta) = inspect_local_image_text_path(&card.content) {
-                    self.file_meta_cache.insert(card.id, meta);
-                }
-            }
+        self.bump_cards_version();
+
+        // Keep persistent caches across reloads (NEVER clear file_meta_cache & re-stat 1,000 files!).
+        // Prune stale IDs only when caches grow large.
+        if self.file_meta_checked.len() > 4096 || self.card_visual_cache.len() > 2048 {
+            let live_ids: HashSet<i64> = self.cards.iter().map(|c| c.id).collect();
+            self.file_meta_checked.retain(|k, _| live_ids.contains(k));
+            self.file_meta_cache.retain(|k, _| live_ids.contains(k));
+            self.card_visual_cache.retain(|k, _| live_ids.contains(k));
+        }
+
+        // Eagerly warm ONLY the first 36 cards (already-cached entries do 0 disk syscalls);
+        // deeper items (#37..#1000+) are inspected lazily on-demand when scrolled into view!
+        let eager_count = self.cards.len().min(36);
+        for i in 0..eager_count {
+            self.ensure_file_meta_for_card(i);
         }
         if self.selected_index >= self.cards.len() {
             self.selected_index = 0;

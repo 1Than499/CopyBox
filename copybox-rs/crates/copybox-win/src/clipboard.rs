@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::fs;
 use std::mem::size_of;
 use std::path::Path;
@@ -8,8 +9,8 @@ use std::time::{Duration, Instant};
 use copybox_core::card_meta::detect_is_code;
 use copybox_core::lan_crypto::sha256_hex;
 use copybox_core::models::{now_iso_string, AppSettings, ClipboardItem};
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND};
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
 use windows::Win32::Graphics::Gdi::{BITMAPINFOHEADER, BI_BITFIELDS, BI_RGB};
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_ContainerFormatPng, GUID_WICPixelFormat32bppBGRA,
@@ -20,9 +21,14 @@ use windows::Win32::System::DataExchange::{
     AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData,
     IsClipboardFormatAvailable, OpenClipboard, RemoveClipboardFormatListener, SetClipboardData,
 };
-use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::System::Memory::{
+    GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
+};
 use windows::Win32::System::Ole::{CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT};
 use windows::Win32::UI::Shell::{DragQueryFileW, DROPFILES, HDROP};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DestroyWindow, IsWindow, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE,
+};
 
 use crate::window_fx::get_foreground_window_info;
 
@@ -130,14 +136,64 @@ pub fn is_process_blacklisted(proc_name: &str, settings: &AppSettings) -> bool {
     false
 }
 
+struct ThreadClipOwner(HWND);
+
+impl Drop for ThreadClipOwner {
+    fn drop(&mut self) {
+        if !self.0.0.is_null() {
+            unsafe {
+                let _ = DestroyWindow(self.0);
+            }
+        }
+    }
+}
+
+thread_local! {
+    static THREAD_CLIP_OWNER: RefCell<ThreadClipOwner> = const { RefCell::new(ThreadClipOwner(HWND(ptr::null_mut()))) };
+}
+
+/// Returns a lightweight thread-local `HWND_MESSAGE` owner window for `OpenClipboard`.
+/// Per Win32 contract, calling `OpenClipboard(NULL)` followed by `EmptyClipboard()` sets clipboard
+/// ownership to NULL and causes subsequent `SetClipboardData()` calls to intermittently fail with
+/// `ERROR_CLIPBOARD_NOT_OPEN (1418)` when writing multi-format clipboard payloads (e.g. CF_HDROP +
+/// CF_UNICODETEXT) or while clipboard listeners are active.
+fn thread_clipboard_owner_hwnd() -> HWND {
+    THREAD_CLIP_OWNER.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let valid = !guard.0.0.is_null() && unsafe { IsWindow(guard.0).as_bool() };
+        if !valid {
+            if let Ok(hwnd) = unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    w!("STATIC"),
+                    w!(""),
+                    WINDOW_STYLE(0),
+                    0,
+                    0,
+                    0,
+                    0,
+                    HWND_MESSAGE,
+                    None,
+                    None,
+                    None,
+                )
+            } {
+                guard.0 = hwnd;
+            }
+        }
+        guard.0
+    })
+}
+
 fn open_clipboard_retry(owner: Option<HWND>) -> bool {
-    for _ in 0..5 {
+    let hwnd = owner.unwrap_or_else(thread_clipboard_owner_hwnd);
+    for _ in 0..10 {
         unsafe {
-            if OpenClipboard(owner.unwrap_or_default()).is_ok() {
+            if OpenClipboard(hwnd).is_ok() {
                 return true;
             }
         }
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(15));
     }
     false
 }
@@ -183,8 +239,13 @@ pub fn set_clipboard_text(text: &str) -> bool {
                 if !ptr.is_null() {
                     ptr::copy_nonoverlapping(utf16.as_ptr(), ptr, utf16.len());
                     let _ = GlobalUnlock(hmem);
-                    SetClipboardData(CF_UNICODETEXT.0 as u32, HANDLE(hmem.0)).is_ok()
+                    let ok = SetClipboardData(CF_UNICODETEXT.0 as u32, HANDLE(hmem.0)).is_ok();
+                    if !ok {
+                        let _ = GlobalFree(hmem);
+                    }
+                    ok
                 } else {
+                    let _ = GlobalFree(hmem);
                     false
                 }
             }
@@ -196,6 +257,18 @@ pub fn set_clipboard_text(text: &str) -> bool {
 }
 
 pub fn set_clipboard_file_drop(paths: &[String]) -> bool {
+    set_clipboard_file_drop_inner(paths, None)
+}
+
+/// Writes BOTH `CF_HDROP` (file object list) AND `CF_UNICODETEXT` (file paths text) in a single
+/// Windows clipboard transaction so file-aware targets (Explorer / WeChat / uploaders) receive
+/// the real file while text-only targets (terminals / code editors / plain inputs) automatically
+/// receive the clean file path string!
+pub fn set_clipboard_file_drop_and_text(paths: &[String], text: &str) -> bool {
+    set_clipboard_file_drop_inner(paths, Some(text))
+}
+
+fn set_clipboard_file_drop_inner(paths: &[String], also_text: Option<&str>) -> bool {
     if paths.is_empty() || !open_clipboard_retry(None) {
         return false;
     }
@@ -209,7 +282,7 @@ pub fn set_clipboard_file_drop(paths: &[String]) -> bool {
         wide_list.push(0);
 
         let total_bytes = size_of::<DROPFILES>() + wide_list.len() * 2;
-        let ok = match GlobalAlloc(GMEM_MOVEABLE, total_bytes) {
+        let hdrop_ok = match GlobalAlloc(GMEM_MOVEABLE, total_bytes) {
             Ok(hmem) => {
                 let dst = GlobalLock(hmem) as *mut u8;
                 if !dst.is_null() {
@@ -226,15 +299,44 @@ pub fn set_clipboard_file_drop(paths: &[String]) -> bool {
                         wide_list.len() * 2,
                     );
                     let _ = GlobalUnlock(hmem);
-                    SetClipboardData(CF_HDROP.0 as u32, HANDLE(hmem.0)).is_ok()
+                    let ok = SetClipboardData(CF_HDROP.0 as u32, HANDLE(hmem.0)).is_ok();
+                    if !ok {
+                        let _ = GlobalFree(hmem);
+                    }
+                    ok
                 } else {
+                    let _ = GlobalFree(hmem);
                     false
                 }
             }
             Err(_) => false,
         };
+
+        let mut text_ok = false;
+        if let Some(txt) = also_text {
+            let wide_txt: Vec<u16> = txt.encode_utf16().chain(Some(0)).collect();
+            let txt_bytes = wide_txt.len() * 2;
+            if let Ok(hmem_txt) = GlobalAlloc(GMEM_MOVEABLE, txt_bytes) {
+                let dst = GlobalLock(hmem_txt) as *mut u16;
+                if !dst.is_null() {
+                    ptr::copy_nonoverlapping(wide_txt.as_ptr(), dst, wide_txt.len());
+                    let _ = GlobalUnlock(hmem_txt);
+                    text_ok = SetClipboardData(CF_UNICODETEXT.0 as u32, HANDLE(hmem_txt.0)).is_ok();
+                    if !text_ok {
+                        let _ = GlobalFree(hmem_txt);
+                    }
+                } else {
+                    let _ = GlobalFree(hmem_txt);
+                }
+            }
+        }
+
         let _ = CloseClipboard();
-        ok
+        if also_text.is_some() {
+            hdrop_ok && text_ok
+        } else {
+            hdrop_ok
+        }
     }
 }
 
@@ -288,8 +390,13 @@ pub fn set_clipboard_image_file(path: &Path) -> Option<(i32, i32)> {
                 if !dst.is_null() {
                     ptr::copy_nonoverlapping(dib_bytes.as_ptr(), dst, dib_bytes.len());
                     let _ = GlobalUnlock(hmem);
-                    SetClipboardData(CF_DIB.0 as u32, HANDLE(hmem.0)).is_ok()
+                    let ok = SetClipboardData(CF_DIB.0 as u32, HANDLE(hmem.0)).is_ok();
+                    if !ok {
+                        let _ = GlobalFree(hmem);
+                    }
+                    ok
                 } else {
+                    let _ = GlobalFree(hmem);
                     false
                 }
             }

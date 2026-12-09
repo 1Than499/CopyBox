@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use copybox_core::card_meta::normalize_plain_text;
 use copybox_core::macros::{contains_macro, expand_macros};
-use copybox_core::models::{AppSettings, ClipboardItem};
+use copybox_core::models::{AppSettings, ClipboardItem, FileOutputMode};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
@@ -16,8 +16,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SetForegroundWindow};
 
 use crate::clipboard::{
-    get_clipboard_text, set_clipboard_file_drop, set_clipboard_image_file, set_clipboard_text,
-    ClipboardGuard,
+    get_clipboard_text, set_clipboard_file_drop, set_clipboard_file_drop_and_text,
+    set_clipboard_image_file, set_clipboard_text, ClipboardGuard,
 };
 use crate::sound::play_paste_cue;
 
@@ -194,6 +194,16 @@ fn wait_and_release_modifiers_for_paste() {
 /// and sends a clean `Ctrl+V` paste. Enables Alt+Drag Drop-Paste into apps whose `onDrop` swallows text
 /// (e.g. Antigravity / VS Code webview chats, Windows Terminal, CMD, PowerShell, games).
 pub fn drop_paste_at_cursor(target_hwnd: HWND, settings: &AppSettings) {
+    drop_paste_at_cursor_with_followup(target_hwnd, settings, None);
+}
+
+/// Same as `drop_paste_at_cursor`, optionally performing a second paste with `followup_text`
+/// ~180ms later (Scheme B sequential file + path output).
+pub fn drop_paste_at_cursor_with_followup(
+    target_hwnd: HWND,
+    settings: &AppSettings,
+    followup_text: Option<String>,
+) {
     let already_fg = unsafe { !target_hwnd.0.is_null() && GetForegroundWindow() == target_hwnd };
     let target_raw = target_hwnd.0 as isize;
     let settings_clone = settings.clone();
@@ -236,7 +246,86 @@ pub fn drop_paste_at_cursor(target_hwnd: HWND, settings: &AppSettings) {
         release_held_modifiers_for_paste();
         play_paste_cue(&settings_clone);
         simulate_ctrl_v();
+        if let Some(txt) = followup_text {
+            std::thread::sleep(Duration::from_millis(180));
+            if set_clipboard_text(&txt) {
+                std::thread::sleep(Duration::from_millis(25));
+                simulate_ctrl_v();
+            }
+        }
     });
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FilePastePlan {
+    Unavailable,
+    TextOnly(String),
+    FilesOnly(Vec<String>),
+    DualFormat { files: Vec<String>, text: String },
+    Sequential { files: Vec<String>, text: String },
+}
+
+pub fn plan_file_paste_steps(
+    files: &[String],
+    valid_files: &[String],
+    file_mode: FileOutputMode,
+    plain_text_only: bool,
+) -> FilePastePlan {
+    if files.is_empty() {
+        return FilePastePlan::Unavailable;
+    }
+    let joined_paths = files.join("\r\n");
+    let effective_mode = if plain_text_only {
+        FileOutputMode::Path
+    } else {
+        file_mode
+    };
+    match effective_mode {
+        FileOutputMode::Path => FilePastePlan::TextOnly(joined_paths),
+        FileOutputMode::File => {
+            if valid_files.is_empty() {
+                FilePastePlan::Unavailable
+            } else {
+                FilePastePlan::FilesOnly(valid_files.to_vec())
+            }
+        }
+        FileOutputMode::Both => {
+            if valid_files.is_empty() {
+                FilePastePlan::TextOnly(joined_paths)
+            } else {
+                FilePastePlan::DualFormat {
+                    files: valid_files.to_vec(),
+                    text: joined_paths,
+                }
+            }
+        }
+        FileOutputMode::Sequential => {
+            if valid_files.is_empty() {
+                FilePastePlan::TextOnly(joined_paths)
+            } else {
+                FilePastePlan::Sequential {
+                    files: valid_files.to_vec(),
+                    text: joined_paths,
+                }
+            }
+        }
+    }
+}
+
+fn extract_item_files_and_valid(item: &ClipboardItem) -> (Vec<String>, Vec<String>) {
+    let files: Vec<String> = item
+        .content
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    let valid: Vec<String> = files
+        .iter()
+        .filter(|p| p.starts_with(r"\\") || Path::new(p).exists())
+        .cloned()
+        .collect();
+    (files, valid)
 }
 
 pub fn copy_item_to_clipboard(
@@ -245,6 +334,24 @@ pub fn copy_item_to_clipboard(
     guard: &ClipboardGuard,
     input_values: Option<&HashMap<String, String>>,
     plain_text_only: bool,
+) -> bool {
+    copy_item_to_clipboard_with_mode(
+        item,
+        settings,
+        guard,
+        input_values,
+        plain_text_only,
+        settings.effective_default_file_output_mode(),
+    )
+}
+
+pub fn copy_item_to_clipboard_with_mode(
+    item: &ClipboardItem,
+    settings: &AppSettings,
+    guard: &ClipboardGuard,
+    input_values: Option<&HashMap<String, String>>,
+    plain_text_only: bool,
+    file_mode: FileOutputMode,
 ) -> bool {
     guard.suppress_internal(1200);
     if item.is_image() {
@@ -256,30 +363,17 @@ pub fn copy_item_to_clipboard(
         return false;
     }
     if item.is_file() {
-        let files: Vec<String> = item
-            .content
-            .lines()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .collect();
-        if files.is_empty() {
-            return false;
-        }
-        if plain_text_only {
-            return set_clipboard_text(&files.join("\r\n"));
-        }
-        // Only write existing local paths (plus UNC paths) to CF_HDROP; if all local files vanished,
-        // return false so caller can notify the user cleanly instead of silently pasting nothing.
-        let valid: Vec<String> = files
-            .iter()
-            .filter(|p| p.starts_with(r"\\") || Path::new(p).exists())
-            .cloned()
-            .collect();
-        if valid.is_empty() {
-            return false;
-        }
-        return set_clipboard_file_drop(&valid);
+        let (files, valid) = extract_item_files_and_valid(item);
+        return match plan_file_paste_steps(&files, &valid, file_mode, plain_text_only) {
+            FilePastePlan::Unavailable => false,
+            FilePastePlan::TextOnly(joined) => set_clipboard_text(&joined),
+            FilePastePlan::FilesOnly(v) => set_clipboard_file_drop(&v),
+            // Copy-only (no simulated Ctrl+V): both Both and Sequential place dual-format on clipboard
+            FilePastePlan::DualFormat { files, text }
+            | FilePastePlan::Sequential { files, text } => {
+                set_clipboard_file_drop_and_text(&files, &text)
+            }
+        };
     }
 
     let prior = if contains_macro(&item.content) {
@@ -308,7 +402,62 @@ pub fn paste_item_to_target(
     plain_text_only: bool,
     on_hide: impl FnOnce(),
 ) -> bool {
-    if !copy_item_to_clipboard(item, settings, guard, input_values, plain_text_only) {
+    paste_item_to_target_with_mode(
+        item,
+        target_hwnd,
+        settings,
+        guard,
+        input_values,
+        plain_text_only,
+        settings.effective_default_file_output_mode(),
+        on_hide,
+    )
+}
+
+pub fn paste_item_to_target_with_mode(
+    item: &ClipboardItem,
+    target_hwnd: HWND,
+    settings: &AppSettings,
+    guard: &ClipboardGuard,
+    input_values: Option<&HashMap<String, String>>,
+    plain_text_only: bool,
+    file_mode: FileOutputMode,
+    on_hide: impl FnOnce(),
+) -> bool {
+    let mut sequential_followup: Option<String> = None;
+    let prepared = if item.is_file() {
+        let (files, valid) = extract_item_files_and_valid(item);
+        match plan_file_paste_steps(&files, &valid, file_mode, plain_text_only) {
+            FilePastePlan::Sequential { files, text } => {
+                // Suppress self-capture across both Paste #1 (CF_HDROP) and Paste #2 (CF_UNICODETEXT)
+                guard.suppress_internal(2400);
+                if set_clipboard_file_drop(&files) {
+                    sequential_followup = Some(text);
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => copy_item_to_clipboard_with_mode(
+                item,
+                settings,
+                guard,
+                input_values,
+                plain_text_only,
+                file_mode,
+            ),
+        }
+    } else {
+        copy_item_to_clipboard_with_mode(
+            item,
+            settings,
+            guard,
+            input_values,
+            plain_text_only,
+            file_mode,
+        )
+    };
+    if !prepared {
         return false;
     }
 
@@ -328,6 +477,14 @@ pub fn paste_item_to_target(
         wait_and_release_modifiers_for_paste();
         play_paste_cue(&settings_clone);
         simulate_ctrl_v();
+        if let Some(txt) = sequential_followup {
+            // Let target app (WeChat / Word / QQ / Explorer) consume CF_HDROP cleanly, then paste path text
+            std::thread::sleep(Duration::from_millis(180));
+            if set_clipboard_text(&txt) {
+                std::thread::sleep(Duration::from_millis(25));
+                simulate_ctrl_v();
+            }
+        }
     });
     true
 }
@@ -439,17 +596,43 @@ pub fn copy_multiple_items_to_clipboard(
     settings: &AppSettings,
     guard: &ClipboardGuard,
 ) -> (bool, bool) {
+    copy_multiple_items_to_clipboard_with_mode(
+        items,
+        settings,
+        guard,
+        settings.effective_default_file_output_mode(),
+    )
+}
+
+pub fn copy_multiple_items_to_clipboard_with_mode(
+    items: &[ClipboardItem],
+    settings: &AppSettings,
+    guard: &ClipboardGuard,
+    file_mode: FileOutputMode,
+) -> (bool, bool) {
     if items.is_empty() {
         return (false, false);
     }
     if items.len() == 1 {
-        let ok = copy_item_to_clipboard(&items[0], settings, guard, None, false);
-        return (ok, items[0].is_file());
+        let ok = copy_item_to_clipboard_with_mode(&items[0], settings, guard, None, false, file_mode);
+        return (ok, items[0].is_file() && file_mode != FileOutputMode::Path);
     }
     guard.suppress_internal(1200);
     if let Some(paths) = collect_multi_file_paths(items) {
-        let ok = set_clipboard_file_drop(&paths);
-        return (ok, true);
+        let valid: Vec<String> = paths
+            .iter()
+            .filter(|p| p.starts_with(r"\\") || Path::new(p).exists())
+            .cloned()
+            .collect();
+        return match plan_file_paste_steps(&paths, &valid, file_mode, false) {
+            FilePastePlan::Unavailable => (false, false),
+            FilePastePlan::TextOnly(joined) => (set_clipboard_text(&joined), false),
+            FilePastePlan::FilesOnly(v) => (set_clipboard_file_drop(&v), true),
+            FilePastePlan::DualFormat { files, text }
+            | FilePastePlan::Sequential { files, text } => {
+                (set_clipboard_file_drop_and_text(&files, &text), true)
+            }
+        };
     }
     let merged = merge_items_text(items, settings);
     let ok = set_clipboard_text(&merged);
@@ -464,7 +647,50 @@ pub fn paste_multiple_items_to_target(
     guard: &ClipboardGuard,
     on_hide: impl FnOnce(),
 ) -> (bool, bool) {
-    let (ok, as_files) = copy_multiple_items_to_clipboard(items, settings, guard);
+    paste_multiple_items_to_target_with_mode(
+        items,
+        target_hwnd,
+        settings,
+        guard,
+        settings.effective_default_file_output_mode(),
+        on_hide,
+    )
+}
+
+pub fn paste_multiple_items_to_target_with_mode(
+    items: &[ClipboardItem],
+    target_hwnd: HWND,
+    settings: &AppSettings,
+    guard: &ClipboardGuard,
+    file_mode: FileOutputMode,
+    on_hide: impl FnOnce(),
+) -> (bool, bool) {
+    let mut sequential_followup: Option<String> = None;
+    let (ok, as_files) = if file_mode == FileOutputMode::Sequential {
+        if let Some(paths) = collect_multi_file_paths(items) {
+            let valid: Vec<String> = paths
+                .iter()
+                .filter(|p| p.starts_with(r"\\") || Path::new(p).exists())
+                .cloned()
+                .collect();
+            match plan_file_paste_steps(&paths, &valid, FileOutputMode::Sequential, false) {
+                FilePastePlan::Sequential { files, text } => {
+                    guard.suppress_internal(2400);
+                    if set_clipboard_file_drop(&files) {
+                        sequential_followup = Some(text);
+                        (true, true)
+                    } else {
+                        (false, true)
+                    }
+                }
+                _ => copy_multiple_items_to_clipboard_with_mode(items, settings, guard, file_mode),
+            }
+        } else {
+            copy_multiple_items_to_clipboard_with_mode(items, settings, guard, file_mode)
+        }
+    } else {
+        copy_multiple_items_to_clipboard_with_mode(items, settings, guard, file_mode)
+    };
     if !ok {
         return (false, as_files);
     }
@@ -482,6 +708,13 @@ pub fn paste_multiple_items_to_target(
         wait_and_release_modifiers_for_paste();
         play_paste_cue(&settings_clone);
         simulate_ctrl_v();
+        if let Some(txt) = sequential_followup {
+            std::thread::sleep(Duration::from_millis(180));
+            if set_clipboard_text(&txt) {
+                std::thread::sleep(Duration::from_millis(25));
+                simulate_ctrl_v();
+            }
+        }
     });
     (true, as_files)
 }
@@ -527,5 +760,52 @@ mod tests {
 
         let mixed = vec![f1, mk_item("Text", "plain text")];
         assert!(collect_multi_file_paths(&mixed).is_none());
+    }
+
+    #[test]
+    fn plan_file_paste_steps_covers_all_four_modes_and_fallbacks() {
+        let files = vec![
+            r"D:\docs\report.pdf".to_string(),
+            r"D:\docs\notes.md".to_string(),
+        ];
+        let valid = files.clone();
+        let joined = files.join("\r\n");
+
+        assert_eq!(
+            plan_file_paste_steps(&files, &valid, FileOutputMode::File, false),
+            FilePastePlan::FilesOnly(valid.clone())
+        );
+        assert_eq!(
+            plan_file_paste_steps(&files, &valid, FileOutputMode::Path, false),
+            FilePastePlan::TextOnly(joined.clone())
+        );
+        assert_eq!(
+            plan_file_paste_steps(&files, &valid, FileOutputMode::Both, false),
+            FilePastePlan::DualFormat {
+                files: valid.clone(),
+                text: joined.clone(),
+            }
+        );
+        assert_eq!(
+            plan_file_paste_steps(&files, &valid, FileOutputMode::Sequential, false),
+            FilePastePlan::Sequential {
+                files: valid.clone(),
+                text: joined.clone(),
+            }
+        );
+        // Shift+Enter plain_text_only ALWAYS overrides Sequential/Both/File to pure Path text
+        assert_eq!(
+            plan_file_paste_steps(&files, &valid, FileOutputMode::Sequential, true),
+            FilePastePlan::TextOnly(joined.clone())
+        );
+        // Vanished local files: File -> Unavailable, Both/Sequential -> graceful TextOnly fallback
+        assert_eq!(
+            plan_file_paste_steps(&files, &[], FileOutputMode::File, false),
+            FilePastePlan::Unavailable
+        );
+        assert_eq!(
+            plan_file_paste_steps(&files, &[], FileOutputMode::Sequential, false),
+            FilePastePlan::TextOnly(joined)
+        );
     }
 }

@@ -389,7 +389,10 @@ impl DatabaseService {
                 params![max_non_protected],
             )?;
         }
-        cleanup_orphan_images(&guard.conn, &guard.storage_dir);
+        // Only walk & stat the images/ directory when rows were actually pruned!
+        if deleted > 0 {
+            cleanup_orphan_images(&guard.conn, &guard.storage_dir);
+        }
         Ok(deleted)
     }
 
@@ -661,7 +664,8 @@ fn open_inner(storage_dir: &Path) -> rusqlite::Result<DbInner> {
         "PRAGMA journal_mode = WAL;
          PRAGMA synchronous = NORMAL;
          PRAGMA busy_timeout = 3000;
-         PRAGMA cache_size = -2000;
+         PRAGMA cache_size = -8000;
+         PRAGMA temp_store = MEMORY;
 
          CREATE TABLE IF NOT EXISTS ClipboardItems (
              Id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -771,15 +775,15 @@ fn seed_if_empty(conn: &Connection) -> rusqlite::Result<()> {
     let seeds = [
         (
             "Code",
-            "{\n  \"app\": \"CopyBox\",\n  \"version\": \"4.9.1\",\n  \"engine\": \"Rust + Direct2D\"\n}",
+            "{\n  \"app\": \"CopyBox\",\n  \"version\": \"4.9.2\",\n  \"engine\": \"Rust + Direct2D\"\n}",
             "[代码] JSON Config",
             "VS Code",
             "Code.exe",
         ),
         (
             "Text",
-            "欢迎使用 CopyBox v4.9.1 纯 Rust 原生版：极速启动、Win+V 接管、单击直贴、本地图片缩略图与在线文本编辑。",
-            "欢迎使用 CopyBox v4.9.1 纯 Rust 原生版",
+            "欢迎使用 CopyBox v4.9.2 纯 Rust 原生版：文件卡片四态输出、千条历史零卡顿虚拟化、Win+V 接管与本地离线隐私守护。",
+            "欢迎使用 CopyBox v4.9.2 纯 Rust 原生版",
             "CopyBox",
             "CopyBox.exe",
         ),

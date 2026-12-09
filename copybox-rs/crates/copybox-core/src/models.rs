@@ -4,6 +4,41 @@ use chrono::{DateTime, Local, NaiveDateTime, TimeZone};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FileOutputMode {
+    File,
+    Path,
+    Both,
+    Sequential,
+}
+
+impl FileOutputMode {
+    pub fn from_str_lossy(raw: &str) -> Self {
+        let t = raw.trim();
+        if t.eq_ignore_ascii_case("Path") {
+            Self::Path
+        } else if t.eq_ignore_ascii_case("Both") {
+            Self::Both
+        } else if t.eq_ignore_ascii_case("Sequential")
+            || t.eq_ignore_ascii_case("Seq")
+            || t.eq_ignore_ascii_case("DoublePaste")
+        {
+            Self::Sequential
+        } else {
+            Self::File
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::File => "File",
+            Self::Path => "Path",
+            Self::Both => "Both",
+            Self::Sequential => "Sequential",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct AppSettings {
@@ -59,6 +94,7 @@ pub struct AppSettings {
     pub auto_mask_sensitive_data: bool,
     pub enable_hover_preview: bool,
     pub show_actions_module: bool,
+    pub default_file_output_mode: String,
     pub multi_copy_separator: String,
 
     pub backdrop_material: String,
@@ -117,6 +153,7 @@ impl Default for AppSettings {
             auto_mask_sensitive_data: true,
             enable_hover_preview: true,
             show_actions_module: true,
+            default_file_output_mode: "File".to_string(),
             multi_copy_separator: "\n".to_string(),
             backdrop_material: "Default".to_string(),
             enable_sound_effects: false,
@@ -152,6 +189,10 @@ impl Default for AppSettings {
 }
 
 impl AppSettings {
+    pub fn effective_default_file_output_mode(&self) -> FileOutputMode {
+        FileOutputMode::from_str_lossy(&self.default_file_output_mode)
+    }
+
     pub fn is_sidebar_mode(&self) -> bool {
         self.window_mode.eq_ignore_ascii_case("Sidebar")
     }

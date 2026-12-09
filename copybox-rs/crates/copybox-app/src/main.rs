@@ -33,7 +33,7 @@ fn install_crash_hook() {
     std::panic::set_hook(Box::new(|info| {
         let log_path = get_app_root_directory().join("crash.log");
         let entry = format!(
-            "[CopyBox v4.9.1 Panic]\n{info}\n----------------------------------------\n"
+            "[CopyBox v4.9.2 Panic]\n{info}\n----------------------------------------\n"
         );
         let _ = std::fs::OpenOptions::new()
             .create(true)
