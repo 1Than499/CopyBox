@@ -6,7 +6,7 @@ use copybox_core::theme::Rgba;
 
 use crate::gfx::{Canvas, FontRole, RectF, TextAlign};
 use crate::icons::{draw_icon, IconKind};
-use crate::state::{ActiveOverlay, AppState, FocusedField, SidebarView, UiAction};
+use crate::state::{ActiveOverlay, AppState, FocusedField, ScrollbarTarget, SidebarView, UiAction};
 use crate::widgets::{
     custom_card_title, draw_app_logo_mark, draw_beta_badge, draw_card, draw_card_drag_ghost,
     draw_drop_hover_overlay, draw_external_batch_bar, draw_hover_tooltip, draw_icon_btn,
@@ -65,6 +65,7 @@ pub fn render_sidebar(
 ) {
     st.hit_zones.clear();
     st.hit_clip_stack.clear();
+    st.active_scrollbars.clear();
     st.card_rects.clear();
     st.list_viewport = RectF::default();
     st.pills_rect = RectF::default();
@@ -691,7 +692,20 @@ fn draw_sidebar_clipboard(
     }
     st.pop_hit_clip();
     c.pop_clip();
-    draw_scrollbar(c, th, list_r, st.list_scroll_y, st.list_max_scroll);
+    let sb_scroll = st.list_scroll_y;
+    let sb_max = st.list_max_scroll;
+    let sb_reserve = st.has_right_resize_edge;
+    draw_scrollbar(
+        c,
+        st,
+        th,
+        ScrollbarTarget::CardList,
+        list_r,
+        sb_scroll,
+        sb_max,
+        hover_pt,
+        sb_reserve,
+    );
 }
 
 /// Row 1: Built-in system type filters (`全部 / 文本 / 图片 / 文件 / 代码 / 已置顶`),
@@ -2665,7 +2679,20 @@ pub fn draw_settings_content(
 
     st.pop_hit_clip();
     c.pop_clip();
-    draw_scrollbar(c, th, scroll_area, st.settings_scroll_y, st.settings_max_scroll);
+    let sb_scroll = st.settings_scroll_y;
+    let sb_max = st.settings_max_scroll;
+    let sb_reserve = st.has_right_resize_edge && st.overlay == ActiveOverlay::None;
+    draw_scrollbar(
+        c,
+        st,
+        th,
+        ScrollbarTarget::Settings,
+        scroll_area,
+        sb_scroll,
+        sb_max,
+        hover_pt,
+        sb_reserve,
+    );
 }
 
 /// Shared All-Features Keyboard Shortcuts customizer used by both Sidebar and Centered drawer.
@@ -2922,7 +2949,20 @@ pub fn draw_hotkeys_content(
 
     st.pop_hit_clip();
     c.pop_clip();
-    draw_scrollbar(c, th, scroll_area, st.hotkeys_scroll_y, st.hotkeys_max_scroll);
+    let sb_scroll = st.hotkeys_scroll_y;
+    let sb_max = st.hotkeys_max_scroll;
+    let sb_reserve = st.has_right_resize_edge && st.overlay == ActiveOverlay::None;
+    draw_scrollbar(
+        c,
+        st,
+        th,
+        ScrollbarTarget::Hotkeys,
+        scroll_area,
+        sb_scroll,
+        sb_max,
+        hover_pt,
+        sb_reserve,
+    );
 }
 
 pub fn draw_active_overlay(
@@ -3376,7 +3416,7 @@ pub fn draw_active_overlay(
             } else {
                 FontRole::Ui12
             };
-            draw_multiline_editor(c, st, th, ed_r, ed_role);
+            draw_multiline_editor(c, st, th, ed_r, ed_role, hover_pt);
 
             let lbl_cancel = tr(&lang, "BtnCancel");
             let lbl_new = tr(&lang, "EditBtnSaveAsNew");

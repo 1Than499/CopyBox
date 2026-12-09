@@ -137,4 +137,78 @@ mod tests {
         assert!(x3 >= 0 && x3 + w3 <= 1920);
         assert!(y3 >= 0 && y3 + h3 <= 1032);
     }
+
+    #[test]
+    fn test_startup_path_auto_heal_when_moved_from_folder_a_to_b() {
+        use std::path::Path;
+        use sys_ctrl::{
+            decide_startup_sync, format_startup_command, parse_startup_exe_path,
+            StartupSyncDecision,
+        };
+
+        let exe_a = Path::new(r"D:\工具软件\Folder A\CopyBox.exe");
+        let exe_b = Path::new(r"D:\我的应用\Folder B\CopyBox.exe");
+        let cmd_a = format_startup_command(exe_a);
+        let cmd_b = format_startup_command(exe_b);
+        assert_eq!(cmd_a, "\"D:\\工具软件\\Folder A\\CopyBox.exe\" --silent");
+        assert_eq!(
+            format_startup_command(Path::new(r"\\?\D:\我的应用\Folder B\CopyBox.exe")),
+            cmd_b
+        );
+        assert_eq!(
+            parse_startup_exe_path(&cmd_a).as_deref(),
+            Some(r"D:\工具软件\Folder A\CopyBox.exe")
+        );
+        assert_eq!(
+            parse_startup_exe_path(r"D:\FolderA\CopyBox.exe --silent").as_deref(),
+            Some(r"D:\FolderA\CopyBox.exe")
+        );
+
+        // 1. Whole portable folder moved A -> B (settings.json has StartWithWindows=true, registry still points to A)
+        assert_eq!(
+            decide_startup_sync(true, Some(&cmd_a), false, exe_b),
+            StartupSyncDecision::WriteCurrentExe {
+                set_setting_true: false
+            }
+        );
+        // Even if old A copy still exists on disk, B's explicit StartWithWindows=true must update registry to B!
+        assert_eq!(
+            decide_startup_sync(true, Some(&cmd_a), true, exe_b),
+            StartupSyncDecision::WriteCurrentExe {
+                set_setting_true: false
+            }
+        );
+
+        // 2. Already synced to B -> KeepAsIs (zero redundant registry writes)
+        assert_eq!(
+            decide_startup_sync(true, Some(&cmd_b), true, exe_b),
+            StartupSyncDecision::KeepAsIs
+        );
+
+        // 3. Only CopyBox.exe moved A -> B (no settings.json, so setting defaults false; registry points to dead A)
+        assert_eq!(
+            decide_startup_sync(false, Some(&cmd_a), false, exe_b),
+            StartupSyncDecision::WriteCurrentExe {
+                set_setting_true: true
+            }
+        );
+
+        // 4. Another intact installation still exists at A, and B is a fresh test copy (setting=false) -> DO NOT hijack A!
+        assert_eq!(
+            decide_startup_sync(false, Some(&cmd_a), true, exe_b),
+            StartupSyncDecision::KeepAsIs
+        );
+
+        // 5. Registry points to B itself while settings.json was reset (setting=false) -> sync UI setting back to true
+        assert_eq!(
+            decide_startup_sync(false, Some(&cmd_b), true, exe_b),
+            StartupSyncDecision::SetSettingTrueOnly
+        );
+
+        // 6. Autostart explicitly disabled (no registry entry, setting=false) -> KeepAsIs
+        assert_eq!(
+            decide_startup_sync(false, None, false, exe_b),
+            StartupSyncDecision::KeepAsIs
+        );
+    }
 }

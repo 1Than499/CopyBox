@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -69,8 +69,8 @@ use windows::Win32::UI::Controls::{MARGINS, WM_MOUSELEAVE};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent,
     TME_LEAVE, TRACKMOUSEEVENT, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F2,
-    VK_HOME, VK_LBUTTON, VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR, VK_RBUTTON, VK_RETURN,
-    VK_RIGHT, VK_RWIN, VK_SHIFT, VK_TAB, VK_UP, VK_V,
+    VK_HOME, VK_LBUTTON, VK_LEFT, VK_LMENU, VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR, VK_RBUTTON,
+    VK_RETURN, VK_RIGHT, VK_RMENU, VK_RWIN, VK_SHIFT, VK_TAB, VK_UP, VK_V,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetAncestor,
@@ -87,16 +87,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
     KBDLLHOOKSTRUCT,
     LLKHF_ALTDOWN, LLKHF_INJECTED, LR_DEFAULTSIZE, LR_SHARED, MA_ACTIVATE, MA_NOACTIVATE,
     MINMAXINFO, MSG,
-    MSLLHOOKSTRUCT, SIZE_MINIMIZED, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SM_SWAPBUTTON,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
-    SW_MINIMIZE, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, WA_INACTIVE, WH_KEYBOARD_LL, WH_MOUSE_LL,
-    WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_DESTROY,
-    WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_HOTKEY,
+    MSLLHOOKSTRUCT, SC_KEYMENU, SIZE_MINIMIZED, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON,
+    SM_SWAPBUTTON, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SW_HIDE, SW_MINIMIZE, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, WA_INACTIVE, WH_KEYBOARD_LL,
+    WH_MOUSE_LL, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLIPBOARDUPDATE, WM_CLOSE,
+    WM_DESTROY, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_HOTKEY,
     WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_NCLBUTTONDOWN,
     WM_NCRBUTTONDOWN, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETICON, WM_SIZE,
-    WM_SIZING, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW, WS_EX_APPWINDOW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
+    WM_SIZING, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW, WS_EX_APPWINDOW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_POPUP,
+    WS_SYSMENU,
 };
 
 use crate::centered_view::render_centered;
@@ -108,7 +109,10 @@ use crate::gfx::{FontRole, GfxContext, LayeredSurface, RectF, ThumbCache};
 use crate::pin_window::spawn_pin_image_window;
 use crate::preview_window::PreviewPopup;
 use crate::sidebar_view::render_sidebar;
-use crate::state::{ActiveOverlay, AppState, CardReorderDrag, FocusedField, SidebarView, UiAction};
+use crate::state::{
+    ActiveOverlay, AppState, CardReorderDrag, FocusedField, ScrollbarGeometry, ScrollbarTarget,
+    SidebarView, UiAction,
+};
 use crate::template_dialog::show_template_input_dialog;
 use crate::text_input::position_ime_window;
 use crate::widgets::custom_card_title;
@@ -125,6 +129,7 @@ const WM_APP_ANIM_TICK: u32 = WM_APP + 16;
 const WM_APP_NOACT_KEY: u32 = WM_APP + 17;
 const WM_APP_DROP_EVENT: u32 = WM_APP + 18;
 const WM_APP_WIN_V_TOGGLE: u32 = WM_APP + 19;
+const WM_APP_MAIN_HK_TOGGLE: u32 = WM_APP + 20;
 
 static ACTIVE_HOOK_HWND: AtomicIsize = AtomicIsize::new(0);
 static ACTIVE_KB_HOOK_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -132,37 +137,55 @@ static KB_HOOK_ARMED: AtomicBool = AtomicBool::new(false);
 static WIN_V_HOOK_ARMED: AtomicBool = AtomicBool::new(false);
 static WIN_V_HELD: AtomicBool = AtomicBool::new(false);
 static WIN_V_SUPPRESS_START: AtomicBool = AtomicBool::new(false);
+// Track-2 fallback for main ToggleWindow hotkey (e.g. Alt+V) if RegisterHotKey was occupied by another app
+static MAIN_HK_HOOK_ARMED: AtomicBool = AtomicBool::new(false);
+static MAIN_HK_MODS: AtomicU32 = AtomicU32::new(0); // bit0=ctrl, bit1=alt, bit2=shift, bit3=win
+static MAIN_HK_VK: AtomicU32 = AtomicU32::new(0);
+static MAIN_HK_HELD: AtomicBool = AtomicBool::new(false);
 static PENDING_BRIGHTNESS: AtomicI32 = AtomicI32::new(-1);
 static PENDING_VOLUME: AtomicI32 = AtomicI32::new(-1);
 static HW_SLIDER_WORKER_RUNNING: AtomicBool = AtomicBool::new(false);
-static ANIM_PACER_ACTIVE: AtomicBool = AtomicBool::new(false);
+// Generation counter for the VSync animation pacer: every start/stop bumps the generation so
+// superseded threads exit immediately and stale queued WM_APP_ANIM_TICK messages are ignored.
+// Combined with TIMER_ANIM_WATCHDOG (16ms), animations can NEVER stall at alpha=0 or fail to SW_HIDE!
+static ANIM_PACER_GEN: AtomicU64 = AtomicU64::new(0);
 
-fn start_vsync_anim_pacer(hwnd: HWND) {
-    if ANIM_PACER_ACTIVE
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        return;
+fn start_vsync_anim_pacer(hwnd: HWND) -> u64 {
+    let gen = ANIM_PACER_GEN.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+    unsafe {
+        // Guaranteed Win32 timer safety net in case DwmFlush() stalls on fullscreen/UAC/display switch
+        let _ = SetTimer(hwnd, TIMER_ANIM_WATCHDOG, 16, None);
     }
     let raw = hwnd.0 as isize;
     std::thread::spawn(move || {
-        while ANIM_PACER_ACTIVE.load(Ordering::Relaxed) {
+        while ANIM_PACER_GEN.load(Ordering::Acquire) == gen {
             let flushed = unsafe { DwmFlush().is_ok() };
             if !flushed {
                 std::thread::sleep(Duration::from_millis(8));
             }
-            if !ANIM_PACER_ACTIVE.load(Ordering::Relaxed) {
+            if ANIM_PACER_GEN.load(Ordering::Acquire) != gen {
                 break;
             }
             unsafe {
-                let _ = PostMessageW(HWND(raw as *mut _), WM_APP_ANIM_TICK, WPARAM(0), LPARAM(0));
+                let _ = PostMessageW(
+                    HWND(raw as *mut _),
+                    WM_APP_ANIM_TICK,
+                    WPARAM(gen as usize),
+                    LPARAM(0),
+                );
             }
         }
     });
+    gen
 }
 
-fn stop_vsync_anim_pacer() {
-    ANIM_PACER_ACTIVE.store(false, Ordering::SeqCst);
+fn stop_vsync_anim_pacer(hwnd: HWND) {
+    ANIM_PACER_GEN.fetch_add(1, Ordering::SeqCst);
+    if !hwnd.0.is_null() {
+        unsafe {
+            let _ = KillTimer(hwnd, TIMER_ANIM_WATCHDOG);
+        }
+    }
 }
 
 fn kick_hw_slider_worker() {
@@ -379,6 +402,55 @@ unsafe extern "system" fn low_level_keyboard_proc(
             }
         }
 
+        // Track 2 fallback for the configured main ToggleWindow hotkey (e.g. Alt+V) ONLY when
+        // RegisterHotKey failed because another app already claimed that combo.
+        if !injected && MAIN_HK_HOOK_ARMED.load(Ordering::Relaxed) {
+            let target_vk = MAIN_HK_VK.load(Ordering::Relaxed) as u16;
+            let vk = kb.vkCode as u16;
+            if target_vk != 0 && vk == target_vk {
+                let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+                let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+                let raw_hwnd = ACTIVE_KB_HOOK_HWND.load(Ordering::Relaxed);
+                if raw_hwnd != 0 {
+                    if is_down {
+                        let ctrl = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+                        let shift = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+                        let alt = ((GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0)
+                            || ((kb.flags.0 & LLKHF_ALTDOWN.0) != 0);
+                        let win_down = ((GetAsyncKeyState(VK_LWIN.0 as i32)
+                            | GetAsyncKeyState(VK_RWIN.0 as i32))
+                            as u16
+                            & 0x8000)
+                            != 0;
+                        let cur_mods = u32::from(ctrl)
+                            | (u32::from(alt) << 1)
+                            | (u32::from(shift) << 2)
+                            | (u32::from(win_down) << 3);
+                        if cur_mods == MAIN_HK_MODS.load(Ordering::Relaxed) {
+                            if !MAIN_HK_HELD.swap(true, Ordering::SeqCst) {
+                                let hwnd = HWND(raw_hwnd as *mut _);
+                                let _ = PostMessageW(
+                                    hwnd,
+                                    WM_APP_MAIN_HK_TOGGLE,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
+                            }
+                            return LRESULT(1);
+                        }
+                    } else if is_up && MAIN_HK_HELD.swap(false, Ordering::SeqCst) {
+                        return LRESULT(1);
+                    }
+                }
+            } else if (vk == VK_MENU.0 || vk == VK_LMENU.0 || vk == VK_RMENU.0)
+                && (msg == WM_KEYUP || msg == WM_SYSKEYUP)
+            {
+                if MAIN_HK_HELD.swap(false, Ordering::SeqCst) {
+                    send_win_menu_mask_key();
+                }
+            }
+        }
+
         if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
             // NEVER intercept synthetic SendInput keys (e.g. our own Ctrl+V paste!)
             if !injected && KB_HOOK_ARMED.load(Ordering::Relaxed) {
@@ -433,7 +505,7 @@ fn is_window_above_foreground(hwnd: HWND) -> bool {
         }
         let mut cur = GetWindow(fg, GW_HWNDPREV).unwrap_or_default();
         let mut steps = 0u32;
-        while !cur.0.is_null() && steps < 256 {
+        while !cur.0.is_null() && steps < 2048 {
             if cur == hwnd {
                 return true;
             }
@@ -441,6 +513,52 @@ fn is_window_above_foreground(hwnd: HWND) -> bool {
             steps += 1;
         }
         false
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToggleDecision {
+    Show,
+    Hide,
+    MinimizeCentered,
+}
+
+/// Pure, deterministic visibility toggle resolver reconciling internal state, real OS window
+/// visibility (`IsWindowVisible`), minimized state (`IsIconic`), active open/close animations,
+/// and Centered Z-order. Eliminates "stuck invisible (won't open)" and "stuck visible (won't close)"!
+fn decide_toggle_action(
+    is_centered: bool,
+    state_visible: bool,
+    os_visible: bool,
+    iconic: bool,
+    anim_hiding: bool,
+    anim_showing: bool,
+    above_foreground: bool,
+) -> ToggleDecision {
+    if anim_hiding {
+        return ToggleDecision::Show;
+    }
+    if anim_showing {
+        return if is_centered {
+            ToggleDecision::MinimizeCentered
+        } else {
+            ToggleDecision::Hide
+        };
+    }
+    // If Windows hid the window (e.g. Win+D Show Desktop or style reset), ALWAYS Show even if state_visible drifted true.
+    // Conversely, if the OS window is genuinely visible & unminimized (even if state_visible drifted false), Hide/Minimize!
+    let _ = state_visible;
+    if !os_visible || iconic {
+        return ToggleDecision::Show;
+    }
+    if is_centered {
+        if above_foreground {
+            ToggleDecision::MinimizeCentered
+        } else {
+            ToggleDecision::Show
+        }
+    } else {
+        ToggleDecision::Hide
     }
 }
 
@@ -516,6 +634,7 @@ const TIMER_RESIZE_BADGE: usize = 8;
 const TIMER_DRAG_AUTOSCROLL: usize = 9;
 const TIMER_RESIZE_FLUSH: usize = 10;
 const TIMER_DRAG_TRACK: usize = 11;
+const TIMER_ANIM_WATCHDOG: usize = 12;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HostWindowMode {
@@ -551,6 +670,124 @@ struct ActiveWindowMove {
     last_pos: POINT,
     moved: bool,
     uipi_no_async_key: bool,
+}
+
+#[derive(Clone, Copy)]
+struct ActiveScrollbarDrag {
+    target: ScrollbarTarget,
+    track: RectF,
+    thumb_h: f32,
+    grab_offset_y: f32,
+    max_scroll: f32,
+    start_scroll_y: f32,
+    uipi_no_async_key: bool,
+}
+
+/// Computes the new clamped vertical scroll offset for an interactive scrollbar drag.
+fn compute_scrollbar_scroll_y(
+    track_y: f32,
+    track_h: f32,
+    thumb_h: f32,
+    max_scroll: f32,
+    cursor_dip_y: f32,
+    grab_offset_y: f32,
+) -> f32 {
+    if max_scroll <= 0.0 {
+        return 0.0;
+    }
+    let travel = (track_h - thumb_h).max(0.0);
+    if travel <= 0.5 {
+        return 0.0;
+    }
+    let new_thumb_y = (cursor_dip_y - grab_offset_y).clamp(track_y, track_y + travel);
+    (((new_thumb_y - track_y) / travel) * max_scroll).clamp(0.0, max_scroll)
+}
+
+/// Resolves a mouse-down on a scrollbar:
+/// - Clicking directly on the thumb grabs it in-place (`immediate_jump = None`) with zero jump.
+/// - Clicking on the track above/below the thumb immediately centers the thumb at the click point
+///   (`immediate_jump = Some(scroll_y)`) and arms continuous drag scrubbing.
+fn resolve_scrollbar_mousedown(sb: &ScrollbarGeometry, dip_y: f32) -> (f32, Option<f32>) {
+    let thumb_h = sb.thumb_rect.h;
+    if dip_y >= sb.thumb_rect.y - 2.0 && dip_y <= sb.thumb_rect.y + thumb_h + 2.0 {
+        ((dip_y - sb.thumb_rect.y).clamp(0.0, thumb_h), None)
+    } else {
+        let grab_offset_y = thumb_h * 0.5;
+        let jump_scroll = compute_scrollbar_scroll_y(
+            sb.track.y,
+            sb.track.h,
+            thumb_h,
+            sb.max_scroll,
+            dip_y,
+            grab_offset_y,
+        );
+        (grab_offset_y, Some(jump_scroll))
+    }
+}
+
+/// Unified `WM_NCHITTEST` border/corner hit-test resolver.
+/// Interactive scrollbars ALWAYS take precedence (`HTCLIENT`) over window-edge resize (`HTRIGHT`),
+/// so hovering or dragging a vertical scrollbar never hijacks the cursor into horizontal width resize.
+fn hit_test_window_nc(
+    wr: RECT,
+    sx: i32,
+    sy: i32,
+    dpi_scale: f32,
+    is_sidebar: bool,
+    active_dock_left: bool,
+    on_scrollbar: bool,
+) -> u32 {
+    if on_scrollbar {
+        return HTCLIENT;
+    }
+    let edge = (8.0 * dpi_scale).round().max(7.0) as i32;
+    let corner = (15.0 * dpi_scale).round().max(13.0) as i32;
+
+    if is_sidebar {
+        if active_dock_left {
+            if wr.right - sx <= edge && sx <= wr.right {
+                return HTRIGHT;
+            }
+        } else if sx - wr.left <= edge && sx >= wr.left {
+            return HTLEFT;
+        }
+        return HTCLIENT;
+    }
+
+    let on_l = sx - wr.left <= edge;
+    let on_r = wr.right - sx <= edge;
+    let on_t = sy - wr.top <= edge;
+    let on_b = wr.bottom - sy <= edge;
+    let near_l = sx - wr.left <= corner;
+    let near_r = wr.right - sx <= corner;
+    let near_t = sy - wr.top <= corner;
+    let near_b = wr.bottom - sy <= corner;
+
+    if near_l && near_t && (on_l || on_t) {
+        return HTTOPLEFT;
+    }
+    if near_r && near_t && (on_r || on_t) {
+        return HTTOPRIGHT;
+    }
+    if near_l && near_b && (on_l || on_b) {
+        return HTBOTTOMLEFT;
+    }
+    if near_r && near_b && (on_r || on_b) {
+        return HTBOTTOMRIGHT;
+    }
+    if on_l {
+        return HTLEFT;
+    }
+    if on_r {
+        return HTRIGHT;
+    }
+    if on_t {
+        return HTTOP;
+    }
+    if on_b {
+        return HTBOTTOM;
+    }
+    HTCLIENT
 }
 
 fn is_resize_ht(ht: u32) -> bool {
@@ -627,6 +864,7 @@ struct WindowHost {
     sizemove_start_rect: Option<RECT>,
     active_resize: Option<ActiveResize>,
     active_window_move: Option<ActiveWindowMove>,
+    active_scrollbar: Option<ActiveScrollbarDrag>,
     drag_restore_fg: Option<HWND>,
     dpi_scale: f32,
     hover_pt: Option<(f32, f32)>,
@@ -639,8 +877,10 @@ struct WindowHost {
     outside_hover_ticks: u8,
     mouse_entered_after_show: bool,
     last_hide_at: Instant,
+    last_toggle_at: Instant,
     last_slider_change: Instant,
     registered_custom_hotkeys: usize,
+    main_hotkey_via_reg: bool,
     win_v_via_reg: bool,
     db_dirty: bool,
     chrome_dirty: bool,
@@ -650,6 +890,7 @@ struct WindowHost {
     kb_hook: Option<HHOOK>,
 
     window_anim: Option<WindowAnim>,
+    anim_gen: u64,
     active_dock_left: bool,
     preview_popup: PreviewPopup,
     pending_preview_card_id: Option<i64>,
@@ -735,7 +976,7 @@ impl WindowHost {
         self.in_modal_dialog = true;
 
         self.window_anim = None;
-        stop_vsync_anim_pacer();
+        stop_vsync_anim_pacer(self.hwnd);
 
         // Release render targets so bitmaps are cleanly created for the active surface pipeline
         self.thumbs.clear();
@@ -885,6 +1126,8 @@ impl WindowHost {
                 self.outside_hover_ticks = 0;
                 self.mouse_entered_after_show = false;
                 self.prev_mouse_down = true;
+            } else {
+                self.visible = false;
             }
         }
 
@@ -975,9 +1218,14 @@ impl WindowHost {
     fn unregister_all_hotkeys(&mut self) {
         unregister_hotkey(self.hwnd, WIN_V_HOTKEY_ID);
         self.win_v_via_reg = false;
+        self.main_hotkey_via_reg = false;
         WIN_V_HOOK_ARMED.store(false, Ordering::SeqCst);
         WIN_V_HELD.store(false, Ordering::SeqCst);
         WIN_V_SUPPRESS_START.store(false, Ordering::SeqCst);
+        MAIN_HK_HOOK_ARMED.store(false, Ordering::SeqCst);
+        MAIN_HK_MODS.store(0, Ordering::SeqCst);
+        MAIN_HK_VK.store(0, Ordering::SeqCst);
+        MAIN_HK_HELD.store(false, Ordering::SeqCst);
         for i in 0..HotkeyAction::ALL_GLOBAL.len() {
             unregister_hotkey(self.hwnd, BUILTIN_GLOBAL_HOTKEY_BASE + i as i32);
         }
@@ -997,12 +1245,30 @@ impl WindowHost {
             let g_str = effective_binding(s, act);
             if let Some(g) = parse_gesture(&g_str) {
                 if is_valid_for_scope(g, HotkeyScope::Global) {
-                    let _ = register_hotkey(
+                    let ok = register_hotkey(
                         self.hwnd,
                         BUILTIN_GLOBAL_HOTKEY_BASE + i as i32,
                         g.win32_mods(),
                         g.vk,
                     );
+                    if act == HotkeyAction::ToggleWindow {
+                        if ok {
+                            self.main_hotkey_via_reg = true;
+                            MAIN_HK_HOOK_ARMED.store(false, Ordering::SeqCst);
+                        } else {
+                            // Dual-track fallback: if another app claimed Alt+V (or custom main hotkey),
+                            // arm lightweight WH_KEYBOARD_LL fallback so toggling NEVER silently breaks!
+                            self.main_hotkey_via_reg = false;
+                            let mods_mask = u32::from(g.ctrl)
+                                | (u32::from(g.alt) << 1)
+                                | (u32::from(g.shift) << 2)
+                                | (u32::from(g.win) << 3);
+                            MAIN_HK_MODS.store(mods_mask, Ordering::SeqCst);
+                            MAIN_HK_VK.store(g.vk, Ordering::SeqCst);
+                            MAIN_HK_HELD.store(false, Ordering::SeqCst);
+                            MAIN_HK_HOOK_ARMED.store(true, Ordering::SeqCst);
+                        }
+                    }
                 }
             }
         }
@@ -1028,8 +1294,8 @@ impl WindowHost {
                 self.win_v_via_reg = false;
                 WIN_V_HOOK_ARMED.store(true, Ordering::SeqCst);
             }
-            self.sync_kb_hook();
         }
+        self.sync_kb_hook();
     }
 
     fn start_recording_hotkey(&mut self, action: HotkeyAction) {
@@ -1947,7 +2213,8 @@ impl WindowHost {
                 | UiAction::SliderOpacity
                 | UiAction::SliderSidebarEdgeDelay
                 | UiAction::SliderSidebarHeight
-                | UiAction::SliderFontSize => true,
+                | UiAction::SliderFontSize
+                | UiAction::Scrollbar(_) => true,
                 _ => false,
             },
         }
@@ -2126,8 +2393,130 @@ impl WindowHost {
         }
     }
 
+    fn start_scrollbar_drag(&mut self, target: ScrollbarTarget, dip_y: f32) {
+        let Some(sb) = self.state.scrollbar_by_target(target) else {
+            return;
+        };
+        self.snap_open_anim_if_active();
+        self.cancel_hover_preview();
+        self.in_modal_dialog = true;
+        self.activate_for_uipi_drag_if_needed();
+        let start_scroll_y = self.state.get_scroll_y(target);
+        let (grab_offset_y, immediate_jump) = resolve_scrollbar_mousedown(&sb, dip_y);
+        let uipi_no_async_key = unsafe { !is_primary_mouse_down() };
+        self.active_scrollbar = Some(ActiveScrollbarDrag {
+            target,
+            track: sb.track,
+            thumb_h: sb.thumb_rect.h,
+            grab_offset_y,
+            max_scroll: sb.max_scroll,
+            start_scroll_y,
+            uipi_no_async_key,
+        });
+        self.state.dragging_scrollbar = Some(target);
+        if let Some(jump_y) = immediate_jump {
+            self.state.set_scroll_y(target, jump_y);
+        }
+        unsafe {
+            let _ = SetCapture(self.hwnd);
+            let _ = SetTimer(self.hwnd, TIMER_DRAG_TRACK, 8, None);
+            if let Ok(cur) = LoadCursorW(None, IDC_ARROW) {
+                let _ = SetCursor(cur);
+            }
+        }
+        if self.uses_layered_surface() {
+            self.paint();
+            unsafe {
+                let _ = ValidateRect(self.hwnd, None);
+            }
+        } else {
+            self.invalidate();
+        }
+    }
+
+    fn update_scrollbar_drag_at(&mut self, screen_pt: POINT) {
+        let Some(sb) = self.active_scrollbar else {
+            return;
+        };
+        let Some(wr) = get_window_rect(self.hwnd) else {
+            return;
+        };
+        let cursor_dip_y = (screen_pt.y - wr.top) as f32 / self.dpi_scale;
+        let next_y = compute_scrollbar_scroll_y(
+            sb.track.y,
+            sb.track.h,
+            sb.thumb_h,
+            sb.max_scroll,
+            cursor_dip_y,
+            sb.grab_offset_y,
+        );
+        let prev_y = self.state.get_scroll_y(sb.target);
+        if (next_y - prev_y).abs() >= 0.25 {
+            self.state.set_scroll_y(sb.target, next_y);
+            if self.uses_layered_surface() {
+                self.paint();
+                unsafe {
+                    let _ = ValidateRect(self.hwnd, None);
+                }
+            } else {
+                self.invalidate();
+            }
+        }
+    }
+
+    fn finish_scrollbar_drag(&mut self, commit: bool) {
+        let Some(sb) = self.active_scrollbar.take() else {
+            return;
+        };
+        self.state.dragging_scrollbar = None;
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_DRAG_TRACK);
+            let _ = ReleaseCapture();
+        }
+        if !commit {
+            self.state.set_scroll_y(sb.target, sb.start_scroll_y);
+        }
+        self.restore_after_uipi_drag();
+        self.in_modal_dialog = false;
+        self.prev_mouse_down = unsafe { is_any_mouse_button_down() };
+        if self.visible {
+            if self.uses_layered_surface() {
+                self.paint();
+                unsafe {
+                    let _ = ValidateRect(self.hwnd, None);
+                }
+            } else {
+                self.invalidate();
+            }
+        }
+    }
+
     fn tick_drag_track(&mut self) {
         unsafe {
+            if let Some(sb) = self.active_scrollbar {
+                let esc = (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000) != 0;
+                match eval_drag_track_tick(
+                    sb.uipi_no_async_key,
+                    is_primary_mouse_down(),
+                    esc,
+                    is_secondary_mouse_down(),
+                ) {
+                    DragTickAction::Commit => {
+                        self.finish_scrollbar_drag(true);
+                        return;
+                    }
+                    DragTickAction::Cancel => {
+                        self.finish_scrollbar_drag(false);
+                        return;
+                    }
+                    DragTickAction::Continue => {}
+                }
+                if let Some(pt) = get_cursor_pos() {
+                    self.update_scrollbar_drag_at(pt);
+                }
+                return;
+            }
+
             if let Some(mv) = self.active_window_move {
                 let esc = (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000) != 0;
                 match eval_drag_track_tick(
@@ -2197,6 +2586,7 @@ impl WindowHost {
             && self.state.overlay == ActiveOverlay::None
             && !(self.uses_compact_layout() && self.state.sidebar_view != SidebarView::Clipboard)
             && self.state.dragging_slider.is_none()
+            && self.active_scrollbar.is_none()
             && self.drag_candidate.is_none()
             && self.state.card_reorder.is_none()
             && self.active_window_move.is_none()
@@ -2822,8 +3212,9 @@ impl WindowHost {
     }
 
     fn sync_kb_hook(&mut self) {
-        let need_hook =
-            KB_HOOK_ARMED.load(Ordering::SeqCst) || WIN_V_HOOK_ARMED.load(Ordering::SeqCst);
+        let need_hook = KB_HOOK_ARMED.load(Ordering::SeqCst)
+            || WIN_V_HOOK_ARMED.load(Ordering::SeqCst)
+            || MAIN_HK_HOOK_ARMED.load(Ordering::SeqCst);
         if need_hook {
             ACTIVE_KB_HOOK_HWND.store(self.hwnd.0 as isize, Ordering::SeqCst);
             if self.kb_hook.is_some() {
@@ -2868,6 +3259,8 @@ impl WindowHost {
         WIN_V_HOOK_ARMED.store(false, Ordering::SeqCst);
         WIN_V_HELD.store(false, Ordering::SeqCst);
         WIN_V_SUPPRESS_START.store(false, Ordering::SeqCst);
+        MAIN_HK_HOOK_ARMED.store(false, Ordering::SeqCst);
+        MAIN_HK_HELD.store(false, Ordering::SeqCst);
         self.sync_kb_hook();
     }
 
@@ -2987,6 +3380,18 @@ impl WindowHost {
     }
 
     fn show_window_ex(&mut self, open_settings: bool, arm_kb_nav: bool) {
+        // Always cancel any stale drag/resize/close animation before presenting so show NEVER stalls!
+        self.window_anim = None;
+        stop_vsync_anim_pacer(self.hwnd);
+        self.finish_active_resize(false);
+        self.finish_window_move(true);
+        self.finish_scrollbar_drag(true);
+        self.cancel_alt_drag_paste(false);
+        self.drag_candidate = None;
+        self.pending_multi_toggle = None;
+        self.pending_single_click_paste = None;
+        self.in_modal_dialog = false;
+
         let fg = record_foreground_window();
         if !fg.0.is_null() && fg != self.hwnd {
             self.state.target_hwnd = fg;
@@ -3031,7 +3436,9 @@ impl WindowHost {
         self.ensure_noactivate_style();
 
         let anim_enabled = self.state.settings_mgr.settings.enable_window_animations;
-        let was_visible = self.visible && unsafe { !IsIconic(self.hwnd).as_bool() };
+        let was_visible = self.visible
+            && unsafe { IsWindowVisible(self.hwnd).as_bool() && !IsIconic(self.hwnd).as_bool() };
+        let exact_sz = Some((w.max(1) as u32, h.max(1) as u32));
 
         unsafe {
             let _ = KillTimer(self.hwnd, TIMER_IDLE_TRIM);
@@ -3042,7 +3449,7 @@ impl WindowHost {
                         // SW_SHOWNOACTIVATE guarantees the active foreground app NEVER loses focus!
                         let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, off_x, y, w, h, SWP_NOACTIVATE);
                         if self.uses_layered_surface() {
-                            self.paint();
+                            self.paint_with_opts(Some(POINT { x: off_x, y }), exact_sz, 255, false);
                             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
                         } else {
                             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
@@ -3058,13 +3465,13 @@ impl WindowHost {
                             duration_ms: 145.0,
                             hide_on_finish: false,
                         });
-                        start_vsync_anim_pacer(self.hwnd);
+                        self.anim_gen = start_vsync_anim_pacer(self.hwnd);
                     } else {
                         self.window_anim = None;
-                        stop_vsync_anim_pacer();
+                        stop_vsync_anim_pacer(self.hwnd);
                         let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, target_x, y, w, h, SWP_NOACTIVATE);
                         if self.uses_layered_surface() {
-                            self.paint();
+                            self.paint_with_opts(Some(POINT { x: target_x, y }), exact_sz, 255, false);
                             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
                         } else {
                             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
@@ -3075,30 +3482,36 @@ impl WindowHost {
                 }
                 HostWindowMode::Cursor => {
                     self.window_anim = None;
-                    stop_vsync_anim_pacer();
+                    stop_vsync_anim_pacer(self.hwnd);
                     let lift_px = (10.0 * self.dpi_scale).round() as i32;
                     if !was_visible && anim_enabled {
                         let start_y = y + lift_px;
                         let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, target_x, start_y, w, h, SWP_NOACTIVATE);
-                        // Pre-render Direct2D ONCE at alpha=0 -> hardware UpdateLayeredWindow animates Y + alpha at 120FPS!
-                        self.paint_with_alpha(Some(POINT { x: target_x, y: start_y }), 0);
+                        // Start at subtle visible alpha=24 (never invisible 0) with exact target size
+                        self.paint_with_opts(Some(POINT { x: target_x, y: start_y }), exact_sz, 24, false);
                         let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
                         let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, target_x, start_y, w, h, SWP_NOACTIVATE);
                         let _ = ValidateRect(self.hwnd, None);
-                        self.window_anim = Some(WindowAnim::PopoverFade {
-                            x: target_x,
-                            start_y,
-                            target_y: y,
-                            start_alpha: 0,
-                            target_alpha: 255,
-                            started_at: Instant::now(),
-                            duration_ms: 110.0,
-                            hide_on_finish: false,
-                        });
-                        start_vsync_anim_pacer(self.hwnd);
+                        if self.last_layered_ok && self.layered.is_some() {
+                            self.window_anim = Some(WindowAnim::PopoverFade {
+                                x: target_x,
+                                start_y,
+                                target_y: y,
+                                start_alpha: 24,
+                                target_alpha: 255,
+                                started_at: Instant::now(),
+                                duration_ms: 110.0,
+                                hide_on_finish: false,
+                            });
+                            self.anim_gen = start_vsync_anim_pacer(self.hwnd);
+                        } else {
+                            // Safety fallback: immediately show at full opacity if layered present failed
+                            let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, target_x, y, w, h, SWP_NOACTIVATE);
+                            self.paint_with_opts(Some(POINT { x: target_x, y }), exact_sz, 255, false);
+                        }
                     } else {
                         let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, target_x, y, w, h, SWP_NOACTIVATE);
-                        self.paint();
+                        self.paint_with_opts(Some(POINT { x: target_x, y }), exact_sz, 255, false);
                         let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
                         let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, target_x, y, w, h, SWP_NOACTIVATE);
                         let _ = ValidateRect(self.hwnd, None);
@@ -3106,7 +3519,7 @@ impl WindowHost {
                 }
                 HostWindowMode::Centered => {
                     self.window_anim = None;
-                    stop_vsync_anim_pacer();
+                    stop_vsync_anim_pacer(self.hwnd);
                     let was_iconic = IsIconic(self.hwnd).as_bool();
                     if was_iconic {
                         let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
@@ -3115,24 +3528,29 @@ impl WindowHost {
                     if !was_visible && anim_enabled {
                         let start_y = y + lift_px;
                         let _ = SetWindowPos(self.hwnd, HWND_TOP, target_x, start_y, w, h, SWP_NOACTIVATE);
-                        self.paint_with_alpha(Some(POINT { x: target_x, y: start_y }), 0);
+                        self.paint_with_opts(Some(POINT { x: target_x, y: start_y }), exact_sz, 24, false);
                         let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
                         let _ = SetWindowPos(self.hwnd, HWND_TOP, target_x, start_y, w, h, SWP_NOACTIVATE);
                         let _ = ValidateRect(self.hwnd, None);
-                        self.window_anim = Some(WindowAnim::PopoverFade {
-                            x: target_x,
-                            start_y,
-                            target_y: y,
-                            start_alpha: 0,
-                            target_alpha: 255,
-                            started_at: Instant::now(),
-                            duration_ms: 120.0,
-                            hide_on_finish: false,
-                        });
-                        start_vsync_anim_pacer(self.hwnd);
+                        if self.last_layered_ok && self.layered.is_some() {
+                            self.window_anim = Some(WindowAnim::PopoverFade {
+                                x: target_x,
+                                start_y,
+                                target_y: y,
+                                start_alpha: 24,
+                                target_alpha: 255,
+                                started_at: Instant::now(),
+                                duration_ms: 120.0,
+                                hide_on_finish: false,
+                            });
+                            self.anim_gen = start_vsync_anim_pacer(self.hwnd);
+                        } else {
+                            let _ = SetWindowPos(self.hwnd, HWND_TOP, target_x, y, w, h, SWP_NOACTIVATE);
+                            self.paint_with_opts(Some(POINT { x: target_x, y }), exact_sz, 255, false);
+                        }
                     } else {
                         let _ = SetWindowPos(self.hwnd, HWND_TOP, target_x, y, w, h, SWP_NOACTIVATE);
-                        self.paint();
+                        self.paint_with_opts(Some(POINT { x: target_x, y }), exact_sz, 255, false);
                         let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
                         let _ = SetWindowPos(self.hwnd, HWND_TOP, target_x, y, w, h, SWP_NOACTIVATE);
                         let _ = ValidateRect(self.hwnd, None);
@@ -3175,13 +3593,41 @@ impl WindowHost {
     }
 
     fn hide_window(&mut self, animate: bool) {
-        if !self.visible {
+        let os_visible = unsafe { IsWindowVisible(self.hwnd).as_bool() };
+        if !self.visible && !os_visible && self.window_anim.is_none() {
             return;
         }
+        // Compute current alpha if interrupting an active open fade so close animation starts cleanly
+        let current_alpha: u8 = match self.window_anim {
+            Some(WindowAnim::PopoverFade {
+                start_alpha,
+                target_alpha,
+                started_at,
+                duration_ms,
+                hide_on_finish: false,
+                ..
+            }) => {
+                let t = (started_at.elapsed().as_secs_f32() * 1000.0 / duration_ms).clamp(0.0, 1.0);
+                let eased = 1.0 - (1.0 - t).powi(3);
+                (start_alpha as f32 + (target_alpha as f32 - start_alpha as f32) * eased)
+                    .round()
+                    .clamp(0.0, 255.0) as u8
+            }
+            _ => 255,
+        };
+        self.window_anim = None;
+        stop_vsync_anim_pacer(self.hwnd);
+
         self.cancel_recording_hotkey();
         self.cancel_hover_preview();
+        self.finish_active_resize(false);
         self.finish_card_reorder(false);
         self.finish_window_move(true);
+        self.finish_scrollbar_drag(true);
+        self.cancel_alt_drag_paste(false);
+        self.drag_candidate = None;
+        self.pending_multi_toggle = None;
+        self.in_modal_dialog = false;
         self.state.focused = FocusedField::None;
         self.state.dragging_slider = None;
         self.hover_pt = None;
@@ -3198,7 +3644,8 @@ impl WindowHost {
             let _ = KillTimer(self.hwnd, TIMER_DRAG_AUTOSCROLL);
         }
 
-        let anim_enabled = animate && self.state.settings_mgr.settings.enable_window_animations;
+        let anim_enabled =
+            animate && os_visible && self.state.settings_mgr.settings.enable_window_animations;
         if anim_enabled && self.is_sidebar_mode() {
             let (_, off_x, target_x, y, _w, _h) = self.compute_target_geometry();
             let cur_x = get_window_rect(self.hwnd).map(|r| r.left).unwrap_or(target_x);
@@ -3210,22 +3657,27 @@ impl WindowHost {
                 duration_ms: 115.0,
                 hide_on_finish: true,
             });
-            start_vsync_anim_pacer(self.hwnd);
+            self.anim_gen = start_vsync_anim_pacer(self.hwnd);
             self.visible = false;
-        } else if anim_enabled && !self.is_sidebar_mode() && self.layered.is_some() {
+        } else if anim_enabled
+            && !self.is_sidebar_mode()
+            && self.layered.is_some()
+            && self.last_layered_ok
+            && current_alpha > 20
+        {
             if let Some(wr) = get_window_rect(self.hwnd) {
                 let drop_px = (6.0 * self.dpi_scale).round() as i32;
                 self.window_anim = Some(WindowAnim::PopoverFade {
                     x: wr.left,
                     start_y: wr.top,
                     target_y: wr.top + drop_px,
-                    start_alpha: 255,
+                    start_alpha: current_alpha,
                     target_alpha: 0,
                     started_at: Instant::now(),
                     duration_ms: 80.0,
                     hide_on_finish: true,
                 });
-                start_vsync_anim_pacer(self.hwnd);
+                self.anim_gen = start_vsync_anim_pacer(self.hwnd);
                 self.visible = false;
             } else {
                 self.finish_hide_cleanup();
@@ -3238,11 +3690,12 @@ impl WindowHost {
     fn finish_hide_cleanup(&mut self) {
         self.cancel_hover_preview();
         self.window_anim = None;
-        stop_vsync_anim_pacer();
+        stop_vsync_anim_pacer(self.hwnd);
         self.uninstall_outside_mouse_hook();
         self.uninstall_noactivate_kb_hook();
         self.drag_restore_fg = None;
         self.pending_single_click_paste = None;
+        self.in_modal_dialog = false;
         self.ensure_noactivate_style();
         self.visible = false;
         self.last_hide_at = Instant::now();
@@ -3269,7 +3722,7 @@ impl WindowHost {
                 ..
             } => {
                 self.window_anim = None;
-                stop_vsync_anim_pacer();
+                stop_vsync_anim_pacer(self.hwnd);
                 unsafe {
                     let _ = SetWindowPos(
                         self.hwnd,
@@ -3290,9 +3743,11 @@ impl WindowHost {
                 ..
             } => {
                 self.window_anim = None;
-                stop_vsync_anim_pacer();
+                stop_vsync_anim_pacer(self.hwnd);
                 if let Some(ref surf) = self.layered {
                     let _ = surf.present_at(self.hwnd, Some(POINT { x, y: target_y }), target_alpha);
+                } else {
+                    self.paint();
                 }
             }
             _ => {}
@@ -3303,12 +3758,18 @@ impl WindowHost {
     /// NEVER retracts to the system tray). When `activate_next` is false (e.g. clicking outside onto
     /// another app), uses `SW_SHOWMINNOACTIVE` so focus of the user's clicked window is never disturbed.
     fn minimize_centered_to_taskbar(&mut self, activate_next: bool) {
-        if !self.is_centered_mode() || !self.visible {
+        let os_visible = unsafe { IsWindowVisible(self.hwnd).as_bool() };
+        if !self.is_centered_mode() || (!self.visible && !os_visible) {
             return;
         }
-        self.snap_open_anim_if_active();
+        self.window_anim = None;
+        stop_vsync_anim_pacer(self.hwnd);
         self.cancel_recording_hotkey();
         self.cancel_hover_preview();
+        self.finish_active_resize(false);
+        self.finish_window_move(true);
+        self.finish_scrollbar_drag(true);
+        self.cancel_alt_drag_paste(false);
         self.state.focused = FocusedField::None;
         self.state.dragging_slider = None;
         self.hover_pt = None;
@@ -3347,17 +3808,48 @@ impl WindowHost {
     }
 
     fn toggle_window(&mut self, from_hotkey: bool) {
-        let iconic = unsafe { IsIconic(self.hwnd).as_bool() };
-        if !self.is_centered_mode() {
-            if self.visible && !iconic {
-                self.hide_window(true);
-            } else {
-                self.show_window_ex(false, from_hotkey);
-            }
-        } else if self.visible && !iconic && is_window_above_foreground(self.hwnd) {
-            self.minimize_centered_to_taskbar(false);
+        // Filter <75ms duplicate hotkey triggers (mechanical bounce or dual-source WM_HOTKEY/hook)
+        // so a single Alt+V never accidentally opens-then-immediately-closes!
+        if from_hotkey && self.last_toggle_at.elapsed().as_millis() < 75 {
+            return;
+        }
+        self.last_toggle_at = Instant::now();
+
+        let (os_visible, iconic) = unsafe {
+            (
+                IsWindowVisible(self.hwnd).as_bool(),
+                IsIconic(self.hwnd).as_bool(),
+            )
+        };
+        let anim_hiding = matches!(
+            self.window_anim,
+            Some(WindowAnim::SidebarSlide { hide_on_finish: true, .. })
+                | Some(WindowAnim::PopoverFade { hide_on_finish: true, .. })
+        );
+        let anim_showing = matches!(
+            self.window_anim,
+            Some(WindowAnim::SidebarSlide { hide_on_finish: false, .. })
+                | Some(WindowAnim::PopoverFade { hide_on_finish: false, .. })
+        );
+        let is_centered = self.is_centered_mode();
+        let above_fg = if is_centered {
+            is_window_above_foreground(self.hwnd)
         } else {
-            self.show_window_ex(false, from_hotkey);
+            true
+        };
+
+        match decide_toggle_action(
+            is_centered,
+            self.visible,
+            os_visible,
+            iconic,
+            anim_hiding,
+            anim_showing,
+            above_fg,
+        ) {
+            ToggleDecision::Show => self.show_window_ex(false, from_hotkey),
+            ToggleDecision::Hide => self.hide_window(true),
+            ToggleDecision::MinimizeCentered => self.minimize_centered_to_taskbar(false),
         }
     }
 
@@ -3406,7 +3898,7 @@ impl WindowHost {
 
     fn step_window_anim(&mut self) {
         let Some(anim) = self.window_anim else {
-            stop_vsync_anim_pacer();
+            stop_vsync_anim_pacer(self.hwnd);
             return;
         };
         match anim {
@@ -3437,7 +3929,7 @@ impl WindowHost {
                         self.finish_hide_cleanup();
                     } else {
                         self.window_anim = None;
-                        stop_vsync_anim_pacer();
+                        stop_vsync_anim_pacer(self.hwnd);
                     }
                 }
             }
@@ -3464,14 +3956,35 @@ impl WindowHost {
                     .round()
                     .clamp(0.0, 255.0) as u8;
                 if let Some(ref surf) = self.layered {
-                    let _ = surf.present_at(self.hwnd, Some(POINT { x, y: cur_y }), cur_a);
+                    if surf
+                        .present_at(self.hwnd, Some(POINT { x, y: cur_y }), cur_a)
+                        .is_err()
+                    {
+                        if hide_on_finish {
+                            self.finish_hide_cleanup();
+                        } else {
+                            self.window_anim = None;
+                            stop_vsync_anim_pacer(self.hwnd);
+                            self.paint();
+                        }
+                        return;
+                    }
+                } else {
+                    if hide_on_finish {
+                        self.finish_hide_cleanup();
+                    } else {
+                        self.window_anim = None;
+                        stop_vsync_anim_pacer(self.hwnd);
+                        self.paint();
+                    }
+                    return;
                 }
                 if t >= 1.0 {
                     if hide_on_finish {
                         self.finish_hide_cleanup();
                     } else {
                         self.window_anim = None;
-                        stop_vsync_anim_pacer();
+                        stop_vsync_anim_pacer(self.hwnd);
                     }
                 }
             }
@@ -3482,6 +3995,7 @@ impl WindowHost {
         if !self.visible
             || self.in_modal_dialog
             || self.state.dragging_slider.is_some()
+            || self.active_scrollbar.is_some()
             || self.drag_candidate.is_some()
         {
             return;
@@ -3518,6 +4032,7 @@ impl WindowHost {
         if !self.is_sidebar_mode()
             || self.in_modal_dialog
             || self.state.dragging_slider.is_some()
+            || self.active_scrollbar.is_some()
             || self.drag_candidate.is_some()
             || self.state.card_reorder.is_some()
         {
@@ -5257,6 +5772,7 @@ impl WindowHost {
                 self.state.memory_text = get_formatted_memory_usage();
                 self.state.set_toast(self.state.memory_text.clone());
             }
+            UiAction::Scrollbar(_) => {}
         }
         self.invalidate();
     }
@@ -5301,10 +5817,6 @@ impl WindowHost {
         self.paint_with_opts(None, None, 255, false);
     }
 
-    fn paint_with_alpha(&mut self, pos_override: Option<POINT>, master_alpha: u8) {
-        self.paint_with_opts(pos_override, None, master_alpha, false);
-    }
-
     fn paint_with_opts(
         &mut self,
         pos_override: Option<POINT>,
@@ -5342,6 +5854,7 @@ impl WindowHost {
         let dip_h = px_h as f32 / self.dpi_scale;
         let use_compact = self.uses_compact_layout();
         let use_layered = self.uses_layered_surface();
+        self.state.has_right_resize_edge = !self.is_sidebar_mode() || self.active_dock_left;
 
         if use_layered {
             // TRUE per-pixel 32bpp premultiplied alpha via UpdateLayeredWindow(ULW_ALPHA):
@@ -5446,6 +5959,7 @@ unsafe extern "system" fn main_wnd_proc(
                     || h.in_modal_dialog
                     || h.window_anim.is_some()
                     || h.state.dragging_slider.is_some()
+                    || h.active_scrollbar.is_some()
                     || h.drag_candidate.is_some()
                     || h.state.card_reorder.is_some()
                     || h.active_window_move.is_some()
@@ -5457,60 +5971,31 @@ unsafe extern "system" fn main_wnd_proc(
                 if let Some(wr) = get_window_rect(hwnd) {
                     let sx = (lparam.0 & 0xFFFF) as i16 as i32;
                     let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-                    let edge = (8.0 * h.dpi_scale).round().max(7.0) as i32;
-                    let corner = (15.0 * h.dpi_scale).round().max(13.0) as i32;
-
-                    if h.is_sidebar_mode() {
-                        if h.active_dock_left {
-                            if wr.right - sx <= edge && sx <= wr.right {
-                                return LRESULT(HTRIGHT as isize);
-                            }
-                        } else if sx - wr.left <= edge && sx >= wr.left {
-                            return LRESULT(HTLEFT as isize);
-                        }
-                        return LRESULT(HTCLIENT as isize);
-                    }
-
-                    // Centered & Cursor modes: full 4-edge + 4-corner native Win32 resize
-                    let on_l = sx - wr.left <= edge;
-                    let on_r = wr.right - sx <= edge;
-                    let on_t = sy - wr.top <= edge;
-                    let on_b = wr.bottom - sy <= edge;
-                    let near_l = sx - wr.left <= corner;
-                    let near_r = wr.right - sx <= corner;
-                    let near_t = sy - wr.top <= corner;
-                    let near_b = wr.bottom - sy <= corner;
-
-                    if near_l && near_t && (on_l || on_t) {
-                        return LRESULT(HTTOPLEFT as isize);
-                    }
-                    if near_r && near_t && (on_r || on_t) {
-                        return LRESULT(HTTOPRIGHT as isize);
-                    }
-                    if near_l && near_b && (on_l || on_b) {
-                        return LRESULT(HTBOTTOMLEFT as isize);
-                    }
-                    if near_r && near_b && (on_r || on_b) {
-                        return LRESULT(HTBOTTOMRIGHT as isize);
-                    }
-                    if on_l {
-                        return LRESULT(HTLEFT as isize);
-                    }
-                    if on_r {
-                        return LRESULT(HTRIGHT as isize);
-                    }
-                    if on_t {
-                        return LRESULT(HTTOP as isize);
-                    }
-                    if on_b {
-                        return LRESULT(HTBOTTOM as isize);
-                    }
+                    let dip_x = (sx - wr.left) as f32 / h.dpi_scale;
+                    let dip_y = (sy - wr.top) as f32 / h.dpi_scale;
+                    let on_scrollbar = h.state.hit_test_scrollbar(dip_x, dip_y).is_some();
+                    let ht = hit_test_window_nc(
+                        wr,
+                        sx,
+                        sy,
+                        h.dpi_scale,
+                        h.is_sidebar_mode(),
+                        h.active_dock_left,
+                        on_scrollbar,
+                    );
+                    return LRESULT(ht as isize);
                 }
             }
             LRESULT(HTCLIENT as isize)
         }
         WM_SETCURSOR => {
             if let Some(h) = get_host(hwnd) {
+                if h.active_scrollbar.is_some() {
+                    if let Ok(cur) = LoadCursorW(None, IDC_ARROW) {
+                        let _ = SetCursor(cur);
+                    }
+                    return LRESULT(1);
+                }
                 if let Some(rz) = h.active_resize {
                     if let Ok(cur) = LoadCursorW(None, cursor_for_resize_ht(rz.edge)) {
                         let _ = SetCursor(cur);
@@ -5759,6 +6244,7 @@ unsafe extern "system" fn main_wnd_proc(
                     h.cancel_hover_preview();
                     h.finish_card_reorder(false);
                     h.finish_window_move(true);
+                    h.finish_scrollbar_drag(true);
                     h.state.focused = FocusedField::None;
                     h.state.dragging_slider = None;
                     h.hover_pt = None;
@@ -5917,6 +6403,7 @@ unsafe extern "system" fn main_wnd_proc(
                         }
                     }
                     TIMER_DRAG_TRACK => h.tick_drag_track(),
+                    TIMER_ANIM_WATCHDOG => h.step_window_anim(),
                     _ => {}
                 }
             }
@@ -5940,35 +6427,39 @@ unsafe extern "system" fn main_wnd_proc(
                         }
                         h.invalidate();
                     }
-                } else if h.visible && !h.in_modal_dialog {
-                    h.ensure_noactivate_style();
-                    if !h.is_centered_mode() {
-                        if !h.state.is_pinned
-                            && h.state.overlay == ActiveOverlay::None
-                            && h.shown_at.elapsed().as_millis() >= 180
-                        {
-                            h.hide_window(true);
-                        }
-                    } else {
-                        // In Win32 WM_ACTIVATE(WA_INACTIVE), lParam is NULL when switching to another process
-                        // (including Explorer Taskbar); fall back to GetForegroundWindow() to detect Taskbar clicks!
-                        let other_hwnd = HWND(lparam.0 as *mut _);
-                        let fg_hwnd = if !other_hwnd.0.is_null() {
-                            other_hwnd
+                } else {
+                    // Always restore global hotkeys (e.g. Alt+V) immediately if focus leaves while recording!
+                    h.cancel_recording_hotkey();
+                    if h.visible && !h.in_modal_dialog {
+                        h.ensure_noactivate_style();
+                        if !h.is_centered_mode() {
+                            if !h.state.is_pinned
+                                && h.state.overlay == ActiveOverlay::None
+                                && h.shown_at.elapsed().as_millis() >= 180
+                            {
+                                h.hide_window(true);
+                            }
                         } else {
-                            GetForegroundWindow()
-                        };
-                        let iconic = IsIconic(hwnd).as_bool();
-                        let has_overlay = h.state.overlay != ActiveOverlay::None;
-                        // In Centered mode, clicking outside with HideOnDeactivate ON minimizes cleanly to the
-                        // Windows Taskbar (SW_SHOWMINNOACTIVE) instead of retracting to the system tray!
-                        if h.state.settings_mgr.settings.hide_on_deactivate
-                            && !iconic
-                            && !has_overlay
-                            && !is_taskbar_window(fg_hwnd)
-                            && h.shown_at.elapsed().as_millis() >= 350
-                        {
-                            h.minimize_centered_to_taskbar(false);
+                            // In Win32 WM_ACTIVATE(WA_INACTIVE), lParam is NULL when switching to another process
+                            // (including Explorer Taskbar); fall back to GetForegroundWindow() to detect Taskbar clicks!
+                            let other_hwnd = HWND(lparam.0 as *mut _);
+                            let fg_hwnd = if !other_hwnd.0.is_null() {
+                                other_hwnd
+                            } else {
+                                GetForegroundWindow()
+                            };
+                            let iconic = IsIconic(hwnd).as_bool();
+                            let has_overlay = h.state.overlay != ActiveOverlay::None;
+                            // In Centered mode, clicking outside with HideOnDeactivate ON minimizes cleanly to the
+                            // Windows Taskbar (SW_SHOWMINNOACTIVE) instead of retracting to the system tray!
+                            if h.state.settings_mgr.settings.hide_on_deactivate
+                                && !iconic
+                                && !has_overlay
+                                && !is_taskbar_window(fg_hwnd)
+                                && h.shown_at.elapsed().as_millis() >= 350
+                            {
+                                h.minimize_centered_to_taskbar(false);
+                            }
                         }
                     }
                 }
@@ -5996,6 +6487,24 @@ unsafe extern "system" fn main_wnd_proc(
                     };
                     let _ = TrackMouseEvent(&mut tme);
                     h.tracking_mouse = true;
+                }
+
+                // Active vertical scrollbar drag (125Hz kernel-tracked, works across WS_EX_NOACTIVATE & UIPI)
+                if h.active_scrollbar.is_some() {
+                    let mk_lbtn = (wparam.0 & 0x0001) != 0;
+                    if !mk_lbtn {
+                        h.finish_scrollbar_drag(true);
+                        return LRESULT(0);
+                    }
+                    let esc = (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000) != 0;
+                    if esc {
+                        h.finish_scrollbar_drag(false);
+                        return LRESULT(0);
+                    }
+                    if let Some(pt) = get_cursor_pos() {
+                        h.update_scrollbar_drag_at(pt);
+                    }
+                    return LRESULT(0);
                 }
 
                 // Active native zero-focus-steal window move (header or any blank area in Centered/Cursor modes!)
@@ -6191,6 +6700,10 @@ unsafe extern "system" fn main_wnd_proc(
                         h.cancel_recording_hotkey();
                     }
                     match act {
+                        UiAction::Scrollbar(target) => {
+                            h.start_scrollbar_drag(target, dip_y);
+                            return LRESULT(0);
+                        }
                         UiAction::SliderBrightness
                         | UiAction::SliderVolume
                         | UiAction::SliderOpacity
@@ -6312,6 +6825,10 @@ unsafe extern "system" fn main_wnd_proc(
         }
         WM_LBUTTONUP => {
             if let Some(h) = get_host(hwnd) {
+                if h.active_scrollbar.is_some() {
+                    h.finish_scrollbar_drag(true);
+                    return LRESULT(0);
+                }
                 if h.active_window_move.is_some() {
                     h.finish_window_move(true);
                     return LRESULT(0);
@@ -6375,6 +6892,10 @@ unsafe extern "system" fn main_wnd_proc(
         WM_RBUTTONDOWN => {
             if let Some(h) = get_host(hwnd) {
                 h.pending_single_click_paste = None;
+                if h.active_scrollbar.is_some() {
+                    h.finish_scrollbar_drag(false);
+                    return LRESULT(0);
+                }
                 if h.active_window_move.is_some() {
                     h.finish_window_move(false);
                     return LRESULT(0);
@@ -6401,6 +6922,11 @@ unsafe extern "system" fn main_wnd_proc(
                 // SetCapture as soon as the cursor leaves the window rect; keep move/resize alive via
                 // 125Hz TIMER_DRAG_TRACK as long as the left mouse button is still physically held!
                 let lbtn = is_primary_mouse_down();
+                if let Some(sb) = h.active_scrollbar {
+                    if !sb.uipi_no_async_key && !lbtn {
+                        h.finish_scrollbar_drag(true);
+                    }
+                }
                 if let Some(mv) = h.active_window_move {
                     if !mv.uipi_no_async_key && !lbtn {
                         h.finish_window_move(true);
@@ -6604,6 +7130,10 @@ unsafe extern "system" fn main_wnd_proc(
                 }
 
                 if vk == VK_ESCAPE.0 {
+                    if h.active_scrollbar.is_some() {
+                        h.finish_scrollbar_drag(false);
+                        return LRESULT(0);
+                    }
                     if h.active_window_move.is_some() {
                         h.finish_window_move(false);
                         return LRESULT(0);
@@ -6981,6 +7511,14 @@ unsafe extern "system" fn main_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_SYSCOMMAND => {
+            // Suppress Windows' hidden menu-bar activation loop when pressing Alt while CopyBox has focus;
+            // otherwise DefWindowProcW enters a modal menu state that swallows Alt+V / next keystrokes!
+            if (wparam.0 & 0xFFF0) as u32 == SC_KEYMENU {
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_SYSKEYDOWN => {
             if let Some(h) = get_host(hwnd) {
                 let vk = wparam.0 as u16;
@@ -6994,6 +7532,23 @@ unsafe extern "system" fn main_wnd_proc(
 
                 if h.handle_record_key_event(vk, ctrl, alt, shift, win) {
                     return LRESULT(0);
+                }
+
+                // Direct in-window fallback for the configured ToggleWindow hotkey (e.g. Alt+V) when CopyBox has focus:
+                // guarantees Alt+V ALWAYS closes CopyBox cleanly even if RegisterHotKey was occupied or deferred.
+                if let Some(g) = parse_gesture(&effective_binding(
+                    &h.state.settings_mgr.settings,
+                    HotkeyAction::ToggleWindow,
+                )) {
+                    if g.vk == vk as u32
+                        && g.ctrl == ctrl
+                        && g.alt == alt
+                        && g.shift == shift
+                        && g.win == win
+                    {
+                        h.execute_global_hotkey(HotkeyAction::ToggleWindow);
+                        return LRESULT(0);
+                    }
                 }
 
                 if let Some(act) = match_in_app_hotkey(
@@ -7016,6 +7571,11 @@ unsafe extern "system" fn main_wnd_proc(
                         h.paste_item(&it, shift);
                         return LRESULT(0);
                     }
+                }
+
+                // Swallow bare Alt press inside our borderless window so Windows never beeps or enters menu mode
+                if vk == VK_MENU.0 || vk == VK_LMENU.0 || vk == VK_RMENU.0 {
+                    return LRESULT(0);
                 }
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -7139,6 +7699,7 @@ unsafe extern "system" fn main_wnd_proc(
                     && !IsIconic(hwnd).as_bool()
                     && !h.in_modal_dialog
                     && h.state.dragging_slider.is_none()
+                    && h.active_scrollbar.is_none()
                     && h.shown_at.elapsed().as_millis() >= 180
                 {
                     let should_hide = if !h.is_centered_mode() {
@@ -7172,6 +7733,14 @@ unsafe extern "system" fn main_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_APP_MAIN_HK_TOGGLE => {
+            if let Some(h) = get_host(hwnd) {
+                if h.state.recording_hotkey.is_none() {
+                    h.execute_global_hotkey(HotkeyAction::ToggleWindow);
+                }
+            }
+            LRESULT(0)
+        }
         WM_APP_DROP_EVENT => {
             if let Some(h) = get_host(hwnd) {
                 let events: Vec<DropTargetEvent> = {
@@ -7197,7 +7766,10 @@ unsafe extern "system" fn main_wnd_proc(
         }
         WM_APP_ANIM_TICK => {
             if let Some(h) = get_host(hwnd) {
-                h.step_window_anim();
+                let tick_gen = wparam.0 as u64;
+                if tick_gen == 0 || tick_gen == h.anim_gen {
+                    h.step_window_anim();
+                }
             }
             LRESULT(0)
         }
@@ -7222,7 +7794,8 @@ unsafe extern "system" fn main_wnd_proc(
                 let _ = KillTimer(hwnd, TIMER_DRAG_AUTOSCROLL);
                 let _ = KillTimer(hwnd, TIMER_RESIZE_FLUSH);
                 let _ = KillTimer(hwnd, TIMER_DRAG_TRACK);
-                stop_vsync_anim_pacer();
+                let _ = KillTimer(hwnd, TIMER_ANIM_WATCHDOG);
+                stop_vsync_anim_pacer(hwnd);
                 h.uninstall_outside_mouse_hook();
                 h.uninstall_all_kb_hooks();
                 h.preview_popup.destroy();
@@ -7346,6 +7919,7 @@ pub fn run_app(
             sizemove_start_rect: None,
             active_resize: None,
             active_window_move: None,
+            active_scrollbar: None,
             drag_restore_fg: None,
             dpi_scale: init_dpi_scale,
             hover_pt: None,
@@ -7362,8 +7936,10 @@ pub fn run_app(
             } else {
                 Instant::now() - Duration::from_secs(10)
             },
+            last_toggle_at: Instant::now() - Duration::from_secs(10),
             last_slider_change: Instant::now() - Duration::from_secs(10),
             registered_custom_hotkeys: 0,
+            main_hotkey_via_reg: false,
             win_v_via_reg: false,
             db_dirty: false,
             chrome_dirty: true,
@@ -7372,6 +7948,7 @@ pub fn run_app(
             mouse_hook: None,
             kb_hook: None,
             window_anim: None,
+            anim_gen: 0,
             active_dock_left: init_dock_left,
             preview_popup: PreviewPopup::new(),
             pending_preview_card_id: None,
@@ -7612,7 +8189,7 @@ pub fn run_app(
                 false
             };
             host.state.settings_mgr.settings.cursor_panel_style = orig_cstyle;
-            host.state.settings_mgr.settings.window_mode = orig_mode;
+            host.state.settings_mgr.settings.window_mode = orig_mode.clone();
 
             host.finish_hide_cleanup();
             std::thread::sleep(Duration::from_millis(40));
@@ -7627,16 +8204,36 @@ pub fn run_app(
             host.register_all_hotkeys();
             let win_v_cleanup_ok = !host.win_v_via_reg
                 && !WIN_V_HOOK_ARMED.load(Ordering::SeqCst)
-                && host.kb_hook.is_none();
+                && (host.kb_hook.is_none() || MAIN_HK_HOOK_ARMED.load(Ordering::SeqCst));
+            let main_hk_armed_ok = host.main_hotkey_via_reg
+                || (MAIN_HK_HOOK_ARMED.load(Ordering::SeqCst) && host.kb_hook.is_some());
             host.state.settings_mgr.settings.takeover_win_v = orig_win_v;
             host.register_all_hotkeys();
-            let win_v_takeover_ok = win_v_armed_ok && win_v_cleanup_ok;
+            let win_v_takeover_ok = win_v_armed_ok && win_v_cleanup_ok && main_hk_armed_ok;
+
+            // Live verification of rapid toggle-open & toggle-close state reconciliation (incl. Win+D OS-hide desync)
+            host.state.settings_mgr.settings.window_mode = "Cursor".to_string();
+            host.finish_hide_cleanup();
+            host.toggle_window(false);
+            let opened_ok = host.visible && IsWindowVisible(hwnd).as_bool() && host.last_layered_ok;
+            // Simulate rapid Alt+V close while open animation is still running
+            host.toggle_window(false);
+            host.finish_hide_cleanup();
+            let closed_ok = !host.visible && !IsWindowVisible(hwnd).as_bool();
+            // Simulate Win+D / OS hiding the window while host.visible drifted true -> toggle MUST re-open!
+            host.visible = true;
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            host.toggle_window(false);
+            let desync_reopen_ok = host.visible && IsWindowVisible(hwnd).as_bool();
+            host.finish_hide_cleanup();
+            host.state.settings_mgr.settings.window_mode = orig_mode;
+            let toggle_cycle_ok = opened_ok && closed_ok && desync_reopen_ok;
 
             let post_hide_mb =
                 copybox_win::memory::get_private_working_set_bytes() as f64 / (1024.0 * 1024.0);
 
             let report = format!(
-                "SELF_TEST_OK|cold_start_ms={cold_ms}|idle_mb={idle_mb:.2}|expanded_mb={expanded_mb:.2}|post_hide_mb={post_hide_mb:.2}|clip_listener={clip_ok}|drop_target_ok={drop_target_ok}|cards={}|tags={}|dpi_scale={:.2}|sb_dpi={sb_dpi_x:.1}|sb_px_w={sb_px_w}|sb_dip_w={sb_dip_w:.1}|sb_ulw_ok={sb_ulw_ok}|sb_transp_ulw_ok={sb_transp_ulw_ok}|sb_no_focus_steal={sb_no_focus_steal}|sb_h100={h100}|sb_h75={h75}|sb_height_custom_ok={sb_height_custom_ok}|centered_appwindow={centered_appwindow}|centered_toolwindow={centered_toolwindow}|centered_ulw_ok={centered_layered_ok}|centered_visible={centered_stayed_visible}|centered_no_focus_steal={centered_no_focus_steal}|centered_blur_taskbar_kept={centered_blur_taskbar_kept}|centered_restore_ok={centered_restore_ok}|centered_resize_ok={centered_resize_ok}|blank_drag_move_ok={blank_drag_move_ok}|resize_mem_before_mb={resize_mem_before_mb:.2}|resize_mem_peak_mb={resize_mem_peak_mb:.2}|resize_mem_after_mb={resize_mem_after_mb:.2}|resize_mem_ok={resize_mem_ok}|cursor_toolwindow={cursor_toolwindow}|cursor_topmost={cursor_topmost}|cursor_compact_ulw_ok={cursor_compact_ulw_ok}|cursor_wide_ulw_ok={cursor_wide_ulw_ok}|cursor_no_focus_steal={cursor_no_focus_steal}|resize_limits_ok={resize_limits_ok}|cursor_blank_drag_move_ok={cursor_blank_drag_move_ok}|win_v_takeover_ok={win_v_takeover_ok}",
+                "SELF_TEST_OK|cold_start_ms={cold_ms}|idle_mb={idle_mb:.2}|expanded_mb={expanded_mb:.2}|post_hide_mb={post_hide_mb:.2}|clip_listener={clip_ok}|drop_target_ok={drop_target_ok}|cards={}|tags={}|dpi_scale={:.2}|sb_dpi={sb_dpi_x:.1}|sb_px_w={sb_px_w}|sb_dip_w={sb_dip_w:.1}|sb_ulw_ok={sb_ulw_ok}|sb_transp_ulw_ok={sb_transp_ulw_ok}|sb_no_focus_steal={sb_no_focus_steal}|sb_h100={h100}|sb_h75={h75}|sb_height_custom_ok={sb_height_custom_ok}|centered_appwindow={centered_appwindow}|centered_toolwindow={centered_toolwindow}|centered_ulw_ok={centered_layered_ok}|centered_visible={centered_stayed_visible}|centered_no_focus_steal={centered_no_focus_steal}|centered_blur_taskbar_kept={centered_blur_taskbar_kept}|centered_restore_ok={centered_restore_ok}|centered_resize_ok={centered_resize_ok}|blank_drag_move_ok={blank_drag_move_ok}|resize_mem_before_mb={resize_mem_before_mb:.2}|resize_mem_peak_mb={resize_mem_peak_mb:.2}|resize_mem_after_mb={resize_mem_after_mb:.2}|resize_mem_ok={resize_mem_ok}|cursor_toolwindow={cursor_toolwindow}|cursor_topmost={cursor_topmost}|cursor_compact_ulw_ok={cursor_compact_ulw_ok}|cursor_wide_ulw_ok={cursor_wide_ulw_ok}|cursor_no_focus_steal={cursor_no_focus_steal}|resize_limits_ok={resize_limits_ok}|cursor_blank_drag_move_ok={cursor_blank_drag_move_ok}|win_v_takeover_ok={win_v_takeover_ok}|toggle_cycle_ok={toggle_cycle_ok}",
                 host.state.cards.len(),
                 host.state.custom_tags.len(),
                 host.dpi_scale
@@ -7842,6 +8439,182 @@ mod edge_dwell_tests {
         assert_eq!(
             eval_drag_track_tick(true, false, true, true),
             DragTickAction::Continue
+        );
+    }
+
+    #[test]
+    fn test_scrollbar_takes_priority_over_right_edge_resize_and_scrubs_full_range() {
+        use crate::state::{ScrollbarGeometry, ScrollbarTarget};
+        use crate::widgets::compute_scrollbar_layout;
+
+        // Window: 360x720 DIP at 1.25x DPI (450x900 px), left=100, top=40
+        let dpi = 1.25f32;
+        let wr = RECT {
+            left: 100,
+            top: 40,
+            right: 100 + 450,
+            bottom: 40 + 900,
+        };
+        let track = RectF::new(0.0, 120.0, 360.0, 560.0);
+        let max_scroll = 18_000.0; // ~200+ historical clipboard cards
+
+        let (hit_rect, _track_pill, thumb_idle, thumb_active) =
+            compute_scrollbar_layout(track, 0.0, max_scroll, true)
+                .expect("scrollbar layout must exist when max_scroll > 1");
+
+        // 1. Visual thumb and hit rect stay strictly clear of cards (<=348) and outer 3.5 DIP resize edge (>356.5)
+        assert!(hit_rect.x >= 348.0, "hit_rect must not overlap card area");
+        assert!(
+            hit_rect.x + hit_rect.w <= 356.5 + 0.01,
+            "hit_rect must leave outermost 3.5 DIP border for HTRIGHT"
+        );
+        assert!(
+            thumb_idle.x >= hit_rect.x && thumb_idle.x + thumb_idle.w <= hit_rect.x + hit_rect.w
+        );
+        assert!(
+            thumb_active.x >= hit_rect.x
+                && thumb_active.x + thumb_active.w <= hit_rect.x + hit_rect.w
+        );
+        assert!(
+            thumb_idle.h >= 28.0,
+            "thumb height must stay comfortably grabbable even for huge histories"
+        );
+
+        // 2. Hovering visible scrollbar center in Left-docked Sidebar AND Cursor/Centered mode MUST return HTCLIENT (not HTRIGHT!)
+        let thumb_cx_dip = thumb_idle.x + thumb_idle.w * 0.5;
+        let thumb_cy_dip = thumb_idle.y + thumb_idle.h * 0.5;
+        assert!(hit_rect.contains(thumb_cx_dip, thumb_cy_dip));
+        let sx_thumb = wr.left + (thumb_cx_dip * dpi).round() as i32;
+        let sy_thumb = wr.top + (thumb_cy_dip * dpi).round() as i32;
+        assert_eq!(
+            hit_test_window_nc(wr, sx_thumb, sy_thumb, dpi, true, true, true),
+            HTCLIENT,
+            "Left-docked Sidebar scrollbar must NOT be hijacked by HTRIGHT"
+        );
+        assert_eq!(
+            hit_test_window_nc(wr, sx_thumb, sy_thumb, dpi, false, false, true),
+            HTCLIENT,
+            "Cursor/Centered scrollbar must NOT be hijacked by HTRIGHT"
+        );
+
+        // 3. Outermost border pixel (dip_x = 358.5 -> 1.5 DIP from right edge) stays outside scrollbar and still allows HTRIGHT!
+        let sx_border = wr.left + (358.5 * dpi).round() as i32;
+        assert!(!hit_rect.contains(358.5, thumb_cy_dip));
+        assert_eq!(
+            hit_test_window_nc(wr, sx_border, sy_thumb, dpi, true, true, false),
+            HTRIGHT
+        );
+        assert_eq!(
+            hit_test_window_nc(wr, sx_border, sy_thumb, dpi, false, false, false),
+            HTRIGHT
+        );
+
+        // 4. Right-docked Sidebar scrollbar extends all the way to window right edge (Fitts's law)
+        let (rd_hit, _, _, _) =
+            compute_scrollbar_layout(track, 0.0, max_scroll, false).unwrap();
+        assert!((rd_hit.x + rd_hit.w - 360.0).abs() < 0.01);
+
+        // 5. Clicking on thumb grabs in-place (no jump), dragging to bottom reaches oldest history (max_scroll)
+        let sb = ScrollbarGeometry {
+            target: ScrollbarTarget::CardList,
+            track,
+            hit_rect,
+            thumb_rect: thumb_active,
+            max_scroll,
+        };
+        let (grab_off, jump) = resolve_scrollbar_mousedown(&sb, thumb_active.y + 8.0);
+        assert!(jump.is_none(), "clicking thumb itself must not jump");
+        assert!((grab_off - 8.0).abs() < 0.01);
+
+        let mid_scroll = compute_scrollbar_scroll_y(
+            track.y,
+            track.h,
+            thumb_active.h,
+            max_scroll,
+            track.y + (track.h - thumb_active.h) * 0.5 + grab_off,
+            grab_off,
+        );
+        assert!((mid_scroll - max_scroll * 0.5).abs() < 1.0);
+
+        let bottom_scroll = compute_scrollbar_scroll_y(
+            track.y,
+            track.h,
+            thumb_active.h,
+            max_scroll,
+            track.y + track.h + 200.0,
+            grab_off,
+        );
+        assert!((bottom_scroll - max_scroll).abs() < 0.01);
+
+        let top_scroll = compute_scrollbar_scroll_y(
+            track.y,
+            track.h,
+            thumb_active.h,
+            max_scroll,
+            track.y - 120.0,
+            grab_off,
+        );
+        assert!((top_scroll - 0.0).abs() < 0.01);
+
+        // 6. Clicking near bottom of track jumps directly to old history entries immediately
+        let (_track_grab, track_jump) =
+            resolve_scrollbar_mousedown(&sb, track.y + track.h - 4.0);
+        assert!(
+            track_jump.unwrap_or(0.0) >= max_scroll - 1.0,
+            "clicking track bottom must jump straight to earliest history"
+        );
+    }
+
+    #[test]
+    fn test_toggle_window_decision_eliminates_stuck_open_and_stuck_closed() {
+        // 1. Normal closed -> Show
+        assert_eq!(
+            decide_toggle_action(false, false, false, false, false, false, true),
+            ToggleDecision::Show
+        );
+        // 2. Normal open Cursor/Sidebar -> Hide
+        assert_eq!(
+            decide_toggle_action(false, true, true, false, false, false, true),
+            ToggleDecision::Hide
+        );
+        // 3. Normal open Centered above foreground -> MinimizeCentered
+        assert_eq!(
+            decide_toggle_action(true, true, true, false, false, false, true),
+            ToggleDecision::MinimizeCentered
+        );
+        // 4. Open Centered buried behind another app -> Show (bring to front)
+        assert_eq!(
+            decide_toggle_action(true, true, true, false, false, false, false),
+            ToggleDecision::Show
+        );
+        // 5. Minimized Centered -> Show (restore)
+        assert_eq!(
+            decide_toggle_action(true, true, true, true, false, false, true),
+            ToggleDecision::Show
+        );
+        // 6. OS hid window (e.g. Win+D) while internal state_visible drifted true -> MUST Show (never stuck closed!)
+        assert_eq!(
+            decide_toggle_action(false, true, false, false, false, false, true),
+            ToggleDecision::Show
+        );
+        // 7. Zombie visible window while internal state_visible drifted false -> MUST Hide (never stuck open!)
+        assert_eq!(
+            decide_toggle_action(false, false, true, false, false, false, true),
+            ToggleDecision::Hide
+        );
+        // 8. Rapid Alt+V while fade-out animation is still running -> MUST Show (cancel close & reopen!)
+        assert_eq!(
+            decide_toggle_action(false, false, true, false, true, false, true),
+            ToggleDecision::Show
+        );
+        // 9. Rapid Alt+V while fade-in animation is still running -> MUST Hide / MinimizeCentered!
+        assert_eq!(
+            decide_toggle_action(false, true, true, false, false, true, true),
+            ToggleDecision::Hide
+        );
+        assert_eq!(
+            decide_toggle_action(true, true, true, false, false, true, true),
+            ToggleDecision::MinimizeCentered
         );
     }
 }

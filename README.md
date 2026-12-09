@@ -6,7 +6,7 @@
 *A blazingly fast, zero-dependency, 100% offline clipboard manager & productivity drawer for Windows 10/11 rewritten in pure Rust + Win32 / Direct2D 1.1 / DirectWrite.*
 
 [![Rust](https://img.shields.io/badge/Rust-Native%20Win32%20%2F%20Direct2D-DEA584?logo=rust&logoColor=white)](https://www.rust-lang.org/)
-[![Zero Dependencies](https://img.shields.io/badge/Single--File-3.26%20MB%20%7C%20Zero%20Runtime-10B981)](#)
+[![Zero Dependencies](https://img.shields.io/badge/Single--File-3.27%20MB%20%7C%20Zero%20Runtime-10B981)](#)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011-0078D4?logo=windows&logoColor=white)](https://microsoft.com/windows)
 [![Release](https://img.shields.io/badge/Release-v4.9.1-success?logo=github&logoColor=white)](https://github.com/1Than499/CopyBox/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -43,7 +43,10 @@
    - **修复跨权限（UIPI）与非激活窗口下拖动/缩放失效**：引入 125Hz 内核光标追踪器、原生 `MK_LBUTTON` 状态检测与 UIPI 场景按需临时接管/松手无感归还焦点机制，彻底解决管理员权限前台窗口（如管理员 IDE / 任务管理器）打开时跟随鼠标/居中/侧边栏无法空白拖移、边缘缩放或卡片换位的问题；
    - **修复设置-存储选择 `200 / 500 / 1000 / 不限` 后列表被截断为 `150 条`**：改由设置动态驱动加载上限（并留足置顶/标签保护余量），补全「历史保留上限（普通记录条数）」明确单位标注；
    - **修复全局纯文本粘贴快捷键（如 `Ctrl + Shift + V`）在 WPS 中不生效**：粘贴前等待并干净释放 `Shift / Alt / Win / Ctrl` 残留修饰键并采用稳定按键节奏（避免 WPS 误收 `Ctrl+Shift+V` 格式刷粘贴），并优先直接清洗当前系统剪贴板富文本，不再被旧置顶卡片干扰；
-   - **修复侧边栏切跟随鼠标后中等宽度（如 `638px`）下分类/标签边缘截断**：将宽版单行并排阈值提升至 `≥740px`，切换模式时自动复位横滚偏移并原子提交首帧尺寸。
+   - **修复侧边栏切跟随鼠标后中等宽度（如 `638px`）下分类/标签边缘截断**：将宽版单行并排阈值提升至 `≥740px`，切换模式时自动复位横滚偏移并原子提交首帧尺寸；
+   - **修复右侧滚动条无法上下拖动及被边框调宽抢占**：将卡片列表、设置页、快捷键页与多行编辑器的滚动条升级为完整可交互滑条（悬停加粗高亮、抓滑块平滑拖、点轨道瞬跳直达最早历史、最小滑块 `≥28 DIP` 且支持 125Hz 跨权限追踪），在有右缩放边的模式中自动内缩至安全通道并确保 `WM_NCHITTEST` 优先命中滚动条而非左右调宽；
+   - **修复 `Alt + V` 偶发开不了窗口和关不了窗口**：升级 VSync 动画为代际编号 + 16ms 定时器双保险杜绝卡死在全透明或漏调 `SW_HIDE`，统一按 Win32 真实可见态与动画方向裁决显隐，拦截聚焦态 `SC_KEYMENU` 隐形菜单陷阱、失焦立即恢复热键注册，并为主切换热键增加防抖与冲突双轨兜底；
+   - **修复程序从 A 文件夹挪至 B 文件夹后开机自启失效**：启动期自动核验 `HKCU\...\Run\CopyBox` 并静默更新为当前 B 目录路径（同时兼容整目录迁移与仅移动单个 `CopyBox.exe` 场景，且不误劫持其他完好副本）。
 
 ---
 
@@ -72,7 +75,7 @@
 无需安装 `.NET Runtime`、Git 或任何第三方运行库，解压即用，数据默认随程序根目录便携存储，不写系统注册表：
 
 [![Download Portable Zip](https://img.shields.io/badge/下载便携压缩包-CopyBox--v4.9.1--Portable.zip-0078D4?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/1Than499/CopyBox/releases/download/v4.9.1/CopyBox-v4.9.1-Windows-x64-Portable.zip)  
-[![Direct EXE](https://img.shields.io/badge/直接下载单文件-CopyBox.exe%20(v4.9.1%20·%203.26MB)-10B981?style=for-the-badge&logo=rust&logoColor=white)](https://github.com/1Than499/CopyBox/releases/download/v4.9.1/CopyBox.exe)
+[![Direct EXE](https://img.shields.io/badge/直接下载单文件-CopyBox.exe%20(v4.9.1%20·%203.27MB)-10B981?style=for-the-badge&logo=rust&logoColor=white)](https://github.com/1Than499/CopyBox/releases/download/v4.9.1/CopyBox.exe)
 
 *(历史版本可通过顶部 **Branches** 切换查看对应分支，或查阅右侧 [📦 GitHub Releases 发行版列表](https://github.com/1Than499/CopyBox/releases))*
 
@@ -195,7 +198,7 @@ CopyBox 拥有精心打磨的 Fluent 视觉系统，在双形态设置中心均�
   - `IAudioEndpointVolume` (WASAPI) & `PowrProf`：系统主音量/麦克风静音与硬件屏幕亮度双向控制
   - `GetProcessMemoryInfo(PROCESS_MEMORY_COUNTERS_EX2)` & `EmptyWorkingSet`：原生专用工作集实时读数与一键物理页回收
 - **本地存储**：`rusqlite (bundled)` 静态内嵌 SQLite 3（开启 **WAL 并发预写日志模式**，100% 兼容旧版 `clipboard.db` / `clipvault.db`）
-- **打包形态**：零外部 DLL 依赖的单文件原生可执行程序（`3.26 MB`）
+- **打包形态**：零外部 DLL 依赖的单文件原生可执行程序（`3.27 MB`）
 
 ---
 
@@ -267,6 +270,9 @@ CopyBox/
    - **Fixed History Limit Capped at `150` Items**: Replaced the hardcoded `150`-row query cap with dynamic limits honoring `200 / 500 / 1000 / Unlimited` (plus protected-item headroom) and added clear `"History Retention Limit (Items)"` unit labels in Settings.
    - **Fixed Global Plain-Text Paste (`Ctrl + Shift + V`) in WPS Office**: Added clean modifier release (`Shift / Alt / Win / Ctrl`) + staged `Ctrl + V` pacing before pasting (preventing WPS Writer from receiving `Ctrl+Shift+V` Format Painter), and prioritized stripping formatting directly from live clipboard text instead of fetching older pinned cards.
    - **Fixed Category/Tag Clipping After Switching Sidebar → Follow Cursor**: Raised the Wide inline-toolbar breakpoint to `≥ 740px`, reset horizontal scroll offsets on mode/style switch, and committed exact first-frame layered geometry atomically.
+   - **Fixed Un-draggable Vertical Scrollbar Hijacked by Right-Edge Resize**: Upgraded card list, Settings, Hotkeys, and inline editor scrollbars to full interactive drag-thumb + click-track-to-jump scrollbars (hover widening, `≥ 28 DIP` minimum thumb, 125Hz UIPI-safe tracking) inset cleanly from the outermost `3.5 DIP` resize border with strict `WM_NCHITTEST` priority over `HTRIGHT`.
+   - **Fixed Intermittent `Alt + V` Open/Close Failures**: Replaced boolean VSync pacer with generation-stamped pacer + 16ms `TIMER_ANIM_WATCHDOG` safety net (eliminating `alpha=0` invisible stalls or stuck-visible windows), reconciled `toggle_window` against real Win32 `IsWindowVisible` / animation direction, blocked focused `SC_KEYMENU` menu traps, restored hotkeys immediately on focus loss, and added debounce + dual-track fallback if `RegisterHotKey` is occupied.
+   - **Fixed Autostart Failing After Moving Portable Folder (`A → B`)**: Automatically reconciles `HKCU\...\Run\CopyBox` on normal startup to the current executable path (handling both full-folder moves and single-`.exe` moves without hijacking another intact copy).
 
 ---
 
@@ -354,7 +360,7 @@ cargo test --workspace
 cargo build -p copybox-app --release
 ```
 
-The standalone zero-dependency executable (`3.26 MB`) is generated at `copybox-rs/target/release/CopyBox.exe` (and staged at `publish/CopyBox.exe`).
+The standalone zero-dependency executable (`3.27 MB`) is generated at `copybox-rs/target/release/CopyBox.exe` (and staged at `publish/CopyBox.exe`).
 
 ---
 

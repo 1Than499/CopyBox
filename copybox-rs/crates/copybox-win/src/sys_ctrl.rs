@@ -185,6 +185,159 @@ pub fn toggle_windows_theme() -> Option<bool> {
     }
 }
 
+fn strip_verbatim_prefix(p: &str) -> &str {
+    p.strip_prefix(r"\\?\").unwrap_or(p)
+}
+
+fn normalize_win_path_key(p: &str) -> String {
+    strip_verbatim_prefix(p.trim())
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
+}
+
+pub fn format_startup_command(exe: &Path) -> String {
+    let raw = exe.to_string_lossy();
+    let clean = strip_verbatim_prefix(raw.as_ref());
+    format!("\"{clean}\" --silent")
+}
+
+/// Extracts the executable path from a Windows `Run` registry command string
+/// (handles both quoted `"D:\Folder B\CopyBox.exe" --silent` and unquoted forms).
+pub fn parse_startup_exe_path(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(rest) = s.strip_prefix('"') {
+        let end = rest.find('"')?;
+        let exe = rest[..end].trim();
+        if exe.is_empty() {
+            None
+        } else {
+            Some(exe.to_string())
+        }
+    } else {
+        // Unquoted path: stop at `--` flag or `.exe` boundary if present
+        let lower = s.to_ascii_lowercase();
+        if let Some(idx) = lower.find(".exe") {
+            Some(s[..idx + 4].trim().to_string())
+        } else {
+            s.split_whitespace().next().map(|v| v.to_string())
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartupSyncDecision {
+    KeepAsIs,
+    WriteCurrentExe { set_setting_true: bool },
+    SetSettingTrueOnly,
+}
+
+/// Pure reconciliation policy for portable folder moves (`Folder A -> Folder B`):
+/// 1. If `settings.start_with_windows == true`: always ensure `HKCU\...\Run\CopyBox` matches the
+///    current executable path + `--silent` (repairs stale Folder A path automatically on launch).
+/// 2. If `settings.start_with_windows == false`:
+///    - If `Run\CopyBox` already points to THIS exact exe -> sync setting back to `true`.
+///    - If `Run\CopyBox` points to a dead/deleted old exe path (e.g. user moved only `CopyBox.exe`
+///      from A -> B without `settings.json`) -> automatically heal `Run\CopyBox` to Folder B and
+///      sync `start_with_windows = true`.
+///    - If `Run\CopyBox` points to a DIFFERENT still-existing exe -> do NOT hijack it!
+pub fn decide_startup_sync(
+    setting_enabled: bool,
+    reg_raw: Option<&str>,
+    reg_exe_exists: bool,
+    current_exe: &Path,
+) -> StartupSyncDecision {
+    let expected_cmd = format_startup_command(current_exe);
+    let cur_key = normalize_win_path_key(&current_exe.to_string_lossy());
+
+    let parsed_reg = reg_raw.and_then(parse_startup_exe_path);
+    let reg_matches_cur_exe = parsed_reg
+        .as_deref()
+        .map(|p| normalize_win_path_key(p) == cur_key)
+        .unwrap_or(false);
+    let reg_has_silent = reg_raw
+        .map(|r| r.to_ascii_lowercase().contains("--silent"))
+        .unwrap_or(false);
+    let exact_match = reg_raw
+        .map(|r| r.trim().eq_ignore_ascii_case(&expected_cmd))
+        .unwrap_or(false)
+        || (reg_matches_cur_exe && reg_has_silent);
+
+    if setting_enabled {
+        if exact_match {
+            StartupSyncDecision::KeepAsIs
+        } else {
+            StartupSyncDecision::WriteCurrentExe {
+                set_setting_true: false,
+            }
+        }
+    } else if reg_matches_cur_exe {
+        if reg_has_silent {
+            StartupSyncDecision::SetSettingTrueOnly
+        } else {
+            StartupSyncDecision::WriteCurrentExe {
+                set_setting_true: true,
+            }
+        }
+    } else if parsed_reg.is_some() && !reg_exe_exists {
+        StartupSyncDecision::WriteCurrentExe {
+            set_setting_true: true,
+        }
+    } else {
+        StartupSyncDecision::KeepAsIs
+    }
+}
+
+pub fn get_start_with_windows_command() -> Option<String> {
+    unsafe {
+        let subkey = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey, 0, KEY_READ, &mut hkey).is_err() {
+            return None;
+        }
+        let mut reg_type = 0u32;
+        let mut byte_len = 0u32;
+        let q1 = RegQueryValueExW(
+            hkey,
+            w!("CopyBox"),
+            None,
+            Some(&mut reg_type as *mut u32 as *mut _),
+            None,
+            Some(&mut byte_len),
+        );
+        if q1.is_err() || byte_len == 0 || (reg_type != REG_SZ.0 && reg_type != 2) {
+            let _ = RegCloseKey(hkey);
+            return None;
+        }
+        let mut buf = vec![0u8; byte_len as usize];
+        let q2 = RegQueryValueExW(
+            hkey,
+            w!("CopyBox"),
+            None,
+            None,
+            Some(buf.as_mut_ptr()),
+            Some(&mut byte_len),
+        );
+        let _ = RegCloseKey(hkey);
+        if q2.is_err() {
+            return None;
+        }
+        let wide_len = (byte_len as usize) / 2;
+        let wide: Vec<u16> = (0..wide_len)
+            .map(|i| u16::from_le_bytes([buf[i * 2], buf[i * 2 + 1]]))
+            .collect();
+        let trimmed = match wide.iter().position(|&c| c == 0) {
+            Some(pos) => &wide[..pos],
+            None => &wide[..],
+        };
+        let s = String::from_utf16_lossy(trimmed).trim().to_string();
+        if s.is_empty() { None } else { Some(s) }
+    }
+}
+
 pub fn set_start_with_windows(enable: bool) -> bool {
     unsafe {
         let subkey = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
@@ -206,7 +359,7 @@ pub fn set_start_with_windows(enable: bool) -> bool {
         }
         let ok = if enable {
             if let Ok(exe) = std::env::current_exe() {
-                let val = format!("\"{}\" --silent", exe.to_string_lossy());
+                let val = format_startup_command(&exe);
                 let wide: Vec<u16> = val.encode_utf16().chain(Some(0)).collect();
                 let bytes = std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
                 RegSetValueExW(hkey, w!("CopyBox"), 0, REG_SZ, Some(bytes)).is_ok()
@@ -219,6 +372,33 @@ pub fn set_start_with_windows(enable: bool) -> bool {
         };
         let _ = RegCloseKey(hkey);
         ok
+    }
+}
+
+/// Automatically repairs the Windows `Run\CopyBox` startup path when the portable app was moved
+/// from Folder A to Folder B. Returns the reconciled `start_with_windows` boolean for settings.
+pub fn reconcile_start_with_windows_on_startup(setting_enabled: bool) -> bool {
+    let Ok(cur_exe) = std::env::current_exe() else {
+        return setting_enabled;
+    };
+    let reg_raw = get_start_with_windows_command();
+    let reg_exe_exists = reg_raw
+        .as_deref()
+        .and_then(parse_startup_exe_path)
+        .map(|p| Path::new(strip_verbatim_prefix(&p)).exists())
+        .unwrap_or(false);
+
+    match decide_startup_sync(setting_enabled, reg_raw.as_deref(), reg_exe_exists, &cur_exe) {
+        StartupSyncDecision::KeepAsIs => setting_enabled,
+        StartupSyncDecision::SetSettingTrueOnly => true,
+        StartupSyncDecision::WriteCurrentExe { set_setting_true } => {
+            let wrote = set_start_with_windows(true);
+            if set_setting_true {
+                wrote || setting_enabled
+            } else {
+                setting_enabled
+            }
+        }
     }
 }
 

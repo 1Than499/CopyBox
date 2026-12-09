@@ -54,6 +54,23 @@ pub enum FocusedField {
     EditCardBody,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrollbarTarget {
+    CardList,
+    Settings,
+    Hotkeys,
+    EditCardBody,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ScrollbarGeometry {
+    pub target: ScrollbarTarget,
+    pub track: RectF,
+    pub hit_rect: RectF,
+    pub thumb_rect: RectF,
+    pub max_scroll: f32,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum UiAction {
     // Top chrome & navigation
@@ -197,8 +214,9 @@ pub enum UiAction {
     EditCardSaveAsNew,
     EditCardSaveAndPaste,
 
-    // Footer
+    // Footer & Scrollbars
     TrimMemoryNow,
+    Scrollbar(ScrollbarTarget),
 }
 
 #[derive(Debug, Clone)]
@@ -297,9 +315,12 @@ pub struct AppState {
     // Interactive shortcut recorder
     pub recording_hotkey: Option<HotkeyAction>,
 
-    // Active drag slider
+    // Active drag slider & interactive scrollbars
     pub dragging_slider: Option<UiAction>,
     pub slider_track_rect: RectF,
+    pub active_scrollbars: Vec<ScrollbarGeometry>,
+    pub dragging_scrollbar: Option<ScrollbarTarget>,
+    pub has_right_resize_edge: bool,
 
     // System hardware & live telemetry
     pub brightness: i32,
@@ -399,6 +420,9 @@ impl AppState {
             recording_hotkey: None,
             dragging_slider: None,
             slider_track_rect: RectF::default(),
+            active_scrollbars: Vec::with_capacity(4),
+            dragging_scrollbar: None,
+            has_right_resize_edge: true,
             brightness: 100,
             volume: 50,
             vol_muted: false,
@@ -642,5 +666,48 @@ impl AppState {
             }
         }
         None
+    }
+
+    pub fn hit_test_scrollbar(&self, px: f32, py: f32) -> Option<ScrollbarGeometry> {
+        for sb in self.active_scrollbars.iter().rev() {
+            if sb.hit_rect.contains(px, py) {
+                return Some(*sb);
+            }
+        }
+        None
+    }
+
+    pub fn scrollbar_by_target(&self, target: ScrollbarTarget) -> Option<ScrollbarGeometry> {
+        self.active_scrollbars
+            .iter()
+            .rev()
+            .find(|sb| sb.target == target)
+            .copied()
+    }
+
+    pub fn get_scroll_y(&self, target: ScrollbarTarget) -> f32 {
+        match target {
+            ScrollbarTarget::CardList => self.list_scroll_y,
+            ScrollbarTarget::Settings => self.settings_scroll_y,
+            ScrollbarTarget::Hotkeys => self.hotkeys_scroll_y,
+            ScrollbarTarget::EditCardBody => self.edit_body_input.scroll_y,
+        }
+    }
+
+    pub fn set_scroll_y(&mut self, target: ScrollbarTarget, val: f32) {
+        match target {
+            ScrollbarTarget::CardList => {
+                self.list_scroll_y = val.clamp(0.0, self.list_max_scroll);
+            }
+            ScrollbarTarget::Settings => {
+                self.settings_scroll_y = val.clamp(0.0, self.settings_max_scroll);
+            }
+            ScrollbarTarget::Hotkeys => {
+                self.hotkeys_scroll_y = val.clamp(0.0, self.hotkeys_max_scroll);
+            }
+            ScrollbarTarget::EditCardBody => {
+                self.edit_body_input.scroll_y = val.clamp(0.0, self.edit_body_input.max_scroll_y);
+            }
+        }
     }
 }

@@ -11,7 +11,7 @@ use copybox_core::theme::{compute_alphas, get_spec, normalize_window_opacity, Pa
 use crate::gfx::{Canvas, FontRole, RectF, TextAlign};
 use crate::icons::{draw_icon, IconKind};
 use crate::multiline_input::char_to_utf16;
-use crate::state::{AppState, FocusedField, UiAction};
+use crate::state::{AppState, FocusedField, ScrollbarGeometry, ScrollbarTarget, UiAction};
 use crate::text_input::TextFieldState;
 use windows::Win32::Graphics::DirectWrite::{DWRITE_HIT_TEST_METRICS, DWRITE_TEXT_METRICS};
 
@@ -1597,25 +1597,89 @@ pub fn draw_multi_select_bar(
     }
 }
 
-pub fn draw_scrollbar(
-    c: &Canvas<'_>,
-    th: &ThemeRuntime,
+/// Computes interactive scrollbar geometry: `(hit_rect, track_pill_rect, thumb_idle_rect, thumb_active_rect)`.
+/// When `reserve_right_resize_edge` is true (Left-docked Sidebar, Cursor Follow, Centered),
+/// the scrollbar is cleanly inset from the outermost 3.5 DIP window resize border while staying
+/// clear of card content (`pad >= 12 DIP`), eliminating resize-vs-scroll overlap.
+pub fn compute_scrollbar_layout(
     track: RectF,
     scroll_y: f32,
     max_scroll: f32,
-) {
+    reserve_right_resize_edge: bool,
+) -> Option<(RectF, RectF, RectF, RectF)> {
     if max_scroll <= 1.0 || track.h < 24.0 {
-        return;
+        return None;
     }
     let total_h = track.h + max_scroll;
-    let thumb_h = ((track.h / total_h) * track.h).clamp(24.0, track.h * 0.75);
+    let thumb_h = ((track.h / total_h) * track.h).clamp(28.0, track.h * 0.75);
+    let travel = (track.h - thumb_h).max(1.0);
     let ratio = (scroll_y / max_scroll).clamp(0.0, 1.0);
-    let ty = track.y + (track.h - thumb_h) * ratio;
-    c.fill_rounded(
-        RectF::new(track.x + track.w - 4.5, ty, 3.0, thumb_h),
-        1.5,
-        th.text_secondary.with_alpha_override(95),
-    );
+    let ty = track.y + travel * ratio;
+    let right = track.x + track.w;
+    let track_pill_h = (track.h - 2.0).max(1.0);
+
+    if reserve_right_resize_edge {
+        let hit_rect = RectF::new(right - 12.0, track.y, 8.5, track.h);
+        let track_pill = RectF::new(right - 11.0, track.y + 1.0, 7.5, track_pill_h);
+        let thumb_idle = RectF::new(right - 8.5, ty, 4.0, thumb_h);
+        let thumb_active = RectF::new(right - 10.0, ty, 6.0, thumb_h);
+        Some((hit_rect, track_pill, thumb_idle, thumb_active))
+    } else {
+        let hit_rect = RectF::new(right - 12.0, track.y, 12.0, track.h);
+        let track_pill = RectF::new(right - 9.5, track.y + 1.0, 8.0, track_pill_h);
+        let thumb_idle = RectF::new(right - 6.5, ty, 4.0, thumb_h);
+        let thumb_active = RectF::new(right - 8.5, ty, 6.5, thumb_h);
+        Some((hit_rect, track_pill, thumb_idle, thumb_active))
+    }
+}
+
+pub fn draw_scrollbar(
+    c: &Canvas<'_>,
+    st: &mut AppState,
+    th: &ThemeRuntime,
+    target: ScrollbarTarget,
+    track: RectF,
+    scroll_y: f32,
+    max_scroll: f32,
+    hover_pt: Option<(f32, f32)>,
+    reserve_right_resize_edge: bool,
+) {
+    let Some((hit_rect, track_pill, thumb_idle, thumb_active)) =
+        compute_scrollbar_layout(track, scroll_y, max_scroll, reserve_right_resize_edge)
+    else {
+        return;
+    };
+    let is_dragging = st.dragging_scrollbar == Some(target);
+    let is_hovered =
+        is_dragging || hover_pt.map(|(x, y)| hit_rect.contains(x, y)).unwrap_or(false);
+
+    if is_hovered {
+        c.fill_rounded(
+            track_pill,
+            track_pill.w * 0.5,
+            th.text_secondary
+                .with_alpha_override(if is_dragging { 38 } else { 22 }),
+        );
+    }
+
+    let thumb_rect = if is_hovered { thumb_active } else { thumb_idle };
+    let thumb_color = if is_dragging {
+        th.accent.with_alpha_override(225)
+    } else if is_hovered {
+        th.text_secondary.with_alpha_override(188)
+    } else {
+        th.text_secondary.with_alpha_override(115)
+    };
+    c.fill_rounded(thumb_rect, thumb_rect.w * 0.5, thumb_color);
+
+    st.active_scrollbars.push(ScrollbarGeometry {
+        target,
+        track,
+        hit_rect,
+        thumb_rect,
+        max_scroll,
+    });
+    st.push_hit(hit_rect, UiAction::Scrollbar(target), false);
 }
 
 pub fn draw_drop_hover_overlay(
@@ -1671,6 +1735,7 @@ pub fn draw_multiline_editor(
     th: &ThemeRuntime,
     rect: RectF,
     role: FontRole,
+    hover_pt: Option<(f32, f32)>,
 ) {
     let is_focused = st.focused == FocusedField::EditCardBody;
     c.fill_rounded(rect, 8.0, th.input_bg);
@@ -1755,14 +1820,20 @@ pub fn draw_multiline_editor(
         c.pop_clip();
     }
 
+    st.push_hit(rect, UiAction::FocusField(FocusedField::EditCardBody), false);
+    let sb_scroll = st.edit_body_input.scroll_y;
+    let sb_max = st.edit_body_input.max_scroll_y;
     draw_scrollbar(
         c,
+        st,
         th,
+        ScrollbarTarget::EditCardBody,
         RectF::new(rect.x, rect.y + 4.0, rect.w - 1.0, rect.h - 8.0),
-        st.edit_body_input.scroll_y,
-        st.edit_body_input.max_scroll_y,
+        sb_scroll,
+        sb_max,
+        hover_pt,
+        false,
     );
-    st.push_hit(rect, UiAction::FocusField(FocusedField::EditCardBody), false);
 }
 
 /// Unified Concept-A layered glass clipboard brand logo mark (20×20 DIP).

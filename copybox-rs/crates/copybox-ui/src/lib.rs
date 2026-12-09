@@ -1242,4 +1242,95 @@ mod tests {
             CoUninitialize();
         }
     }
+
+    #[test]
+    fn test_interactive_scrollbar_render_and_hit_zones() {
+        let _mem_guard = TEST_MEM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use crate::state::{ScrollbarTarget, UiAction};
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        {
+            let tmp_dir = std::env::temp_dir().join("copybox_scrollbar_ui_test");
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            std::fs::create_dir_all(&tmp_dir).unwrap();
+            let db = Arc::new(DatabaseService::open(&tmp_dir).unwrap());
+            for idx in 1..=32 {
+                let mut item = ClipboardItem::default();
+                item.item_type = "Text".to_string();
+                item.content = format!(
+                    "历史剪贴板记录 #{idx:02} — 快速拖动右侧滑条可直达更早条目"
+                );
+                item.source_app = "Notepad".to_string();
+                item.sha256 = format!("sb_item_{idx:03}");
+                let _ = db.insert_item(&mut item);
+            }
+
+            let mut settings_mgr = SettingsManager::load_with_root(tmp_dir.clone());
+            settings_mgr.settings.window_mode = "Cursor".to_string();
+            settings_mgr.settings.cursor_panel_style = "Compact".to_string();
+            settings_mgr.settings.theme_mode = "Light".to_string();
+            settings_mgr.settings.window_opacity = 1.0;
+            let guard = Arc::new(ClipboardGuard::new());
+            let mut st = AppState::new(settings_mgr, db, guard);
+            st.has_right_resize_edge = true;
+
+            let gfx = GfxContext::new().expect("GfxContext::new");
+            let out_dir = PathBuf::from(r"C:\Users\47389\AppData\Local\Temp\copybox_v4_previews");
+            std::fs::create_dir_all(&out_dir).unwrap();
+
+            // 1. Initial render to measure list_max_scroll & scrollbar geometry
+            gfx.render_offscreen_png(
+                360,
+                520,
+                1.5,
+                &out_dir.join("scrollbar_hover_light.png"),
+                |c| {
+                    render_sidebar(c, &mut st, 360.0, 520.0, Some((353.0, 220.0)));
+                },
+            )
+            .unwrap();
+
+            assert!(st.list_max_scroll > 500.0, "32 cards must overflow list");
+            let sb = st
+                .scrollbar_by_target(ScrollbarTarget::CardList)
+                .expect("CardList scrollbar geometry must be recorded");
+            let mid_x = sb.hit_rect.x + sb.hit_rect.w * 0.5;
+            let mid_y = sb.hit_rect.y + sb.hit_rect.h * 0.5;
+            assert!(
+                st.hit_test_scrollbar(mid_x, mid_y).is_some(),
+                "scrollbar hit_test_scrollbar must match visual scrollbar"
+            );
+            assert_eq!(
+                st.hit_test(mid_x, mid_y).map(|(_, z)| z.action.clone()),
+                Some(UiAction::Scrollbar(ScrollbarTarget::CardList)),
+                "UiAction::Scrollbar must win hit_test over cards"
+            );
+            // Outermost 3.5 DIP (x = 358.5) remains clear for HTRIGHT window width resize
+            assert!(
+                st.hit_test_scrollbar(358.5, mid_y).is_none(),
+                "outermost resize edge must stay outside scrollbar hit_rect"
+            );
+
+            // 2. Render actively dragging scrollbar near bottom (oldest entries) in Dark mode
+            st.settings_mgr.settings.theme_mode = "Dark".to_string();
+            st.list_scroll_y = st.list_max_scroll * 0.85;
+            st.dragging_scrollbar = Some(ScrollbarTarget::CardList);
+            gfx.render_offscreen_png(
+                360,
+                520,
+                1.5,
+                &out_dir.join("scrollbar_dragging_dark.png"),
+                |c| {
+                    render_sidebar(c, &mut st, 360.0, 520.0, Some((353.0, 410.0)));
+                },
+            )
+            .unwrap();
+
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
+        unsafe {
+            CoUninitialize();
+        }
+    }
 }

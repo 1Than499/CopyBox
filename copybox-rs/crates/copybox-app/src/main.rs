@@ -59,7 +59,7 @@ fn main() {
         .find(|w| w[0] == "--data-dir")
         .map(|w| PathBuf::from(&w[1]));
 
-    let settings_mgr = match custom_dir {
+    let mut settings_mgr = match custom_dir {
         Some(dir) => SettingsManager::load_with_root(dir),
         None => SettingsManager::load_default(),
     };
@@ -89,6 +89,16 @@ fn main() {
             }
         }
     };
+
+    // Auto-heal Windows autostart path when portable folder/exe was moved from Folder A -> Folder B
+    if !self_test {
+        let prev = settings_mgr.settings.start_with_windows;
+        let reconciled = copybox_win::sys_ctrl::reconcile_start_with_windows_on_startup(prev);
+        if reconciled != prev {
+            settings_mgr.settings.start_with_windows = reconciled;
+            let _ = settings_mgr.save();
+        }
+    }
 
     let storage_dir = settings_mgr.storage_dir();
     let db = match DatabaseService::open(&storage_dir) {

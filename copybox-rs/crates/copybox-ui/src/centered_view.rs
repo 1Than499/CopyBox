@@ -7,7 +7,7 @@ use crate::sidebar_view::{
     draw_active_overlay, draw_category_pills, draw_hotkeys_content, draw_settings_content,
     draw_tag_group_bar,
 };
-use crate::state::{ActiveOverlay, AppState, FocusedField, UiAction};
+use crate::state::{ActiveOverlay, AppState, FocusedField, ScrollbarTarget, UiAction};
 use crate::widgets::{
     draw_app_logo_mark, draw_beta_badge, draw_card, draw_card_drag_ghost, draw_drop_hover_overlay,
     draw_external_batch_bar, draw_hover_tooltip, draw_icon_btn, draw_multi_select_bar,
@@ -24,6 +24,7 @@ pub fn render_centered(
 ) {
     st.hit_zones.clear();
     st.hit_clip_stack.clear();
+    st.active_scrollbars.clear();
     st.card_rects.clear();
     st.list_viewport = RectF::default();
     st.pills_rect = RectF::default();
@@ -475,7 +476,20 @@ pub fn render_centered(
     }
     st.pop_hit_clip();
     c.pop_clip();
-    draw_scrollbar(c, &th, grid_r, st.list_scroll_y, st.list_max_scroll);
+    let sb_scroll = st.list_scroll_y;
+    let sb_max = st.list_max_scroll;
+    let sb_reserve = st.has_right_resize_edge;
+    draw_scrollbar(
+        c,
+        st,
+        &th,
+        ScrollbarTarget::CardList,
+        grid_r,
+        sb_scroll,
+        sb_max,
+        hover_pt,
+        sb_reserve,
+    );
 
     // 4. Footer Bar (30px)
     let footer_r = RectF::new(0.0, dip_h - footer_h, dip_w, footer_h);
