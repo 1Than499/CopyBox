@@ -692,6 +692,20 @@ pub fn start_ole_drag(text: Option<&str>, file_paths: Option<&[String]>) -> bool
     start_ole_drag_ex(text, file_paths, None).dropped
 }
 
+/// Computes safe OLE `DoDragDrop` allowed effects:
+/// - **Real files on disk (`has_files == true`)**: STRICTLY forbid `DROPEFFECT_MOVE`!
+///   A clipboard manager must NEVER allow Windows Explorer (e.g. same-drive drag or `Shift` held)
+///   to move/remove the user's original files from Desktop or source folders!
+/// - **In-memory text drags (`has_files == false`)**: allow `COPY | MOVE | LINK` so Chromium/Electron
+///   rich textboxes whose `dragover` defaults to `move` accept cleanly (CopyBox never deletes text).
+pub fn allowed_drag_effects(has_files: bool) -> DROPEFFECT {
+    if has_files {
+        DROPEFFECT_COPY | DROPEFFECT_LINK
+    } else {
+        DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK
+    }
+}
+
 pub fn start_ole_drag_ex(
     text: Option<&str>,
     file_paths: Option<&[String]>,
@@ -701,10 +715,7 @@ pub fn start_ole_drag_ex(
     let data = build_data_object(text, file_paths, dib_image_path);
     let src: IDropSource = CopyBoxDropSource.into();
     let mut effect = DROPEFFECT(0);
-    // Match Windows Explorer's exact allowed mask (COPY | MOVE | LINK = 7) paired with
-    // Preferred DropEffect = COPY on file drags, so Electron/Chromium/Antigravity dropzones
-    // whose dragover leaves default `move` or sets `copy`/`link` all accept cleanly!
-    let ok_effects = DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK;
+    let ok_effects = allowed_drag_effects(file_paths.is_some());
     unsafe {
         let hr = DoDragDrop(&data, &src, ok_effects, &mut effect);
         let dropped = hr == DRAGDROP_S_DROP && effect != DROPEFFECT_NONE;

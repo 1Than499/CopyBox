@@ -775,15 +775,15 @@ fn seed_if_empty(conn: &Connection) -> rusqlite::Result<()> {
     let seeds = [
         (
             "Code",
-            "{\n  \"app\": \"CopyBox\",\n  \"version\": \"4.9.2\",\n  \"engine\": \"Rust + Direct2D\"\n}",
+            "{\n  \"app\": \"CopyBox\",\n  \"version\": \"4.9.3\",\n  \"engine\": \"Rust + Direct2D\"\n}",
             "[代码] JSON Config",
             "VS Code",
             "Code.exe",
         ),
         (
             "Text",
-            "欢迎使用 CopyBox v4.9.2 纯 Rust 原生版：文件卡片四态输出、千条历史零卡顿虚拟化、Win+V 接管与本地离线隐私守护。",
-            "欢迎使用 CopyBox v4.9.2 纯 Rust 原生版",
+            "欢迎使用 CopyBox v4.9.3 纯 Rust 原生版：文件卡片四态输出、千条历史零卡顿虚拟化、Win+V 接管与本地离线隐私守护。",
+            "欢迎使用 CopyBox v4.9.3 纯 Rust 原生版",
             "CopyBox",
             "CopyBox.exe",
         ),
@@ -834,6 +834,22 @@ fn read_item_row(r: &Row<'_>, storage_dir: &Path) -> rusqlite::Result<ClipboardI
     })
 }
 
+/// Returns `true` ONLY for auto-generated CopyBox image cache filenames
+/// (`<64-hex-sha256>.png` / `.webp` or legacy `<32-hex-uuid>.png` / `.webp`).
+/// Guarantees `cleanup_orphan_images` NEVER deletes unrelated user files even if
+/// `CopyBox.exe` is placed directly on Desktop next to an existing `images/` folder!
+pub fn is_copybox_managed_cache_image(file_name: &str) -> bool {
+    let lower = file_name.trim().to_ascii_lowercase();
+    let stem = if let Some(s) = lower.strip_suffix(".png") {
+        s
+    } else if let Some(s) = lower.strip_suffix(".webp") {
+        s
+    } else {
+        return false;
+    };
+    (stem.len() == 64 || stem.len() == 32) && stem.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 fn cleanup_orphan_images(conn: &Connection, storage_dir: &Path) {
     let images_dir = storage_dir.join("images");
     if !images_dir.is_dir() {
@@ -862,7 +878,11 @@ fn cleanup_orphan_images(conn: &Connection, storage_dir: &Path) {
                 continue;
             }
             let Some(name) = p.file_name() else { continue };
-            if referenced.contains(&name.to_string_lossy().to_ascii_lowercase()) {
+            let name_lower = name.to_string_lossy().to_ascii_lowercase();
+            if !is_copybox_managed_cache_image(&name_lower) {
+                continue;
+            }
+            if referenced.contains(&name_lower) {
                 continue;
             }
             if let Ok(md) = e.metadata() {

@@ -1,21 +1,27 @@
 use std::collections::HashSet;
 use std::ffi::c_void;
 use std::mem::size_of;
-use std::net::UdpSocket;
+use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 use std::path::Path;
 use std::ptr;
 
 use copybox_core::models::CustomActionItem;
 use windows::core::{w, GUID, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    BOOL, CloseHandle, GetLastError, ERROR_ACCESS_DENIED, HANDLE, HWND, LPARAM, LocalFree, RECT,
-    WPARAM,
+    BOOL, CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS,
+    HANDLE, HWND, LPARAM, LocalFree, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{
     eCapture, eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator,
 };
+use windows::Win32::NetworkManagement::IpHelper::{
+    GetAdaptersAddresses, GAA_FLAG_INCLUDE_GATEWAYS, IF_TYPE_ETHERNET_CSMACD, IF_TYPE_IEEE80211,
+    IF_TYPE_PROP_VIRTUAL, IF_TYPE_SOFTWARE_LOOPBACK, IF_TYPE_TUNNEL, IP_ADAPTER_ADDRESSES_LH,
+};
+use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+use windows::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
 use windows::Win32::Security::{
     GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TokenIntegrityLevel,
     TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
@@ -636,15 +642,278 @@ fn try_activate_existing_window(raw: &str) -> bool {
     false
 }
 
-/// Fast, zero-packet-sent physical LAN IPv4 discovery (automatically picks active gateway NIC, skips WSL/Hyper-V).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LanAdapterCandidate {
+    pub ip: Ipv4Addr,
+    pub friendly_name: String,
+    pub description: String,
+    pub if_type: u32,
+    pub is_up: bool,
+    pub has_real_gateway: bool,
+    pub has_real_mac: bool,
+    pub ipv4_metric: u32,
+}
+
+/// Returns `true` when `ip` is a loopback, APIPA link-local, RFC 2544 fake-IP/TUN (`198.18.0.0/15`,
+/// used by mihomo / Clash / sing-box / Shadowrocket TUN), CGNAT overlay (`100.64.0.0/10`, used by
+/// Tailscale / WireGuard / EasyTier), unspecified, or multicast/reserved address.
+pub fn is_excluded_lan_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, _, _] = ip.octets();
+    if ip.is_unspecified()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || a >= 224
+        || a == 0
+    {
+        return true;
+    }
+    // 198.18.0.0/15: mihomo / Clash Meta / sing-box / FlClash default TUN & Fake-IP range!
+    if a == 198 && (b == 18 || b == 19) {
+        return true;
+    }
+    // 100.64.0.0/10: CGNAT / Tailscale / ZeroTier / WireGuard mesh overlay (not local Wi-Fi router LAN)
+    if a == 100 && (64..=127).contains(&b) {
+        return true;
+    }
+    false
+}
+
+/// Returns `true` when an adapter's type, friendly name, or description identifies a virtual,
+/// proxy TUN/TAP (mihomo / Clash / sing-box / Wintun / WireGuard / OpenVPN / Tailscale / ZeroTier),
+/// hypervisor (WSL / Hyper-V / VMware / VirtualBox / Docker), Bluetooth PAN, or game-booster NIC.
+pub fn is_virtual_or_tunnel_adapter(if_type: u32, friendly_name: &str, description: &str) -> bool {
+    if if_type == IF_TYPE_SOFTWARE_LOOPBACK
+        || if_type == IF_TYPE_TUNNEL
+        || if_type == IF_TYPE_PROP_VIRTUAL
+    {
+        return true;
+    }
+    let combined = format!(
+        "{} {}",
+        friendly_name.to_ascii_lowercase(),
+        description.to_ascii_lowercase()
+    );
+    const SUBSTR_DENY: &[&str] = &[
+        "mihomo",
+        "clash",
+        "flclash",
+        "wintun",
+        "sing-box",
+        "singbox",
+        "wireguard",
+        "tailscale",
+        "zerotier",
+        "easytier",
+        "netbird",
+        "openvpn",
+        "tap-windows",
+        "hiddify",
+        "nekoray",
+        "v2ray",
+        "xray",
+        "shadowsocks",
+        "radmin",
+        "hamachi",
+        "nordlynx",
+        "mullvad",
+        "cloudflare",
+        "anyconnect",
+        "globalprotect",
+        "easyconnect",
+        "sangfor",
+        "fortinet",
+        "pulse secure",
+        "vethernet",
+        "hyper-v",
+        "vmware",
+        "vmnet",
+        "virtualbox",
+        "vbox",
+        "docker",
+        "podman",
+        "virtual",
+        "tunnel",
+        "loopback",
+        "npcap",
+        "bluetooth",
+        "蓝牙",
+        "wi-fi direct",
+        "teredo",
+        "isatap",
+        "pseudo",
+        "leigod",
+        "biubiu",
+    ];
+    if SUBSTR_DENY.iter().any(|pat| combined.contains(pat)) {
+        return true;
+    }
+    // Whole-word token checks for short names (e.g. mihomo's default adapter named "Meta" or "TUN")
+    // so we NEVER false-match hardware names like "Intel" or "Realtek".
+    const TOKEN_DENY: &[&str] = &["meta", "tun", "utun", "tap", "vpn", "wsl", "warp"];
+    combined
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| {
+            TOKEN_DENY.contains(&tok)
+                || (tok.starts_with("tun") && tok[3..].chars().all(|c| c.is_ascii_digit()) && tok.len() > 3)
+                || (tok.starts_with("utun") && tok[4..].chars().all(|c| c.is_ascii_digit()) && tok.len() > 4)
+        })
+}
+
+/// Picks the best phone-reachable physical LAN IPv4 from enumerated adapters.
+/// Strictly excludes mihomo/Clash/sing-box TUN, VPN overlays, WSL/Hyper-V/VMware/VirtualBox,
+/// loopback, APIPA, `198.18.0.0/15`, and `100.64.0.0/10`.
+pub fn select_best_lan_ip(candidates: &[LanAdapterCandidate]) -> Option<String> {
+    let mut best: Option<(i32, u32, Ipv4Addr)> = None;
+    for c in candidates {
+        if !c.is_up
+            || is_excluded_lan_ipv4(c.ip)
+            || is_virtual_or_tunnel_adapter(c.if_type, &c.friendly_name, &c.description)
+        {
+            continue;
+        }
+        let mut score: i32 = 0;
+        if c.has_real_gateway {
+            score += 100;
+        }
+        let [a, b, _, _] = c.ip.octets();
+        if a == 192 && b == 168 {
+            score += 50;
+        } else if a == 10 {
+            score += 40;
+        } else if a == 172 && (16..=31).contains(&b) {
+            score += 30;
+        } else {
+            score += 10;
+        }
+        if c.if_type == IF_TYPE_IEEE80211 {
+            score += 32;
+        } else if c.if_type == IF_TYPE_ETHERNET_CSMACD {
+            score += 30;
+        }
+        if c.has_real_mac {
+            score += 15;
+        }
+        let better = match best {
+            None => true,
+            Some((bs, bm, _)) => score > bs || (score == bs && c.ipv4_metric < bm),
+        };
+        if better {
+            best = Some((score, c.ipv4_metric, c.ip));
+        }
+    }
+    best.map(|(_, _, ip)| ip.to_string())
+}
+
+fn enumerate_windows_lan_candidates() -> Vec<LanAdapterCandidate> {
+    let mut out = Vec::new();
+    let mut buf_len: u32 = 16 * 1024;
+    let mut aligned_buf: Vec<u64> = Vec::new();
+    for _ in 0..3 {
+        let words = ((buf_len as usize) + 7) / 8;
+        aligned_buf.resize(words.max(1), 0);
+        let rc = unsafe {
+            GetAdaptersAddresses(
+                AF_INET.0 as u32,
+                GAA_FLAG_INCLUDE_GATEWAYS,
+                None,
+                Some(aligned_buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH),
+                &mut buf_len,
+            )
+        };
+        if rc == ERROR_SUCCESS.0 {
+            break;
+        }
+        if rc != ERROR_BUFFER_OVERFLOW.0 {
+            return out;
+        }
+    }
+    if aligned_buf.is_empty() {
+        return out;
+    }
+
+    unsafe {
+        let mut cur = aligned_buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+        while !cur.is_null() {
+            let ad = &*cur;
+            let is_up = ad.OperStatus == IfOperStatusUp;
+            let friendly_name = if ad.FriendlyName.is_null() {
+                String::new()
+            } else {
+                ad.FriendlyName.to_string().unwrap_or_default()
+            };
+            let description = if ad.Description.is_null() {
+                String::new()
+            } else {
+                ad.Description.to_string().unwrap_or_default()
+            };
+            let has_real_mac = ad.PhysicalAddressLength == 6
+                && ad.PhysicalAddress[..6].iter().any(|&b| b != 0);
+
+            // Check whether this adapter carries a real non-TUN IPv4 gateway
+            let mut has_real_gateway = false;
+            let mut gw = ad.FirstGatewayAddress;
+            while !gw.is_null() {
+                let sa = (*gw).Address.lpSockaddr;
+                if !sa.is_null() && (*sa).sa_family == AF_INET {
+                    let sin = &*(sa as *const SOCKADDR_IN);
+                    let b = sin.sin_addr.S_un.S_un_b;
+                    let gw_ip = Ipv4Addr::new(b.s_b1, b.s_b2, b.s_b3, b.s_b4);
+                    if !is_excluded_lan_ipv4(gw_ip) {
+                        has_real_gateway = true;
+                        break;
+                    }
+                }
+                gw = (*gw).Next;
+            }
+
+            let mut ua = ad.FirstUnicastAddress;
+            while !ua.is_null() {
+                let sa = (*ua).Address.lpSockaddr;
+                if !sa.is_null() && (*sa).sa_family == AF_INET {
+                    let sin = &*(sa as *const SOCKADDR_IN);
+                    let b = sin.sin_addr.S_un.S_un_b;
+                    let ip = Ipv4Addr::new(b.s_b1, b.s_b2, b.s_b3, b.s_b4);
+                    out.push(LanAdapterCandidate {
+                        ip,
+                        friendly_name: friendly_name.clone(),
+                        description: description.clone(),
+                        if_type: ad.IfType,
+                        is_up,
+                        has_real_gateway,
+                        has_real_mac,
+                        ipv4_metric: ad.Ipv4Metric,
+                    });
+                }
+                ua = (*ua).Next;
+            }
+
+            cur = ad.Next;
+        }
+    }
+    out
+}
+
+/// Fast, zero-packet-sent physical LAN IPv4 discovery:
+/// Enumerates real Windows adapters via `GetAdaptersAddresses`, strictly filtering out proxy TUN
+/// adapters (mihomo / Clash / sing-box / Wintun `198.18.x.x`), VPN overlays (`100.64.x.x`), and
+/// WSL / Hyper-V / VMware / VirtualBox / Docker virtual switches so phones on Wi-Fi can always connect!
 pub fn get_best_lan_ip() -> String {
+    let candidates = enumerate_windows_lan_candidates();
+    if let Some(best) = select_best_lan_ip(&candidates) {
+        return best;
+    }
+
+    // Fallback UDP route probe (still strictly filtering out loopback, APIPA, 198.18/15 & 100.64/10)
     for probe in &["192.168.1.1:80", "10.0.0.1:80", "8.8.8.8:80"] {
         if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
             if sock.connect(probe).is_ok() {
                 if let Ok(addr) = sock.local_addr() {
-                    let ip = addr.ip().to_string();
-                    if !ip.starts_with("127.") && !ip.starts_with("169.254.") {
-                        return ip;
+                    if let IpAddr::V4(v4) = addr.ip() {
+                        if !is_excluded_lan_ipv4(v4) {
+                            return v4.to_string();
+                        }
                     }
                 }
             }

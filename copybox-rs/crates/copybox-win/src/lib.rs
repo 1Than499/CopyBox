@@ -300,4 +300,129 @@ mod tests {
 
         let _ = std::fs::remove_file(&tmp_file);
     }
+
+    #[test]
+    fn test_file_ole_drag_forbids_move_effect_to_protect_source_files() {
+        use windows::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE};
+
+        let file_eff = ole_dnd::allowed_drag_effects(true);
+        assert_ne!(file_eff.0 & DROPEFFECT_COPY.0, 0);
+        assert_ne!(file_eff.0 & DROPEFFECT_LINK.0, 0);
+        assert_eq!(
+            file_eff.0 & DROPEFFECT_MOVE.0,
+            0,
+            "File drags from CopyBox must NEVER allow DROPEFFECT_MOVE (protects Desktop/source files!)"
+        );
+
+        let text_eff = ole_dnd::allowed_drag_effects(false);
+        assert_ne!(text_eff.0 & DROPEFFECT_COPY.0, 0);
+        assert_ne!(text_eff.0 & DROPEFFECT_MOVE.0, 0);
+    }
+
+    #[test]
+    fn test_lan_ip_skips_mihomo_tun_vpn_and_virtual_adapters() {
+        use std::net::Ipv4Addr;
+        use sys_ctrl::{is_excluded_lan_ipv4, is_virtual_or_tunnel_adapter, select_best_lan_ip, LanAdapterCandidate};
+
+        // 1. Live machine check: even when mihomo TUN ("Meta" / 198.18.0.1) is Up with lowest metric,
+        //    get_best_lan_ip() MUST NEVER return 198.18.x.x or 100.64.x.x!
+        let live_ip = sys_ctrl::get_best_lan_ip();
+        println!("Live get_best_lan_ip() = {live_ip}");
+        if let Ok(v4) = live_ip.parse::<Ipv4Addr>() {
+            assert!(
+                !v4.octets().starts_with(&[198, 18]) && !v4.octets().starts_with(&[198, 19]),
+                "get_best_lan_ip() must NEVER return mihomo TUN IP (got {live_ip})"
+            );
+        }
+
+        // 2. Unit assertions on IP range & adapter name filters
+        assert!(is_excluded_lan_ipv4(Ipv4Addr::new(198, 18, 0, 1)));
+        assert!(is_excluded_lan_ipv4(Ipv4Addr::new(198, 19, 255, 1)));
+        assert!(is_excluded_lan_ipv4(Ipv4Addr::new(100, 64, 0, 1)));
+        assert!(is_excluded_lan_ipv4(Ipv4Addr::new(100, 101, 5, 8)));
+        assert!(is_excluded_lan_ipv4(Ipv4Addr::new(169, 254, 60, 44)));
+        assert!(is_excluded_lan_ipv4(Ipv4Addr::new(127, 0, 0, 1)));
+        assert!(!is_excluded_lan_ipv4(Ipv4Addr::new(192, 168, 31, 23)));
+        assert!(!is_excluded_lan_ipv4(Ipv4Addr::new(10, 20, 30, 40)));
+        assert!(!is_excluded_lan_ipv4(Ipv4Addr::new(172, 16, 8, 99)));
+
+        // Hardware NICs must NOT be false-matched
+        assert!(!is_virtual_or_tunnel_adapter(6, "以太网", "Realtek PCIe GbE Family Controller"));
+        assert!(!is_virtual_or_tunnel_adapter(71, "WLAN", "Intel(R) Wi-Fi 6 AX201 160MHz"));
+        assert!(!is_virtual_or_tunnel_adapter(6, "Ethernet", "Realtek Gaming 2.5GbE Family Controller"));
+
+        // mihomo / Clash / sing-box / Wintun / WSL / VMware / Tailscale MUST be rejected
+        assert!(is_virtual_or_tunnel_adapter(53, "Meta", "Meta Tunnel"));
+        assert!(is_virtual_or_tunnel_adapter(6, "Meta", "Meta Tunnel"));
+        assert!(is_virtual_or_tunnel_adapter(6, "Clash", "Wintun Userspace Tunnel"));
+        assert!(is_virtual_or_tunnel_adapter(6, "mihomo", "WireGuard Tunnel"));
+        assert!(is_virtual_or_tunnel_adapter(6, "sing-box", "sing-tun"));
+        assert!(is_virtual_or_tunnel_adapter(6, "vEthernet (WSL)", "Hyper-V Virtual Ethernet Adapter"));
+        assert!(is_virtual_or_tunnel_adapter(6, "VMware Network Adapter VMnet8", "VMware Virtual Ethernet"));
+
+        // 3. Realistic multi-adapter ranking: mihomo TUN (metric 0) + WSL + VMware + Tailscale + real LAN
+        let candidates = vec![
+            LanAdapterCandidate {
+                ip: Ipv4Addr::new(198, 18, 0, 1),
+                friendly_name: "Meta".to_string(),
+                description: "Meta Tunnel".to_string(),
+                if_type: 53,
+                is_up: true,
+                has_real_gateway: false,
+                has_real_mac: false,
+                ipv4_metric: 0,
+            },
+            LanAdapterCandidate {
+                ip: Ipv4Addr::new(172, 19, 0, 1),
+                friendly_name: "FlClash".to_string(),
+                description: "Wintun Userspace Tunnel".to_string(),
+                if_type: 6,
+                is_up: true,
+                has_real_gateway: true,
+                has_real_mac: false,
+                ipv4_metric: 1,
+            },
+            LanAdapterCandidate {
+                ip: Ipv4Addr::new(172, 24, 16, 1),
+                friendly_name: "vEthernet (WSL)".to_string(),
+                description: "Hyper-V Virtual Ethernet Adapter".to_string(),
+                if_type: 6,
+                is_up: true,
+                has_real_gateway: false,
+                has_real_mac: true,
+                ipv4_metric: 15,
+            },
+            LanAdapterCandidate {
+                ip: Ipv4Addr::new(100, 100, 1, 2),
+                friendly_name: "Tailscale".to_string(),
+                description: "Tailscale Tunnel".to_string(),
+                if_type: 53,
+                is_up: true,
+                has_real_gateway: false,
+                has_real_mac: false,
+                ipv4_metric: 5,
+            },
+            LanAdapterCandidate {
+                ip: Ipv4Addr::new(192, 168, 31, 23),
+                friendly_name: "以太网".to_string(),
+                description: "Realtek PCIe GbE Family Controller".to_string(),
+                if_type: 6,
+                is_up: true,
+                has_real_gateway: true,
+                has_real_mac: true,
+                ipv4_metric: 25,
+            },
+            LanAdapterCandidate {
+                ip: Ipv4Addr::new(192, 168, 50, 99),
+                friendly_name: "WLAN".to_string(),
+                description: "Intel(R) Wi-Fi 6 AX201 160MHz".to_string(),
+                if_type: 71,
+                is_up: false, // Disconnected!
+                has_real_gateway: true,
+                has_real_mac: true,
+                ipv4_metric: 20,
+            },
+        ];
+        assert_eq!(select_best_lan_ip(&candidates).as_deref(), Some("192.168.31.23"));
+    }
 }

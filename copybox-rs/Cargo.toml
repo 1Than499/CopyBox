@@ -8,7 +8,7 @@ members = [
 ]
 
 [workspace.package]
-version = "4.9.2"
+version = "4.9.3"
 edition = "2021"
 
 [workspace.dependencies]
@@ -46,6 +46,9 @@ windows = { version = "0.58", features = [
     "Win32_Media_Audio",
     "Win32_Media_Audio_Endpoints",
     "Win32_Media_Multimedia",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",

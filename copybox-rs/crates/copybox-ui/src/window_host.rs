@@ -66,6 +66,7 @@ use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator};
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Controls::{MARGINS, WM_MOUSELEAVE};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent,
@@ -76,7 +77,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetAncestor,
     GetClassNameW, GetClientRect, GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindow,
-    GetWindowLongPtrW, IsIconic, IsWindow, IsWindowVisible, KillTimer, LoadCursorW, LoadImageW,
+    GetWindowLongPtrW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, KillTimer,
+    LoadCursorW, LoadImageW,
     PostMessageW,
     PostQuitMessage, RegisterClassW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer,
     SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage,
@@ -135,6 +137,8 @@ const WM_APP_MAIN_HK_TOGGLE: u32 = WM_APP + 20;
 static ACTIVE_HOOK_HWND: AtomicIsize = AtomicIsize::new(0);
 static ACTIVE_KB_HOOK_HWND: AtomicIsize = AtomicIsize::new(0);
 static KB_HOOK_ARMED: AtomicBool = AtomicBool::new(false);
+static KB_HOOK_STICKY: AtomicBool = AtomicBool::new(false);
+static KB_HOOK_MULTI_SELECT: AtomicBool = AtomicBool::new(false);
 static WIN_V_HOOK_ARMED: AtomicBool = AtomicBool::new(false);
 static WIN_V_HELD: AtomicBool = AtomicBool::new(false);
 static WIN_V_SUPPRESS_START: AtomicBool = AtomicBool::new(false);
@@ -350,6 +354,44 @@ fn eval_win_v_hook_event(
     WinVAction::PassThrough
 }
 
+/// Decides whether CopyBox's `WH_KEYBOARD_LL` hook should intercept a keystroke while CopyBox
+/// is visibly open in `WS_EX_NOACTIVATE` mode (`GetForegroundWindow()` is an external app or Desktop).
+///
+/// Critical safety invariant:
+/// - When CopyBox is an unpinned popup (`!sticky`), OR the mouse cursor is hovering inside CopyBox
+///   (`cursor_inside`), OR Multi-Select mode is active (`multi_select`), destructive/management keys
+///   (`Ctrl+A`, `Delete`, `Shift+Delete`, `Ctrl+X`, `Ctrl+C`, `Ctrl+M`, `P`, plus `Esc`, `↑/↓`,
+///   `Enter`, `F2`, `1~9`, `Ctrl+F`) MUST be captured by CopyBox and NEVER leaked through to the
+///   background Windows Desktop (`Progman`/`WorkerW`) or File Explorer!
+/// - When CopyBox is pinned/sticky (`sticky == true`) and the cursor is OUTSIDE CopyBox with
+///   Multi-Select inactive, ALL keys pass straight through to the user's external application.
+fn eval_noactivate_kb_capture(
+    vk: u16,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    win: bool,
+    sticky: bool,
+    cursor_inside: bool,
+    multi_select: bool,
+) -> bool {
+    if sticky && !cursor_inside && !multi_select {
+        return false;
+    }
+    (vk == VK_ESCAPE.0 && !ctrl && !alt && !shift && !win)
+        || ((vk == VK_UP.0 || vk == VK_DOWN.0) && !ctrl && !alt && !win)
+        || (vk == VK_RETURN.0 && !ctrl && !alt && !win)
+        || (vk == VK_F2.0 && !ctrl && !alt && !shift && !win)
+        || ((b'1' as u16..=b'9' as u16).contains(&vk) && !ctrl && !win)
+        || (vk == b'F' as u16 && ctrl && !alt && !shift && !win)
+        || (vk == b'A' as u16 && ctrl && !alt && !shift && !win)
+        || (vk == VK_DELETE.0 && !ctrl && !alt && !win)
+        || (vk == b'X' as u16 && ctrl && !alt && !shift && !win)
+        || (vk == b'C' as u16 && ctrl && !alt && !shift && !win)
+        || (vk == b'M' as u16 && ctrl && !alt && !shift && !win)
+        || (vk == b'P' as u16 && !ctrl && !alt && !shift && !win)
+}
+
 unsafe extern "system" fn low_level_keyboard_proc(
     code: i32,
     wparam: WPARAM,
@@ -458,37 +500,65 @@ unsafe extern "system" fn low_level_keyboard_proc(
                 let raw_hwnd = ACTIVE_KB_HOOK_HWND.load(Ordering::Relaxed);
                 if raw_hwnd != 0 {
                     let hwnd = HWND(raw_hwnd as *mut _);
-                    // When CopyBox IS foreground (e.g. typing in Search), native WM_KEYDOWN handles everything
-                    if GetForegroundWindow() != hwnd {
-                        let vk = kb.vkCode as u16;
-                        let ctrl = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
-                        let shift = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
-                        let alt = ((GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0)
-                            || ((kb.flags.0 & LLKHF_ALTDOWN.0) != 0);
-                        let win = ((GetAsyncKeyState(VK_LWIN.0 as i32)
-                            | GetAsyncKeyState(VK_RWIN.0 as i32)) as u16
-                            & 0x8000)
-                            != 0;
+                    // Only intercept when CopyBox is genuinely visible & unminimized and foreground
+                    // belongs to ANOTHER process (when CopyBox or its own modal dialog is foreground,
+                    // native WM_KEYDOWN handles everything cleanly!).
+                    if IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() {
+                        let fg = GetForegroundWindow();
+                        let mut fg_pid = 0u32;
+                        if !fg.0.is_null() {
+                            GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+                        }
+                        if fg_pid != GetCurrentProcessId() {
+                            let vk = kb.vkCode as u16;
+                            let ctrl = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+                            let shift = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+                            let alt = ((GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0)
+                                || ((kb.flags.0 & LLKHF_ALTDOWN.0) != 0);
+                            let win = ((GetAsyncKeyState(VK_LWIN.0 as i32)
+                                | GetAsyncKeyState(VK_RWIN.0 as i32))
+                                as u16
+                                & 0x8000)
+                                != 0;
 
-                        let capture = (vk == VK_ESCAPE.0 && !ctrl && !alt && !shift && !win)
-                            || ((vk == VK_UP.0 || vk == VK_DOWN.0) && !ctrl && !alt && !win)
-                            || (vk == VK_RETURN.0 && !ctrl && !alt && !win)
-                            || (vk == VK_F2.0 && !ctrl && !alt && !shift && !win)
-                            || ((b'1' as u16..=b'9' as u16).contains(&vk) && !ctrl && !win)
-                            || (vk == b'F' as u16 && ctrl && !alt && !shift && !win);
+                            let sticky = KB_HOOK_STICKY.load(Ordering::Relaxed);
+                            let multi = KB_HOOK_MULTI_SELECT.load(Ordering::Relaxed);
+                            let cursor_inside = if !sticky || multi {
+                                true
+                            } else {
+                                get_cursor_pos()
+                                    .zip(get_window_rect(hwnd))
+                                    .map(|(pt, wr)| {
+                                        pt.x >= wr.left
+                                            && pt.x <= wr.right
+                                            && pt.y >= wr.top
+                                            && pt.y <= wr.bottom
+                                    })
+                                    .unwrap_or(false)
+                            };
 
-                        if capture {
-                            let mods: isize = (isize::from(ctrl))
-                                | (isize::from(alt) << 1)
-                                | (isize::from(shift) << 2)
-                                | (isize::from(win) << 3);
-                            let _ = PostMessageW(
-                                hwnd,
-                                WM_APP_NOACT_KEY,
-                                WPARAM(vk as usize),
-                                LPARAM(mods),
-                            );
-                            return LRESULT(1);
+                            if eval_noactivate_kb_capture(
+                                vk,
+                                ctrl,
+                                alt,
+                                shift,
+                                win,
+                                sticky,
+                                cursor_inside,
+                                multi,
+                            ) {
+                                let mods: isize = (isize::from(ctrl))
+                                    | (isize::from(alt) << 1)
+                                    | (isize::from(shift) << 2)
+                                    | (isize::from(win) << 3);
+                                let _ = PostMessageW(
+                                    hwnd,
+                                    WM_APP_NOACT_KEY,
+                                    WPARAM(vk as usize),
+                                    LPARAM(mods),
+                                );
+                                return LRESULT(1);
+                            }
                         }
                     }
                 }
@@ -3350,22 +3420,30 @@ impl WindowHost {
         }
     }
 
+    fn sync_noactivate_kb_flags(&self) {
+        let sticky = self.state.is_pinned
+            || (self.is_centered_mode() && !self.state.settings_mgr.settings.hide_on_deactivate);
+        let multi = self.state.multi_select_mode || !self.state.selected_card_ids.is_empty();
+        KB_HOOK_STICKY.store(sticky, Ordering::Relaxed);
+        KB_HOOK_MULTI_SELECT.store(multi, Ordering::Relaxed);
+    }
+
     fn install_noactivate_kb_hook(&mut self) {
-        if !self.is_centered_mode() && self.state.is_pinned {
-            self.uninstall_noactivate_kb_hook();
-            return;
-        }
+        self.sync_noactivate_kb_flags();
         KB_HOOK_ARMED.store(true, Ordering::SeqCst);
         self.sync_kb_hook();
     }
 
     fn uninstall_noactivate_kb_hook(&mut self) {
         KB_HOOK_ARMED.store(false, Ordering::SeqCst);
+        KB_HOOK_MULTI_SELECT.store(false, Ordering::Relaxed);
         self.sync_kb_hook();
     }
 
     fn uninstall_all_kb_hooks(&mut self) {
         KB_HOOK_ARMED.store(false, Ordering::SeqCst);
+        KB_HOOK_STICKY.store(false, Ordering::Relaxed);
+        KB_HOOK_MULTI_SELECT.store(false, Ordering::Relaxed);
         WIN_V_HOOK_ARMED.store(false, Ordering::SeqCst);
         WIN_V_HELD.store(false, Ordering::SeqCst);
         WIN_V_SUPPRESS_START.store(false, Ordering::SeqCst);
@@ -3439,6 +3517,35 @@ impl WindowHost {
         if self.state.overlay != ActiveOverlay::None
             || (self.uses_compact_layout() && self.state.sidebar_view != SidebarView::Clipboard)
         {
+            return;
+        }
+
+        if ctrl && vk == b'A' as u16 {
+            let _ = self.execute_in_app_hotkey(HotkeyAction::InAppSelectAll);
+            self.sync_noactivate_kb_flags();
+            return;
+        }
+        if vk == VK_DELETE.0 {
+            // Handle both Delete and Shift+Delete safely inside CopyBox (NEVER leak to Desktop!)
+            let _ = self.execute_in_app_hotkey(HotkeyAction::InAppDelete);
+            self.sync_noactivate_kb_flags();
+            return;
+        }
+        if ctrl && vk == b'C' as u16 {
+            let _ = self.execute_in_app_hotkey(HotkeyAction::InAppCopy);
+            return;
+        }
+        if ctrl && vk == b'X' as u16 {
+            // Safely swallow Ctrl+X while CopyBox is active so Desktop/Explorer files are NEVER cut!
+            return;
+        }
+        if ctrl && vk == b'M' as u16 {
+            let _ = self.execute_in_app_hotkey(HotkeyAction::InAppToggleMulti);
+            self.sync_noactivate_kb_flags();
+            return;
+        }
+        if !ctrl && !shift && vk == b'P' as u16 {
+            let _ = self.execute_in_app_hotkey(HotkeyAction::InAppPin);
             return;
         }
 
@@ -3689,9 +3796,15 @@ impl WindowHost {
                     self.uninstall_outside_mouse_hook();
                 }
             }
+            let _ = arm_kb_nav;
             if want_auto_focus {
                 self.activate_for_input();
-            } else if arm_kb_nav && !open_settings {
+                self.install_noactivate_kb_hook();
+            } else if !open_settings {
+                // ALWAYS arm the smart no-activate keyboard guard whenever CopyBox is shown
+                // (including mouse edge-hover AND pinned modes — sticky mode only intercepts
+                // when cursor is inside CopyBox or multi-select is active!), so Ctrl+A / Del
+                // can NEVER leak through to the Windows Desktop behind CopyBox!
                 self.install_noactivate_kb_hook();
             } else {
                 self.uninstall_noactivate_kb_hook();
@@ -3707,6 +3820,8 @@ impl WindowHost {
         if !self.visible && !os_visible && self.window_anim.is_none() {
             return;
         }
+        // Immediately disarm no-activate keyboard capture the instant hide begins
+        self.uninstall_noactivate_kb_hook();
         // Compute current alpha if interrupting an active open fade so close animation starts cleanly
         let current_alpha: u8 = match self.window_anim {
             Some(WindowAnim::PopoverFade {
@@ -6027,6 +6142,7 @@ impl WindowHost {
         let use_compact = self.uses_compact_layout();
         let use_layered = self.uses_layered_surface();
         self.state.has_right_resize_edge = !self.is_sidebar_mode() || self.active_dock_left;
+        self.sync_noactivate_kb_flags();
 
         if use_layered {
             // TRUE per-pixel 32bpp premultiplied alpha via UpdateLayeredWindow(ULW_ALPHA):
@@ -8797,5 +8913,36 @@ mod edge_dwell_tests {
             decide_toggle_action(true, true, true, false, false, true, true),
             ToggleDecision::MinimizeCentered
         );
+    }
+
+    #[test]
+    fn test_noactivate_kb_capture_prevents_desktop_delete_leak_and_preserves_pinned_typing() {
+        // 1. Unpinned CopyBox open over Desktop (foreground = Desktop):
+        //    Ctrl+A, Delete, Shift+Delete, Ctrl+X, Ctrl+C, Ctrl+M, P MUST be captured so NONE leak to Desktop!
+        assert!(eval_noactivate_kb_capture(b'A' as u16, true, false, false, false, false, false, false));
+        assert!(eval_noactivate_kb_capture(VK_DELETE.0, false, false, false, false, false, false, false));
+        assert!(eval_noactivate_kb_capture(VK_DELETE.0, false, false, true, false, false, false, false));
+        assert!(eval_noactivate_kb_capture(b'X' as u16, true, false, false, false, false, false, false));
+        assert!(eval_noactivate_kb_capture(b'C' as u16, true, false, false, false, false, false, false));
+        assert!(eval_noactivate_kb_capture(b'M' as u16, true, false, false, false, false, false, false));
+        assert!(eval_noactivate_kb_capture(b'P' as u16, false, false, false, false, false, false, false));
+
+        // 2. Pinned CopyBox with cursor INSIDE CopyBox OR Multi-Select active:
+        //    Ctrl+A & Delete / Shift+Delete MUST still be captured (never wipe Desktop icons!)
+        assert!(eval_noactivate_kb_capture(b'A' as u16, true, false, false, false, true, true, false));
+        assert!(eval_noactivate_kb_capture(VK_DELETE.0, false, false, false, false, true, true, false));
+        assert!(eval_noactivate_kb_capture(VK_DELETE.0, false, false, true, false, true, false, true));
+        assert!(eval_noactivate_kb_capture(b'A' as u16, true, false, false, false, true, false, true));
+
+        // 3. Pinned CopyBox with cursor OUTSIDE CopyBox and Multi-Select OFF:
+        //    ALL keys pass straight through to the user's external app (Word/VS Code/Browser)!
+        assert!(!eval_noactivate_kb_capture(b'A' as u16, true, false, false, false, true, false, false));
+        assert!(!eval_noactivate_kb_capture(VK_DELETE.0, false, false, false, false, true, false, false));
+        assert!(!eval_noactivate_kb_capture(b'C' as u16, true, false, false, false, true, false, false));
+        assert!(!eval_noactivate_kb_capture(VK_RETURN.0, false, false, false, false, true, false, false));
+        assert!(!eval_noactivate_kb_capture(b'P' as u16, false, false, false, false, true, false, false));
+
+        // 4. External batch global hotkey (Ctrl+Alt+C) is NEVER swallowed
+        assert!(!eval_noactivate_kb_capture(b'C' as u16, true, true, false, false, false, true, true));
     }
 }

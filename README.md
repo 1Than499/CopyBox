@@ -1,6 +1,6 @@
 <div align="center">
 
-# CopyBox 📦 v4.9.2
+# CopyBox 📦 v4.9.3
 
 **纯 Rust 原生打造的 Windows 10 / 11 极简效率抽屉、跟随鼠标浮窗 & 100% 本地离线隐私剪贴板管理器。**  
 *A blazingly fast, zero-dependency, 100% offline clipboard manager & productivity drawer for Windows 10/11 rewritten in pure Rust + Win32 / Direct2D 1.1 / DirectWrite.*
@@ -8,53 +8,46 @@
 [![Rust](https://img.shields.io/badge/Rust-Native%20Win32%20%2F%20Direct2D-DEA584?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Zero Dependencies](https://img.shields.io/badge/Single--File-3.30%20MB%20%7C%20Zero%20Runtime-10B981)](#)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011-0078D4?logo=windows&logoColor=white)](https://microsoft.com/windows)
-[![Release](https://img.shields.io/badge/Release-v4.9.2-success?logo=github&logoColor=white)](https://github.com/1Than499/CopyBox/releases)
+[![Release](https://img.shields.io/badge/Release-v4.9.3-success?logo=github&logoColor=white)](https://github.com/1Than499/CopyBox/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Offline First](https://img.shields.io/badge/Privacy-100%25%20Offline-success.svg)](#)
 
-[ **🔥 v4.9.2 更新说明** ](#-v492-版本更新说明-whats-new-in-v492) | [ **🇨🇳 简体中文** ](#-简体中文) | [ **🇺🇸 English** ](#-english)
+[ **🚨 v4.9.3 紧急修复说明** ](#-v493-紧急修复版更新说明-whats-new-in-v493-hotfix) | [ **🇨🇳 简体中文** ](#-简体中文) | [ **🇺🇸 English** ](#-english)
 
 </div>
 
 ---
 
-## 🔥 v4.9.2 版本更新说明 (What's New in v4.9.2)
+## 🚨 v4.9.3 紧急修复版更新说明 (What's New in v4.9.3 Hotfix)
 
-**CopyBox v4.9.2** 带来 **文件卡片独立四态输出模式（文件 / 路径 / 共存 / 连贴）** 与 **500～1,000+ 条大历史零卡顿虚拟化性能重构**，并加固 Win32 多格式剪贴板原子写入可靠性：
+**CopyBox v4.9.3** 为高优先级安全与稳定性紧急修复版，**强烈建议所有用户立即升级**：彻底根除无焦点模式下按键透传误删桌面图标隐患，加固文件拖放与图片缓存防误删护栏，并修复局域网手机快传误取 **mihomo / Clash TUN** 虚拟网卡地址的问题：
 
-1. **📄 文件卡片独立四态输出模式（`文件` / `路径` / `共存` / `连贴`）+ 全局默认设置**：
-   - **独立四段彩色胶囊**：每张文件卡片（含本地图片文件缩略图卡片、多文件卡片）底部新增紧凑四态切换栏 **`[文件 | 路径 | 共存 | 连贴]`**（蓝 / 绿 / 紫 / 琥珀橙色标 + 右侧模式提示 + 悬停完整说明），点击胶囊仅切换该卡片的输出模式，绝不误触发单击直贴或拖拽；
-   - **全链路统一生效**（单击直贴、`Enter` / `1~9`、复制按钮、OLE 拖拽、`Alt+拖拽直贴`、多选合并操作；`Shift+Enter` 仍始终强制粘贴纯路径）：
-     - **`文件`（默认，保持原有习惯）**：仅输出文件本体（`CF_HDROP` / Explorer 级 `SHCreateDataObject`），用于传文件、粘贴到文件夹或上传附件；
-     - **`路径`**：仅输出纯文件路径文本（`CF_UNICODETEXT`），用于粘贴到终端、代码编辑器或对话框；
-     - **`共存`（方案 A · 双格式自适应）**：单次剪贴板事务同时原子写入 `CF_HDROP + CF_UNICODETEXT`（OLE 拖拽同步提供双格式 `IDataObject`），文件夹/传文件软件自动收文件，终端/编辑器/文本框自动出路径；
-     - **`连贴`（方案 B · 连续两次粘贴）**：直贴时先发送第 1 次粘贴贴入文件本体，短间隔（`180 ms`）后再自动写入路径文本并发送第 2 次粘贴（全程不按回车防误发、`2.4 s` 防回环不污染历史），让微信/QQ/飞书/Word/WPS 等真正**既发文件又附带路径文字**；纯复制或普通拖拽自动退化为双格式共存，原文件被删时优雅降级只输出路径；
-   - **全局默认输出模式**：在 **设置 → 存储与行为 → `文件卡片默认输出模式`** 可自由设默认模式（接入设置实时搜索与配置备份导入/导出），修改全局默认时，已单独切换过模式的卡片保持独立选择不变。
-2. **🚀 500～1,000+ 条历史重负载性能深度重构（丝滑无卡顿）**：
-   - **窄页前缀和布局缓存 + `O(log N)` 二分虚拟化 & 宽页 `O(1)` 行切片**：根除旧版每帧对全部 1,000 条大文本重复 2 遍全量行/字符统计与 `custom_card_title` 全文拆词拼接的瓶颈，每帧仅渲染屏幕内可见的 ~6～12 张卡片；
-   - **持久化正/负 `file_meta_cache` + 按需懒加载**：不再于打开窗口、复制、搜索按键或切分类时清空缓存并同步 `fs::metadata` 扫盘全部 1,000 条，仅预热首屏前 36 条，深处条目滚入视口时再懒加载一次并记住指纹；
-   - **`Arc<CachedCardVisual>` 卡片视觉分析缓存 + 零分配敏感词检测**：每张卡片的 JSON 判定、8 条敏感词正则、代码高亮分词与预览摘要按内容指纹仅计算一次，渲染帧彻底消除大文本深拷贝与重复正则开销；
-   - **悬停签名去重重绘 + 免无谓磁盘扫描**：`WM_MOUSEMOVE` 在卡片内部移动跳过 95%+ 无效全窗 Direct2D 重绘；`Ctrl+C` 仅在实际淘汰超限记录时扫描清理孤立图片，并将 SQLite 页缓存升级至 `8 MB / MEMORY`；
-   - **实测性能**：1,000 条重负载（含 100 条 24KB 超长日志与 10KB 大 JSON + 50 条文件卡片）跨屏滚动仅 **`4.21 ms/帧`（窄页热滑）/ `6.60 ms/帧`（宽页）**，等效 150～230+ FPS。
-3. **🛡️ Win32 多格式剪贴板原子写入加固 & 历史上限淘汰规则透明化**：
-   - **修复多格式剪贴板偶发 `ERROR_CLIPBOARD_NOT_OPEN (1418)`**：将 `OpenClipboard(NULL)` 升级为线程级隐藏 `HWND_MESSAGE` 句柄持有剪贴板锁并在异常时释放 `HGLOBAL`，双格式写入 100% 原子可靠；
-   - **历史保留上限说明**：在 **设置 → 存储与行为 → `历史保留上限`** 下方新增直观提示——超出设定条数后按 FIFO 自动删除最早的普通条目并清理孤立图片，**已置顶与已打自定义标签的条目永久受保护、不占配额**。
+1. **🛡️ 紧急修复：无焦点模式（`WS_EX_NOACTIVATE`）下 `Ctrl + A` / `Delete` 按键透传误删桌面图标**：
+   - 修复此前在 Windows 桌面呼出 CopyBox（无论热键呼出、鼠标贴边滑出，还是点击多选按钮/图钉悬停）后，因键盘焦点仍留在背后 Windows 桌面（`Progman`/`WorkerW`）且未拦截 `Ctrl + A`、`Delete`、`Shift + Delete`、`Ctrl + X`，导致在 CopyBox 中按全选/删除时按键穿透到桌面清空桌面图标的问题；
+   - 现无论热键还是**鼠标贴边滑出**均统一启用智能无焦点键盘保护，完整拦截 **`Ctrl + A`（全选卡片）、`Delete` / `Shift + Delete`（删除卡片）、`Ctrl + X`（安全拦截防剪切外部文件）、`Ctrl + C`、`Ctrl + M`、`P`** 在 CopyBox 内处理，窗口收起瞬间立刻卸载；
+   - 兼顾图钉常驻（`📌`）体验：仅当鼠标悬停于 CopyBox 窗口内或处于多选模式时拦截，鼠标移出 CopyBox 在外部软件打字/编辑时 100% 透传不干扰。
+2. **🔒 加固文件拖放与孤立图片清理的数据安全护栏**：
+   - **文件 OLE 拖放强制禁止 `DROPEFFECT_MOVE`**：凡涉及磁盘文件拖拽仅开放 `DROPEFFECT_COPY | DROPEFFECT_LINK`，杜绝同盘符拖出桌面文件卡片（或误按 `Shift`）时被资源管理器移走原文件（纯文本拖放仍保持完整兼容性）；
+   - **孤立图片清理白名单校验**：`cleanup_orphan_images` 现仅允许清理 CopyBox 自身生成的 64 位 SHA-256 / 32 位 Hex 命名 `.png` / `.webp` 缓存文件，即使程序直接放在桌面且存在个人 `images/` 文件夹也永不误删用户文件。
+3. **📡 修复局域网手机快传误取 mihomo / Clash TUN 虚拟网卡地址**：
+   - 改用 Windows 原生 `GetAdaptersAddresses` 枚举全部网卡，通过三层过滤彻底排除代理/隧道/虚拟网卡：接口类型（`IF_TYPE_PROP_VIRTUAL` / `IF_TYPE_TUNNEL`）、网段（`198.18.0.0/15` mihomo/Clash Fake-IP & TUN 网段、`100.64.0.0/10` Tailscale/WireGuard CGNAT 组网段）及网卡名称/描述（`mihomo / Meta / Clash / FlClash / sing-box / Wintun / WireGuard / Tailscale / ZeroTier / OpenVPN / WSL / Hyper-V / VMware / VirtualBox / Docker / Bluetooth` 等，短词按词边界匹配不误杀物理网卡）；
+   - 按真实物理网关、硬件 6 字节 MAC、私有局域网段与跃点数智能优选真实 Wi-Fi / 有线以太网 IPv4，确保开启代理 TUN 模式时手机依然可直接扫码互传。
 
 ---
 
 <p align="center">
-  <img src="assets/v492_file_mode_wide_dark.png" alt="CopyBox v4.9.2 文件卡片独立四态输出模式宽屏深色界面 (4-Way File Output Mode Wide Dark UI)" width="62%" />
-  <img src="assets/v492_file_mode_compact_light.png" alt="CopyBox v4.9.2 文件卡片四态胶囊窄屏浅色界面 (4-Way File Output Mode Compact Light UI)" width="35%" />
+  <img src="assets/v492_file_mode_wide_dark.png" alt="CopyBox v4.9.3 文件卡片独立四态输出模式宽屏深色界面 (4-Way File Output Mode Wide Dark UI)" width="62%" />
+  <img src="assets/v492_file_mode_compact_light.png" alt="CopyBox v4.9.3 文件卡片四态胶囊窄屏浅色界面 (4-Way File Output Mode Compact Light UI)" width="35%" />
 </p>
 <p align="center">
-  <em>上左：v4.9.2 宽屏深色实机界面（文件卡片四态胶囊「文件 / 路径 / 共存 / 连贴」、本地图片缩略图与方案 B 连贴悬停说明） &nbsp;|&nbsp; 上右：v4.9.2 精简浅色实机界面（各文件卡片独立切换状态与模式提示）</em><br/>
-  <em>Top Left: v4.9.2 Wide Dark real UI (per-card 4-way File / Path / Dual / Seq output mode pill, local image thumbnail &amp; tooltip) &nbsp;|&nbsp; Top Right: v4.9.2 Compact Light real UI</em>
+  <em>上左：宽屏深色实机界面（文件卡片四态胶囊「文件 / 路径 / 共存 / 连贴」、本地图片缩略图与方案 B 连贴悬停说明） &nbsp;|&nbsp; 上右：精简浅色实机界面（各文件卡片独立切换状态与模式提示）</em><br/>
+  <em>Top Left: Wide Dark real UI (per-card 4-way File / Path / Dual / Seq output mode pill, local image thumbnail &amp; tooltip) &nbsp;|&nbsp; Top Right: Compact Light real UI</em>
 </p>
 
 <p align="center">
-  <img src="assets/v49_editor_dark.png" alt="CopyBox v4.9.2 原生 Direct2D 多行文本在线编辑器 (Native Multiline Inline Editor)" width="32%" />
-  <img src="assets/v49_settings_cursor.png" alt="CopyBox v4.9.2 偏好设置与顶部实时搜索 (Preferences & Real-Time Settings Search)" width="32%" />
-  <img src="assets/v49_actions_dark.png" alt="CopyBox v4.9.2 快捷看板与硬件控制 (Quick Dashboard & Hardware Sliders)" width="32%" />
+  <img src="assets/v49_editor_dark.png" alt="CopyBox v4.9.3 原生 Direct2D 多行文本在线编辑器 (Native Multiline Inline Editor)" width="32%" />
+  <img src="assets/v49_settings_cursor.png" alt="CopyBox v4.9.3 偏好设置与顶部实时搜索 (Preferences & Real-Time Settings Search)" width="32%" />
+  <img src="assets/v49_actions_dark.png" alt="CopyBox v4.9.3 快捷看板与硬件控制 (Quick Dashboard & Hardware Sliders)" width="32%" />
 </p>
 <p align="center">
   <em>下左：原生 Direct2D 多行文本在线编辑器 &nbsp;|&nbsp; 下中：偏好设置（顶部实时搜索与窗口/存储行为定制） &nbsp;|&nbsp; 下右：快捷看板（媒体控制、系统磁贴与亮度/音量滑块）</em><br/>
@@ -66,8 +59,8 @@
 ### 📥 绿色便携免安装版下载 (零依赖，双击即用)
 无需安装 `.NET Runtime`、Git 或任何第三方运行库，解压即用，数据默认随程序根目录便携存储，不写系统注册表：
 
-[![Download Portable Zip](https://img.shields.io/badge/下载便携压缩包-CopyBox--v4.9.2--Portable.zip-0078D4?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/1Than499/CopyBox/releases/download/v4.9.2/CopyBox-v4.9.2-Windows-x64-Portable.zip)  
-[![Direct EXE](https://img.shields.io/badge/直接下载单文件-CopyBox.exe%20(v4.9.2%20·%203.30MB)-10B981?style=for-the-badge&logo=rust&logoColor=white)](https://github.com/1Than499/CopyBox/releases/download/v4.9.2/CopyBox.exe)
+[![Download Portable Zip](https://img.shields.io/badge/下载便携压缩包-CopyBox--v4.9.3--Portable.zip-0078D4?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/1Than499/CopyBox/releases/download/v4.9.3/CopyBox-v4.9.3-Windows-x64-Portable.zip)  
+[![Direct EXE](https://img.shields.io/badge/直接下载单文件-CopyBox.exe%20(v4.9.3%20·%203.30MB)-10B981?style=for-the-badge&logo=rust&logoColor=white)](https://github.com/1Than499/CopyBox/releases/download/v4.9.3/CopyBox.exe)
 
 *(历史版本可通过顶部 **Branches** 切换查看对应分支，或查阅右侧 [📦 GitHub Releases 发行版列表](https://github.com/1Than499/CopyBox/releases))*
 
@@ -77,11 +70,11 @@
 
 # 🇨🇳 简体中文
 
-## 🌟 为什么选择 CopyBox 4.9.2？
+## 🌟 为什么选择 CopyBox 4.9.3？
 
 在日常使用 Windows 时，自带的剪贴板历史经常呼出迟缓、图片加载卡顿、缺少快速搜索和常用内容置顶功能；而市面上大多数第三方剪贴板工具不仅体积臃肿（基于 Electron 动辄占用几百兆内存），甚至强制捆绑云端同步，让密码、API Token、私信记录等极度敏感的数据面临泄露风险。
 
-**CopyBox 4.9.2 全面进化**，它不仅是一个极速轻量的离线隐私剪贴板，更是 Windows 桌面边缘优雅的 **多屏自适应生产力抽屉**：
+**CopyBox 4.9.3 全面进化**，它不仅是一个极速轻量的离线隐私剪贴板，更是 Windows 桌面边缘优雅的 **多屏自适应生产力抽屉**：
 1. **绝对隐私，100% 纯本地离线 + 敏感信息自动遮罩**：不发起任何网络请求、不收集任何用户遥测，所有历史数据物理留存在本地磁盘；自动识别 API Key、密码、银行卡、身份证、手机号并在卡片上安全打码，防止录屏、投屏或旁人窥屏泄密；
 2. **多显示器智能跨屏 & 左右贴边自由定制**：支持 **跟随鼠标所在显示器唤醒（智能多屏）** 或 **固定主显示器唤醒**，内置 Per-Monitor DPI 独立缩放适配；支持 **屏幕右侧贴边** 与 **屏幕左侧贴边** 一键切换；
 3. **全屏防误触与游戏“免打扰模式”**：自动感知 Direct3D 独占全屏游戏、无边框全屏游戏/视频/演示并暂停鼠标边缘唤醒，杜绝打游戏甩鼠标误触弹窗，同时支持托盘与设置面板一键开启强制免打扰；
@@ -174,7 +167,7 @@ CopyBox 拥有精心打磨的 Fluent 视觉系统，在双形态设置中心均�
 
 ---
 
-## 🛠️ 技术栈与底层架构 (v4.9.2 Rust Native)
+## 🛠️ 技术栈与底层架构 (v4.9.3 Rust Native)
 
 - **核心语言与工具链**：[Rust](https://www.rust-lang.org/)（Cargo Workspace：`copybox-core` / `copybox-win` / `copybox-ui` / `copybox-app`）
 - **图形与排版引擎**：原生 **Win32 + Direct2D 1.1 + DirectWrite + WIC**（零 WebView2、零 `.NET` 运行时、零重型 UI 框架依赖）
@@ -196,7 +189,7 @@ CopyBox 拥有精心打磨的 Fluent 视觉系统，在双形态设置中心均�
 
 ## 🚀 快速上手与本地编译
 
-### 1. 编译 v4.9.2 Rust 原生版（推荐）
+### 1. 编译 v4.9.3 Rust 原生版（推荐）
 确保本机已安装 [Rust 工具链](https://rustup.rs/)（支持 `x86_64-pc-windows-gnu` 或 `x86_64-pc-windows-msvc`）：
 ```bash
 git clone https://github.com/1Than499/CopyBox.git
@@ -217,7 +210,7 @@ dotnet publish -c Release -r win-x64 --self-contained false -p:PublishSingleFile
 
 ## 📁 本地数据目录规范
 
-CopyBox v4.9.2 默认采用便携式根目录存储（与 `CopyBox.exe` 同目录），当你使用默认路径或自定义保存路径后，会在本地维护清晰的数据拓扑：
+CopyBox v4.9.3 默认采用便携式根目录存储（与 `CopyBox.exe` 同目录），当你使用默认路径或自定义保存路径后，会在本地维护清晰的数据拓扑：
 
 ```text
 CopyBox/
@@ -236,35 +229,28 @@ CopyBox/
 
 # 🇺🇸 English
 
-## 🔥 What's New in v4.9.2
+## 🚨 What's New in v4.9.3 (Hotfix)
 
-**CopyBox v4.9.2** introduces **per-card 4-way File Output Modes (`File` / `Path` / `Dual` / `Seq`)**, a deep **virtualization & caching overhaul for 500–1,000+ item histories**, and hardened atomic multi-format Win32 clipboard writes:
+**CopyBox v4.9.3** is a high-priority safety and networking hotfix (**strongly recommended for all users**)—eliminating the `WS_EX_NOACTIVATE` desktop keystroke pass-through hazard, hardening file drag and image cache safeguards, and fixing LAN Quick Drop picking up **mihomo / Clash TUN** virtual adapter IPs:
 
-1. **📄 Per-Card 4-Way File Output Mode (`File` / `Path` / `Dual` / `Seq`) + Global Default**:
-   - **Compact 4-Segment Color-Coded Pill**: Every File card (including local image thumbnail cards and multi-file cards) now renders an independent 4-way selector **`[File | Path | Dual | Seq]`** (Blue / Emerald / Violet / Amber) with a right-aligned mode hint and bilingual hover tooltips—clicking a segment switches ONLY that card's mode and never triggers single-click paste or drag.
-   - **Unified Across Every Output Path** (single-click paste, `Enter` / `1~9`, Copy button, OLE drag-and-drop, `Alt + Drag` drop-paste, multi-select merge; `Shift + Enter` always forces plain path text):
-     - **`File` (Default, preserves existing behavior)**: Outputs the file object only (`CF_HDROP` / Explorer-grade `SHCreateDataObject`).
-     - **`Path`**: Outputs plain file path text only (`CF_UNICODETEXT`) for terminals, editors, and plain text fields.
-     - **`Dual` (Mode A · Dual-Format Coexistence)**: Atomically writes BOTH `CF_HDROP` + `CF_UNICODETEXT` in one clipboard transaction (and dual-format COM `IDataObject` on OLE drag)—file-aware apps (Explorer / WeChat / uploaders) receive the real file while text-only inputs automatically receive the path string.
-     - **`Seq` (Mode B · Sequential 2-Step Paste)**: On direct paste, pastes the file object first, waits `180 ms` for the target app (WeChat / QQ / Feishu / Word / WPS) to attach the file, then pastes the path text cleanly without pressing Enter (with a `2.4 s` self-capture guard so history stays clean); copy-only and standard drag gracefully write dual-format, and missing local files fall back cleanly to path text.
-   - **Global Default Setting**: Added **Settings → Storage & Behavior → `Default File Card Output Mode`** (searchable in Settings & included in profile backup export/import); cards switched individually preserve their own overrides.
-2. **🚀 500–1,000+ Item Heavy-History Performance Overhaul (Zero Stutter)**:
-   - **Prefix-Sum Layout Cache + `O(log N)` Binary-Search Virtualization (Compact) & `O(1)` Row Slicing (Wide)**: Eliminated double full-list scans of `card_height_sidebar` (`.lines().count()`, `.chars().count()`) and full-document `custom_card_title` whitespace splitting on every frame—rendering strictly the ~6–12 visible cards per frame.
-   - **Persistent Positive/Negative `file_meta_cache` + Lazy On-Demand Probing**: `refresh_cards()` no longer clears the cache or synchronously runs `std::fs::metadata()` across all 1,000 cards on open/copy/search/tab switch; only the top 36 uncached rows warm eagerly while deeper cards probe lazily when scrolled into view.
-   - **`Arc<CachedCardVisual>` Per-Card Visual Analysis Cache + Zero-Alloc Sensitive Detection**: Caches JSON validation, 8 sensitive-data regexes, code syntax tokenization, custom titles, and 260-char preview snippets by content fingerprint—eliminating per-frame huge-string clones and redundant regex/JSON parsing.
-   - **Hover-Signature Paint Deduplication & Smart Orphan-Image Pruning**: `WM_MOUSEMOVE` skips 95%+ redundant full-window Direct2D repaints while gliding inside the same card/button; `prune_old_items_and_orphan_images` only walks `images/` when excess rows were actually deleted (`deleted > 0`), with SQLite cache upgraded to `8 MB / MEMORY`.
-   - **Measured 1,000-Item Benchmark** (including 100 × 24KB logs & 10KB JSONs + 50 file cards): **`4.21 ms/frame`** warm Compact scroll / **`6.60 ms/frame`** Wide Grid scroll (~150–230+ FPS).
-3. **🛡️ Atomic Win32 Multi-Format Clipboard Hardening & Clear Retention Policy Hint**:
-   - **Fixed Intermittent `ERROR_CLIPBOARD_NOT_OPEN (1418)` on Multi-Format Writes**: Replaced `OpenClipboard(NULL)` with a thread-local hidden `HWND_MESSAGE` owner window (and `GlobalFree` cleanup on error), making dual-format `CF_HDROP + CF_UNICODETEXT` writes 100% atomic and reliable.
-   - **Clear History Limit Hint**: Added an inline explanation under **Settings → Storage & Behavior → `History Retention Limit`** clarifying FIFO deletion of the oldest regular items (with pinned & tagged items permanently protected outside the quota).
+1. **🛡️ Critical Fix: Prevent `Ctrl + A` / `Delete` Keystroke Pass-Through to Windows Desktop Under `WS_EX_NOACTIVATE`**:
+   - Fixed a critical focus-passthrough issue when opening CopyBox over the Windows Desktop (via hotkey, mouse edge-hover, or while pinned/multi-selecting): because CopyBox preserves external focus (`WS_EX_NOACTIVATE` + `MA_NOACTIVATE`), pressing `Ctrl + A` → `Delete` / `Shift + Delete` / `Ctrl + X` previously leaked straight to the background Desktop (`Progman`/`WorkerW`), silently selecting and deleting desktop icons.
+   - CopyBox now arms its smart no-activate keyboard guard across **all** open paths (including edge-hover and pinned hover), cleanly capturing **`Ctrl + A`, `Delete` / `Shift + Delete`, `Ctrl + X`, `Ctrl + C`, `Ctrl + M`, and `P`** inside CopyBox and disarming immediately on hide.
+   - **Pinned Mode (`📌`) Friendly**: When pinned, keys are intercepted ONLY while the mouse cursor hovers inside CopyBox or Multi-Select is active—moving the cursor outside lets 100% of keystrokes flow untouched to external apps.
+2. **🔒 File OLE Drag & Orphan Image Cache Safeguards**:
+   - **Forbid `DROPEFFECT_MOVE` on File Drags**: Disk-file OLE drags now strictly offer `DROPEFFECT_COPY | DROPEFFECT_LINK`, making it impossible for File Explorer (on same-drive drags or with `Shift` held) to move/remove original files from Desktop or source folders (pure text drags remain unchanged).
+   - **Strict Filename Whitelist in `cleanup_orphan_images`**: Only removes CopyBox-managed 64-hex SHA-256 / 32-hex UUID `.png`/`.webp` cache files—never touching user files even if `CopyBox.exe` is placed on Desktop alongside a personal `images/` folder.
+3. **📡 Fix LAN Phone Quick Drop Picking Up mihomo / Clash TUN Virtual Adapter IPs**:
+   - Replaced UDP default-route probing in `get_best_lan_ip()` with native Windows `GetAdaptersAddresses` enumeration plus 3-layer filtering: interface types (`IF_TYPE_PROP_VIRTUAL` / `IF_TYPE_TUNNEL`), IPv4 ranges (`198.18.0.0/15` mihomo/Clash Fake-IP & TUN, `100.64.0.0/10` Tailscale/WireGuard CGNAT), and adapter names/descriptions (`mihomo`, `Meta`, `Clash`, `FlClash`, `sing-box`, `Wintun`, `WireGuard`, `Tailscale`, `ZeroTier`, `OpenVPN`, `WSL`, `Hyper-V`, `VMware`, `VirtualBox`, `Docker`, `Bluetooth`, etc.).
+   - Scores active physical Wi-Fi / Ethernet adapters by real gateway, 6-byte hardware MAC, RFC 1918 LAN subnet, and lowest IPv4 metric so phones on Wi-Fi always connect directly even when proxy TUN mode is active.
 
 ---
 
-## 🌟 Why CopyBox 4.9.2?
+## 🌟 Why CopyBox 4.9.3?
 
 Windows' built-in clipboard history frequently suffers from sluggish popups, slow thumbnail loading, and a lack of quick search or pinning capabilities. Most third-party alternatives are bloated Electron apps that consume hundreds of megabytes of RAM while forcing mandatory cloud synchronization—exposing sensitive credentials, private notes, and source code tokens to potential data leaks.
 
-**CopyBox 4.9.2 is a major milestone release**: combining a lightweight, 100% offline privacy clipboard manager with **Native Offline OCR**, **Phone-to-PC QR LAN Quick Drop**, **Dynamic Tag Pills & Smart Template Macros**, and **Windows 11 Native Mica/Acrylic Backdrops**.
+**CopyBox 4.9.3 is a major milestone release**: combining a lightweight, 100% offline privacy clipboard manager with **Native Offline OCR**, **Phone-to-PC QR LAN Quick Drop**, **Dynamic Tag Pills & Smart Template Macros**, and **Windows 11 Native Mica/Acrylic Backdrops**.
 
 1. **🖼️ Native Offline OCR & Visual Image Search**: Powered by Windows' built-in `Windows.Media.Ocr` engine (0MB extra binary size, 100% offline). Automatically indexes text inside copied screenshots so you can search for images by typing any word inside them, or click **`[ 📝 Extract Text ]`** on any image card to copy its text;
 2. **📱 Phone-to-PC QR Code LAN Quick Drop & AES-256-GCM Sync**: Click **`📱`** in the top bar to display an offline QR code generated in-memory. Scan with your phone camera/browser on the same Wi-Fi to send text or photos directly to your PC clipboard or copy PC items to your phone—zero app install required on mobile, zero cloud servers;
@@ -335,7 +321,7 @@ Windows' built-in clipboard history frequently suffers from sluggish popups, slo
 
 ---
 
-## 🚀 Build from Source (v4.9.2 Rust Native)
+## 🚀 Build from Source (v4.9.3 Rust Native)
 
 ```bash
 git clone https://github.com/1Than499/CopyBox.git

@@ -1350,7 +1350,7 @@ mod tests {
 
             let gfx = GfxContext::new().expect("GfxContext::new");
             let f_doc = tmp_dir.join("季度汇报PPT.pdf");
-            let f_zip = tmp_dir.join("CopyBox-v4.9.2-Portable.zip");
+            let f_zip = tmp_dir.join("CopyBox-v4.9.3-Portable.zip");
             let f_img = tmp_dir.join("banner_demo.png");
             std::fs::write(&f_doc, vec![b'A'; 48 * 1024]).unwrap();
             std::fs::write(&f_zip, vec![b'B'; 128 * 1024]).unwrap();

@@ -1,4 +1,4 @@
-pub const APP_VERSION: &str = "4.9.2";
+pub const APP_VERSION: &str = "4.9.3";
 
 pub mod card_meta;
 pub mod database;
@@ -437,5 +437,26 @@ mod tests {
 
         srv.stop();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_orphan_image_cleanup_only_touches_copybox_hex_cache_files() {
+        use database::is_copybox_managed_cache_image;
+
+        // Must accept CopyBox's own 64-hex SHA-256 and 32-hex UUID cache filenames
+        let sha64 = "a".repeat(64);
+        let uuid32 = "0123456789abcdef0123456789abcdef";
+        assert!(is_copybox_managed_cache_image(&format!("{sha64}.png")));
+        assert!(is_copybox_managed_cache_image(&format!("{sha64}.webp")));
+        assert!(is_copybox_managed_cache_image(&format!("{uuid32}.png")));
+
+        // Must strictly reject personal / non-CopyBox filenames so placing CopyBox.exe on Desktop
+        // next to a personal `images/` folder can NEVER delete user photos or documents!
+        assert!(!is_copybox_managed_cache_image("avatar.png"));
+        assert!(!is_copybox_managed_cache_image("vacation_2026.jpg"));
+        assert!(!is_copybox_managed_cache_image("desktop.ini"));
+        assert!(!is_copybox_managed_cache_image("shortcut.lnk"));
+        assert!(!is_copybox_managed_cache_image(&format!("{sha64}.jpg")));
+        assert!(!is_copybox_managed_cache_image(&format!("{sha64}.txt")));
     }
 }
