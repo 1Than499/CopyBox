@@ -10,10 +10,11 @@ use crate::state::{ActiveOverlay, AppState, FocusedField, ScrollbarTarget, Sideb
 use crate::widgets::{
     custom_card_title, draw_app_logo_mark, draw_beta_badge, draw_card, draw_card_drag_ghost,
     draw_drop_hover_overlay, draw_external_batch_bar, draw_hover_tooltip, draw_icon_btn,
-    draw_multi_select_bar, draw_multiline_editor, draw_pill_btn, draw_resize_badge,
-    draw_scrollbar, draw_segmented, draw_slider_row, draw_text_input, draw_toast,
-    draw_toggle_row, draw_toolbar_icon_btn, draw_window_chrome, multi_select_bar_height,
-    tag_chip_colors, RgbaAlphaExt, ThemeRuntime,
+    draw_multi_select_bar, draw_multiline_editor, draw_paste_queue_bar, draw_pill_btn,
+    draw_resize_badge, draw_scrollbar, draw_segmented, draw_slider_row, draw_text_input,
+    draw_toast, draw_toggle_row, draw_toolbar_icon_btn, draw_window_chrome,
+    external_batch_bar_height, multi_select_bar_height, paste_queue_bar_height, tag_chip_colors,
+    RgbaAlphaExt, ThemeRuntime,
 };
 
 pub fn card_height_sidebar(
@@ -187,17 +188,28 @@ pub fn render_sidebar(
             );
         } else {
             let ver_badge = format!("v{}", copybox_core::APP_VERSION);
+            let vw = (c.gfx.measure_text_width(&ver_badge, FontRole::Mono10) + 14.0).clamp(48.0, 68.0);
+            let ver_r = RectF::new(dip_w - 10.0 - vw, (header_h - 22.0) * 0.5, vw, 22.0);
+            let ver_h = hover_pt.map(|(x, y)| ver_r.contains(x, y)).unwrap_or(false);
+            c.fill_rounded(ver_r, 6.0, if ver_h { th.accent_soft } else { th.card_bg });
+            c.stroke_rounded(
+                ver_r.inset(0.5),
+                6.0,
+                1.0,
+                if ver_h { th.accent } else { th.border },
+            );
             c.draw_text(
                 &ver_badge,
-                RectF::new(dip_w - 72.0, 0.0, 60.0, header_h),
+                ver_r,
                 FontRole::Mono10,
-                th.text_secondary,
-                TextAlign::Right,
+                if ver_h { th.accent } else { th.text_secondary },
+                TextAlign::Center,
                 true,
             );
+            st.push_hit(ver_r, UiAction::OpenGithubReleases, true);
             if is_cursor {
                 let bw = (c.gfx.measure_text_width("Beta", FontRole::Ui10) + 10.0).clamp(30.0, 44.0);
-                let br = RectF::new(dip_w - 72.0 - bw - 2.0, (header_h - 16.0) * 0.5, bw, 16.0);
+                let br = RectF::new(ver_r.x - bw - 6.0, (header_h - 16.0) * 0.5, bw, 16.0);
                 draw_beta_badge(c, &th, br);
             }
         }
@@ -573,8 +585,9 @@ fn draw_sidebar_clipboard(
 
     // External Batch Copy active status banner
     if st.external_batch_active {
-        let eb_h = 32.0;
-        let eb_r = RectF::new(area.x + pad, y, area.w - pad * 2.0, eb_h);
+        let bar_w = area.w - pad * 2.0;
+        let eb_h = external_batch_bar_height(bar_w);
+        let eb_r = RectF::new(area.x + pad, y, bar_w, eb_h);
         draw_external_batch_bar(c, st, th, eb_r, hover_pt);
         y += eb_h + 8.0;
     }
@@ -646,48 +659,15 @@ fn draw_sidebar_clipboard(
         y += sp_h + 8.0;
     }
 
-    // Paste Queue bar
-    if !st.paste_queue.is_empty() {
-        let q_h = 30.0;
-        let q_r = RectF::new(area.x + pad, y, area.w - pad * 2.0, q_h);
-        c.fill_rounded(q_r, 7.0, th.accent_soft);
-        c.stroke_rounded(q_r.inset(0.5), 7.0, 1.0, th.accent.with_alpha_override(90));
-        let q_lbl = tr_fmt1(&lang, "QueueCount", st.paste_queue.len());
-        c.draw_text(
-            &q_lbl,
-            RectF::new(q_r.x + 10.0, q_r.y, 110.0, q_h),
-            FontRole::Ui115Med,
-            th.accent,
-            TextAlign::Left,
-            true,
-        );
-        let next_r = RectF::new(q_r.x + q_r.w - 108.0, q_r.y + 4.0, 58.0, 22.0);
-        let clr_r = RectF::new(q_r.x + q_r.w - 46.0, q_r.y + 4.0, 40.0, 22.0);
-        draw_pill_btn(
-            c,
-            st,
-            th,
-            next_r,
-            tr(&lang, "QueuePasteNext"),
-            false,
-            true,
-            false,
-            hover_pt.map(|(x, y)| next_r.contains(x, y)).unwrap_or(false),
-            UiAction::PasteNextQueue,
-        );
-        draw_pill_btn(
-            c,
-            st,
-            th,
-            clr_r,
-            tr(&lang, "QueueClear"),
-            false,
-            false,
-            false,
-            hover_pt.map(|(x, y)| clr_r.contains(x, y)).unwrap_or(false),
-            UiAction::ClearQueue,
-        );
-        y += q_h + 8.0;
+    // Paste Queue bar (upgraded with live preview, FIFO/LIFO, Loop, StepBack, Skip, Tab/Enter Auto-Fill & paginated drawer)
+    if !st.paste_queue.is_empty() || st.paste_queue.can_step_back() {
+        let bar_w = area.w - pad * 2.0;
+        let q_h = paste_queue_bar_height(st, bar_w);
+        if q_h > 0.0 {
+            let q_r = RectF::new(area.x + pad, y, bar_w, q_h);
+            draw_paste_queue_bar(c, st, th, q_r, hover_pt);
+            y += q_h + 8.0;
+        }
     }
 
     // Virtualized Card List: O(1) cached prefix-sum layout + O(log N) binary-search viewport slice!
@@ -1702,6 +1682,37 @@ pub fn draw_settings_content(
             "管理员 权限 提权 重启 拖放 uipi admin elevate restart",
         ],
     );
+    let m_queue = settings_match(
+        &q,
+        &[
+            tr(&lang, "QueueSectionTitle"),
+            tr(&lang, "ExtBatchModeLabel"),
+            tr(&lang, "ExtBatchModeQueue"),
+            tr(&lang, "ExtBatchModeMerge"),
+            tr(&lang, "QueueDefaultOrderLabel"),
+            tr(&lang, "QueueBatchSepLabel"),
+            tr(&lang, "QueueSpeedLabel"),
+            tr(&lang, "QueueAutoAdvanceLabel"),
+            tr(&lang, "ChkQueuePlainText"),
+            tr(&lang, "ChkQueueLoopMode"),
+            tr(&lang, "ChkQueuePersistLoop"),
+            tr(&lang, "ChkQueueTrimNewline"),
+            tr(&lang, "ChkQueueHud"),
+            tr(&lang, "ChkQueueHudPersistent"),
+            "顺序 队列 粘贴 复制 连贴 填表 正序 倒序 循环 换行 速度 极速 稳健 兼容 自动 纯文本 常驻 持久化 回退 excel hud tab enter queue batch sequential speed plain persist",
+        ],
+    );
+    let m_about = settings_match(
+        &q,
+        &[
+            tr(&lang, "AboutSectionTitle"),
+            tr(&lang, "OfflineBadge"),
+            tr(&lang, "AboutOfflineHint"),
+            tr(&lang, "BtnGithubReleases"),
+            tr(&lang, "BtnGithubRepo"),
+            "github 更新 下载 版本 发布 反馈 开源 离线 官网 update download release about version issue repo",
+        ],
+    );
     let m_clear_exit = settings_match(
         &q,
         &[
@@ -1732,6 +1743,7 @@ pub fn draw_settings_content(
         || m_max_hist
         || m_single_click
         || m_file_mode
+        || m_queue
         || m_dblclick
         || m_close_act
         || m_deactivate
@@ -2555,6 +2567,255 @@ pub fn draw_settings_content(
         y += 22.0;
     }
 
+    if m_queue {
+        c.fill_rect(RectF::new(scroll_area.x + pad, y, w, 1.0), th.border);
+        y += 10.0;
+        c.draw_text(
+            tr(&lang, "QueueSectionTitle"),
+            RectF::new(scroll_area.x + pad + 2.0, y, w, 18.0),
+            FontRole::Ui115Med,
+            th.accent,
+            TextAlign::Left,
+            true,
+        );
+        y += 20.0;
+
+        c.draw_text(
+            tr(&lang, "ExtBatchModeLabel"),
+            RectF::new(scroll_area.x + pad + 2.0, y, w, 16.0),
+            FontRole::Ui10,
+            th.text_secondary,
+            TextAlign::Left,
+            true,
+        );
+        y += 18.0;
+        let auto_q = s.external_batch_auto_queue();
+        draw_segmented(
+            c,
+            st,
+            th,
+            RectF::new(scroll_area.x + pad, y, w, 26.0),
+            &[
+                (
+                    tr(&lang, "ExtBatchModeQueue"),
+                    auto_q,
+                    UiAction::SetExternalBatchMode("Queue"),
+                ),
+                (
+                    tr(&lang, "ExtBatchModeMerge"),
+                    !auto_q,
+                    UiAction::SetExternalBatchMode("Merge"),
+                ),
+            ],
+            hover_in,
+        );
+        y += 30.0;
+
+        c.draw_text(
+            tr(&lang, "QueueDefaultOrderLabel"),
+            RectF::new(scroll_area.x + pad + 2.0, y, w, 16.0),
+            FontRole::Ui10,
+            th.text_secondary,
+            TextAlign::Left,
+            true,
+        );
+        y += 18.0;
+        draw_segmented(
+            c,
+            st,
+            th,
+            RectF::new(scroll_area.x + pad, y, w, 26.0),
+            &[
+                (
+                    tr(&lang, "QueueOrderFifoFull"),
+                    !s.queue_paste_reverse,
+                    UiAction::SetQueueOrder(false),
+                ),
+                (
+                    tr(&lang, "QueueOrderLifoFull"),
+                    s.queue_paste_reverse,
+                    UiAction::SetQueueOrder(true),
+                ),
+            ],
+            hover_in,
+        );
+        y += 30.0;
+
+        c.draw_text(
+            tr(&lang, "QueueBatchSepLabel"),
+            RectF::new(scroll_area.x + pad + 2.0, y, w, 16.0),
+            FontRole::Ui10,
+            th.text_secondary,
+            TextAlign::Left,
+            true,
+        );
+        y += 18.0;
+        draw_segmented(
+            c,
+            st,
+            th,
+            RectF::new(scroll_area.x + pad, y, w, 26.0),
+            &[
+                (
+                    tr(&lang, "QueueBatchSepTab"),
+                    !s.queue_batch_uses_enter(),
+                    UiAction::SetQueueBatchSep("Tab"),
+                ),
+                (
+                    tr(&lang, "QueueBatchSepEnter"),
+                    s.queue_batch_uses_enter(),
+                    UiAction::SetQueueBatchSep("Enter"),
+                ),
+            ],
+            hover_in,
+        );
+        y += 30.0;
+
+        c.draw_text(
+            tr(&lang, "QueueSpeedLabel"),
+            RectF::new(scroll_area.x + pad + 2.0, y, w, 16.0),
+            FontRole::Ui10,
+            th.text_secondary,
+            TextAlign::Left,
+            true,
+        );
+        y += 18.0;
+        draw_segmented(
+            c,
+            st,
+            th,
+            RectF::new(scroll_area.x + pad, y, w, 26.0),
+            &[
+                (
+                    tr(&lang, "QueueSpeedFast"),
+                    s.queue_batch_speed.eq_ignore_ascii_case("Fast"),
+                    UiAction::SetQueueBatchSpeed("Fast"),
+                ),
+                (
+                    tr(&lang, "QueueSpeedBalanced"),
+                    !s.queue_batch_speed.eq_ignore_ascii_case("Fast")
+                        && !s.queue_batch_speed.eq_ignore_ascii_case("Compat"),
+                    UiAction::SetQueueBatchSpeed("Balanced"),
+                ),
+                (
+                    tr(&lang, "QueueSpeedCompat"),
+                    s.queue_batch_speed.eq_ignore_ascii_case("Compat"),
+                    UiAction::SetQueueBatchSpeed("Compat"),
+                ),
+            ],
+            hover_in,
+        );
+        y += 30.0;
+
+        c.draw_text(
+            tr(&lang, "QueueAutoAdvanceLabel"),
+            RectF::new(scroll_area.x + pad + 2.0, y, w, 16.0),
+            FontRole::Ui10,
+            th.text_secondary,
+            TextAlign::Left,
+            true,
+        );
+        y += 18.0;
+        let adv = s.queue_single_auto_advance_mode();
+        draw_segmented(
+            c,
+            st,
+            th,
+            RectF::new(scroll_area.x + pad, y, w, 26.0),
+            &[
+                (
+                    tr(&lang, "QueueAutoAdvNone"),
+                    adv == "None",
+                    UiAction::SetQueueAutoAdvance("None"),
+                ),
+                (
+                    tr(&lang, "QueueAutoAdvTab"),
+                    adv == "Tab",
+                    UiAction::SetQueueAutoAdvance("Tab"),
+                ),
+                (
+                    tr(&lang, "QueueAutoAdvEnter"),
+                    adv == "Enter",
+                    UiAction::SetQueueAutoAdvance("Enter"),
+                ),
+            ],
+            hover_in,
+        );
+        y += 30.0;
+
+        draw_toggle_row(
+            c,
+            st,
+            th,
+            RectF::new(scroll_area.x + pad, y, w, 28.0),
+            tr(&lang, "ChkQueuePlainText"),
+            s.queue_plain_text_only,
+            hover_in,
+            UiAction::ToggleQueuePlainText,
+        );
+        y += 28.0;
+
+        draw_toggle_row(
+            c,
+            st,
+            th,
+            RectF::new(scroll_area.x + pad, y, w, 28.0),
+            tr(&lang, "ChkQueueLoopMode"),
+            s.queue_loop_mode,
+            hover_in,
+            UiAction::ToggleQueueLoop,
+        );
+        y += 28.0;
+
+        draw_toggle_row(
+            c,
+            st,
+            th,
+            RectF::new(scroll_area.x + pad, y, w, 28.0),
+            tr(&lang, "ChkQueuePersistLoop"),
+            s.queue_persist_in_loop,
+            hover_in,
+            UiAction::ToggleQueuePersistLoop,
+        );
+        y += 28.0;
+
+        draw_toggle_row(
+            c,
+            st,
+            th,
+            RectF::new(scroll_area.x + pad, y, w, 28.0),
+            tr(&lang, "ChkQueueTrimNewline"),
+            s.queue_trim_trailing_newline,
+            hover_in,
+            UiAction::ToggleQueueTrimNewline,
+        );
+        y += 28.0;
+
+        draw_toggle_row(
+            c,
+            st,
+            th,
+            RectF::new(scroll_area.x + pad, y, w, 28.0),
+            tr(&lang, "ChkQueueHud"),
+            s.enable_queue_hud,
+            hover_in,
+            UiAction::ToggleQueueHud,
+        );
+        y += 28.0;
+
+        draw_toggle_row(
+            c,
+            st,
+            th,
+            RectF::new(scroll_area.x + pad, y, w, 28.0),
+            tr(&lang, "ChkQueueHudPersistent"),
+            s.queue_hud_persistent,
+            hover_in,
+            UiAction::ToggleQueueHudPersistent,
+        );
+        y += 30.0;
+    }
+
     if m_dblclick {
         draw_segmented(
             c,
@@ -2728,6 +2989,75 @@ pub fn draw_settings_content(
         y += 24.0;
     }
 
+    if m_about {
+        section_title(c, &mut y, tr(&lang, "AboutSectionTitle"));
+        let card_r = RectF::new(scroll_area.x + pad, y, w, 84.0);
+        c.fill_rounded(card_r, 8.0, th.card_bg);
+        c.stroke_rounded(card_r.inset(0.5), 8.0, 1.0, th.border);
+
+        let offline_lbl = tr(&lang, "OfflineBadge");
+        let badge_w = (c.gfx.measure_text_width(offline_lbl, FontRole::Ui10) + 14.0).clamp(62.0, 96.0);
+        let badge_r = RectF::new(card_r.x + card_r.w - 10.0 - badge_w, card_r.y + 8.0, badge_w, 18.0);
+        c.fill_rounded(badge_r, 9.0, th.accent_soft);
+        c.stroke_rounded(badge_r.inset(0.5), 9.0, 1.0, th.accent.with_alpha_override(110));
+        c.draw_text(
+            offline_lbl,
+            badge_r,
+            FontRole::Ui10,
+            th.accent,
+            TextAlign::Center,
+            true,
+        );
+
+        let ver_title = format!("CopyBox v{}", copybox_core::APP_VERSION);
+        c.draw_text(
+            &ver_title,
+            RectF::new(card_r.x + 10.0, card_r.y + 7.0, (badge_r.x - card_r.x - 16.0).max(80.0), 20.0),
+            FontRole::Ui115Med,
+            th.text_primary,
+            TextAlign::Left,
+            true,
+        );
+
+        c.draw_text(
+            tr(&lang, "AboutOfflineHint"),
+            RectF::new(card_r.x + 10.0, card_r.y + 28.0, card_r.w - 20.0, 16.0),
+            FontRole::Ui10,
+            th.text_secondary,
+            TextAlign::Left,
+            true,
+        );
+
+        let btn_inner_w = ((card_r.w - 20.0 - 6.0) * 0.5).max(60.0);
+        let dl_r = RectF::new(card_r.x + 10.0, card_r.y + 49.0, btn_inner_w, 26.0);
+        let repo_r = RectF::new(dl_r.x + btn_inner_w + 6.0, card_r.y + 49.0, btn_inner_w, 26.0);
+        draw_pill_btn(
+            c,
+            st,
+            th,
+            dl_r,
+            tr(&lang, "BtnGithubReleases"),
+            false,
+            true,
+            false,
+            hover_in.map(|(x, y)| dl_r.contains(x, y)).unwrap_or(false),
+            UiAction::OpenGithubReleases,
+        );
+        draw_pill_btn(
+            c,
+            st,
+            th,
+            repo_r,
+            tr(&lang, "BtnGithubRepo"),
+            false,
+            false,
+            false,
+            hover_in.map(|(x, y)| repo_r.contains(x, y)).unwrap_or(false),
+            UiAction::OpenGithubRepo,
+        );
+        y += 92.0;
+    }
+
     if m_admin {
         let admin_r = RectF::new(scroll_area.x + pad, y, w, 28.0);
         if st.is_elevated {
@@ -2788,7 +3118,7 @@ pub fn draw_settings_content(
         y += 40.0;
     }
 
-    if searching && !any_general && !any_appearance && !any_privacy && !any_storage {
+    if searching && !any_general && !any_appearance && !any_privacy && !any_storage && !m_about {
         c.draw_text(
             tr(&lang, "SettingsSearchEmpty"),
             RectF::new(scroll_area.x + pad, scroll_area.y + 42.0, w, 26.0),

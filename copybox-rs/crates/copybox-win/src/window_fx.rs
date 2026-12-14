@@ -1,18 +1,20 @@
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::path::Path;
+use std::sync::OnceLock;
 
-use windows::core::PWSTR;
-use windows::Win32::Foundation::{CloseHandle, HWND, POINT, RECT};
+use windows::core::{s, w, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW,
     DWMWCP_DONOTROUND, DWMWCP_ROUND,
 };
 use windows::Win32::Graphics::Gdi::{
-    ClientToScreen, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
+    ClientToScreen, EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow,
+    HDC, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
 };
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Threading::{
     GetCurrentProcessId, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW,
     PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -22,10 +24,12 @@ use windows::Win32::UI::Shell::{
     SHQueryUserNotificationState, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, BringWindowToTop, GetClassNameW, GetCursorPos, GetForegroundWindow,
-    GetGUIThreadInfo, GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
-    IsIconic, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, ASFW_ANY, GUITHREADINFO,
-    GWL_EXSTYLE, SW_RESTORE, SW_SHOW, WS_EX_NOACTIVATE,
+    AllowSetForegroundWindow, BringWindowToTop, GetAncestor, GetClassNameW, GetCursorPos,
+    GetForegroundWindow, GetGUIThreadInfo, GetParent, GetWindow, GetWindowLongPtrW,
+    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    SetForegroundWindow, SetWindowLongPtrW, ShowWindow, ASFW_ANY, GA_ROOT, GUITHREADINFO,
+    GUI_INMENUMODE, GUI_POPUPMENUMODE, GWL_EXSTYLE, GW_HWNDPREV, SW_RESTORE, SW_SHOW,
+    WS_EX_NOACTIVATE,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -79,6 +83,98 @@ pub fn get_monitor_bounds_at_point(pt: POINT) -> MonitorBounds {
         }
         get_target_monitor_bounds("Primary")
     }
+}
+
+pub fn get_monitor_bounds_for_window(hwnd: HWND) -> MonitorBounds {
+    unsafe {
+        if !hwnd.0.is_null() {
+            let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if !hmon.is_invalid() && GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                let (mut dx, mut dy) = (96u32, 96u32);
+                let _ = GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+                let sx = if dx > 0 { dx as f64 / 96.0 } else { 1.0 };
+                let sy = if dy > 0 { dy as f64 / 96.0 } else { 1.0 };
+                return MonitorBounds {
+                    monitor_rect: mi.rcMonitor,
+                    work_rect: mi.rcWork,
+                    dpi_scale_x: sx,
+                    dpi_scale_y: sy,
+                };
+            }
+        }
+        get_target_monitor_bounds("Primary")
+    }
+}
+
+unsafe extern "system" fn enum_monitors_proc(
+    hmon: HMONITOR,
+    _hdc: HDC,
+    _lprc: *mut RECT,
+    lparam: LPARAM,
+) -> BOOL {
+    if lparam.0 != 0 {
+        let out = &mut *(lparam.0 as *mut Vec<RECT>);
+        let mut mi = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !hmon.is_invalid() && GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            out.push(mi.rcMonitor);
+        }
+    }
+    BOOL(1)
+}
+
+/// Enumerates physical monitor rectangles across the virtual desktop.
+pub fn enumerate_monitor_rects() -> Vec<RECT> {
+    let mut rects: Vec<RECT> = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            None,
+            None,
+            Some(enum_monitors_proc),
+            LPARAM(&mut rects as *mut Vec<RECT> as isize),
+        );
+    }
+    rects
+}
+
+#[inline]
+fn rects_intersect(a: RECT, b: RECT) -> bool {
+    a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
+}
+
+#[inline]
+fn rects_equal(a: RECT, b: RECT) -> bool {
+    a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom
+}
+
+/// Pure multi-monitor seam classifier: returns true when `candidate` (e.g. a Sidebar's offscreen
+/// slide origin/destination rect) would physically enter ANY display other than `owner_monitor`.
+/// When true, Sidebar MUST fade in-place inside `owner_monitor` instead of sliding across the
+/// shared monitor bezel onto the neighboring screen.
+pub fn rect_intersects_any_other_monitor(
+    candidate: RECT,
+    owner_monitor: RECT,
+    all_monitors: &[RECT],
+) -> bool {
+    all_monitors
+        .iter()
+        .copied()
+        .any(|m| !rects_equal(m, owner_monitor) && rects_intersect(candidate, m))
+}
+
+/// Live multi-monitor check whether `candidate` overlaps any monitor other than `owner_monitor`.
+pub fn does_rect_intersect_other_monitor(candidate: RECT, owner_monitor: RECT) -> bool {
+    let monitors = enumerate_monitor_rects();
+    if monitors.len() <= 1 {
+        return false;
+    }
+    rect_intersects_any_other_monitor(candidate, owner_monitor, &monitors)
 }
 
 /// Fast (< 0.05ms), non-blocking probe for the active text caret screen position in the foreground app.
@@ -294,44 +390,105 @@ pub fn is_foreground_fullscreen_or_game() -> bool {
     }
 }
 
+#[repr(C)]
+struct RtlOsVersionInfoW {
+    dw_os_version_info_size: u32,
+    dw_major_version: u32,
+    dw_minor_version: u32,
+    dw_build_number: u32,
+    dw_platform_id: u32,
+    sz_csd_version: [u16; 128],
+}
+
+/// Returns the true Windows OS build number via `ntdll!RtlGetVersion` (cached once per process,
+/// unaffected by `GetVersionEx` compatibility manifest shims).
+/// Examples: Win10 1809 / LTSC 2019 = 17763, Win10 2004..22H2 = 19041..19045,
+/// Win11 21H2 = 22000, Win11 22H2+ = 22621+.
+pub fn get_windows_build_number() -> u32 {
+    static BUILD: OnceLock<u32> = OnceLock::new();
+    *BUILD.get_or_init(|| unsafe {
+        type RtlGetVersionFn = unsafe extern "system" fn(*mut RtlOsVersionInfoW) -> i32;
+        let Ok(ntdll) = GetModuleHandleW(w!("ntdll.dll")) else {
+            return 0;
+        };
+        let Some(proc) = GetProcAddress(ntdll, s!("RtlGetVersion")) else {
+            return 0;
+        };
+        let rtl_get_version: RtlGetVersionFn = std::mem::transmute(proc);
+        let mut info = RtlOsVersionInfoW {
+            dw_os_version_info_size: size_of::<RtlOsVersionInfoW>() as u32,
+            dw_major_version: 0,
+            dw_minor_version: 0,
+            dw_build_number: 0,
+            dw_platform_id: 0,
+            sz_csd_version: [0u16; 128],
+        };
+        if rtl_get_version(&mut info) == 0 {
+            info.dw_build_number
+        } else {
+            0
+        }
+    })
+}
+
+/// True on Windows 11 22H2+ (Build >= 22621) where `DWMWA_SYSTEMBACKDROP_TYPE` (Mica/Acrylic) exists.
+/// Returns `false` on Windows 10 (including LTSC 1809 Build 17763) so DWM backdrop toggling is skipped.
+pub fn supports_win11_system_backdrop() -> bool {
+    get_windows_build_number() >= 22621
+}
+
+/// True on Windows 11+ (Build >= 22000) where `DWMWA_WINDOW_CORNER_PREFERENCE` exists.
+pub fn supports_win11_rounded_corners() -> bool {
+    get_windows_build_number() >= 22000
+}
+
 pub fn apply_window_backdrop(hwnd: HWND, backdrop_mode: &str, is_dark: bool, rounded: bool) {
     if hwnd.0.is_null() {
         return;
     }
+    let build = get_windows_build_number();
     unsafe {
-        let dark_val: u32 = if is_dark { 1 } else { 0 };
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            &dark_val as *const u32 as *const c_void,
-            size_of::<u32>() as u32,
-        );
+        // DWMWA_USE_IMMERSIVE_DARK_MODE (attr 20) requires Windows 10 2004+ (Build >= 19041);
+        // skip on older Windows 10 builds like LTSC 2019 (1809 Build 17763).
+        if build == 0 || build >= 19041 {
+            let dark_val: u32 = if is_dark { 1 } else { 0 };
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                &dark_val as *const u32 as *const c_void,
+                size_of::<u32>() as u32,
+            );
+        }
 
-        let corner = if rounded {
-            DWMWCP_ROUND
-        } else {
-            DWMWCP_DONOTROUND
-        };
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            &corner as *const _ as *const c_void,
-            size_of::<u32>() as u32,
-        );
+        if build >= 22000 {
+            let corner = if rounded {
+                DWMWCP_ROUND
+            } else {
+                DWMWCP_DONOTROUND
+            };
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                &corner as *const _ as *const c_void,
+                size_of::<u32>() as u32,
+            );
+        }
 
-        let bt = if backdrop_mode.eq_ignore_ascii_case("Mica") {
-            DWMSBT_MAINWINDOW
-        } else if backdrop_mode.eq_ignore_ascii_case("Acrylic") {
-            DWMSBT_TRANSIENTWINDOW
-        } else {
-            DWMSBT_NONE
-        };
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_SYSTEMBACKDROP_TYPE,
-            &bt as *const _ as *const c_void,
-            size_of::<u32>() as u32,
-        );
+        if build >= 22621 {
+            let bt = if backdrop_mode.eq_ignore_ascii_case("Mica") {
+                DWMSBT_MAINWINDOW
+            } else if backdrop_mode.eq_ignore_ascii_case("Acrylic") {
+                DWMSBT_TRANSIENTWINDOW
+            } else {
+                DWMSBT_NONE
+            };
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_SYSTEMBACKDROP_TYPE,
+                &bt as *const _ as *const c_void,
+                size_of::<u32>() as u32,
+            );
+        }
     }
 }
 
@@ -426,5 +583,382 @@ pub fn bring_window_to_front(target: HWND) {
         if attach_fg {
             let _ = windows::Win32::System::Threading::AttachThreadInput(cur_tid, fg_tid, false);
         }
+    }
+}
+
+fn get_window_class_name(hwnd: HWND) -> String {
+    if hwnd.0.is_null() {
+        return String::new();
+    }
+    unsafe {
+        let mut buf = [0u16; 128];
+        let len = GetClassNameW(hwnd, &mut buf) as usize;
+        if len > 0 {
+            String::from_utf16_lossy(&buf[..len])
+        } else {
+            String::new()
+        }
+    }
+}
+
+/// Pure classifier for light-dismiss transient popup window classes (Excel AutoFilter `Net UI Tool Window` /
+/// `NetUIHWND`, WPS Spreadsheets Qt filter popups, Win32 `ComboLBox` / `#32768` menus, autocomplete dropdowns).
+/// Stealing foreground focus while any of these are open immediately dismisses the popup!
+pub fn is_transient_popup_class_name(cls: &str) -> bool {
+    let trimmed = cls.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.eq_ignore_ascii_case("Net UI Tool Window")
+        || trimmed.eq_ignore_ascii_case("NetUIHWND")
+        || trimmed.eq_ignore_ascii_case("MsoCommandBarPopup")
+        || trimmed.eq_ignore_ascii_case("EXCEL:")
+        || trimmed.eq_ignore_ascii_case("ComboLBox")
+        || trimmed.eq_ignore_ascii_case("#32768")
+        || trimmed.eq_ignore_ascii_case("Auto-Suggest Dropdown")
+        || trimmed.eq_ignore_ascii_case("DropDown")
+        || trimmed.eq_ignore_ascii_case("Qt5QWindowToolSaveBits")
+        || trimmed.eq_ignore_ascii_case("Qt6QWindowToolSaveBits")
+    {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.contains("popup")
+        && (lower.starts_with("qt") || lower.starts_with("mso") || lower.contains("dropdown"))
+}
+
+/// Pure classifier for Windows File Explorer / Desktop root shell window classes.
+pub fn is_explorer_shell_root_class(cls: &str) -> bool {
+    let t = cls.trim();
+    t.eq_ignore_ascii_case("CabinetWClass")
+        || t.eq_ignore_ascii_case("ExploreWClass")
+        || t.eq_ignore_ascii_case("Progman")
+        || t.eq_ignore_ascii_case("WorkerW")
+}
+
+/// Pure classifier for an active inline file-rename editor inside Windows File Explorer or Desktop.
+/// Matches `Edit` / `UIRenameEdit` hosted under the shell file list (`SysListView32`, `DirectUIHWND`,
+/// `CtrlNotifySink`, `SHELLDLL_DefView`, `UIRenameControl`) while explicitly excluding Explorer's
+/// Address Bar (`Address Band Root`, `ComboBoxEx32`) and Search Box (`SearchEditBoxWrapperClass`).
+pub fn is_explorer_rename_edit_chain(
+    root_cls: &str,
+    focus_cls: &str,
+    ancestor_classes: &[&str],
+) -> bool {
+    if !is_explorer_shell_root_class(root_cls) {
+        return false;
+    }
+    let f = focus_cls.trim();
+    if !(f.eq_ignore_ascii_case("Edit") || f.eq_ignore_ascii_case("UIRenameEdit")) {
+        return false;
+    }
+    let mut in_file_list = false;
+    for anc in ancestor_classes {
+        let a = anc.trim();
+        if a.eq_ignore_ascii_case("Address Band Root")
+            || a.eq_ignore_ascii_case("ComboBoxEx32")
+            || a.eq_ignore_ascii_case("SearchEditBoxWrapperClass")
+            || a.eq_ignore_ascii_case("ModernSearchBox")
+        {
+            return false;
+        }
+        if a.eq_ignore_ascii_case("SysListView32")
+            || a.eq_ignore_ascii_case("DirectUIHWND")
+            || a.eq_ignore_ascii_case("CtrlNotifySink")
+            || a.eq_ignore_ascii_case("SHELLDLL_DefView")
+            || a.eq_ignore_ascii_case("UIRenameControl")
+        {
+            in_file_list = true;
+        }
+    }
+    in_file_list
+}
+
+/// Fast (<0.05ms), non-blocking probe for whether Windows File Explorer or Desktop currently has
+/// an active inline file-rename text box (`F2` / slow-double-click rename).
+/// Activating CopyBox or hijacking typing/F2 keys during this state immediately aborts renaming!
+pub fn is_foreground_explorer_inline_rename(fg: HWND) -> bool {
+    if fg.0.is_null() {
+        return false;
+    }
+    let root_cls = get_window_class_name(fg);
+    if !is_explorer_shell_root_class(&root_cls) {
+        return false;
+    }
+    unsafe {
+        let mut fg_pid = 0u32;
+        let fg_tid = GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+        if fg_tid == 0 || fg_pid == 0 || fg_pid == GetCurrentProcessId() {
+            return false;
+        }
+        let mut gui = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        if GetGUIThreadInfo(fg_tid, &mut gui).is_err() {
+            return false;
+        }
+        let focus_hwnd = if !gui.hwndFocus.0.is_null() {
+            gui.hwndFocus
+        } else {
+            gui.hwndCaret
+        };
+        if focus_hwnd.0.is_null() {
+            return false;
+        }
+        let focus_cls = get_window_class_name(focus_hwnd);
+        let mut ancestors: Vec<String> = Vec::with_capacity(6);
+        let mut cur = GetParent(focus_hwnd).unwrap_or_default();
+        for _ in 0..6 {
+            if cur.0.is_null() || cur == fg {
+                break;
+            }
+            ancestors.push(get_window_class_name(cur));
+            cur = GetParent(cur).unwrap_or_default();
+        }
+        let anc_refs: Vec<&str> = ancestors.iter().map(String::as_str).collect();
+        is_explorer_rename_edit_chain(&root_cls, &focus_cls, &anc_refs)
+    }
+}
+
+/// Fast (<0.1ms), non-blocking check for whether the foreground app currently has a light-dismiss
+/// transient popup or inline rename box open (Microsoft Excel AutoFilter `Net UI Tool Window`,
+/// WPS Spreadsheets filter dropdown, Win32 ComboBox / popup menu, or Explorer/Desktop file rename).
+pub fn is_foreground_transient_popup(fg: HWND) -> bool {
+    if fg.0.is_null() {
+        return false;
+    }
+    let fg_cls = get_window_class_name(fg);
+    if is_transient_popup_class_name(&fg_cls) {
+        return true;
+    }
+    if is_foreground_explorer_inline_rename(fg) {
+        return true;
+    }
+    unsafe {
+        let mut fg_pid = 0u32;
+        let fg_tid = GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+        if fg_tid == 0 || fg_pid == 0 || fg_pid == GetCurrentProcessId() {
+            return false;
+        }
+        let mut gui = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        if GetGUIThreadInfo(fg_tid, &mut gui).is_ok() {
+            if (gui.flags.0 & (GUI_INMENUMODE.0 | GUI_POPUPMENUMODE.0)) != 0
+                || !gui.hwndMenuOwner.0.is_null()
+            {
+                return true;
+            }
+            for cand in [gui.hwndActive, gui.hwndFocus] {
+                if !cand.0.is_null() {
+                    if is_transient_popup_class_name(&get_window_class_name(cand)) {
+                        return true;
+                    }
+                    let root = GetAncestor(cand, GA_ROOT);
+                    if !root.0.is_null()
+                        && root != cand
+                        && is_transient_popup_class_name(&get_window_class_name(root))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        // Excel / Office / WPS often keep XLMAIN (or EtMainWnd) as GetForegroundWindow() while an
+        // owned top-level popup (e.g. `Net UI Tool Window` AutoFilter dropdown) floats directly above it.
+        let mut cur = GetWindow(fg, GW_HWNDPREV).unwrap_or_default();
+        let mut steps = 0u32;
+        while !cur.0.is_null() && steps < 128 {
+            if IsWindowVisible(cur).as_bool() {
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(cur, Some(&mut pid));
+                if pid == fg_pid && is_transient_popup_class_name(&get_window_class_name(cur)) {
+                    return true;
+                }
+            }
+            cur = GetWindow(cur, GW_HWNDPREV).unwrap_or_default();
+            steps += 1;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transient_popup_class_classifier_detects_excel_wps_and_win32_popups() {
+        assert!(is_transient_popup_class_name("Net UI Tool Window"));
+        assert!(is_transient_popup_class_name("NetUIHWND"));
+        assert!(is_transient_popup_class_name("MsoCommandBarPopup"));
+        assert!(is_transient_popup_class_name("EXCEL:"));
+        assert!(is_transient_popup_class_name("ComboLBox"));
+        assert!(is_transient_popup_class_name("#32768"));
+        assert!(is_transient_popup_class_name("Auto-Suggest Dropdown"));
+        assert!(is_transient_popup_class_name("Qt5QWindowPopupDropShadowSaveBits"));
+        assert!(is_transient_popup_class_name("Qt5QWindowToolSaveBits"));
+
+        assert!(!is_transient_popup_class_name("XLMAIN"));
+        assert!(!is_transient_popup_class_name("EXCEL7"));
+        assert!(!is_transient_popup_class_name("Notepad"));
+        assert!(!is_transient_popup_class_name("Chrome_WidgetWin_1"));
+        assert!(!is_transient_popup_class_name("CabinetWClass"));
+        assert!(!is_transient_popup_class_name("bosa_sdm_XL9"));
+        assert!(!is_transient_popup_class_name(""));
+    }
+
+    #[test]
+    fn dual_monitor_seam_detector_catches_internal_slide_and_allows_outer_edges() {
+        let left_mon = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let right_mon = RECT {
+            left: 1920,
+            top: 0,
+            right: 3840,
+            bottom: 1080,
+        };
+        let dual = [left_mon, right_mon];
+
+        // Issue #19 exact case: Sidebar docked Right on LEFT monitor -> off_x = 1920 spills into RIGHT monitor!
+        let off_right_of_left = RECT {
+            left: 1920,
+            top: 0,
+            right: 2320,
+            bottom: 1040,
+        };
+        assert!(rect_intersects_any_other_monitor(
+            off_right_of_left,
+            left_mon,
+            &dual
+        ));
+
+        // Even with a 60px vertical taskbar shrinking work_rect.right to 1860, off_rect [1860..2260] still enters right_mon!
+        let off_with_taskbar = RECT {
+            left: 1860,
+            top: 0,
+            right: 2260,
+            bottom: 1040,
+        };
+        assert!(rect_intersects_any_other_monitor(
+            off_with_taskbar,
+            left_mon,
+            &dual
+        ));
+
+        // Sidebar docked Left on RIGHT monitor -> off_x = 1520 spills into LEFT monitor!
+        let off_left_of_right = RECT {
+            left: 1520,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        assert!(rect_intersects_any_other_monitor(
+            off_left_of_right,
+            right_mon,
+            &dual
+        ));
+
+        // Outer edges (left edge of left_mon, right edge of right_mon) NEVER intersect any monitor -> keep crisp slide!
+        let off_outer_left = RECT {
+            left: -400,
+            top: 0,
+            right: 0,
+            bottom: 1040,
+        };
+        assert!(!rect_intersects_any_other_monitor(
+            off_outer_left,
+            left_mon,
+            &dual
+        ));
+        let off_outer_right = RECT {
+            left: 3840,
+            top: 0,
+            right: 4240,
+            bottom: 1040,
+        };
+        assert!(!rect_intersects_any_other_monitor(
+            off_outer_right,
+            right_mon,
+            &dual
+        ));
+
+        // Staggered vertical arrangement where off_rect does NOT vertically overlap secondary monitor -> allowed to slide!
+        let upper_right_mon = RECT {
+            left: 1920,
+            top: -800,
+            right: 3840,
+            bottom: 200,
+        };
+        let bottom_sidebar_off = RECT {
+            left: 1920,
+            top: 400,
+            right: 2320,
+            bottom: 1040,
+        };
+        assert!(!rect_intersects_any_other_monitor(
+            bottom_sidebar_off,
+            left_mon,
+            &[left_mon, upper_right_mon]
+        ));
+    }
+
+    #[test]
+    fn windows_build_number_detection_succeeds() {
+        let build = get_windows_build_number();
+        assert!(build >= 10240, "expected real Windows 10/11 build, got {build}");
+        assert_eq!(supports_win11_rounded_corners(), build >= 22000);
+        assert_eq!(supports_win11_system_backdrop(), build >= 22621);
+    }
+
+    #[test]
+    fn explorer_inline_rename_classifier_matches_rename_only_and_ignores_address_or_search_bar() {
+        // Win10 / Win11 File Explorer inline rename: CabinetWClass -> ... -> DirectUIHWND -> CtrlNotifySink -> Edit
+        assert!(is_explorer_rename_edit_chain(
+            "CabinetWClass",
+            "Edit",
+            &["CtrlNotifySink", "DirectUIHWND", "DUIViewWndClassName", "SHELLDLL_DefView"]
+        ));
+        // Desktop inline rename: Progman / WorkerW -> SHELLDLL_DefView -> SysListView32 -> Edit
+        assert!(is_explorer_rename_edit_chain(
+            "Progman",
+            "Edit",
+            &["SysListView32", "SHELLDLL_DefView"]
+        ));
+        assert!(is_explorer_rename_edit_chain(
+            "WorkerW",
+            "Edit",
+            &["SysListView32", "SHELLDLL_DefView"]
+        ));
+
+        // Explorer Address Bar & Search Box MUST NOT be treated as inline rename
+        assert!(!is_explorer_rename_edit_chain(
+            "CabinetWClass",
+            "Edit",
+            &["ComboBox", "ComboBoxEx32", "Address Band Root"]
+        ));
+        assert!(!is_explorer_rename_edit_chain(
+            "CabinetWClass",
+            "Edit",
+            &["DirectUIHWND", "SearchEditBoxWrapperClass"]
+        ));
+        // Normal file list browsing without Edit control active
+        assert!(!is_explorer_rename_edit_chain(
+            "CabinetWClass",
+            "DirectUIHWND",
+            &["DUIViewWndClassName", "SHELLDLL_DefView"]
+        ));
+        // Unrelated app Edit control
+        assert!(!is_explorer_rename_edit_chain(
+            "Notepad",
+            "Edit",
+            &["SysListView32"]
+        ));
     }
 }

@@ -12,6 +12,7 @@ use copybox_core::hotkeys::HotkeyAction;
 use copybox_core::lan_sync::LanSyncServer;
 use copybox_core::models::{ClipboardItem, CustomTagItem, DbStats, FileOutputMode};
 use copybox_core::qrcode::QrMatrix;
+use copybox_core::queue::PasteQueueState;
 use copybox_core::sensitive::{inspect_if_sensitive, SensitiveInspection};
 use copybox_core::settings::SettingsManager;
 use copybox_win::clipboard::ClipboardGuard;
@@ -108,10 +109,25 @@ pub enum UiAction {
     ClearMultiSelect,
     CycleMultiCopySeparator,
     ToggleExternalBatch,
+    ExternalBatchToggleMode,
+    ExternalBatchUndoLast,
     ExternalBatchCopyMerged,
     ExternalBatchQueue,
     ExternalBatchStop,
+    ToggleQueueExpanded,
     PasteNextQueue,
+    StepBackQueue,
+    DismissStepBackBanner,
+    SkipNextQueue,
+    PasteAllQueue,
+    UndoLastQueue,
+    ToggleQueueOrder,
+    ToggleQueueLoop,
+    ToggleQueueBatchSep,
+    QueueMoveSlot(usize, isize),
+    QueueRemoveSlot(usize),
+    QueueJumpPasteSlot(usize),
+    QueueDrawerPage(isize),
     ClearQueue,
 
     // Clipboard cards
@@ -193,6 +209,16 @@ pub enum UiAction {
     SetCloseAction(&'static str),
     ToggleSingleClickPaste,
     SetDefaultFileOutputMode(&'static str),
+    SetExternalBatchMode(&'static str),
+    SetQueueOrder(bool),
+    SetQueueBatchSep(&'static str),
+    SetQueueBatchSpeed(&'static str),
+    SetQueueAutoAdvance(&'static str),
+    ToggleQueuePlainText,
+    ToggleQueueTrimNewline,
+    ToggleQueueHud,
+    ToggleQueueHudPersistent,
+    ToggleQueuePersistLoop,
     SetDoubleClickAction(&'static str),
     ToggleHideOnDeactivate,
     ToggleFollowAppDir,
@@ -202,6 +228,8 @@ pub enum UiAction {
     ImportBackup,
     ClearHistoryConfirm,
     RestartAsAdmin,
+    OpenGithubReleases,
+    OpenGithubRepo,
     ExitApp,
 
     // Overlays
@@ -300,7 +328,9 @@ pub struct AppState {
     pub sidebar_total_h: f32,
     pub file_card_modes: HashMap<i64, FileOutputMode>,
     pub custom_tags: Vec<CustomTagItem>,
-    pub paste_queue: Vec<ClipboardItem>,
+    pub paste_queue: PasteQueueState,
+    pub queue_expanded: bool,
+    pub queue_drawer_offset: usize,
     pub revealed_masks: HashSet<i64>,
     pub stats: DbStats,
 
@@ -411,6 +441,8 @@ impl AppState {
         let scratch = settings_mgr.settings.scratchpad_content.clone();
         let scratch_expanded = !scratch.is_empty();
         let blacklist = settings_mgr.settings.custom_privacy_blacklist.clone();
+        let q_rev = settings_mgr.settings.queue_paste_reverse;
+        let q_loop = settings_mgr.settings.queue_loop_mode;
 
         let mut st = Self {
             settings_mgr,
@@ -428,7 +460,9 @@ impl AppState {
             sidebar_total_h: 10.0,
             file_card_modes: HashMap::new(),
             custom_tags: Vec::new(),
-            paste_queue: Vec::new(),
+            paste_queue: PasteQueueState::new(q_rev, q_loop),
+            queue_expanded: false,
+            queue_drawer_offset: 0,
             revealed_masks: HashSet::new(),
             stats: DbStats::default(),
             active_category: "all".to_string(),

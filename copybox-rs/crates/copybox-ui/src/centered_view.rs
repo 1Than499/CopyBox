@@ -11,8 +11,9 @@ use crate::state::{ActiveOverlay, AppState, FocusedField, ScrollbarTarget, UiAct
 use crate::widgets::{
     draw_app_logo_mark, draw_beta_badge, draw_card, draw_card_drag_ghost, draw_drop_hover_overlay,
     draw_external_batch_bar, draw_hover_tooltip, draw_icon_btn, draw_multi_select_bar,
-    draw_pill_btn, draw_resize_badge, draw_scrollbar, draw_text_input, draw_toast,
-    draw_toolbar_icon_btn, draw_window_chrome, multi_select_bar_height, ThemeRuntime,
+    draw_paste_queue_bar, draw_pill_btn, draw_resize_badge, draw_scrollbar, draw_text_input,
+    draw_toast, draw_toolbar_icon_btn, draw_window_chrome, external_batch_bar_height,
+    multi_select_bar_height, paste_queue_bar_height, ThemeRuntime,
 };
 
 pub fn render_centered(
@@ -316,8 +317,9 @@ pub fn render_centered(
 
     // External Batch Copy active status banner
     if st.external_batch_active {
-        let eb_h = 32.0;
-        let eb_r = RectF::new(pad, y, dip_w - pad * 2.0, eb_h);
+        let bar_w = dip_w - pad * 2.0;
+        let eb_h = external_batch_bar_height(bar_w);
+        let eb_r = RectF::new(pad, y, bar_w, eb_h);
         draw_external_batch_bar(c, st, &th, eb_r, hover_pt);
         y += eb_h + 8.0;
     }
@@ -388,46 +390,15 @@ pub fn render_centered(
         y += sp_h + 10.0;
     }
 
-    // Optional Paste Queue Bar
-    if !st.paste_queue.is_empty() {
-        let q_r = RectF::new(pad, y, dip_w - pad * 2.0, 30.0);
-        c.fill_rounded(q_r, 7.0, th.accent_soft);
-        let q_lbl = tr_fmt1(&lang, "QueueCount", st.paste_queue.len());
-        c.draw_text(
-            &q_lbl,
-            RectF::new(q_r.x + 12.0, q_r.y, 160.0, 30.0),
-            FontRole::Ui115Med,
-            th.accent,
-            TextAlign::Left,
-            true,
-        );
-        let next_r = RectF::new(q_r.x + q_r.w - 116.0, q_r.y + 4.0, 64.0, 22.0);
-        let clr_r = RectF::new(q_r.x + q_r.w - 48.0, q_r.y + 4.0, 40.0, 22.0);
-        draw_pill_btn(
-            c,
-            st,
-            &th,
-            next_r,
-            tr(&lang, "QueuePasteNext"),
-            false,
-            true,
-            false,
-            hover_pt.map(|(x, y)| next_r.contains(x, y)).unwrap_or(false),
-            UiAction::PasteNextQueue,
-        );
-        draw_pill_btn(
-            c,
-            st,
-            &th,
-            clr_r,
-            tr(&lang, "QueueClear"),
-            false,
-            false,
-            false,
-            hover_pt.map(|(x, y)| clr_r.contains(x, y)).unwrap_or(false),
-            UiAction::ClearQueue,
-        );
-        y += 38.0;
+    // Optional Paste Queue Bar (upgraded with live preview, FIFO/LIFO, Loop, StepBack, Skip, Tab/Enter Auto-Fill & paginated drawer)
+    if !st.paste_queue.is_empty() || st.paste_queue.can_step_back() {
+        let bar_w = dip_w - pad * 2.0;
+        let q_h = paste_queue_bar_height(st, bar_w);
+        if q_h > 0.0 {
+            let q_r = RectF::new(pad, y, bar_w, q_h);
+            draw_paste_queue_bar(c, st, &th, q_r, hover_pt);
+            y += q_h + 8.0;
+        }
     }
 
     // 3. Responsive 1/2/3-Column Virtualized Card Grid
@@ -617,6 +588,26 @@ pub fn render_centered(
                 true,
             );
             let done_r = RectF::new(dr.x + dw - 66.0, dr.y + 8.0, 54.0, 26.0);
+            let ver_badge = format!("v{}", copybox_core::APP_VERSION);
+            let vw = (c.gfx.measure_text_width(&ver_badge, FontRole::Mono10) + 14.0).clamp(48.0, 68.0);
+            let ver_r = RectF::new(done_r.x - vw - 8.0, dr.y + 10.0, vw, 22.0);
+            let ver_h = hover_pt.map(|(x, y)| ver_r.contains(x, y)).unwrap_or(false);
+            c.fill_rounded(ver_r, 6.0, if ver_h { th.accent_soft } else { th.card_bg });
+            c.stroke_rounded(
+                ver_r.inset(0.5),
+                6.0,
+                1.0,
+                if ver_h { th.accent } else { th.border },
+            );
+            c.draw_text(
+                &ver_badge,
+                ver_r,
+                FontRole::Mono10,
+                if ver_h { th.accent } else { th.text_secondary },
+                TextAlign::Center,
+                true,
+            );
+            st.push_hit(ver_r, UiAction::OpenGithubReleases, true);
             draw_pill_btn(
                 c,
                 st,

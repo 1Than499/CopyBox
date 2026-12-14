@@ -1,4 +1,6 @@
-pub const APP_VERSION: &str = "4.9.3";
+pub const APP_VERSION: &str = "4.9.4";
+pub const GITHUB_REPO_URL: &str = "https://github.com/1Than499/CopyBox";
+pub const GITHUB_RELEASES_URL: &str = "https://github.com/1Than499/CopyBox/releases";
 
 pub mod card_meta;
 pub mod database;
@@ -10,6 +12,7 @@ pub mod macros;
 pub mod models;
 pub mod profile_backup;
 pub mod qrcode;
+pub mod queue;
 pub mod sensitive;
 pub mod settings;
 pub mod theme;

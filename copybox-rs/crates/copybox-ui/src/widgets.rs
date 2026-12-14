@@ -2,6 +2,7 @@ use chrono::Local;
 use copybox_core::card_meta::{format_file_size, shorten_dir_path, CodeTokenKind};
 use copybox_core::i18n::{tr, tr_fmt1};
 use copybox_core::models::{ClipboardItem, FileOutputMode};
+use copybox_core::queue::format_queue_preview;
 use copybox_core::sensitive::inspect_and_mask;
 use copybox_core::theme::{compute_alphas, get_spec, normalize_window_opacity, PaletteSpec, Rgb, Rgba};
 
@@ -703,7 +704,7 @@ pub fn draw_card(
     };
     let sens = visual.sensitive.as_ref();
     let is_masked = sens.is_some() && !st.revealed_masks.contains(&item_id);
-    let in_queue = st.paste_queue.iter().any(|q| q.id == item_id);
+    let queue_positions = st.paste_queue.queue_positions_for_card_id(item_id);
 
     // Top metadata row (scales gently with ui_font_scale)
     let pad_x = 10.0;
@@ -839,12 +840,31 @@ pub fn draw_card(
         }
     }
 
-    // Queue badge
-    if in_queue {
-        let br = RectF::new(chip_x, top_y + 1.0, 20.0, chip_h);
-        c.fill_rounded(br, 4.0, th.accent_soft);
-        c.draw_text("Q", br, FontRole::Ui10, th.accent, TextAlign::Center, true);
-        chip_x += 24.0;
+    // Queue position badge (#1 highlighted as next-to-paste, #2/#3... subtle accent pill)
+    if let Some(&first_pos) = queue_positions.first() {
+        let q_lbl = if queue_positions.len() > 1 {
+            format!("#{first_pos}+")
+        } else {
+            format!("#{first_pos}")
+        };
+        let bw = (c.gfx.measure_text_width(&q_lbl, FontRole::Mono10) + 10.0).max(22.0);
+        let br = RectF::new(chip_x, top_y + 1.0, bw, chip_h);
+        if first_pos == 1 {
+            c.fill_rounded(br, 4.5, th.accent);
+            c.draw_text(
+                &q_lbl,
+                br,
+                FontRole::Mono10,
+                Rgba::new(255, 255, 255, 255),
+                TextAlign::Center,
+                true,
+            );
+        } else {
+            c.fill_rounded(br, 4.5, th.accent_soft);
+            c.stroke_rounded(br.inset(0.5), 4.0, 0.9, th.accent.with_alpha_override(95));
+            c.draw_text(&q_lbl, br, FontRole::Mono10, th.accent, TextAlign::Center, true);
+        }
+        chip_x += bw + 4.0;
     }
 
     // Source app quiet label when room permits
@@ -1435,8 +1455,17 @@ pub fn multi_select_bar_height(width: f32) -> f32 {
 fn multi_sep_label<'a>(lang: &str, sep: &str) -> &'a str {
     match sep {
         " " => tr(lang, "MultiSepSpace"),
+        "\t" => tr(lang, "MultiSepTab"),
         ", " => tr(lang, "MultiSepComma"),
         _ => tr(lang, "MultiSepNewline"),
+    }
+}
+
+pub fn external_batch_bar_height(width: f32) -> f32 {
+    if width >= 540.0 {
+        32.0
+    } else {
+        58.0
     }
 }
 
@@ -1448,75 +1477,708 @@ pub fn draw_external_batch_bar(
     hover_pt: Option<(f32, f32)>,
 ) {
     let lang = st.lang().to_string();
-    let count = st.external_batch_items.len();
+    let auto_queue = st.settings_mgr.settings.external_batch_auto_queue();
+    let count = if auto_queue {
+        st.paste_queue.len()
+    } else {
+        st.external_batch_items.len()
+    };
     let emerald = Rgba::new(0x10, 0xB9, 0x81, 255);
     c.fill_rounded(rect, 8.0, Rgba::new(0x10, 0xB9, 0x81, 28));
     c.stroke_rounded(rect.inset(0.5), 8.0, 1.0, Rgba::new(0x10, 0xB9, 0x81, 125));
 
-    // Active green pulse dot + count title
-    c.fill_circle(rect.x + 12.0, rect.y + rect.h * 0.5, 4.0, emerald);
+    let mode_lbl = if auto_queue {
+        tr(&lang, "ExtBatchModeQueue")
+    } else {
+        tr(&lang, "ExtBatchModeMerge")
+    };
+    let sep_lbl = multi_sep_label(&lang, &st.settings_mgr.settings.multi_copy_separator);
     let title = tr_fmt1(&lang, "ExtBatchTitle", count);
-    let btns_w = if rect.w >= 480.0 { 200.0 } else { 148.0 };
+
+    if rect.w >= 540.0 {
+        let bh = 22.0;
+        let by = rect.y + (rect.h - bh) * 0.5;
+        let gap = 4.0;
+        c.fill_circle(rect.x + 12.0, rect.y + rect.h * 0.5, 4.0, emerald);
+        c.draw_text(
+            &title,
+            RectF::new(rect.x + 22.0, rect.y, 118.0, rect.h),
+            FontRole::Ui115Med,
+            emerald,
+            TextAlign::Left,
+            true,
+        );
+        let mode_w = (c.gfx.measure_text_width(mode_lbl, FontRole::Ui10) + 14.0).clamp(56.0, 82.0);
+        let mode_r = RectF::new(rect.x + 142.0, by, mode_w, bh);
+        draw_pill_btn(
+            c,
+            st,
+            th,
+            mode_r,
+            mode_lbl,
+            auto_queue,
+            false,
+            false,
+            hover_pt.map(|(x, y)| mode_r.contains(x, y)).unwrap_or(false),
+            UiAction::ExternalBatchToggleMode,
+        );
+        if !auto_queue {
+            let sep_w = (c.gfx.measure_text_width(sep_lbl, FontRole::Ui10) + 12.0).clamp(36.0, 56.0);
+            let sep_r = RectF::new(mode_r.x + mode_r.w + gap, by, sep_w, bh);
+            draw_pill_btn(
+                c,
+                st,
+                th,
+                sep_r,
+                sep_lbl,
+                false,
+                false,
+                false,
+                hover_pt.map(|(x, y)| sep_r.contains(x, y)).unwrap_or(false),
+                UiAction::CycleMultiCopySeparator,
+            );
+        }
+
+        let stop_w = 50.0;
+        let undo_w = 48.0;
+        let act_w = if auto_queue { 62.0 } else { 72.0 };
+        let stop_r = RectF::new(rect.x + rect.w - 6.0 - stop_w, by, stop_w, bh);
+        let undo_r = RectF::new(stop_r.x - gap - undo_w, by, undo_w, bh);
+        let act_r = RectF::new(undo_r.x - gap - act_w, by, act_w, bh);
+
+        if auto_queue {
+            draw_pill_btn(
+                c,
+                st,
+                th,
+                act_r,
+                tr(&lang, "QueuePasteNext"),
+                false,
+                count > 0,
+                false,
+                hover_pt.map(|(x, y)| act_r.contains(x, y)).unwrap_or(false),
+                UiAction::PasteNextQueue,
+            );
+        } else {
+            draw_pill_btn(
+                c,
+                st,
+                th,
+                act_r,
+                tr(&lang, "MultiCopyMerged"),
+                false,
+                count > 0,
+                false,
+                hover_pt.map(|(x, y)| act_r.contains(x, y)).unwrap_or(false),
+                UiAction::ExternalBatchCopyMerged,
+            );
+            let q_w = 48.0;
+            let q_r = RectF::new(act_r.x - gap - q_w, by, q_w, bh);
+            draw_pill_btn(
+                c,
+                st,
+                th,
+                q_r,
+                tr(&lang, "MultiQueueBtn"),
+                false,
+                false,
+                false,
+                hover_pt.map(|(x, y)| q_r.contains(x, y)).unwrap_or(false),
+                UiAction::ExternalBatchQueue,
+            );
+        }
+        draw_pill_btn(
+            c,
+            st,
+            th,
+            undo_r,
+            tr(&lang, "ExtBatchUndoBtn"),
+            false,
+            false,
+            false,
+            hover_pt.map(|(x, y)| undo_r.contains(x, y)).unwrap_or(false),
+            UiAction::ExternalBatchUndoLast,
+        );
+        draw_pill_btn(
+            c,
+            st,
+            th,
+            stop_r,
+            tr(&lang, "ExtBatchStopBtn"),
+            false,
+            false,
+            false,
+            hover_pt.map(|(x, y)| stop_r.contains(x, y)).unwrap_or(false),
+            UiAction::ExternalBatchStop,
+        );
+    } else {
+        // Compact 2-row layout for narrow Sidebar / Cursor panel
+        let bh = 22.0;
+        let r1_y = rect.y + 4.0;
+        let gap = 4.0;
+        c.fill_circle(rect.x + 11.0, r1_y + bh * 0.5, 4.0, emerald);
+        let stop_w = 42.0;
+        let mode_w = (c.gfx.measure_text_width(mode_lbl, FontRole::Ui10) + 12.0).clamp(52.0, 78.0);
+        let stop_r = RectF::new(rect.x + rect.w - 6.0 - stop_w, r1_y, stop_w, bh);
+        let mode_r = RectF::new(stop_r.x - gap - mode_w, r1_y, mode_w, bh);
+        c.draw_text(
+            &title,
+            RectF::new(
+                rect.x + 20.0,
+                r1_y,
+                (mode_r.x - rect.x - 24.0).max(36.0),
+                bh,
+            ),
+            FontRole::Ui115Med,
+            emerald,
+            TextAlign::Left,
+            true,
+        );
+        draw_pill_btn(
+            c,
+            st,
+            th,
+            mode_r,
+            mode_lbl,
+            auto_queue,
+            false,
+            false,
+            hover_pt.map(|(x, y)| mode_r.contains(x, y)).unwrap_or(false),
+            UiAction::ExternalBatchToggleMode,
+        );
+        draw_pill_btn(
+            c,
+            st,
+            th,
+            stop_r,
+            tr(&lang, "ExtBatchStopBtn"),
+            false,
+            false,
+            false,
+            hover_pt.map(|(x, y)| stop_r.contains(x, y)).unwrap_or(false),
+            UiAction::ExternalBatchStop,
+        );
+
+        let r2_y = rect.y + 31.0;
+        let iw = rect.w - 12.0;
+        if auto_queue {
+            let w_paste = ((iw - gap) * 0.60).round();
+            let w_undo = (iw - gap - w_paste).max(40.0);
+            let p_r = RectF::new(rect.x + 6.0, r2_y, w_paste, bh);
+            let u_r = RectF::new(p_r.x + w_paste + gap, r2_y, w_undo, bh);
+            draw_pill_btn(
+                c,
+                st,
+                th,
+                p_r,
+                tr(&lang, "QueuePasteNext"),
+                false,
+                count > 0,
+                false,
+                hover_pt.map(|(x, y)| p_r.contains(x, y)).unwrap_or(false),
+                UiAction::PasteNextQueue,
+            );
+            draw_pill_btn(
+                c,
+                st,
+                th,
+                u_r,
+                tr(&lang, "ExtBatchUndoBtn"),
+                false,
+                false,
+                false,
+                hover_pt.map(|(x, y)| u_r.contains(x, y)).unwrap_or(false),
+                UiAction::ExternalBatchUndoLast,
+            );
+        } else {
+            let w_sep = 40.0;
+            let w_undo = 42.0;
+            let w_q = 44.0;
+            let w_copy = (iw - w_sep - w_undo - w_q - gap * 3.0).max(52.0);
+            let sep_r = RectF::new(rect.x + 6.0, r2_y, w_sep, bh);
+            let copy_r = RectF::new(sep_r.x + w_sep + gap, r2_y, w_copy, bh);
+            let q_r = RectF::new(copy_r.x + w_copy + gap, r2_y, w_q, bh);
+            let u_r = RectF::new(q_r.x + w_q + gap, r2_y, w_undo, bh);
+            draw_pill_btn(
+                c,
+                st,
+                th,
+                sep_r,
+                sep_lbl,
+                false,
+                false,
+                false,
+                hover_pt.map(|(x, y)| sep_r.contains(x, y)).unwrap_or(false),
+                UiAction::CycleMultiCopySeparator,
+            );
+            draw_pill_btn(
+                c,
+                st,
+                th,
+                copy_r,
+                tr(&lang, "MultiCopyMerged"),
+                false,
+                count > 0,
+                false,
+                hover_pt.map(|(x, y)| copy_r.contains(x, y)).unwrap_or(false),
+                UiAction::ExternalBatchCopyMerged,
+            );
+            draw_pill_btn(
+                c,
+                st,
+                th,
+                q_r,
+                tr(&lang, "MultiQueueBtn"),
+                false,
+                false,
+                false,
+                hover_pt.map(|(x, y)| q_r.contains(x, y)).unwrap_or(false),
+                UiAction::ExternalBatchQueue,
+            );
+            draw_pill_btn(
+                c,
+                st,
+                th,
+                u_r,
+                tr(&lang, "ExtBatchUndoBtn"),
+                false,
+                false,
+                false,
+                hover_pt.map(|(x, y)| u_r.contains(x, y)).unwrap_or(false),
+                UiAction::ExternalBatchUndoLast,
+            );
+        }
+    }
+}
+
+pub fn paste_queue_bar_height(st: &AppState, _width: f32) -> f32 {
+    if st.paste_queue.is_empty() {
+        return if st.paste_queue.can_step_back() {
+            30.0
+        } else {
+            0.0
+        };
+    }
+    let base = 58.0;
+    if st.queue_expanded {
+        let total = st.paste_queue.len();
+        let rows = total.min(6) as f32;
+        let pager = if total > 6 { 24.0 } else { 0.0 };
+        base + rows * 24.0 + pager + 6.0
+    } else {
+        base
+    }
+}
+
+pub fn draw_paste_queue_bar(
+    c: &Canvas<'_>,
+    st: &mut AppState,
+    th: &ThemeRuntime,
+    rect: RectF,
+    hover_pt: Option<(f32, f32)>,
+) {
+    let lang = st.lang().to_string();
+    if st.paste_queue.is_empty() {
+        if !st.paste_queue.can_step_back() {
+            return;
+        }
+        // Slim 1-row recovery strip after pasting the final item so misfires can still step back!
+        c.fill_rounded(rect, 8.0, th.accent_soft);
+        c.stroke_rounded(rect.inset(0.5), 8.0, 1.0, th.accent.with_alpha_override(90));
+        let bh = 22.0;
+        let by = rect.y + (rect.h - bh) * 0.5;
+        let cls_r = RectF::new(rect.x + rect.w - 28.0, by, 22.0, bh);
+        let back_lbl = tr(&lang, "QueueStepBackBtn");
+        let back_w = (c.gfx.measure_text_width(back_lbl, FontRole::Ui10) + 16.0).clamp(84.0, 140.0);
+        let back_r = RectF::new(cls_r.x - 4.0 - back_w, by, back_w, bh);
+        c.draw_text(
+            tr(&lang, "QueueFinishedHint"),
+            RectF::new(rect.x + 10.0, rect.y, (back_r.x - rect.x - 14.0).max(40.0), rect.h),
+            FontRole::Ui115Med,
+            th.accent,
+            TextAlign::Left,
+            true,
+        );
+        draw_pill_btn(
+            c,
+            st,
+            th,
+            back_r,
+            back_lbl,
+            false,
+            true,
+            false,
+            hover_pt.map(|(x, y)| back_r.contains(x, y)).unwrap_or(false),
+            UiAction::StepBackQueue,
+        );
+        draw_pill_btn(
+            c,
+            st,
+            th,
+            cls_r,
+            "×",
+            false,
+            false,
+            false,
+            hover_pt.map(|(x, y)| cls_r.contains(x, y)).unwrap_or(false),
+            UiAction::DismissStepBackBanner,
+        );
+        return;
+    }
+    let count = st.paste_queue.len();
+    let is_rev = st.paste_queue.reverse();
+    let is_loop = st.paste_queue.loop_mode();
+    let mask_sens = st.settings_mgr.settings.auto_mask_sensitive_data;
+    let use_enter = st.settings_mgr.settings.queue_batch_uses_enter();
+    let expanded = st.queue_expanded;
+
+    c.fill_rounded(rect, 8.0, th.accent_soft);
+    c.stroke_rounded(rect.inset(0.5), 8.0, 1.0, th.accent.with_alpha_override(105));
+
+    let gap = 4.0;
+    let bh = 22.0;
+
+    // Row 1: Expand toggle + Queue count + live next-item preview + Order toggle + Loop toggle
+    let r1_y = rect.y + 4.0;
+    let loop_lbl = if is_loop {
+        tr(&lang, "QueueLoopOn")
+    } else {
+        tr(&lang, "QueueLoopOff")
+    };
+    let ord_lbl = if is_rev {
+        tr(&lang, "QueueOrderLifo")
+    } else {
+        tr(&lang, "QueueOrderFifo")
+    };
+    let loop_w = (c.gfx.measure_text_width(loop_lbl, FontRole::Ui10) + 12.0).clamp(38.0, 56.0);
+    let ord_w = (c.gfx.measure_text_width(ord_lbl, FontRole::Ui10) + 12.0).clamp(38.0, 56.0);
+    let loop_r = RectF::new(rect.x + rect.w - 6.0 - loop_w, r1_y, loop_w, bh);
+    let ord_r = RectF::new(loop_r.x - gap - ord_w, r1_y, ord_w, bh);
+
+    let caret_ch = if expanded { "▾" } else { "▸" };
+    let hdr_lbl = format!("{caret_ch} {}", tr_fmt1(&lang, "QueueCount", count));
+    let hdr_w = (c.gfx.measure_text_width(&hdr_lbl, FontRole::Ui115Med) + 10.0).clamp(62.0, 96.0);
+    let hdr_r = RectF::new(rect.x + 6.0, r1_y, hdr_w, bh);
+    let hdr_hov = hover_pt.map(|(x, y)| hdr_r.contains(x, y)).unwrap_or(false);
+    if hdr_hov {
+        c.fill_rounded(hdr_r, 5.0, th.accent.with_alpha_override(28));
+    }
+    st.push_hit(hdr_r, UiAction::ToggleQueueExpanded, true);
     c.draw_text(
-        &title,
-        RectF::new(rect.x + 22.0, rect.y, (rect.w - btns_w - 28.0).max(40.0), rect.h),
+        &hdr_lbl,
+        RectF::new(hdr_r.x + 4.0, hdr_r.y, hdr_r.w - 4.0, hdr_r.h),
         FontRole::Ui115Med,
-        emerald,
+        th.accent,
         TextAlign::Left,
         true,
     );
 
-    let bh = 22.0;
-    let by = rect.y + (rect.h - bh) * 0.5;
-    let gap = 4.0;
-    let stop_w = if rect.w >= 480.0 { 54.0 } else { 44.0 };
-    let queue_w = if rect.w >= 480.0 { 56.0 } else { 44.0 };
-    let copy_w = if rect.w >= 480.0 { 74.0 } else { 48.0 };
-
-    let stop_r = RectF::new(rect.x + rect.w - 6.0 - stop_w, by, stop_w, bh);
-    let queue_r = RectF::new(stop_r.x - gap - queue_w, by, queue_w, bh);
-    let copy_r = RectF::new(queue_r.x - gap - copy_w, by, copy_w, bh);
+    // Live next-item preview right beside header!
+    let prev_x = hdr_r.x + hdr_r.w + 4.0;
+    let prev_w = (ord_r.x - prev_x - 6.0).max(0.0);
+    if prev_w > 34.0 {
+        if let Some(next_it) = st.paste_queue.peek_next() {
+            let max_c = ((prev_w / 7.0) as usize).clamp(8, 36);
+            let snip = format_queue_preview(next_it, mask_sens, max_c);
+            let prev_txt = tr_fmt1(&lang, "QueueNextPrefix", &snip);
+            c.draw_text(
+                &prev_txt,
+                RectF::new(prev_x, r1_y, prev_w, bh),
+                FontRole::Ui10,
+                th.text_secondary,
+                TextAlign::Left,
+                true,
+            );
+        }
+    }
 
     draw_pill_btn(
         c,
         st,
         th,
-        copy_r,
-        if rect.w >= 480.0 {
-            tr(&lang, "MultiCopyMerged")
+        ord_r,
+        ord_lbl,
+        is_rev,
+        false,
+        false,
+        hover_pt.map(|(x, y)| ord_r.contains(x, y)).unwrap_or(false),
+        UiAction::ToggleQueueOrder,
+    );
+    draw_pill_btn(
+        c,
+        st,
+        th,
+        loop_r,
+        loop_lbl,
+        is_loop,
+        false,
+        false,
+        hover_pt.map(|(x, y)| loop_r.contains(x, y)).unwrap_or(false),
+        UiAction::ToggleQueueLoop,
+    );
+
+    // Row 2: Action buttons — Paste Next | StepBack/Undo | Skip | Auto-Fill All (Tab/Enter) | Sep | Clear
+    let can_back = st.paste_queue.can_step_back();
+    let r2_y = rect.y + 31.0;
+    let iw = rect.w - 12.0;
+    let w_clear = 38.0;
+    let w_back = 38.0;
+    let w_sep = 28.0;
+    let w_skip = 38.0;
+    let rem = (iw - w_clear - w_back - w_sep - w_skip - gap * 5.0).max(88.0);
+    let w_next = (rem * 0.45).round().max(44.0);
+    let w_all = (rem - w_next).max(44.0);
+
+    let next_r = RectF::new(rect.x + 6.0, r2_y, w_next, bh);
+    let back_r = RectF::new(next_r.x + w_next + gap, r2_y, w_back, bh);
+    let skip_r = RectF::new(back_r.x + w_back + gap, r2_y, w_skip, bh);
+    let all_r = RectF::new(skip_r.x + w_skip + gap, r2_y, w_all, bh);
+    let sep_r = RectF::new(all_r.x + w_all + gap, r2_y, w_sep, bh);
+    let clr_r = RectF::new(sep_r.x + w_sep + gap, r2_y, w_clear, bh);
+
+    draw_pill_btn(
+        c,
+        st,
+        th,
+        next_r,
+        tr(&lang, "QueuePasteNext"),
+        false,
+        true,
+        false,
+        hover_pt.map(|(x, y)| next_r.contains(x, y)).unwrap_or(false),
+        UiAction::PasteNextQueue,
+    );
+    draw_pill_btn(
+        c,
+        st,
+        th,
+        back_r,
+        if can_back {
+            tr(&lang, "QueueStepBack")
         } else {
-            tr(&lang, "MenuCopy")
+            tr(&lang, "QueueUndo")
         },
         false,
-        count > 0,
         false,
-        hover_pt.map(|(x, y)| copy_r.contains(x, y)).unwrap_or(false),
-        UiAction::ExternalBatchCopyMerged,
+        false,
+        hover_pt.map(|(x, y)| back_r.contains(x, y)).unwrap_or(false),
+        if can_back {
+            UiAction::StepBackQueue
+        } else {
+            UiAction::UndoLastQueue
+        },
     );
     draw_pill_btn(
         c,
         st,
         th,
-        queue_r,
-        tr(&lang, "MultiQueueBtn"),
+        skip_r,
+        tr(&lang, "QueueSkip"),
         false,
         false,
         false,
-        hover_pt.map(|(x, y)| queue_r.contains(x, y)).unwrap_or(false),
-        UiAction::ExternalBatchQueue,
+        hover_pt.map(|(x, y)| skip_r.contains(x, y)).unwrap_or(false),
+        UiAction::SkipNextQueue,
     );
     draw_pill_btn(
         c,
         st,
         th,
-        stop_r,
-        tr(&lang, "ExtBatchStopBtn"),
+        all_r,
+        if use_enter {
+            tr(&lang, "QueuePasteAllEnter")
+        } else {
+            tr(&lang, "QueuePasteAllTab")
+        },
         false,
         false,
         false,
-        hover_pt.map(|(x, y)| stop_r.contains(x, y)).unwrap_or(false),
-        UiAction::ExternalBatchStop,
+        hover_pt.map(|(x, y)| all_r.contains(x, y)).unwrap_or(false),
+        UiAction::PasteAllQueue,
     );
+    draw_pill_btn(
+        c,
+        st,
+        th,
+        sep_r,
+        if use_enter { "↵" } else { "⇥" },
+        false,
+        false,
+        false,
+        hover_pt.map(|(x, y)| sep_r.contains(x, y)).unwrap_or(false),
+        UiAction::ToggleQueueBatchSep,
+    );
+    draw_pill_btn(
+        c,
+        st,
+        th,
+        clr_r,
+        tr(&lang, "QueueClear"),
+        false,
+        false,
+        true,
+        hover_pt.map(|(x, y)| clr_r.contains(x, y)).unwrap_or(false),
+        UiAction::ClearQueue,
+    );
+
+    // Optional Expanded Inline Mini Queue Drawer (paginated 6/page + click row to jump-paste + ↑/↓/×)
+    if expanded {
+        let order = st.paste_queue.display_order_raw_indices();
+        let total_slots = order.len();
+        let page_size = 6usize;
+        let max_off = total_slots.saturating_sub(page_size);
+        let offset = st.queue_drawer_offset.min(max_off);
+        st.queue_drawer_offset = offset;
+        let end = (offset + page_size).min(total_slots);
+
+        let mut ry = rect.y + 58.0;
+        let sep_line_y = ry - 2.0;
+        c.fill_rect(
+            RectF::new(rect.x + 8.0, sep_line_y, rect.w - 16.0, 1.0),
+            th.accent.with_alpha_override(55),
+        );
+        for disp_i in offset..end {
+            let raw_i = order[disp_i];
+            let row_r = RectF::new(rect.x + 6.0, ry + 1.0, rect.w - 12.0, 22.0);
+            let del_r = RectF::new(row_r.x + row_r.w - 20.0, row_r.y + 2.0, 18.0, 18.0);
+            let dn_r = RectF::new(del_r.x - 20.0, row_r.y + 2.0, 18.0, 18.0);
+            let up_r = RectF::new(dn_r.x - 20.0, row_r.y + 2.0, 18.0, 18.0);
+            let jump_r = RectF::new(row_r.x, row_r.y, (up_r.x - row_r.x - 2.0).max(36.0), row_r.h);
+            let row_hov = hover_pt.map(|(x, y)| jump_r.contains(x, y)).unwrap_or(false);
+
+            if disp_i == 0 {
+                c.fill_rounded(row_r, 5.0, th.accent.with_alpha_override(if row_hov { 42 } else { 26 }));
+            } else if row_hov {
+                c.fill_rounded(row_r, 5.0, th.accent.with_alpha_override(20));
+            }
+            st.push_hit(jump_r, UiAction::QueueJumpPasteSlot(disp_i), true);
+
+            let num_lbl = format!("#{}", disp_i + 1);
+            let num_r = RectF::new(row_r.x + 3.0, row_r.y + 3.0, 24.0, 16.0);
+            if disp_i == 0 {
+                c.fill_rounded(num_r, 4.0, th.accent);
+                c.draw_text(
+                    &num_lbl,
+                    num_r,
+                    FontRole::Mono10,
+                    Rgba::new(255, 255, 255, 255),
+                    TextAlign::Center,
+                    true,
+                );
+            } else {
+                c.draw_text(&num_lbl, num_r, FontRole::Mono10, th.accent, TextAlign::Center, true);
+            }
+
+            if let Some(item) = st.paste_queue.items().get(raw_i) {
+                let text_w = (up_r.x - (num_r.x + num_r.w + 6.0)).max(24.0);
+                let preview = format_queue_preview(item, mask_sens, ((text_w / 6.8) as usize).clamp(8, 48));
+                c.draw_text(
+                    &preview,
+                    RectF::new(num_r.x + num_r.w + 4.0, row_r.y, text_w, row_r.h),
+                    FontRole::Ui10,
+                    if disp_i == 0 || row_hov { th.text_primary } else { th.text_secondary },
+                    TextAlign::Left,
+                    true,
+                );
+            }
+
+            if disp_i > 0 {
+                draw_pill_btn(
+                    c,
+                    st,
+                    th,
+                    up_r,
+                    "↑",
+                    false,
+                    false,
+                    false,
+                    hover_pt.map(|(x, y)| up_r.contains(x, y)).unwrap_or(false),
+                    UiAction::QueueMoveSlot(disp_i, -1),
+                );
+            }
+            if disp_i + 1 < total_slots {
+                draw_pill_btn(
+                    c,
+                    st,
+                    th,
+                    dn_r,
+                    "↓",
+                    false,
+                    false,
+                    false,
+                    hover_pt.map(|(x, y)| dn_r.contains(x, y)).unwrap_or(false),
+                    UiAction::QueueMoveSlot(disp_i, 1),
+                );
+            }
+            draw_pill_btn(
+                c,
+                st,
+                th,
+                del_r,
+                "×",
+                false,
+                false,
+                true,
+                hover_pt.map(|(x, y)| del_r.contains(x, y)).unwrap_or(false),
+                UiAction::QueueRemoveSlot(disp_i),
+            );
+            ry += 24.0;
+        }
+
+        if total_slots > page_size {
+            let pg_y = ry + 2.0;
+            let prev_r = RectF::new(rect.x + 8.0, pg_y, 26.0, 20.0);
+            let next_pg_r = RectF::new(rect.x + rect.w - 34.0, pg_y, 26.0, 20.0);
+            if offset > 0 {
+                draw_pill_btn(
+                    c,
+                    st,
+                    th,
+                    prev_r,
+                    "◀",
+                    false,
+                    false,
+                    false,
+                    hover_pt.map(|(x, y)| prev_r.contains(x, y)).unwrap_or(false),
+                    UiAction::QueueDrawerPage(-1),
+                );
+            }
+            let remaining_after = total_slots.saturating_sub(end);
+            let pg_lbl = if remaining_after > 0 {
+                format!(
+                    "{}–{} / {} · {}",
+                    offset + 1,
+                    end,
+                    total_slots,
+                    tr_fmt1(&lang, "QueueDrawerMore", remaining_after)
+                )
+            } else {
+                format!("{}–{} / {}", offset + 1, end, total_slots)
+            };
+            c.draw_text(
+                &pg_lbl,
+                RectF::new(prev_r.x + 30.0, pg_y, (next_pg_r.x - prev_r.x - 34.0).max(40.0), 20.0),
+                FontRole::Ui10,
+                th.text_secondary,
+                TextAlign::Center,
+                true,
+            );
+            if end < total_slots {
+                draw_pill_btn(
+                    c,
+                    st,
+                    th,
+                    next_pg_r,
+                    "▶",
+                    false,
+                    false,
+                    false,
+                    hover_pt.map(|(x, y)| next_pg_r.contains(x, y)).unwrap_or(false),
+                    UiAction::QueueDrawerPage(1),
+                );
+            }
+        }
+    }
 }
 
 pub fn draw_multi_select_bar(
@@ -2426,6 +3088,8 @@ pub fn tooltip_for_action(st: &AppState, action: &UiAction, zone_rect: RectF) ->
         UiAction::DeleteCustomAction(_) => "TipDeleteAction",
         UiAction::ClearHotkey(_) => "TipClearHotkey",
         UiAction::TrimMemoryNow => "TipTrimMemory",
+        UiAction::OpenGithubReleases => "TipOpenGithubReleases",
+        UiAction::OpenGithubRepo => "TipOpenGithubRepo",
         UiAction::OverlayCancel if zone_rect.w <= 60.0 && zone_rect.h <= 60.0 => "TipCloseOverlay",
         _ => return None,
     };

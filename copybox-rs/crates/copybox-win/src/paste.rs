@@ -1,19 +1,25 @@
 use std::collections::HashMap;
 use std::mem::size_of;
 use std::path::Path;
+use std::sync::{mpsc, Arc, OnceLock};
 use std::time::Duration;
 
 use copybox_core::card_meta::normalize_plain_text;
 use copybox_core::macros::{contains_macro, expand_macros};
 use copybox_core::models::{AppSettings, ClipboardItem, FileOutputMode};
+use copybox_core::queue::clean_queue_item_text;
 use windows::Win32::Foundation::HWND;
+use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEINPUT,
-    VIRTUAL_KEY, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_RCONTROL, VK_RMENU,
-    VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_V,
+    VIRTUAL_KEY, VK_CONTROL, VK_ESCAPE, VK_LBUTTON, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN,
+    VK_RCONTROL, VK_RETURN, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_TAB, VK_V,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SetForegroundWindow};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetForegroundWindow, GetWindow, GetWindowThreadProcessId, IsWindow, IsWindowVisible,
+    SetForegroundWindow, GW_OWNER,
+};
 
 use crate::clipboard::{
     get_clipboard_text, set_clipboard_file_drop, set_clipboard_file_drop_and_text,
@@ -23,6 +29,51 @@ use crate::sound::play_paste_cue;
 
 pub fn record_foreground_window() -> HWND {
     unsafe { GetForegroundWindow() }
+}
+
+/// Pure policy deciding whether `SetForegroundWindow(target_hwnd)` is needed before sending `Ctrl+V`.
+/// When ANY external process (`fg_pid != 0 && fg_pid != current_pid`) is ALREADY foreground—such as
+/// Excel with an open owned `Net UI Tool Window` AutoFilter popup—we MUST NOT call `SetForegroundWindow`,
+/// because activating `XLMAIN` immediately dismisses its owned AutoFilter dropdown!
+pub fn should_call_set_foreground_for_paste(
+    fg_pid: u32,
+    current_pid: u32,
+    has_target: bool,
+) -> bool {
+    if fg_pid != 0 && fg_pid != current_pid {
+        return false;
+    }
+    has_target
+}
+
+/// Ensures an external window is foreground before sending `Ctrl+V`, WITHOUT calling
+/// `SetForegroundWindow` if an external process ALREADY holds foreground focus.
+/// Returns `true` when an external window was already foreground (20ms fast path).
+fn ensure_external_foreground_for_paste(target_hwnd: HWND) -> bool {
+    unsafe {
+        let fg = GetForegroundWindow();
+        let cur_pid = GetCurrentProcessId();
+        let mut fg_pid = 0u32;
+        if !fg.0.is_null() {
+            GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+        }
+        let external_already_fg = fg_pid != 0 && fg_pid != cur_pid;
+        if !should_call_set_foreground_for_paste(fg_pid, cur_pid, !target_hwnd.0.is_null()) {
+            return external_already_fg;
+        }
+        let restore = if IsWindow(target_hwnd).as_bool() && IsWindowVisible(target_hwnd).as_bool() {
+            target_hwnd
+        } else {
+            let owner = GetWindow(target_hwnd, GW_OWNER).unwrap_or_default();
+            if !owner.0.is_null() && IsWindow(owner).as_bool() {
+                owner
+            } else {
+                target_hwnd
+            }
+        };
+        let _ = SetForegroundWindow(restore);
+        false
+    }
 }
 
 /// Injects an unassigned dummy virtual key (`0xE8`, PowerToys/AHK `#MenuMaskKey` standard)
@@ -83,6 +134,247 @@ pub fn simulate_ctrl_v() {
     send_one(VK_V, true);
     std::thread::sleep(Duration::from_millis(8));
     send_one(VK_CONTROL, true);
+}
+
+pub fn simulate_key_tap(vk: VIRTUAL_KEY) {
+    unsafe {
+        let down = [INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    ..Default::default()
+                },
+            },
+        }];
+        let up = [INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    dwFlags: KEYEVENTF_KEYUP,
+                    ..Default::default()
+                },
+            },
+        }];
+        SendInput(&down, size_of::<INPUT>() as i32);
+        std::thread::sleep(Duration::from_millis(10));
+        SendInput(&up, size_of::<INPUT>() as i32);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueueBatchSeparator {
+    Tab,
+    Enter,
+}
+
+impl QueueBatchSeparator {
+    pub fn from_setting(raw: &str) -> Self {
+        if raw.eq_ignore_ascii_case("Enter") {
+            Self::Enter
+        } else {
+            Self::Tab
+        }
+    }
+
+    pub fn vk(self) -> VIRTUAL_KEY {
+        match self {
+            Self::Tab => VK_TAB,
+            Self::Enter => VK_RETURN,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueueAutoAdvance {
+    None,
+    Tab,
+    Enter,
+}
+
+impl QueueAutoAdvance {
+    pub fn from_setting(raw: &str) -> Self {
+        if raw.eq_ignore_ascii_case("Tab") {
+            Self::Tab
+        } else if raw.eq_ignore_ascii_case("Enter") {
+            Self::Enter
+        } else {
+            Self::None
+        }
+    }
+
+    pub fn vk(self) -> Option<VIRTUAL_KEY> {
+        match self {
+            Self::None => None,
+            Self::Tab => Some(VK_TAB),
+            Self::Enter => Some(VK_RETURN),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatchAbortReason {
+    None,
+    EscPressed,
+    FocusChanged,
+}
+
+/// Pure foreground-ownership check for Auto-Fill All: once we know the target window's PID,
+/// any switch to a different process (e.g. incoming chat popup or Alt+Tab) must abort immediately
+/// so remaining queue items are NEVER pasted into the wrong application.
+pub fn is_batch_target_still_foreground(initial_pid: u32, current_fg_pid: u32) -> bool {
+    if initial_pid == 0 {
+        return true;
+    }
+    current_fg_pid == initial_pid
+}
+
+fn current_foreground_pid() -> u32 {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return 0;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(fg, Some(&mut pid));
+        pid
+    }
+}
+
+/// Short non-blocking wait for trigger key (`V`) and mouse button (`LBUTTON`) release during
+/// rapid-fire sequential queue pasting (never stalls 140ms while user intentionally holds `Ctrl+Alt`!).
+fn wait_and_release_for_rapid_queue_paste() {
+    for _ in 0..6 {
+        let busy = unsafe {
+            let v = (GetAsyncKeyState(VK_V.0 as i32) as u16 & 0x8000) != 0;
+            let lbtn = (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0;
+            v || lbtn
+        };
+        if !busy {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(8));
+    }
+    release_held_modifiers_for_paste();
+    std::thread::sleep(Duration::from_millis(12));
+}
+
+struct SerialQueuePasteJob {
+    item: ClipboardItem,
+    target_raw: isize,
+    settings: AppSettings,
+    guard: Arc<ClipboardGuard>,
+    plain_text_only: bool,
+    file_mode: FileOutputMode,
+    auto_advance: QueueAutoAdvance,
+    already_fg: bool,
+}
+
+static SERIAL_QUEUE_PASTE_TX: OnceLock<mpsc::Sender<SerialQueuePasteJob>> = OnceLock::new();
+
+fn serial_queue_paste_sender() -> &'static mpsc::Sender<SerialQueuePasteJob> {
+    SERIAL_QUEUE_PASTE_TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<SerialQueuePasteJob>();
+        std::thread::spawn(move || {
+            while let Ok(job) = rx.recv() {
+                let target = HWND(job.target_raw as *mut _);
+                let mut sequential_followup: Option<String> = None;
+                let prepared = if job.item.is_file() {
+                    let (files, valid) = extract_item_files_and_valid(&job.item);
+                    match plan_file_paste_steps(&files, &valid, job.file_mode, job.plain_text_only)
+                    {
+                        FilePastePlan::Sequential { files, text } => {
+                            job.guard.suppress_internal(2400);
+                            if set_clipboard_file_drop(&files) {
+                                sequential_followup = Some(text);
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        _ => copy_item_to_clipboard_with_mode(
+                            &job.item,
+                            &job.settings,
+                            &job.guard,
+                            None,
+                            job.plain_text_only,
+                            job.file_mode,
+                        ),
+                    }
+                } else {
+                    copy_item_to_clipboard_with_mode(
+                        &job.item,
+                        &job.settings,
+                        &job.guard,
+                        None,
+                        job.plain_text_only,
+                        job.file_mode,
+                    )
+                };
+                if !prepared {
+                    continue;
+                }
+                let _ = ensure_external_foreground_for_paste(target);
+                std::thread::sleep(Duration::from_millis(if job.already_fg { 18 } else { 55 }));
+                wait_and_release_for_rapid_queue_paste();
+                play_paste_cue(&job.settings);
+                simulate_ctrl_v();
+                if let Some(txt) = sequential_followup {
+                    std::thread::sleep(Duration::from_millis(180));
+                    if set_clipboard_text(&txt) {
+                        std::thread::sleep(Duration::from_millis(25));
+                        simulate_ctrl_v();
+                    }
+                }
+                if let Some(adv_vk) = job.auto_advance.vk() {
+                    std::thread::sleep(Duration::from_millis(45));
+                    simulate_key_tap(adv_vk);
+                }
+                // Brief settle so the next queued job never overwrites clipboard before target consumes Ctrl+V
+                std::thread::sleep(Duration::from_millis(35));
+            }
+        });
+        tx
+    })
+}
+
+/// Enqueues a single sequential queue paste onto the strict FIFO serial paste worker, eliminating
+/// clipboard overwrite races during rapid-fire `Ctrl+Alt+V` tapping and supporting optional
+/// post-paste `Tab` / `Enter` auto-advance and forced plain text.
+pub fn paste_queue_item_serial(
+    item: ClipboardItem,
+    target_hwnd: HWND,
+    settings: &AppSettings,
+    guard: Arc<ClipboardGuard>,
+    plain_text_only: bool,
+    file_mode: FileOutputMode,
+    auto_advance: QueueAutoAdvance,
+    on_hide: impl FnOnce(),
+) -> bool {
+    on_hide();
+    let already_fg = ensure_external_foreground_for_paste(target_hwnd);
+    let job = SerialQueuePasteJob {
+        item,
+        target_raw: target_hwnd.0 as isize,
+        settings: settings.clone(),
+        guard,
+        plain_text_only,
+        file_mode,
+        auto_advance,
+        already_fg,
+    };
+    serial_queue_paste_sender().send(job).is_ok()
+}
+
+/// Cleans a queued clipboard item before pasting (trims trailing `\r\n` from single-line
+/// Excel/WPS cells when enabled, leaving multi-line text, images, and files untouched).
+pub fn prepare_queue_item_for_paste(item: &ClipboardItem, trim_newline: bool) -> ClipboardItem {
+    let mut out = item.clone();
+    if trim_newline && !out.is_image() && !out.is_file() {
+        out.content = clean_queue_item_text(&out.content, true);
+    }
+    out
 }
 
 /// Releases any physically held Alt/Shift/Ctrl/Win modifiers cleanly before synthetic Ctrl+V.
@@ -179,7 +471,8 @@ fn wait_and_release_modifiers_for_paste() {
             let wl = (GetAsyncKeyState(VK_LWIN.0 as i32) as u16 & 0x8000) != 0;
             let wr = (GetAsyncKeyState(VK_RWIN.0 as i32) as u16 & 0x8000) != 0;
             let v = (GetAsyncKeyState(VK_V.0 as i32) as u16 & 0x8000) != 0;
-            s || al || ar || wl || wr || v
+            let lbtn = (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0;
+            s || al || ar || wl || wr || v || lbtn
         };
         if !busy {
             break;
@@ -463,12 +756,7 @@ pub fn paste_item_to_target_with_mode(
 
     on_hide();
 
-    let already_fg = unsafe { !target_hwnd.0.is_null() && GetForegroundWindow() == target_hwnd };
-    if !target_hwnd.0.is_null() && !already_fg {
-        unsafe {
-            let _ = SetForegroundWindow(target_hwnd);
-        }
-    }
+    let already_fg = ensure_external_foreground_for_paste(target_hwnd);
 
     let delay_ms = if already_fg { 20 } else { 60 };
     let settings_clone = settings.clone();
@@ -507,12 +795,7 @@ pub fn paste_plain_text_direct_to_target(
         return false;
     }
 
-    let already_fg = unsafe { !target_hwnd.0.is_null() && GetForegroundWindow() == target_hwnd };
-    if !target_hwnd.0.is_null() && !already_fg {
-        unsafe {
-            let _ = SetForegroundWindow(target_hwnd);
-        }
-    }
+    let already_fg = ensure_external_foreground_for_paste(target_hwnd);
     let delay_ms = if already_fg { 20 } else { 60 };
     let settings_clone = settings.clone();
     std::thread::spawn(move || {
@@ -583,7 +866,10 @@ pub fn merge_items_text(items: &[ClipboardItem], settings: &AppSettings) -> Stri
             parts.push(item.content.trim().to_string());
         } else {
             let expanded = expand_macros(&item.content, None, None, &settings.language);
-            parts.push(expanded);
+            parts.push(clean_queue_item_text(
+                &expanded,
+                settings.queue_trim_trailing_newline,
+            ));
         }
     }
     parts.join(sep)
@@ -695,12 +981,7 @@ pub fn paste_multiple_items_to_target_with_mode(
         return (false, as_files);
     }
     on_hide();
-    let already_fg = unsafe { !target_hwnd.0.is_null() && GetForegroundWindow() == target_hwnd };
-    if !target_hwnd.0.is_null() && !already_fg {
-        unsafe {
-            let _ = SetForegroundWindow(target_hwnd);
-        }
-    }
+    let already_fg = ensure_external_foreground_for_paste(target_hwnd);
     let delay_ms = if already_fg { 20 } else { 60 };
     let settings_clone = settings.clone();
     std::thread::spawn(move || {
@@ -717,6 +998,106 @@ pub fn paste_multiple_items_to_target_with_mode(
         }
     });
     (true, as_files)
+}
+
+/// Sequentially auto-fills every item in `items` into the active external application (e.g. Excel
+/// cells or multi-field web forms), tapping `Tab` or `Enter` between consecutive items.
+/// - Honors configurable pace (`Fast` 80ms / `Balanced` 180ms / `Compat` 350ms, +140ms for images/files)
+/// - Pressing `Esc` OR switching away from the target application safely aborts and hands back all
+///   remaining un-pasted items so nothing is ever lost or pasted into the wrong window!
+pub fn paste_queue_all_sequentially(
+    items: Vec<ClipboardItem>,
+    target_hwnd: HWND,
+    settings: &AppSettings,
+    guard: Arc<ClipboardGuard>,
+    separator: QueueBatchSeparator,
+    on_hide: impl FnOnce(),
+    on_done: impl FnOnce(usize, BatchAbortReason, Vec<ClipboardItem>) + Send + 'static,
+) -> bool {
+    if items.is_empty() {
+        return false;
+    }
+    on_hide();
+    let already_fg = ensure_external_foreground_for_paste(target_hwnd);
+    let initial_delay_ms = if already_fg { 25 } else { 70 };
+    let settings_clone = settings.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(initial_delay_ms));
+        wait_and_release_modifiers_for_paste();
+
+        let initial_pid = current_foreground_pid();
+        let total = items.len();
+        let file_mode = settings_clone.effective_default_file_output_mode();
+        let trim_nl = settings_clone.queue_trim_trailing_newline;
+        let plain_only = settings_clone.queue_plain_text_only;
+        let step_ms = settings_clone.queue_batch_step_delay_ms();
+        let after_sep_ms = (step_ms / 2).clamp(45, 160);
+        let mut pasted = 0usize;
+        let mut abort_reason = BatchAbortReason::None;
+        let mut remaining: Vec<ClipboardItem> = Vec::new();
+        let mut iter = items.into_iter().enumerate();
+
+        while let Some((idx, raw_item)) = iter.next() {
+            let esc = unsafe { (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000) != 0 };
+            if esc {
+                abort_reason = BatchAbortReason::EscPressed;
+                remaining.push(raw_item);
+                remaining.extend(iter.map(|(_, it)| it));
+                break;
+            }
+            if !is_batch_target_still_foreground(initial_pid, current_foreground_pid()) {
+                abort_reason = BatchAbortReason::FocusChanged;
+                remaining.push(raw_item);
+                remaining.extend(iter.map(|(_, it)| it));
+                break;
+            }
+
+            let is_heavy = raw_item.is_image() || raw_item.is_file();
+            let item = prepare_queue_item_for_paste(&raw_item, trim_nl);
+            let ok = copy_item_to_clipboard_with_mode(
+                &item,
+                &settings_clone,
+                &guard,
+                None,
+                plain_only,
+                file_mode,
+            );
+            if ok {
+                std::thread::sleep(Duration::from_millis(28));
+                if !is_batch_target_still_foreground(initial_pid, current_foreground_pid()) {
+                    abort_reason = BatchAbortReason::FocusChanged;
+                    remaining.push(raw_item);
+                    remaining.extend(iter.map(|(_, it)| it));
+                    break;
+                }
+                simulate_ctrl_v();
+                pasted += 1;
+                if idx + 1 < total {
+                    let wait_ms = if is_heavy { step_ms + 140 } else { step_ms };
+                    std::thread::sleep(Duration::from_millis(wait_ms));
+                    let esc_mid =
+                        unsafe { (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000) != 0 };
+                    if esc_mid {
+                        abort_reason = BatchAbortReason::EscPressed;
+                        remaining.extend(iter.map(|(_, it)| it));
+                        break;
+                    }
+                    if !is_batch_target_still_foreground(initial_pid, current_foreground_pid()) {
+                        abort_reason = BatchAbortReason::FocusChanged;
+                        remaining.extend(iter.map(|(_, it)| it));
+                        break;
+                    }
+                    simulate_key_tap(separator.vk());
+                    std::thread::sleep(Duration::from_millis(after_sep_ms));
+                }
+            }
+        }
+        if pasted > 0 {
+            play_paste_cue(&settings_clone);
+        }
+        on_done(pasted, abort_reason, remaining);
+    });
+    true
 }
 
 #[cfg(test)]
@@ -746,6 +1127,24 @@ mod tests {
 
         s.multi_copy_separator = ", ".to_string();
         assert_eq!(merge_items_text(&items, &s), "Alpha, Beta, Gamma");
+
+        // Tab separator + Excel single-line cell trailing newline cleanup
+        s.multi_copy_separator = "\t".to_string();
+        s.queue_trim_trailing_newline = true;
+        let excel_cells = vec![
+            mk_item("Text", "张三\r\n"),
+            mk_item("Text", "上海分公司\r\n"),
+            mk_item("Text", "line1\r\nline2"),
+        ];
+        assert_eq!(
+            merge_items_text(&excel_cells, &s),
+            "张三\t上海分公司\tline1\r\nline2"
+        );
+
+        let cleaned = prepare_queue_item_for_paste(&excel_cells[0], true);
+        assert_eq!(cleaned.content, "张三");
+        let kept_multi = prepare_queue_item_for_paste(&excel_cells[2], true);
+        assert_eq!(kept_multi.content, "line1\r\nline2");
     }
 
     #[test]
@@ -807,5 +1206,29 @@ mod tests {
             plan_file_paste_steps(&files, &[], FileOutputMode::Sequential, false),
             FilePastePlan::TextOnly(joined)
         );
+    }
+
+    #[test]
+    fn paste_foreground_guard_never_steals_from_active_external_popup() {
+        let my_pid = 4200;
+        let excel_pid = 9900;
+        // External app (e.g. Excel + owned Net UI Tool Window AutoFilter popup) is ALREADY foreground:
+        // NEVER call SetForegroundWindow(XLMAIN), which would dismiss the filter dropdown!
+        assert!(!should_call_set_foreground_for_paste(excel_pid, my_pid, true));
+        assert!(!should_call_set_foreground_for_paste(excel_pid, my_pid, false));
+        // CopyBox itself holds foreground focus (e.g. user searched in Search bar) -> MUST restore target!
+        assert!(should_call_set_foreground_for_paste(my_pid, my_pid, true));
+        assert!(!should_call_set_foreground_for_paste(my_pid, my_pid, false));
+        // No foreground window -> restore target if available
+        assert!(should_call_set_foreground_for_paste(0, my_pid, true));
+
+        // Batch foreground guard: stays alive on same PID, immediately aborts on focus switch
+        assert!(is_batch_target_still_foreground(excel_pid, excel_pid));
+        assert!(!is_batch_target_still_foreground(excel_pid, 7777));
+        assert!(is_batch_target_still_foreground(0, 7777));
+
+        assert_eq!(QueueAutoAdvance::from_setting("Tab"), QueueAutoAdvance::Tab);
+        assert_eq!(QueueAutoAdvance::from_setting("Enter"), QueueAutoAdvance::Enter);
+        assert_eq!(QueueAutoAdvance::from_setting("None"), QueueAutoAdvance::None);
     }
 }

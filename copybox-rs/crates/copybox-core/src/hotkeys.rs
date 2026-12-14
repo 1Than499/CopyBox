@@ -14,6 +14,8 @@ pub enum HotkeyAction {
     ToggleWindow,
     ExternalBatch,
     PasteNextQueue,
+    StepBackQueue,
+    PasteAllQueue,
     PastePlainLatest,
     ToggleWindowMode,
     ToggleDnd,
@@ -54,6 +56,8 @@ impl HotkeyAction {
         HotkeyAction::ToggleWindow,
         HotkeyAction::ExternalBatch,
         HotkeyAction::PasteNextQueue,
+        HotkeyAction::StepBackQueue,
+        HotkeyAction::PasteAllQueue,
         HotkeyAction::PastePlainLatest,
         HotkeyAction::ToggleWindowMode,
         HotkeyAction::ToggleDnd,
@@ -95,6 +99,8 @@ impl HotkeyAction {
             Self::ToggleWindow => "toggle_window",
             Self::ExternalBatch => "external_batch",
             Self::PasteNextQueue => "paste_next_queue",
+            Self::StepBackQueue => "step_back_queue",
+            Self::PasteAllQueue => "paste_all_queue",
             Self::PastePlainLatest => "paste_plain_latest",
             Self::ToggleWindowMode => "toggle_window_mode",
             Self::ToggleDnd => "toggle_dnd",
@@ -134,6 +140,8 @@ impl HotkeyAction {
             Self::ToggleWindow
             | Self::ExternalBatch
             | Self::PasteNextQueue
+            | Self::StepBackQueue
+            | Self::PasteAllQueue
             | Self::PastePlainLatest
             | Self::ToggleWindowMode
             | Self::ToggleDnd
@@ -155,7 +163,9 @@ impl HotkeyAction {
         match self {
             Self::ToggleWindow => "Alt+V",
             Self::ExternalBatch => "Ctrl+Alt+C",
-            Self::PasteNextQueue => "",
+            Self::PasteNextQueue => "Ctrl+Alt+V",
+            Self::StepBackQueue => "",
+            Self::PasteAllQueue => "",
             Self::PastePlainLatest => "",
             Self::ToggleWindowMode => "",
             Self::ToggleDnd => "",
@@ -195,6 +205,8 @@ impl HotkeyAction {
             Self::ToggleWindow => "HkToggleWindow",
             Self::ExternalBatch => "HkExternalBatch",
             Self::PasteNextQueue => "HkPasteNextQueue",
+            Self::StepBackQueue => "HkStepBackQueue",
+            Self::PasteAllQueue => "HkPasteAllQueue",
             Self::PastePlainLatest => "HkPastePlainLatest",
             Self::ToggleWindowMode => "HkToggleWindowMode",
             Self::ToggleDnd => "HkToggleDnd",

@@ -4,7 +4,7 @@ use windows::Media::Control::{
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MediaInfo {
     pub has_media: bool,
     pub title: String,

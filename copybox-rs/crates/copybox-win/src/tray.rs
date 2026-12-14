@@ -23,6 +23,7 @@ pub const TRAY_CMD_SETTINGS: u32 = 1005;
 pub const TRAY_CMD_EXIT: u32 = 1006;
 pub const TRAY_CMD_EXT_BATCH: u32 = 1007;
 pub const TRAY_CMD_ELEVATE: u32 = 1008;
+pub const TRAY_CMD_GITHUB_RELEASES: u32 = 1009;
 
 pub struct SingleInstanceGuard {
     handle: HANDLE,
@@ -131,6 +132,12 @@ impl TrayIcon {
             add_item(TRAY_CMD_DND, tr(lang, "TrayDndMode"), Some(is_dnd), false);
             add_item(TRAY_CMD_CLEAR, tr(lang, "TrayClear"), None, false);
             add_item(TRAY_CMD_SETTINGS, tr(lang, "TraySettings"), None, false);
+            add_item(
+                TRAY_CMD_GITHUB_RELEASES,
+                tr(lang, "TrayGithubReleases"),
+                None,
+                false,
+            );
             if is_elevated {
                 add_item(0, tr(lang, "TrayAlreadyAdmin"), Some(true), true);
             } else {

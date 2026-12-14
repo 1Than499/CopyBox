@@ -1,6 +1,7 @@
 pub mod centered_view;
 pub mod context_menu;
 pub mod gfx;
+pub mod hud_window;
 pub mod icons;
 pub mod multiline_input;
 pub mod pin_window;
@@ -750,9 +751,10 @@ mod tests {
             surf.present_at(hwnd, Some(POINT { x: -2400, y: 0 }), 255)
                 .unwrap();
             copybox_win::memory::trim_working_set();
-            // Warm 1 frame after trim to establish steady-state active working set
+            // Warm 1 frame after trim + 1 max-size resize to establish steady-state active working set
+            surf.ensure_size_for_resize(1475, 965).unwrap();
             surf.render_only(&gfx, &mut thumbs, 1.25, |c| {
-                render_centered(c, &mut st, 1075.0 / 1.25, 725.0 / 1.25, None);
+                render_centered(c, &mut st, 1475.0 / 1.25, 965.0 / 1.25, None);
             })
             .unwrap();
             surf.present_at(hwnd, Some(POINT { x: -2400, y: 0 }), 255)
@@ -1350,7 +1352,7 @@ mod tests {
 
             let gfx = GfxContext::new().expect("GfxContext::new");
             let f_doc = tmp_dir.join("季度汇报PPT.pdf");
-            let f_zip = tmp_dir.join("CopyBox-v4.9.3-Portable.zip");
+            let f_zip = tmp_dir.join("CopyBox-v4.9.4-Portable.zip");
             let f_img = tmp_dir.join("banner_demo.png");
             std::fs::write(&f_doc, vec![b'A'; 48 * 1024]).unwrap();
             std::fs::write(&f_zip, vec![b'B'; 128 * 1024]).unwrap();
@@ -1684,6 +1686,270 @@ mod tests {
             assert!(
                 !remaining.iter().any(|x| x.sha256 == "perf1000_00005"),
                 "Oldest regular item must be pruned FIFO"
+            );
+
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
+        unsafe {
+            CoUninitialize();
+        }
+    }
+
+    #[test]
+    fn test_sequential_copy_paste_queue_ui_and_hud() {
+        let _mem_guard = TEST_MEM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        {
+            use crate::gfx::{LayeredSurface, ThumbCache};
+            use crate::hud_window::{render_hud_pill, render_mini_hud_pill, HudTone};
+            use crate::state::UiAction;
+            use crate::widgets::ThemeRuntime;
+
+            let tmp_dir = std::env::temp_dir().join(format!(
+                "copybox_v494_queue_ui_{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            std::fs::create_dir_all(&tmp_dir).unwrap();
+
+            let settings_mgr = SettingsManager::load_with_root(tmp_dir.clone());
+            let db = Arc::new(DatabaseService::open(&tmp_dir).unwrap());
+            let mut it1 = ClipboardItem::default();
+            it1.content = "北京分公司\r\n".to_string();
+            it1.sha256 = "q_ui_1".to_string();
+            let _ = db.insert_item(&mut it1);
+            let mut it2 = ClipboardItem::default();
+            it2.content = "张三".to_string();
+            it2.sha256 = "q_ui_2".to_string();
+            let _ = db.insert_item(&mut it2);
+            let mut it3 = ClipboardItem::default();
+            it3.content = "13812345678".to_string();
+            it3.sha256 = "q_ui_3".to_string();
+            let _ = db.insert_item(&mut it3);
+
+            let guard = Arc::new(ClipboardGuard::new());
+            let mut st = AppState::new(settings_mgr, db, guard);
+            st.reload_all();
+            st.external_batch_active = true;
+            st.external_batch_items = vec![it1.clone(), it2.clone(), it3.clone()];
+            st.paste_queue.push_back(it1.clone());
+            st.paste_queue.push_back(it2.clone());
+            st.paste_queue.push_back(it1.clone()); // A -> B -> A repeat
+            for _ in 0..5 {
+                st.paste_queue.push_back(it3.clone());
+            }
+            st.queue_expanded = true;
+
+            let gfx = GfxContext::new().unwrap();
+            let mut thumbs = ThumbCache::new();
+
+            // 1. Sidebar view renders External Batch bar + Paginated Queue Drawer (>6 items) + click-to-jump
+            let mut sb_surf = LayeredSurface::new(&gfx, 450, 860).unwrap();
+            sb_surf
+                .render_only(&gfx, &mut thumbs, 1.25, |c| {
+                    render_sidebar(c, &mut st, 360.0, 688.0, None);
+                })
+                .unwrap();
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::ExternalBatchToggleMode));
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::ExternalBatchUndoLast));
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::ToggleQueueExpanded));
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::PasteNextQueue));
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::SkipNextQueue));
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::PasteAllQueue));
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::ToggleQueueOrder));
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::ToggleQueueLoop));
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::ToggleQueueBatchSep));
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::UndoLastQueue));
+            assert!(st.hit_zones.iter().any(|z| matches!(z.action, UiAction::QueueJumpPasteSlot(0))));
+            assert!(st.hit_zones.iter().any(|z| matches!(z.action, UiAction::QueueDrawerPage(1))));
+            assert!(st.hit_zones.iter().any(|z| matches!(z.action, UiAction::QueueMoveSlot(0, 1))));
+            assert!(st.hit_zones.iter().any(|z| matches!(z.action, UiAction::QueueRemoveSlot(0))));
+
+            // Take one item -> StepBack button appears dynamically!
+            let _ = st.paste_queue.take_next();
+            sb_surf
+                .render_only(&gfx, &mut thumbs, 1.25, |c| {
+                    render_sidebar(c, &mut st, 360.0, 688.0, None);
+                })
+                .unwrap();
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::StepBackQueue));
+
+            // 2. Centered wide view renders cleanly too
+            let mut wide_surf = LayeredSurface::new(&gfx, 960, 720).unwrap();
+            wide_surf
+                .render_only(&gfx, &mut thumbs, 1.25, |c| {
+                    render_centered(c, &mut st, 768.0, 576.0, None);
+                })
+                .unwrap();
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::PasteAllQueue));
+
+            // 3. Settings search finds all Sequential Copy & Paste controls (including speed, auto-advance, plain, persistent HUD, loop persist)
+            st.sidebar_view = SidebarView::Settings;
+            st.settings_search_input.set_text("顺序");
+            sb_surf
+                .render_only(&gfx, &mut thumbs, 1.25, |c| {
+                    render_sidebar(c, &mut st, 360.0, 900.0, None);
+                })
+                .unwrap();
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::SetExternalBatchMode("Queue")));
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::SetExternalBatchMode("Merge")));
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::SetQueueOrder(true)));
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::SetQueueBatchSep("Enter")));
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::SetQueueBatchSpeed("Fast")));
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::SetQueueBatchSpeed("Compat")));
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::SetQueueAutoAdvance("Tab")));
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::ToggleQueuePlainText));
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::ToggleQueueTrimNewline));
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::ToggleQueueHud));
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::ToggleQueueHudPersistent));
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::ToggleQueuePersistLoop));
+
+            // 4. Offscreen HUD pill & compact persistent mini HUD render cleanly across all tones
+            let th = ThemeRuntime::from_state(&st);
+            let mut hud_surf = LayeredSurface::new(&gfx, 460, 74).unwrap();
+            for tone in [
+                HudTone::Collect,
+                HudTone::Paste,
+                HudTone::Done,
+                HudTone::Warn,
+                HudTone::Neutral,
+            ] {
+                hud_surf
+                    .render_only(&gfx, &mut thumbs, 1.25, |c| {
+                        render_hud_pill(
+                            c,
+                            &th,
+                            tone,
+                            "1/3",
+                            "已顺序粘贴 1/3",
+                            "下一条：张三",
+                            368.0,
+                            58.0,
+                        );
+                    })
+                    .unwrap();
+            }
+            let mut mini_surf = LayeredSurface::new(&gfx, 360, 40).unwrap();
+            mini_surf
+                .render_only(&gfx, &mut thumbs, 1.25, |c| {
+                    render_mini_hud_pill(
+                        c,
+                        &th,
+                        HudTone::Paste,
+                        "队列 5",
+                        "下一条：138••••5678",
+                        288.0,
+                        32.0,
+                    );
+                })
+                .unwrap();
+
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
+        unsafe {
+            CoUninitialize();
+        }
+    }
+
+    #[test]
+    fn test_offline_github_download_entry_points_and_tooltips() {
+        use crate::gfx::{LayeredSurface, ThumbCache};
+        use crate::state::{ActiveOverlay, UiAction};
+
+        assert_eq!(copybox_core::GITHUB_REPO_URL, "https://github.com/1Than499/CopyBox");
+        assert_eq!(
+            copybox_core::GITHUB_RELEASES_URL,
+            "https://github.com/1Than499/CopyBox/releases"
+        );
+
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        {
+            let tmp_dir = std::env::temp_dir()
+                .join(format!("copybox_ui_github_entry_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            let _ = std::fs::create_dir_all(&tmp_dir);
+            let db = Arc::new(DatabaseService::open(&tmp_dir).unwrap());
+            let settings_mgr = SettingsManager::load_with_root(tmp_dir.clone());
+            let guard = Arc::new(ClipboardGuard::new());
+            let mut st = AppState::new(settings_mgr, db, guard);
+
+            let gfx = GfxContext::new().expect("D2D/DWrite/WIC init");
+            let mut thumbs = ThumbCache::new();
+
+            // 1. Sidebar Settings header exposes clickable version pill -> OpenGithubReleases,
+            //    and searching "github" isolates the About & Updates card with both Releases & Repo buttons.
+            st.sidebar_view = SidebarView::Settings;
+            st.settings_search_input.set_text("github");
+            let mut sb_surf = LayeredSurface::new(&gfx, 440, 860).unwrap();
+            sb_surf
+                .render_only(&gfx, &mut thumbs, 1.0, |c| {
+                    render_sidebar(c, &mut st, 440.0, 860.0, None);
+                })
+                .unwrap();
+            let rel_hits = st
+                .hit_zones
+                .iter()
+                .filter(|z| z.action == UiAction::OpenGithubReleases)
+                .count();
+            assert!(
+                rel_hits >= 2,
+                "expected both header version pill and Releases button in Sidebar Settings, got {rel_hits}"
+            );
+            assert!(
+                st.hit_zones.iter().any(|z| z.action == UiAction::OpenGithubRepo),
+                "expected GitHub repo button in Sidebar Settings"
+            );
+
+            // 2. Centered Settings drawer also exposes clickable version pill + About & Updates buttons
+            st.settings_mgr.settings.window_mode = "Centered".to_string();
+            st.overlay = ActiveOverlay::CenteredSettings;
+            let mut cen_surf = LayeredSurface::new(&gfx, 900, 620).unwrap();
+            cen_surf
+                .render_only(&gfx, &mut thumbs, 1.0, |c| {
+                    render_centered(c, &mut st, 900.0, 620.0, None);
+                })
+                .unwrap();
+            let cen_rel_hits = st
+                .hit_zones
+                .iter()
+                .filter(|z| z.action == UiAction::OpenGithubReleases)
+                .count();
+            assert!(
+                cen_rel_hits >= 2,
+                "expected both drawer header version pill and Releases button in Centered Settings, got {cen_rel_hits}"
+            );
+            assert!(
+                st.hit_zones.iter().any(|z| z.action == UiAction::OpenGithubRepo),
+                "expected GitHub repo button in Centered Settings"
+            );
+
+            // 3. Tooltips localized cleanly in both zh-CN and en-US
+            let dummy = crate::gfx::RectF::new(0.0, 0.0, 120.0, 26.0);
+            st.settings_mgr.settings.language = "zh-CN".to_string();
+            assert!(
+                crate::widgets::tooltip_for_action(&st, &UiAction::OpenGithubReleases, dummy)
+                    .unwrap()
+                    .contains("GitHub")
+            );
+            assert!(
+                crate::widgets::tooltip_for_action(&st, &UiAction::OpenGithubRepo, dummy)
+                    .unwrap()
+                    .contains("GitHub")
+            );
+            st.settings_mgr.settings.language = "en-US".to_string();
+            assert!(
+                crate::widgets::tooltip_for_action(&st, &UiAction::OpenGithubReleases, dummy)
+                    .unwrap()
+                    .contains("Releases")
+            );
+            assert!(
+                crate::widgets::tooltip_for_action(&st, &UiAction::OpenGithubRepo, dummy)
+                    .unwrap()
+                    .contains("repository")
             );
 
             let _ = std::fs::remove_dir_all(&tmp_dir);

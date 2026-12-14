@@ -18,8 +18,10 @@ use copybox_core::macros::{extract_input_prompts, has_input_prompts};
 use copybox_core::models::{ClipboardItem, CustomActionItem, FileOutputMode};
 use copybox_core::profile_backup::{export_package, import_package};
 use copybox_core::qrcode::encode_to_matrix;
+use copybox_core::queue::format_queue_preview;
 use copybox_core::settings::SettingsManager;
 use copybox_core::theme::{is_light_theme, normalize_window_opacity};
+use copybox_core::{GITHUB_RELEASES_URL, GITHUB_REPO_URL};
 use copybox_win::clipboard::{
     attach_clipboard_listener, capture_current_clipboard, clear_system_clipboard,
     detach_clipboard_listener, get_clipboard_text, set_clipboard_text, ClipboardGuard,
@@ -38,7 +40,9 @@ use copybox_win::paste::{
     collect_multi_file_paths, copy_item_to_clipboard_with_mode, copy_multiple_items_to_clipboard,
     copy_multiple_items_to_clipboard_with_mode, drop_paste_at_cursor_with_followup,
     merge_items_text, paste_item_to_target_with_mode, paste_multiple_items_to_target_with_mode,
-    paste_plain_text_direct_to_target, record_foreground_window, send_win_menu_mask_key,
+    paste_plain_text_direct_to_target, paste_queue_all_sequentially, paste_queue_item_serial,
+    prepare_queue_item_for_paste, record_foreground_window, send_win_menu_mask_key,
+    BatchAbortReason, QueueAutoAdvance, QueueBatchSeparator,
 };
 use copybox_win::sound::{play_copy_cue, play_pop_cue};
 use copybox_win::sys_ctrl::{
@@ -49,12 +53,14 @@ use copybox_win::sys_ctrl::{
 };
 use copybox_win::tray::{
     TrayIcon, TRAY_CMD_CLEAR, TRAY_CMD_DND, TRAY_CMD_ELEVATE, TRAY_CMD_EXIT, TRAY_CMD_EXT_BATCH,
-    TRAY_CMD_PAUSE, TRAY_CMD_SETTINGS, TRAY_CMD_SHOW, WM_TRAY_ICON,
+    TRAY_CMD_GITHUB_RELEASES, TRAY_CMD_PAUSE, TRAY_CMD_SETTINGS, TRAY_CMD_SHOW, WM_TRAY_ICON,
 };
 use copybox_win::window_fx::{
-    apply_window_backdrop, compute_cursor_popup_rect, get_cursor_pos, get_monitor_bounds_at_point,
-    get_target_monitor_bounds, get_window_rect, is_foreground_fullscreen_or_game,
-    resolve_cursor_wakeup_anchor, MonitorBounds,
+    apply_window_backdrop, compute_cursor_popup_rect, does_rect_intersect_other_monitor,
+    get_cursor_pos, get_monitor_bounds_at_point, get_monitor_bounds_for_window,
+    get_target_monitor_bounds, get_window_rect, is_foreground_explorer_inline_rename,
+    is_foreground_fullscreen_or_game, is_foreground_transient_popup, resolve_cursor_wakeup_anchor,
+    supports_win11_system_backdrop, MonitorBounds,
 };
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -71,8 +77,9 @@ use windows::Win32::UI::Controls::{MARGINS, WM_MOUSELEAVE};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent,
     TME_LEAVE, TRACKMOUSEEVENT, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F2,
-    VK_HOME, VK_LBUTTON, VK_LEFT, VK_LMENU, VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR, VK_RBUTTON,
-    VK_RETURN, VK_RIGHT, VK_RMENU, VK_RWIN, VK_SHIFT, VK_TAB, VK_UP, VK_V,
+    VK_HOME, VK_LBUTTON, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_NEXT,
+    VK_PRIOR, VK_RBUTTON, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_RWIN,
+    VK_SHIFT, VK_TAB, VK_UP, VK_V,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetAncestor,
@@ -83,7 +90,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostQuitMessage, RegisterClassW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer,
     SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage,
     UnhookWindowsHookEx, WindowFromPoint, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GA_ROOT,
-    GWLP_USERDATA, GWL_EXSTYLE, GWL_STYLE, GW_HWNDPREV, HHOOK, HICON, HTBOTTOM, HTBOTTOMLEFT,
+    GWLP_USERDATA, GWL_EXSTYLE, GWL_STYLE, GW_HWNDPREV, HCURSOR, HHOOK, HICON, HTBOTTOM,
+    HTBOTTOMLEFT,
     HTBOTTOMRIGHT, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT,
     HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_CROSS, IDC_HAND,
     IDC_NO, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IMAGE_ICON,
@@ -109,6 +117,7 @@ use crate::context_menu::{
     show_tag_assign_menu, show_tag_delete_menu, CardMenuChoice,
 };
 use crate::gfx::{FontRole, GfxContext, LayeredSurface, RectF, ThumbCache};
+use crate::hud_window::{HudTone, QueueHudWindow};
 use crate::pin_window::spawn_pin_image_window;
 use crate::preview_window::PreviewPopup;
 use crate::sidebar_view::render_sidebar;
@@ -133,12 +142,15 @@ const WM_APP_NOACT_KEY: u32 = WM_APP + 17;
 const WM_APP_DROP_EVENT: u32 = WM_APP + 18;
 const WM_APP_WIN_V_TOGGLE: u32 = WM_APP + 19;
 const WM_APP_MAIN_HK_TOGGLE: u32 = WM_APP + 20;
+const WM_APP_QUEUE_BATCH_DONE: u32 = WM_APP + 21;
+const WM_APP_QUEUE_NEXT_HOLD: u32 = WM_APP + 22;
 
 static ACTIVE_HOOK_HWND: AtomicIsize = AtomicIsize::new(0);
 static ACTIVE_KB_HOOK_HWND: AtomicIsize = AtomicIsize::new(0);
 static KB_HOOK_ARMED: AtomicBool = AtomicBool::new(false);
 static KB_HOOK_STICKY: AtomicBool = AtomicBool::new(false);
 static KB_HOOK_MULTI_SELECT: AtomicBool = AtomicBool::new(false);
+static KB_HOOK_FROM_HOTKEY: AtomicBool = AtomicBool::new(false);
 static WIN_V_HOOK_ARMED: AtomicBool = AtomicBool::new(false);
 static WIN_V_HELD: AtomicBool = AtomicBool::new(false);
 static WIN_V_SUPPRESS_START: AtomicBool = AtomicBool::new(false);
@@ -147,6 +159,23 @@ static MAIN_HK_HOOK_ARMED: AtomicBool = AtomicBool::new(false);
 static MAIN_HK_MODS: AtomicU32 = AtomicU32::new(0); // bit0=ctrl, bit1=alt, bit2=shift, bit3=win
 static MAIN_HK_VK: AtomicU32 = AtomicU32::new(0);
 static MAIN_HK_HELD: AtomicBool = AtomicBool::new(false);
+// Menu-mask guard for registered Alt/Win hotkeys (e.g. default Alt+V via RegisterHotKey):
+// prevents releasing Alt from sending a bare Alt tap (SC_KEYMENU / Ribbon KeyTips) into Excel's AutoFilter popup!
+static REG_ALT_MASK_ARMED: AtomicBool = AtomicBool::new(false);
+static REG_ALT_MASK_MODS: AtomicU32 = AtomicU32::new(0);
+static REG_ALT_MASK_VK: AtomicU32 = AtomicU32::new(0);
+static REG_ALT_MASK_SENT: AtomicBool = AtomicBool::new(false);
+// Hardware physical modifier state + hold-Ctrl+Alt-tap-V sequential paste guard:
+// keeps rapid V-taps working even after synthetic paste temporarily lifted OS logical Alt/Ctrl!
+static PHYS_CTRL_DOWN: AtomicBool = AtomicBool::new(false);
+static PHYS_ALT_DOWN: AtomicBool = AtomicBool::new(false);
+static PHYS_SHIFT_DOWN: AtomicBool = AtomicBool::new(false);
+static PHYS_WIN_DOWN: AtomicBool = AtomicBool::new(false);
+static QUEUE_NEXT_HK_ARMED: AtomicBool = AtomicBool::new(false);
+static QUEUE_NEXT_HK_MODS: AtomicU32 = AtomicU32::new(0);
+static QUEUE_NEXT_HK_VK: AtomicU32 = AtomicU32::new(0);
+static QUEUE_NEXT_ACTIVE: AtomicBool = AtomicBool::new(false);
+static QUEUE_NEXT_HOLD_SWALLOW_UP: AtomicBool = AtomicBool::new(false);
 static PENDING_BRIGHTNESS: AtomicI32 = AtomicI32::new(-1);
 static PENDING_VOLUME: AtomicI32 = AtomicI32::new(-1);
 static HW_SLIDER_WORKER_RUNNING: AtomicBool = AtomicBool::new(false);
@@ -354,6 +383,80 @@ fn eval_win_v_hook_event(
     WinVAction::PassThrough
 }
 
+/// Decides whether a registered global hotkey containing Alt/Win (e.g. default `Alt+V`)
+/// needs a `0xE8` menu-mask key injected on keydown so releasing `Alt` never sends a bare
+/// `Alt` tap (`WM_SYSCOMMAND(SC_KEYMENU)`) that immediately closes Excel's AutoFilter popup!
+fn eval_registered_alt_hotkey_mask(
+    msg: u32,
+    vk: u16,
+    injected: bool,
+    cur_mods: u32,
+    target_mods: u32,
+    target_vk: u16,
+    mask_sent: &AtomicBool,
+) -> bool {
+    if injected || target_vk == 0 || (target_mods & ((1 << 1) | (1 << 3))) == 0 {
+        return false;
+    }
+    let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+    let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+    if vk == target_vk && is_down && cur_mods == target_mods {
+        mask_sent.store(true, Ordering::SeqCst);
+        return true;
+    }
+    if is_up
+        && (vk == VK_MENU.0
+            || vk == VK_LMENU.0
+            || vk == VK_RMENU.0
+            || vk == VK_LWIN.0
+            || vk == VK_RWIN.0)
+    {
+        mask_sent.store(false, Ordering::SeqCst);
+    }
+    false
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HoldQueueNextDecision {
+    PassThrough,
+    SwallowAndTrigger,
+    SwallowOnly,
+}
+
+/// Pure state machine for holding `Ctrl+Alt` while rapidly tapping `V, V, V` for sequential paste:
+/// - Tap #1: `phys_mods == target_mods` AND `os_mods == target_mods` -> PassThrough so `RegisterHotKey`
+///   fires cleanly with zero duplication.
+/// - Tap #2+: after synthetic `Ctrl+V` lifted OS logical Alt/Ctrl (`os_mods != target_mods`) while the
+///   user's fingers are STILL physically pressing `Ctrl+Alt` (`phys_mods == target_mods`), swallow `V`
+///   down/up and fire `PasteNextQueue` directly so no stray `'v'` is ever typed!
+fn eval_hold_queue_next_hook(
+    msg: u32,
+    vk: u16,
+    injected: bool,
+    queue_active: bool,
+    phys_mods: u32,
+    os_mods: u32,
+    target_mods: u32,
+    target_vk: u16,
+    swallow_up: &AtomicBool,
+) -> HoldQueueNextDecision {
+    if injected || !queue_active || target_vk == 0 || target_mods == 0 || vk != target_vk {
+        return HoldQueueNextDecision::PassThrough;
+    }
+    let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+    let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+    if is_down && phys_mods == target_mods && os_mods != target_mods {
+        if !swallow_up.swap(true, Ordering::SeqCst) {
+            return HoldQueueNextDecision::SwallowAndTrigger;
+        }
+        return HoldQueueNextDecision::SwallowOnly;
+    }
+    if is_up && swallow_up.swap(false, Ordering::SeqCst) {
+        return HoldQueueNextDecision::SwallowOnly;
+    }
+    HoldQueueNextDecision::PassThrough
+}
+
 /// Decides whether CopyBox's `WH_KEYBOARD_LL` hook should intercept a keystroke while CopyBox
 /// is visibly open in `WS_EX_NOACTIVATE` mode (`GetForegroundWindow()` is an external app or Desktop).
 ///
@@ -374,14 +477,32 @@ fn eval_noactivate_kb_capture(
     sticky: bool,
     cursor_inside: bool,
     multi_select: bool,
+    external_inline_edit: bool,
+    from_hotkey: bool,
 ) -> bool {
     if sticky && !cursor_inside && !multi_select {
         return false;
     }
+    // While File Explorer / Desktop has an active inline file-rename Edit box and cursor is OUTSIDE CopyBox:
+    // NEVER steal typing/editing/focus-taking keys (F2, Ctrl+F, P, Ctrl+A, Delete, Ctrl+C, Ctrl+X, Ctrl+M)!
+    // Only allow pure keyboard pick/cancel (Esc, Up/Down, Enter, 1~9) if CopyBox was summoned by hotkey.
+    if external_inline_edit && !cursor_inside && !multi_select {
+        if !from_hotkey {
+            return false;
+        }
+        return (vk == VK_ESCAPE.0 && !ctrl && !alt && !shift && !win)
+            || ((vk == VK_UP.0 || vk == VK_DOWN.0) && !ctrl && !alt && !win)
+            || (vk == VK_RETURN.0 && !ctrl && !alt && !win)
+            || ((b'1' as u16..=b'9' as u16).contains(&vk) && !ctrl && !win);
+    }
+    // F2 (opens CopyBox inline card editor & calls SetForegroundWindow!) MUST NEVER hijack File Explorer's
+    // F2 rename shortcut when the mouse cursor is outside CopyBox!
+    if vk == VK_F2.0 && !ctrl && !alt && !shift && !win {
+        return cursor_inside;
+    }
     (vk == VK_ESCAPE.0 && !ctrl && !alt && !shift && !win)
         || ((vk == VK_UP.0 || vk == VK_DOWN.0) && !ctrl && !alt && !win)
         || (vk == VK_RETURN.0 && !ctrl && !alt && !win)
-        || (vk == VK_F2.0 && !ctrl && !alt && !shift && !win)
         || ((b'1' as u16..=b'9' as u16).contains(&vk) && !ctrl && !win)
         || (vk == b'F' as u16 && ctrl && !alt && !shift && !win)
         || (vk == b'A' as u16 && ctrl && !alt && !shift && !win)
@@ -401,6 +522,82 @@ unsafe extern "system" fn low_level_keyboard_proc(
         let msg = wparam.0 as u32;
         let kb = *(lparam.0 as *const KBDLLHOOKSTRUCT);
         let injected = (kb.flags.0 & LLKHF_INJECTED.0) != 0;
+
+        // Track genuine hardware modifier state (strictly `!injected`) so hold-Ctrl+Alt + tap-V
+        // sequential pasting stays rock-solid even after synthetic Ctrl+V lifted logical Alt/Ctrl!
+        if !injected {
+            let vk = kb.vkCode as u16;
+            let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+            let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+            if is_down || is_up {
+                if vk == VK_CONTROL.0 || vk == VK_LCONTROL.0 || vk == VK_RCONTROL.0 {
+                    PHYS_CTRL_DOWN.store(is_down, Ordering::Relaxed);
+                } else if vk == VK_MENU.0 || vk == VK_LMENU.0 || vk == VK_RMENU.0 {
+                    PHYS_ALT_DOWN.store(is_down, Ordering::Relaxed);
+                } else if vk == VK_SHIFT.0 || vk == VK_LSHIFT.0 || vk == VK_RSHIFT.0 {
+                    PHYS_SHIFT_DOWN.store(is_down, Ordering::Relaxed);
+                } else if vk == VK_LWIN.0 || vk == VK_RWIN.0 {
+                    PHYS_WIN_DOWN.store(is_down, Ordering::Relaxed);
+                }
+            }
+        }
+
+        // Hold-Ctrl+Alt + rapid V-tap sequential paste catcher (fires ONLY when logical OS mods
+        // were temporarily cleared by our own synthetic Ctrl+V while fingers are STILL holding mods!)
+        if !injected
+            && QUEUE_NEXT_HK_ARMED.load(Ordering::Relaxed)
+            && QUEUE_NEXT_ACTIVE.load(Ordering::Relaxed)
+        {
+            let target_vk = QUEUE_NEXT_HK_VK.load(Ordering::Relaxed) as u16;
+            let vk = kb.vkCode as u16;
+            if vk == target_vk {
+                let target_mods = QUEUE_NEXT_HK_MODS.load(Ordering::Relaxed);
+                let phys_mods = u32::from(PHYS_CTRL_DOWN.load(Ordering::Relaxed))
+                    | (u32::from(PHYS_ALT_DOWN.load(Ordering::Relaxed)) << 1)
+                    | (u32::from(PHYS_SHIFT_DOWN.load(Ordering::Relaxed)) << 2)
+                    | (u32::from(PHYS_WIN_DOWN.load(Ordering::Relaxed)) << 3);
+                let os_ctrl = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+                let os_shift = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+                let os_alt = ((GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0)
+                    || ((kb.flags.0 & LLKHF_ALTDOWN.0) != 0);
+                let os_win = ((GetAsyncKeyState(VK_LWIN.0 as i32)
+                    | GetAsyncKeyState(VK_RWIN.0 as i32)) as u16
+                    & 0x8000)
+                    != 0;
+                let os_mods = u32::from(os_ctrl)
+                    | (u32::from(os_alt) << 1)
+                    | (u32::from(os_shift) << 2)
+                    | (u32::from(os_win) << 3);
+                match eval_hold_queue_next_hook(
+                    msg,
+                    vk,
+                    injected,
+                    true,
+                    phys_mods,
+                    os_mods,
+                    target_mods,
+                    target_vk,
+                    &QUEUE_NEXT_HOLD_SWALLOW_UP,
+                ) {
+                    HoldQueueNextDecision::SwallowAndTrigger => {
+                        let raw_hwnd = ACTIVE_KB_HOOK_HWND.load(Ordering::Relaxed);
+                        if raw_hwnd != 0 {
+                            let _ = PostMessageW(
+                                HWND(raw_hwnd as *mut _),
+                                WM_APP_QUEUE_NEXT_HOLD,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                        return LRESULT(1);
+                    }
+                    HoldQueueNextDecision::SwallowOnly => {
+                        return LRESULT(1);
+                    }
+                    HoldQueueNextDecision::PassThrough => {}
+                }
+            }
+        }
 
         // Track 2 of Scheme C: Optional Win + V takeover (works whether CopyBox has focus or not!)
         if !injected && WIN_V_HOOK_ARMED.load(Ordering::Relaxed) {
@@ -494,6 +691,51 @@ unsafe extern "system" fn low_level_keyboard_proc(
             }
         }
 
+        // Menu-mask guard for RegisterHotKey(MOD_ALT/MOD_WIN, vk) — e.g. default Alt+V!
+        // Injects 0xE8 right behind V-down while Alt is still physically held (zero race condition)
+        // while still passing V-down through CallNextHookEx so RegisterHotKey fires WM_HOTKEY normally.
+        if !injected && REG_ALT_MASK_ARMED.load(Ordering::Relaxed) {
+            let target_vk = REG_ALT_MASK_VK.load(Ordering::Relaxed) as u16;
+            let target_mods = REG_ALT_MASK_MODS.load(Ordering::Relaxed);
+            let vk = kb.vkCode as u16;
+            let is_mod_up = (msg == WM_KEYUP || msg == WM_SYSKEYUP)
+                && (vk == VK_MENU.0
+                    || vk == VK_LMENU.0
+                    || vk == VK_RMENU.0
+                    || vk == VK_LWIN.0
+                    || vk == VK_RWIN.0);
+            if vk == target_vk || is_mod_up {
+                let cur_mods = if vk == target_vk && (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) {
+                    let ctrl = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+                    let shift = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+                    let alt = ((GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0)
+                        || ((kb.flags.0 & LLKHF_ALTDOWN.0) != 0);
+                    let win_down = ((GetAsyncKeyState(VK_LWIN.0 as i32)
+                        | GetAsyncKeyState(VK_RWIN.0 as i32))
+                        as u16
+                        & 0x8000)
+                        != 0;
+                    u32::from(ctrl)
+                        | (u32::from(alt) << 1)
+                        | (u32::from(shift) << 2)
+                        | (u32::from(win_down) << 3)
+                } else {
+                    0
+                };
+                if eval_registered_alt_hotkey_mask(
+                    msg,
+                    vk,
+                    injected,
+                    cur_mods,
+                    target_mods,
+                    target_vk,
+                    &REG_ALT_MASK_SENT,
+                ) {
+                    send_win_menu_mask_key();
+                }
+            }
+        }
+
         if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
             // NEVER intercept synthetic SendInput keys (e.g. our own Ctrl+V paste!)
             if !injected && KB_HOOK_ARMED.load(Ordering::Relaxed) {
@@ -523,18 +765,20 @@ unsafe extern "system" fn low_level_keyboard_proc(
 
                             let sticky = KB_HOOK_STICKY.load(Ordering::Relaxed);
                             let multi = KB_HOOK_MULTI_SELECT.load(Ordering::Relaxed);
-                            let cursor_inside = if !sticky || multi {
-                                true
+                            let from_hotkey = KB_HOOK_FROM_HOTKEY.load(Ordering::Relaxed);
+                            let cursor_inside = get_cursor_pos()
+                                .zip(get_window_rect(hwnd))
+                                .map(|(pt, wr)| {
+                                    pt.x >= wr.left
+                                        && pt.x <= wr.right
+                                        && pt.y >= wr.top
+                                        && pt.y <= wr.bottom
+                                })
+                                .unwrap_or(false);
+                            let external_inline_edit = if !cursor_inside && !multi {
+                                is_foreground_explorer_inline_rename(fg)
                             } else {
-                                get_cursor_pos()
-                                    .zip(get_window_rect(hwnd))
-                                    .map(|(pt, wr)| {
-                                        pt.x >= wr.left
-                                            && pt.x <= wr.right
-                                            && pt.y >= wr.top
-                                            && pt.y <= wr.bottom
-                                    })
-                                    .unwrap_or(false)
+                                false
                             };
 
                             if eval_noactivate_kb_capture(
@@ -546,6 +790,8 @@ unsafe extern "system" fn low_level_keyboard_proc(
                                 sticky,
                                 cursor_inside,
                                 multi,
+                                external_inline_edit,
+                                from_hotkey,
                             ) {
                                 let mods: isize = (isize::from(ctrl))
                                     | (isize::from(alt) << 1)
@@ -657,16 +903,16 @@ unsafe fn is_any_mouse_button_down() -> bool {
         != 0
 }
 
-/// Returns true when the current foreground window belongs to a higher-integrity process (e.g.
-/// an elevated Administrator app) OR Windows UIPI is actively masking `GetAsyncKeyState` to 0
-/// during a physical button-down event.
+/// Returns true ONLY when the current foreground window belongs to a strictly higher-integrity
+/// process (e.g. an elevated Administrator app when CopyBox is Medium integrity), so Windows UIPI
+/// masks `GetAsyncKeyState` / cross-window capture.
+/// NEVER guess UIPI from `!is_primary_mouse_down()` — quick clicks or touchpad taps can release
+/// `VK_LBUTTON` before `WM_MOUSEACTIVATE` / `WM_LBUTTONDOWN` runs, which would falsely steal focus
+/// from normal apps like File Explorer's inline file rename!
 unsafe fn is_foreground_uipi_blocking_input(self_hwnd: HWND) -> bool {
     let fg = GetForegroundWindow();
     if fg == self_hwnd || fg.0.is_null() {
         return false;
-    }
-    if !is_primary_mouse_down() {
-        return true;
     }
     check_window_uipi_mismatch(fg) == UipiMismatch::TargetHigher
 }
@@ -706,6 +952,7 @@ const TIMER_DRAG_AUTOSCROLL: usize = 9;
 const TIMER_RESIZE_FLUSH: usize = 10;
 const TIMER_DRAG_TRACK: usize = 11;
 const TIMER_ANIM_WATCHDOG: usize = 12;
+const TIMER_HUD_HIDE: usize = 13;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HostWindowMode {
@@ -868,14 +1115,87 @@ fn is_resize_ht(ht: u32) -> bool {
     )
 }
 
-fn cursor_for_resize_ht(ht: u32) -> PCWSTR {
-    match ht {
-        HTLEFT | HTRIGHT => IDC_SIZEWE,
-        HTTOP | HTBOTTOM => IDC_SIZENS,
-        HTTOPLEFT | HTBOTTOMRIGHT => IDC_SIZENWSE,
-        HTTOPRIGHT | HTBOTTOMLEFT => IDC_SIZENESW,
-        _ => IDC_ARROW,
+#[derive(Clone, Copy)]
+struct CachedCursors {
+    arrow: HCURSOR,
+    hand: HCURSOR,
+    size_all: HCURSOR,
+    size_we: HCURSOR,
+    size_ns: HCURSOR,
+    size_nwse: HCURSOR,
+    size_nesw: HCURSOR,
+    no: HCURSOR,
+    cross: HCURSOR,
+}
+
+impl CachedCursors {
+    fn load() -> Self {
+        unsafe {
+            let arrow = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
+            Self {
+                arrow,
+                hand: LoadCursorW(None, IDC_HAND).unwrap_or(arrow),
+                size_all: LoadCursorW(None, IDC_SIZEALL).unwrap_or(arrow),
+                size_we: LoadCursorW(None, IDC_SIZEWE).unwrap_or(arrow),
+                size_ns: LoadCursorW(None, IDC_SIZENS).unwrap_or(arrow),
+                size_nwse: LoadCursorW(None, IDC_SIZENWSE).unwrap_or(arrow),
+                size_nesw: LoadCursorW(None, IDC_SIZENESW).unwrap_or(arrow),
+                no: LoadCursorW(None, IDC_NO).unwrap_or(arrow),
+                cross: LoadCursorW(None, IDC_CROSS).unwrap_or(arrow),
+            }
+        }
     }
+
+    #[inline]
+    fn for_resize_ht(&self, ht: u32) -> HCURSOR {
+        match ht {
+            HTLEFT | HTRIGHT => self.size_we,
+            HTTOP | HTBOTTOM => self.size_ns,
+            HTTOPLEFT | HTBOTTOMRIGHT => self.size_nwse,
+            HTTOPRIGHT | HTBOTTOMLEFT => self.size_nesw,
+            _ => self.arrow,
+        }
+    }
+}
+
+/// Computes Sidebar `(y, height)` within `work_rect` so both geometry layout and edge-wake
+/// vertical hit-band stay 100% consistent (prevents waking outside a <100% height drawer).
+fn compute_sidebar_vertical_span(
+    work_rect: RECT,
+    height_percent: i32,
+    vertical_align: &str,
+) -> (i32, i32) {
+    let work_h = (work_rect.bottom - work_rect.top).max(400);
+    let pct = height_percent.clamp(45, 100);
+    let h = ((work_h as f32 * pct as f32 / 100.0).round() as i32).clamp(320, work_h);
+    let y = if vertical_align.eq_ignore_ascii_case("Top") {
+        work_rect.top
+    } else if vertical_align.eq_ignore_ascii_case("Bottom") {
+        work_rect.bottom - h
+    } else {
+        work_rect.top + (work_h - h) / 2
+    };
+    (y, h)
+}
+
+/// Hysteresis gate for Sidebar screen-edge re-arming after a hide.
+/// Once hidden, the cursor must move at least `rearm_margin_px` inward from the monitor edge
+/// before edge-hover can trigger again, completely preventing "pop -> hide -> pop" bounce loops.
+fn eval_edge_rearm_hysteresis(
+    suppressed: &mut bool,
+    cursor_x: i32,
+    monitor_left: i32,
+    monitor_right: i32,
+    rearm_margin_px: i32,
+) -> bool {
+    if !*suppressed {
+        return true;
+    }
+    if cursor_x > monitor_left + rearm_margin_px && cursor_x < monitor_right - rearm_margin_px {
+        *suppressed = false;
+        return true;
+    }
+    false
 }
 
 #[derive(Clone, Copy)]
@@ -938,6 +1258,8 @@ struct WindowHost {
     active_scrollbar: Option<ActiveScrollbarDrag>,
     drag_restore_fg: Option<HWND>,
     dpi_scale: f32,
+    cursors: CachedCursors,
+    hover_hand_cursor: bool,
     hover_pt: Option<(f32, f32)>,
     last_hover_sig: Option<(Option<usize>, Option<UiAction>, Option<ScrollbarTarget>)>,
     tracking_mouse: bool,
@@ -945,7 +1267,9 @@ struct WindowHost {
     alt_drag_paste: Option<usize>,
     pending_multi_toggle: Option<usize>,
     pending_single_click_paste: Option<usize>,
+    pending_dblclk_paste: Option<usize>,
     edge_hover_started_at: Option<(bool, Instant)>,
+    suppress_edge_wake_until_exit: bool,
     outside_hover_ticks: u8,
     mouse_entered_after_show: bool,
     last_hide_at: Instant,
@@ -965,10 +1289,15 @@ struct WindowHost {
     anim_gen: u64,
     active_dock_left: bool,
     preview_popup: PreviewPopup,
+    queue_hud: QueueHudWindow,
+    boot_at: Instant,
+    last_merge_collect_hash: String,
+    last_merge_collect_ms: u64,
     pending_preview_card_id: Option<i64>,
     pending_preview_idx: Option<usize>,
     lan_queue: Arc<Mutex<Vec<LanEvent>>>,
     drop_queue: Arc<Mutex<Vec<DropTargetEvent>>>,
+    batch_done_result: Arc<Mutex<Option<(usize, BatchAbortReason, Vec<ClipboardItem>)>>>,
     hw_snap: Arc<Mutex<HwSnapshot>>,
 }
 
@@ -1025,6 +1354,11 @@ impl WindowHost {
     /// Only Win11 native DWM Mica/Acrylic at 0% transparency on Sidebar uses `ID2D1HwndRenderTarget`.
     fn uses_layered_surface(&self) -> bool {
         if !self.is_sidebar_mode() {
+            return true;
+        }
+        // Windows 10 (including Enterprise LTSC 2019 Build 17763) lacks DWMWA_SYSTEMBACKDROP_TYPE:
+        // always stay on stable per-pixel WS_EX_LAYERED without needless DWM surface toggling.
+        if !supports_win11_system_backdrop() {
             return true;
         }
         let s = &self.state.settings_mgr.settings;
@@ -1190,7 +1524,8 @@ impl WindowHost {
                         }
                         let _ = ValidateRect(self.hwnd, None);
                         let _ = SetTimer(self.hwnd, TIMER_CLICK_OUTSIDE, 25, None);
-                        self.install_outside_mouse_hook();
+                        // Sidebar uses TIMER_CLICK_OUTSIDE + mouse-away retract (no global WH_MOUSE_LL hook!)
+                        self.uninstall_outside_mouse_hook();
                     }
                 }
                 // Reset click/grace timers so the click that switched mode NEVER auto-hides the new window!
@@ -1298,6 +1633,14 @@ impl WindowHost {
         MAIN_HK_MODS.store(0, Ordering::SeqCst);
         MAIN_HK_VK.store(0, Ordering::SeqCst);
         MAIN_HK_HELD.store(false, Ordering::SeqCst);
+        REG_ALT_MASK_ARMED.store(false, Ordering::SeqCst);
+        REG_ALT_MASK_MODS.store(0, Ordering::SeqCst);
+        REG_ALT_MASK_VK.store(0, Ordering::SeqCst);
+        REG_ALT_MASK_SENT.store(false, Ordering::SeqCst);
+        QUEUE_NEXT_HK_ARMED.store(false, Ordering::SeqCst);
+        QUEUE_NEXT_HK_MODS.store(0, Ordering::SeqCst);
+        QUEUE_NEXT_HK_VK.store(0, Ordering::SeqCst);
+        QUEUE_NEXT_HOLD_SWALLOW_UP.store(false, Ordering::SeqCst);
         for i in 0..HotkeyAction::ALL_GLOBAL.len() {
             unregister_hotkey(self.hwnd, BUILTIN_GLOBAL_HOTKEY_BASE + i as i32);
         }
@@ -1324,22 +1667,40 @@ impl WindowHost {
                         g.vk,
                     );
                     if act == HotkeyAction::ToggleWindow {
+                        let mods_mask = u32::from(g.ctrl)
+                            | (u32::from(g.alt) << 1)
+                            | (u32::from(g.shift) << 2)
+                            | (u32::from(g.win) << 3);
                         if ok {
                             self.main_hotkey_via_reg = true;
                             MAIN_HK_HOOK_ARMED.store(false, Ordering::SeqCst);
+                            if g.alt || g.win {
+                                REG_ALT_MASK_MODS.store(mods_mask, Ordering::SeqCst);
+                                REG_ALT_MASK_VK.store(g.vk, Ordering::SeqCst);
+                                REG_ALT_MASK_SENT.store(false, Ordering::SeqCst);
+                                REG_ALT_MASK_ARMED.store(true, Ordering::SeqCst);
+                            } else {
+                                REG_ALT_MASK_ARMED.store(false, Ordering::SeqCst);
+                            }
                         } else {
                             // Dual-track fallback: if another app claimed Alt+V (or custom main hotkey),
                             // arm lightweight WH_KEYBOARD_LL fallback so toggling NEVER silently breaks!
                             self.main_hotkey_via_reg = false;
-                            let mods_mask = u32::from(g.ctrl)
-                                | (u32::from(g.alt) << 1)
-                                | (u32::from(g.shift) << 2)
-                                | (u32::from(g.win) << 3);
+                            REG_ALT_MASK_ARMED.store(false, Ordering::SeqCst);
                             MAIN_HK_MODS.store(mods_mask, Ordering::SeqCst);
                             MAIN_HK_VK.store(g.vk, Ordering::SeqCst);
                             MAIN_HK_HELD.store(false, Ordering::SeqCst);
                             MAIN_HK_HOOK_ARMED.store(true, Ordering::SeqCst);
                         }
+                    } else if act == HotkeyAction::PasteNextQueue {
+                        let mods_mask = u32::from(g.ctrl)
+                            | (u32::from(g.alt) << 1)
+                            | (u32::from(g.shift) << 2)
+                            | (u32::from(g.win) << 3);
+                        QUEUE_NEXT_HK_MODS.store(mods_mask, Ordering::SeqCst);
+                        QUEUE_NEXT_HK_VK.store(g.vk, Ordering::SeqCst);
+                        QUEUE_NEXT_HOLD_SWALLOW_UP.store(false, Ordering::SeqCst);
+                        QUEUE_NEXT_HK_ARMED.store(mods_mask != 0 && g.vk != 0, Ordering::SeqCst);
                     }
                 }
             }
@@ -1459,18 +1820,9 @@ impl WindowHost {
         match action {
             HotkeyAction::ToggleWindow => self.toggle_window(true),
             HotkeyAction::ExternalBatch => self.toggle_external_batch(),
-            HotkeyAction::PasteNextQueue => {
-                if !self.state.paste_queue.is_empty() {
-                    if !self.visible {
-                        let fg = record_foreground_window();
-                        if !fg.0.is_null() && fg != self.hwnd {
-                            self.state.target_hwnd = fg;
-                        }
-                    }
-                    let next = self.state.paste_queue.remove(0);
-                    self.paste_item(&next, false);
-                }
-            }
+            HotkeyAction::PasteNextQueue => self.execute_paste_next_queue(true),
+            HotkeyAction::StepBackQueue => self.execute_step_back_queue(true),
+            HotkeyAction::PasteAllQueue => self.execute_paste_all_queue(true),
             HotkeyAction::PastePlainLatest => {
                 if !self.visible {
                     let fg = record_foreground_window();
@@ -1668,11 +2020,8 @@ impl WindowHost {
             }
             HotkeyAction::InAppEnqueue => {
                 if let Some(it) = self.state.cards.get(self.state.selected_index).cloned() {
-                    if let Some(pos) = self.state.paste_queue.iter().position(|q| q.id == it.id) {
-                        self.state.paste_queue.remove(pos);
-                    } else {
-                        self.state.paste_queue.push(it);
-                    }
+                    self.state.paste_queue.toggle_card_by_id(it);
+                    self.sync_queue_runtime_state();
                     self.invalidate();
                 }
                 true
@@ -1760,18 +2109,380 @@ impl WindowHost {
         }
     }
 
+    fn show_queue_hud(
+        &mut self,
+        tone: HudTone,
+        badge: &str,
+        title: &str,
+        subtitle: &str,
+        duration_ms: u32,
+    ) {
+        if !self.state.settings_mgr.settings.enable_queue_hud {
+            return;
+        }
+        let Some(ref gfx) = self.gfx else {
+            return;
+        };
+        let mon = get_target_monitor_bounds(&self.state.settings_mgr.settings.monitor_strategy);
+        let dpi = (mon.dpi_scale_x as f32).max(1.0);
+        self.queue_hud
+            .show(gfx, &self.state, tone, badge, title, subtitle, &mon, dpi);
+        unsafe {
+            let _ = SetTimer(self.hwnd, TIMER_HUD_HIDE, duration_ms, None);
+        }
+    }
+
+    fn finalize_external_batch_into_queue_if_needed(&mut self) {
+        if !self.state.external_batch_active {
+            return;
+        }
+        let auto_queue = self.state.settings_mgr.settings.external_batch_auto_queue();
+        if !auto_queue && !self.state.external_batch_items.is_empty() {
+            let items = self.state.external_batch_items.clone();
+            for it in items {
+                self.state.paste_queue.push_back(it);
+            }
+        }
+        self.state.external_batch_active = false;
+        self.update_tray_tooltip();
+    }
+
+    fn sync_queue_runtime_state(&mut self) {
+        let active = !self.state.paste_queue.is_empty() || self.state.external_batch_active;
+        QUEUE_NEXT_ACTIVE.store(active, Ordering::SeqCst);
+        let s = &mut self.state.settings_mgr.settings;
+        if s.queue_persist_in_loop && s.queue_loop_mode {
+            let ids = self.state.paste_queue.persisted_ids();
+            if s.persisted_queue_ids != ids {
+                s.persisted_queue_ids = ids;
+                let _ = self.state.settings_mgr.save();
+            }
+        }
+    }
+
+    fn refresh_persistent_queue_hud(&mut self) {
+        self.sync_queue_runtime_state();
+        let s = &self.state.settings_mgr.settings;
+        if !s.enable_queue_hud || !s.queue_hud_persistent {
+            self.queue_hud.hide();
+            return;
+        }
+        let Some(ref gfx) = self.gfx else {
+            return;
+        };
+        let lang = self.state.lang().to_string();
+        let mask_sens = s.auto_mask_sensitive_data;
+        let mon = get_target_monitor_bounds(&s.monitor_strategy);
+        let dpi = (mon.dpi_scale_x as f32).max(1.0);
+        if self.state.external_batch_active {
+            let n = if s.external_batch_auto_queue() {
+                self.state.paste_queue.len()
+            } else {
+                self.state.external_batch_items.len()
+            };
+            let badge = tr_fmt1(&lang, "QueueMiniHudCollect", n);
+            let preview = self
+                .state
+                .external_batch_items
+                .last()
+                .map(|it| format_queue_preview(it, mask_sens, 26))
+                .unwrap_or_else(|| "Ctrl+C".to_string());
+            self.queue_hud
+                .show_mini_persistent(gfx, &self.state, HudTone::Collect, &badge, &preview, &mon, dpi);
+        } else if !self.state.paste_queue.is_empty() {
+            let n = self.state.paste_queue.len();
+            let badge = tr_fmt1(&lang, "QueueMiniHudCount", n);
+            let preview = self
+                .state
+                .paste_queue
+                .peek_next()
+                .map(|it| tr_fmt1(&lang, "QueueNextPrefix", &format_queue_preview(it, mask_sens, 24)))
+                .unwrap_or_default();
+            self.queue_hud
+                .show_mini_persistent(gfx, &self.state, HudTone::Paste, &badge, &preview, &mon, dpi);
+        } else {
+            self.queue_hud.hide();
+        }
+    }
+
+    fn restore_persisted_loop_queue(&mut self) {
+        let s = &self.state.settings_mgr.settings;
+        if !s.queue_persist_in_loop || !s.queue_loop_mode || s.persisted_queue_ids.is_empty() {
+            return;
+        }
+        let ids = s.persisted_queue_ids.clone();
+        for id in ids {
+            if let Some(it) = self.state.cards.iter().find(|c| c.id == id).cloned() {
+                self.state.paste_queue.push_back(it);
+            }
+        }
+        self.refresh_persistent_queue_hud();
+    }
+
+    fn dispatch_serial_queue_paste(&mut self, item: &ClipboardItem) {
+        let target = self.state.target_hwnd;
+        let live_uipi_target = unsafe {
+            let fg = GetForegroundWindow();
+            if !fg.0.is_null() {
+                let mut fg_pid = 0u32;
+                GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+                if fg_pid != 0 && fg_pid != GetCurrentProcessId() {
+                    fg
+                } else {
+                    target
+                }
+            } else {
+                target
+            }
+        };
+        let settings = self.state.settings_mgr.settings.clone();
+        let guard = self.state.clip_guard.clone();
+        let keep_open = !self.is_centered_mode() && self.state.is_pinned;
+        let file_mode = self.state.effective_file_mode(item.id);
+        let plain = settings.queue_plain_text_only;
+        let auto_adv = QueueAutoAdvance::from_setting(&settings.queue_single_auto_advance);
+
+        if check_window_uipi_mismatch(live_uipi_target) == UipiMismatch::TargetHigher {
+            if copy_item_to_clipboard_with_mode(item, &settings, &guard, None, plain, file_mode) {
+                play_copy_cue(&settings);
+                let msg = tr(self.state.lang(), "ToastPasteBlockedByUipi").to_string();
+                self.state.set_toast(msg);
+            }
+            return;
+        }
+        let _ = paste_queue_item_serial(
+            item.clone(),
+            target,
+            &settings,
+            guard,
+            plain,
+            file_mode,
+            auto_adv,
+            || {
+                if !keep_open {
+                    self.dismiss_window(false);
+                }
+            },
+        );
+    }
+
+    fn execute_step_back_queue(&mut self, from_global_hotkey: bool) {
+        let lang = self.state.lang().to_string();
+        if let Some(restored) = self.state.paste_queue.step_back() {
+            let mask_sens = self.state.settings_mgr.settings.auto_mask_sensitive_data;
+            let title = tr(&lang, "QueueStepBackHudTitle").to_string();
+            let prev = format_queue_preview(&restored, mask_sens, 34);
+            let sub = tr_fmt1(&lang, "QueueNextPrefix", &prev);
+            self.show_queue_hud(HudTone::Paste, "↩ 回退", &title, &sub, 1600);
+            self.sync_queue_runtime_state();
+            if self.visible {
+                self.state.set_toast(title);
+                self.invalidate();
+            }
+        } else if from_global_hotkey {
+            let msg = tr(&lang, "QueueEmptyToast").to_string();
+            self.show_queue_hud(HudTone::Neutral, "队列", &msg, "", 1200);
+        }
+    }
+
+    fn execute_jump_paste_queue_slot(&mut self, disp_idx: usize) {
+        let lang = self.state.lang().to_string();
+        if let Some(res) = self.state.paste_queue.take_display_slot(disp_idx) {
+            let trim_nl = self.state.settings_mgr.settings.queue_trim_trailing_newline;
+            let mask_sens = self.state.settings_mgr.settings.auto_mask_sensitive_data;
+            let cleaned = prepare_queue_item_for_paste(&res.item, trim_nl);
+            self.dispatch_serial_queue_paste(&cleaned);
+            self.sync_queue_runtime_state();
+            if res.remaining == 0 {
+                let title = tr_fmt1(&lang, "QueueDoneHudTitle", res.session_total);
+                let sub = tr(&lang, "QueueDoneHudSub").to_string();
+                self.show_queue_hud(HudTone::Done, "完成", &title, &sub, 1800);
+                self.state.queue_expanded = false;
+            } else {
+                let badge = format!("{}/{}", res.seq_num, res.session_total);
+                let title = tr_fmt2(&lang, "QueuePastedHudTitle", res.seq_num, res.session_total);
+                let sub = res
+                    .next_item
+                    .as_ref()
+                    .map(|n| tr_fmt1(&lang, "QueueNextPrefix", &format_queue_preview(n, mask_sens, 34)))
+                    .unwrap_or_default();
+                self.show_queue_hud(HudTone::Paste, &badge, &title, &sub, 1600);
+            }
+            if self.visible {
+                self.invalidate();
+            }
+        }
+    }
+
+    fn execute_paste_next_queue(&mut self, from_global_hotkey: bool) {
+        self.finalize_external_batch_into_queue_if_needed();
+        let lang = self.state.lang().to_string();
+        if self.state.paste_queue.is_empty() {
+            let msg = tr(&lang, "QueueEmptyToast").to_string();
+            if from_global_hotkey {
+                self.show_queue_hud(HudTone::Neutral, "队列", &msg, "", 1300);
+            }
+            self.state.set_toast(msg);
+            if self.visible {
+                self.invalidate();
+            }
+            return;
+        }
+        if !self.visible {
+            let fg = record_foreground_window();
+            if !fg.0.is_null() && fg != self.hwnd {
+                self.state.target_hwnd = fg;
+            }
+        }
+        if let Some(res) = self.state.paste_queue.take_next() {
+            let trim_nl = self.state.settings_mgr.settings.queue_trim_trailing_newline;
+            let mask_sens = self.state.settings_mgr.settings.auto_mask_sensitive_data;
+            let cleaned = prepare_queue_item_for_paste(&res.item, trim_nl);
+            self.dispatch_serial_queue_paste(&cleaned);
+            self.sync_queue_runtime_state();
+
+            if res.remaining == 0 {
+                let title = tr_fmt1(&lang, "QueueDoneHudTitle", res.session_total);
+                let sub = tr(&lang, "QueueDoneHudSub").to_string();
+                self.show_queue_hud(HudTone::Done, "完成", &title, &sub, 1800);
+                self.state.queue_expanded = false;
+            } else {
+                let badge = if res.wrapped_loop {
+                    format!("↻ {}/{}", res.seq_num, res.session_total)
+                } else {
+                    format!("{}/{}", res.seq_num, res.session_total)
+                };
+                let title = tr_fmt2(&lang, "QueuePastedHudTitle", res.seq_num, res.session_total);
+                let sub = if let Some(ref nxt) = res.next_item {
+                    let prev = format_queue_preview(nxt, mask_sens, 34);
+                    if res.wrapped_loop {
+                        tr_fmt1(&lang, "QueueLoopWrapHudSub", &prev)
+                    } else {
+                        tr_fmt1(&lang, "QueueNextPrefix", &prev)
+                    }
+                } else {
+                    String::new()
+                };
+                self.show_queue_hud(HudTone::Paste, &badge, &title, &sub, 1700);
+            }
+            if self.visible {
+                self.invalidate();
+            }
+        }
+    }
+
+    fn execute_paste_all_queue(&mut self, from_global_hotkey: bool) {
+        self.finalize_external_batch_into_queue_if_needed();
+        let lang = self.state.lang().to_string();
+        if self.state.paste_queue.is_empty() {
+            let msg = tr(&lang, "QueueEmptyToast").to_string();
+            if from_global_hotkey {
+                self.show_queue_hud(HudTone::Neutral, "队列", &msg, "", 1300);
+            }
+            self.state.set_toast(msg);
+            if self.visible {
+                self.invalidate();
+            }
+            return;
+        }
+        if !self.visible {
+            let fg = record_foreground_window();
+            if !fg.0.is_null() && fg != self.hwnd {
+                self.state.target_hwnd = fg;
+            }
+        }
+        let items = self.state.paste_queue.take_all_in_order();
+        let total = items.len();
+        if self.state.paste_queue.is_empty() {
+            self.state.queue_expanded = false;
+        }
+        self.sync_queue_runtime_state();
+        let target = self.state.target_hwnd;
+        let settings = self.state.settings_mgr.settings.clone();
+        let guard = self.state.clip_guard.clone();
+        let keep_open = !self.is_centered_mode() && self.state.is_pinned;
+        let sep = QueueBatchSeparator::from_setting(&settings.queue_batch_paste_separator);
+        let hwnd_raw = self.hwnd.0 as isize;
+        let done_slot = self.batch_done_result.clone();
+
+        let title = tr_fmt1(&lang, "QueueBatchAllHudTitle", total);
+        let sub = tr(&lang, "QueueBatchAllHudSub").to_string();
+        self.show_queue_hud(HudTone::Paste, &format!("×{total}"), &title, &sub, 2500);
+
+        paste_queue_all_sequentially(
+            items,
+            target,
+            &settings,
+            guard,
+            sep,
+            || {
+                if !keep_open {
+                    self.dismiss_window(false);
+                }
+            },
+            move |pasted, abort, remaining| {
+                *done_slot.lock().unwrap() = Some((pasted, abort, remaining));
+                unsafe {
+                    let _ = PostMessageW(
+                        HWND(hwnd_raw as *mut _),
+                        WM_APP_QUEUE_BATCH_DONE,
+                        WPARAM(pasted),
+                        LPARAM(0),
+                    );
+                }
+            },
+        );
+        if self.visible {
+            self.invalidate();
+        }
+    }
+
     fn toggle_external_batch(&mut self) {
         let lang = self.state.lang().to_string();
+        let auto_queue = self.state.settings_mgr.settings.external_batch_auto_queue();
+        let mask_sens = self.state.settings_mgr.settings.auto_mask_sensitive_data;
         if self.state.external_batch_active {
             self.state.external_batch_active = false;
             play_copy_cue(&self.state.settings_mgr.settings);
             self.state.set_toast(tr(&lang, "ExtBatchOffToast"));
+            if auto_queue {
+                let n = self.state.paste_queue.len();
+                let title = tr_fmt1(&lang, "ExtBatchOffQueueHudTitle", n);
+                let sub = if let Some(nxt) = self.state.paste_queue.peek_next() {
+                    let prev = format_queue_preview(nxt, mask_sens, 32);
+                    tr_fmt1(&lang, "ExtBatchOffQueueHudSub", &prev)
+                } else {
+                    String::new()
+                };
+                self.show_queue_hud(HudTone::Done, "就绪", &title, &sub, 2000);
+            } else {
+                let n = self.state.external_batch_items.len();
+                let title = tr_fmt1(&lang, "ExtBatchOffMergeHudTitle", n);
+                let sub = tr(&lang, "ExtBatchOffMergeHudSub").to_string();
+                self.show_queue_hud(HudTone::Done, "就绪", &title, &sub, 1800);
+            }
         } else {
             self.state.external_batch_items.clear();
+            self.last_merge_collect_hash.clear();
+            self.last_merge_collect_ms = 0;
+            if auto_queue {
+                self.state.paste_queue.clear();
+                self.state.queue_expanded = false;
+            }
             self.state.external_batch_active = true;
             play_pop_cue(&self.state.settings_mgr.settings);
             self.state.set_toast(tr(&lang, "ExtBatchOnToast"));
+            if auto_queue {
+                let title = tr(&lang, "ExtBatchOnQueueHudTitle").to_string();
+                let sub = tr(&lang, "ExtBatchOnQueueHudSub").to_string();
+                self.show_queue_hud(HudTone::Collect, "连抄", &title, &sub, 2200);
+            } else {
+                let title = tr(&lang, "ExtBatchOnMergeHudTitle").to_string();
+                let sub = tr(&lang, "ExtBatchOnMergeHudSub").to_string();
+                self.show_queue_hud(HudTone::Collect, "合并", &title, &sub, 2200);
+            }
         }
+        self.sync_queue_runtime_state();
         self.update_tray_tooltip();
         if self.visible {
             self.invalidate();
@@ -1782,16 +2493,40 @@ impl WindowHost {
         if !self.state.external_batch_active {
             return;
         }
-        if self
-            .state
-            .external_batch_items
-            .last()
-            .map(|prev| !prev.sha256.is_empty() && prev.sha256 == item.sha256)
-            .unwrap_or(false)
+        let now_ms = self.boot_at.elapsed().as_millis() as u64;
+        let auto_queue = self.state.settings_mgr.settings.external_batch_auto_queue();
+        let mask_sens = self.state.settings_mgr.settings.auto_mask_sensitive_data;
+        let lang = self.state.lang().to_string();
+
+        if auto_queue {
+            if !self.state.paste_queue.push_sequential(item.clone(), now_ms) {
+                return;
+            }
+            self.state.external_batch_items.push(item.clone());
+            let n = self.state.paste_queue.len();
+            play_copy_cue(&self.state.settings_mgr.settings);
+            let title = tr_fmt1(&lang, "ExtBatchCollectedHudTitle", n);
+            let sub = format_queue_preview(&item, mask_sens, 36);
+            self.show_queue_hud(HudTone::Collect, &format!("#{n}"), &title, &sub, 1500);
+            self.sync_queue_runtime_state();
+            self.update_tray_tooltip();
+            if self.visible {
+                self.state.set_toast(title);
+                self.invalidate();
+            }
+            return;
+        }
+
+        // Merge mode: preserve intentional A -> B -> A while debouncing <600ms identical Ctrl+C
+        if !item.sha256.is_empty()
+            && self.last_merge_collect_hash == item.sha256
+            && now_ms.saturating_sub(self.last_merge_collect_ms) < 600
         {
             return;
         }
-        self.state.external_batch_items.push(item);
+        self.last_merge_collect_hash = item.sha256.clone();
+        self.last_merge_collect_ms = now_ms;
+        self.state.external_batch_items.push(item.clone());
         let n = self.state.external_batch_items.len();
         if n >= 2 {
             let (ok, _) = copy_multiple_items_to_clipboard(
@@ -1802,10 +2537,14 @@ impl WindowHost {
             if ok {
                 play_copy_cue(&self.state.settings_mgr.settings);
             }
+        } else {
+            play_copy_cue(&self.state.settings_mgr.settings);
         }
+        let title = tr_fmt1(&lang, "ExtBatchCollectedHudTitle", n);
+        let sub = format_queue_preview(&item, mask_sens, 36);
+        self.show_queue_hud(HudTone::Collect, &format!("#{n}"), &title, &sub, 1500);
         self.update_tray_tooltip();
         if self.visible {
-            let lang = self.state.lang().to_string();
             self.state.set_toast(tr_fmt1(&lang, "ExtBatchMergedToast", n));
             self.invalidate();
         }
@@ -1835,17 +2574,11 @@ impl WindowHost {
                 let wr = mon.work_rect;
                 let sb_w_dip = s.sidebar_width_dip.clamp(320, 560) as f32;
                 let w = (sb_w_dip * self.dpi_scale).round() as i32;
-                let work_h = (wr.bottom - wr.top).max(400);
-                let pct = s.sidebar_height_percent.clamp(45, 100);
-                let h = ((work_h as f32 * pct as f32 / 100.0).round() as i32).clamp(320, work_h);
-                let align = &s.sidebar_vertical_align;
-                let y = if align.eq_ignore_ascii_case("Top") {
-                    wr.top
-                } else if align.eq_ignore_ascii_case("Bottom") {
-                    wr.bottom - h
-                } else {
-                    wr.top + (work_h - h) / 2
-                };
+                let (y, h) = compute_sidebar_vertical_span(
+                    wr,
+                    s.sidebar_height_percent,
+                    &s.sidebar_vertical_align,
+                );
 
                 if s.dock_edge.eq_ignore_ascii_case("Left") {
                     self.active_dock_left = true;
@@ -2224,9 +2957,7 @@ impl WindowHost {
             let _ = KillTimer(self.hwnd, TIMER_RESIZE_FLUSH);
             let _ = KillTimer(self.hwnd, TIMER_DRAG_TRACK);
             let _ = ReleaseCapture();
-            if let Ok(cur) = LoadCursorW(None, IDC_ARROW) {
-                let _ = SetCursor(cur);
-            }
+            let _ = SetCursor(self.cursors.arrow);
         }
         if commit {
             if let Some(pending) = rz.pending_rect {
@@ -2367,9 +3098,7 @@ impl WindowHost {
             // so drive smooth 125Hz kernel GetCursorPos() tracking while drag is active!
             let _ = SetTimer(self.hwnd, TIMER_DRAG_TRACK, 8, None);
             if immediate {
-                if let Ok(cur) = LoadCursorW(None, IDC_SIZEALL) {
-                    let _ = SetCursor(cur);
-                }
+                let _ = SetCursor(self.cursors.size_all);
             }
         }
     }
@@ -2391,9 +3120,7 @@ impl WindowHost {
                 mv.last_pos = POINT { x: new_x, y: new_y };
                 self.active_window_move = Some(mv);
                 unsafe {
-                    if let Ok(cur) = LoadCursorW(None, IDC_SIZEALL) {
-                        let _ = SetCursor(cur);
-                    }
+                    let _ = SetCursor(self.cursors.size_all);
                     let _ = SetWindowPos(
                         self.hwnd,
                         None,
@@ -2415,9 +3142,7 @@ impl WindowHost {
         unsafe {
             let _ = KillTimer(self.hwnd, TIMER_DRAG_TRACK);
             let _ = ReleaseCapture();
-            if let Ok(cur) = LoadCursorW(None, IDC_ARROW) {
-                let _ = SetCursor(cur);
-            }
+            let _ = SetCursor(self.cursors.arrow);
             if !commit && mv.moved {
                 let _ = SetWindowPos(
                     self.hwnd,
@@ -2440,9 +3165,7 @@ impl WindowHost {
             return;
         };
         unsafe {
-            if let Ok(cur) = LoadCursorW(None, cursor_for_resize_ht(rz.edge)) {
-                let _ = SetCursor(cur);
-            }
+            let _ = SetCursor(self.cursors.for_resize_ht(rz.edge));
         }
         let next = self.compute_resized_rect(rz, pt);
         if next != rz.last_rect {
@@ -2492,9 +3215,7 @@ impl WindowHost {
         unsafe {
             let _ = SetCapture(self.hwnd);
             let _ = SetTimer(self.hwnd, TIMER_DRAG_TRACK, 8, None);
-            if let Ok(cur) = LoadCursorW(None, IDC_ARROW) {
-                let _ = SetCursor(cur);
-            }
+            let _ = SetCursor(self.cursors.arrow);
         }
         if self.uses_layered_surface() {
             self.paint();
@@ -2807,9 +3528,7 @@ impl WindowHost {
         self.in_modal_dialog = true;
         unsafe {
             let _ = SetTimer(self.hwnd, TIMER_DRAG_AUTOSCROLL, 16, None);
-            if let Ok(cur) = LoadCursorW(None, IDC_SIZEALL) {
-                let _ = SetCursor(cur);
-            }
+            let _ = SetCursor(self.cursors.size_all);
         }
         self.invalidate();
     }
@@ -2995,9 +3714,7 @@ impl WindowHost {
         unsafe {
             let _ = KillTimer(self.hwnd, TIMER_DRAG_AUTOSCROLL);
             let _ = ReleaseCapture();
-            if let Ok(cur) = LoadCursorW(None, IDC_ARROW) {
-                let _ = SetCursor(cur);
-            }
+            let _ = SetCursor(self.cursors.arrow);
         }
         self.in_modal_dialog = false;
         self.prev_mouse_down = false;
@@ -3093,9 +3810,7 @@ impl WindowHost {
     fn execute_alt_drag_paste(&mut self, idx: usize) {
         let lang = self.state.lang().to_string();
         unsafe {
-            if let Ok(cur) = LoadCursorW(None, IDC_ARROW) {
-                let _ = SetCursor(cur);
-            }
+            let _ = SetCursor(self.cursors.arrow);
         }
         let Some(pt) = get_cursor_pos() else {
             return;
@@ -3394,7 +4109,9 @@ impl WindowHost {
     fn sync_kb_hook(&mut self) {
         let need_hook = KB_HOOK_ARMED.load(Ordering::SeqCst)
             || WIN_V_HOOK_ARMED.load(Ordering::SeqCst)
-            || MAIN_HK_HOOK_ARMED.load(Ordering::SeqCst);
+            || MAIN_HK_HOOK_ARMED.load(Ordering::SeqCst)
+            || REG_ALT_MASK_ARMED.load(Ordering::SeqCst)
+            || QUEUE_NEXT_HK_ARMED.load(Ordering::SeqCst);
         if need_hook {
             ACTIVE_KB_HOOK_HWND.store(self.hwnd.0 as isize, Ordering::SeqCst);
             if self.kb_hook.is_some() {
@@ -3437,6 +4154,7 @@ impl WindowHost {
     fn uninstall_noactivate_kb_hook(&mut self) {
         KB_HOOK_ARMED.store(false, Ordering::SeqCst);
         KB_HOOK_MULTI_SELECT.store(false, Ordering::Relaxed);
+        KB_HOOK_FROM_HOTKEY.store(false, Ordering::Relaxed);
         self.sync_kb_hook();
     }
 
@@ -3444,11 +4162,17 @@ impl WindowHost {
         KB_HOOK_ARMED.store(false, Ordering::SeqCst);
         KB_HOOK_STICKY.store(false, Ordering::Relaxed);
         KB_HOOK_MULTI_SELECT.store(false, Ordering::Relaxed);
+        KB_HOOK_FROM_HOTKEY.store(false, Ordering::Relaxed);
         WIN_V_HOOK_ARMED.store(false, Ordering::SeqCst);
         WIN_V_HELD.store(false, Ordering::SeqCst);
         WIN_V_SUPPRESS_START.store(false, Ordering::SeqCst);
         MAIN_HK_HOOK_ARMED.store(false, Ordering::SeqCst);
         MAIN_HK_HELD.store(false, Ordering::SeqCst);
+        REG_ALT_MASK_ARMED.store(false, Ordering::SeqCst);
+        REG_ALT_MASK_SENT.store(false, Ordering::SeqCst);
+        QUEUE_NEXT_HK_ARMED.store(false, Ordering::SeqCst);
+        QUEUE_NEXT_ACTIVE.store(false, Ordering::SeqCst);
+        QUEUE_NEXT_HOLD_SWALLOW_UP.store(false, Ordering::SeqCst);
         self.sync_kb_hook();
     }
 
@@ -3607,6 +4331,7 @@ impl WindowHost {
         self.drag_candidate = None;
         self.pending_multi_toggle = None;
         self.pending_single_click_paste = None;
+        self.pending_dblclk_paste = None;
         self.in_modal_dialog = false;
 
         let fg = record_foreground_window();
@@ -3638,12 +4363,15 @@ impl WindowHost {
             self.resolve_dock_left_for_cursor(&mon);
         }
 
-        let (_, off_x, target_x, y, w, h) = self.compute_target_geometry();
+        let (mon, off_x, target_x, y, w, h) = self.compute_target_geometry();
         if self.chrome_dirty {
             self.apply_visual_chrome();
         }
-        // Keep WS_EX_NOACTIVATE active unless user explicitly opted into auto-focusing Search on open!
+        let fg_is_transient_popup = is_foreground_transient_popup(fg);
+        // Keep WS_EX_NOACTIVATE active unless user explicitly opted into auto-focusing Search on open
+        // AND the foreground app does NOT have a light-dismiss transient popup open (e.g. Excel AutoFilter)!
         let want_auto_focus = !open_settings
+            && !fg_is_transient_popup
             && self.state.settings_mgr.settings.auto_focus_search_on_open
             && self.state.overlay == ActiveOverlay::None
             && !(self.uses_compact_layout() && self.state.sidebar_view != SidebarView::Clipboard);
@@ -3661,7 +4389,18 @@ impl WindowHost {
             let _ = KillTimer(self.hwnd, TIMER_IDLE_TRIM);
             match want_mode {
                 HostWindowMode::Sidebar => {
-                    if !was_visible && anim_enabled {
+                    let off_rect = RECT {
+                        left: off_x,
+                        top: y,
+                        right: off_x + w,
+                        bottom: y + h,
+                    };
+                    // Multi-monitor internal seam guard (Issue #19): if off_x falls inside an
+                    // adjacent display, NEVER slide across the monitor bezel! Stay strictly inside
+                    // `mon` and fade smoothly in-place at `(target_x, y)`.
+                    let crosses_other_monitor =
+                        does_rect_intersect_other_monitor(off_rect, mon.monitor_rect);
+                    if !was_visible && anim_enabled && !crosses_other_monitor {
                         // Place off-screen at final size & pre-render full Direct2D frame BEFORE sliding;
                         // SW_SHOWNOACTIVATE guarantees the active foreground app NEVER loses focus!
                         let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, off_x, y, w, h, SWP_NOACTIVATE);
@@ -3683,6 +4422,33 @@ impl WindowHost {
                             hide_on_finish: false,
                         });
                         self.anim_gen = start_vsync_anim_pacer(self.hwnd);
+                    } else if !was_visible
+                        && anim_enabled
+                        && crosses_other_monitor
+                        && self.uses_layered_surface()
+                    {
+                        self.window_anim = None;
+                        stop_vsync_anim_pacer(self.hwnd);
+                        let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, target_x, y, w, h, SWP_NOACTIVATE);
+                        self.paint_with_opts(Some(POINT { x: target_x, y }), exact_sz, 24, false);
+                        let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                        let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, target_x, y, w, h, SWP_NOACTIVATE);
+                        let _ = ValidateRect(self.hwnd, None);
+                        if self.last_layered_ok && self.layered.is_some() {
+                            self.window_anim = Some(WindowAnim::PopoverFade {
+                                x: target_x,
+                                start_y: y,
+                                target_y: y,
+                                start_alpha: 24,
+                                target_alpha: 255,
+                                started_at: Instant::now(),
+                                duration_ms: 115.0,
+                                hide_on_finish: false,
+                            });
+                            self.anim_gen = start_vsync_anim_pacer(self.hwnd);
+                        } else {
+                            self.paint_with_opts(Some(POINT { x: target_x, y }), exact_sz, 255, false);
+                        }
                     } else {
                         self.window_anim = None;
                         stop_vsync_anim_pacer(self.hwnd);
@@ -3785,18 +4551,27 @@ impl WindowHost {
                 != 0;
             self.edge_hover_started_at = None;
             let _ = SetTimer(self.hwnd, TIMER_MEM_REFRESH, 2000, None);
-            if want_mode != HostWindowMode::Centered {
-                let _ = SetTimer(self.hwnd, TIMER_CLICK_OUTSIDE, 25, None);
-                self.install_outside_mouse_hook();
-            } else {
-                let _ = KillTimer(self.hwnd, TIMER_CLICK_OUTSIDE);
-                if self.state.settings_mgr.settings.hide_on_deactivate {
-                    self.install_outside_mouse_hook();
-                } else {
+            match want_mode {
+                HostWindowMode::Sidebar => {
+                    // Sidebar uses 25ms TIMER_CLICK_OUTSIDE + mouse-away auto-retract; skip WH_MOUSE_LL
+                    // to guarantee ZERO OS-wide mouse hook latency/stutter (fixes Win10 1809 LTSC jitter!).
+                    let _ = SetTimer(self.hwnd, TIMER_CLICK_OUTSIDE, 25, None);
                     self.uninstall_outside_mouse_hook();
                 }
+                HostWindowMode::Cursor => {
+                    let _ = SetTimer(self.hwnd, TIMER_CLICK_OUTSIDE, 25, None);
+                    self.install_outside_mouse_hook();
+                }
+                HostWindowMode::Centered => {
+                    let _ = KillTimer(self.hwnd, TIMER_CLICK_OUTSIDE);
+                    if self.state.settings_mgr.settings.hide_on_deactivate {
+                        self.install_outside_mouse_hook();
+                    } else {
+                        self.uninstall_outside_mouse_hook();
+                    }
+                }
             }
-            let _ = arm_kb_nav;
+            KB_HOOK_FROM_HOTKEY.store(arm_kb_nav, Ordering::SeqCst);
             if want_auto_focus {
                 self.activate_for_input();
                 self.install_noactivate_kb_hook();
@@ -3856,11 +4631,14 @@ impl WindowHost {
         self.state.focused = FocusedField::None;
         self.state.dragging_slider = None;
         self.hover_pt = None;
+        self.hover_hand_cursor = false;
+        self.suppress_edge_wake_until_exit = true;
 
         self.uninstall_outside_mouse_hook();
         self.uninstall_noactivate_kb_hook();
         self.drag_restore_fg = None;
         self.pending_single_click_paste = None;
+        self.pending_dblclk_paste = None;
         self.ensure_noactivate_style();
         unsafe {
             let _ = KillTimer(self.hwnd, TIMER_MEM_REFRESH);
@@ -3872,18 +4650,58 @@ impl WindowHost {
         let anim_enabled =
             animate && os_visible && self.state.settings_mgr.settings.enable_window_animations;
         if anim_enabled && self.is_sidebar_mode() {
-            let (_, off_x, target_x, y, _w, _h) = self.compute_target_geometry();
-            let cur_x = get_window_rect(self.hwnd).map(|r| r.left).unwrap_or(target_x);
-            self.window_anim = Some(WindowAnim::SidebarSlide {
-                start_x: cur_x,
-                target_x: off_x,
-                y,
-                started_at: Instant::now(),
-                duration_ms: 115.0,
-                hide_on_finish: true,
-            });
-            self.anim_gen = start_vsync_anim_pacer(self.hwnd);
-            self.visible = false;
+            // Always animate relative to CopyBox's ACTUAL current monitor (never compute_target_geometry,
+            // which follows cursor onto another display if user moved across the seam to dismiss!).
+            let cur_mon = get_monitor_bounds_for_window(self.hwnd);
+            if let Some(cur_rect) = get_window_rect(self.hwnd) {
+                let w = (cur_rect.right - cur_rect.left).max(1);
+                let h = (cur_rect.bottom - cur_rect.top).max(1);
+                let y = cur_rect.top;
+                let off_x = if self.active_dock_left {
+                    cur_mon.work_rect.left - w
+                } else {
+                    cur_mon.work_rect.right
+                };
+                let off_rect = RECT {
+                    left: off_x,
+                    top: y,
+                    right: off_x + w,
+                    bottom: y + h,
+                };
+                let crosses_other_monitor =
+                    does_rect_intersect_other_monitor(off_rect, cur_mon.monitor_rect);
+                if crosses_other_monitor {
+                    if self.layered.is_some() && self.last_layered_ok && current_alpha > 20 {
+                        self.window_anim = Some(WindowAnim::PopoverFade {
+                            x: cur_rect.left,
+                            start_y: cur_rect.top,
+                            target_y: cur_rect.top,
+                            start_alpha: current_alpha,
+                            target_alpha: 0,
+                            started_at: Instant::now(),
+                            duration_ms: 95.0,
+                            hide_on_finish: true,
+                        });
+                        self.anim_gen = start_vsync_anim_pacer(self.hwnd);
+                        self.visible = false;
+                    } else {
+                        self.finish_hide_cleanup();
+                    }
+                } else {
+                    self.window_anim = Some(WindowAnim::SidebarSlide {
+                        start_x: cur_rect.left,
+                        target_x: off_x,
+                        y,
+                        started_at: Instant::now(),
+                        duration_ms: 115.0,
+                        hide_on_finish: true,
+                    });
+                    self.anim_gen = start_vsync_anim_pacer(self.hwnd);
+                    self.visible = false;
+                }
+            } else {
+                self.finish_hide_cleanup();
+            }
         } else if anim_enabled
             && !self.is_sidebar_mode()
             && self.layered.is_some()
@@ -3920,9 +4738,12 @@ impl WindowHost {
         self.uninstall_noactivate_kb_hook();
         self.drag_restore_fg = None;
         self.pending_single_click_paste = None;
+        self.pending_dblclk_paste = None;
         self.in_modal_dialog = false;
         self.ensure_noactivate_style();
         self.visible = false;
+        self.hover_hand_cursor = false;
+        self.suppress_edge_wake_until_exit = true;
         self.last_hide_at = Instant::now();
         self.outside_hover_ticks = 0;
         self.mouse_entered_after_show = false;
@@ -4002,6 +4823,7 @@ impl WindowHost {
         self.uninstall_noactivate_kb_hook();
         self.drag_restore_fg = None;
         self.pending_single_click_paste = None;
+        self.pending_dblclk_paste = None;
         self.ensure_noactivate_style();
         unsafe {
             let _ = KillTimer(self.hwnd, TIMER_MEM_REFRESH);
@@ -4275,12 +5097,29 @@ impl WindowHost {
         // Scenario 1: Hidden -> monitor screen edge hot-zone to slide out
         if !self.visible {
             self.outside_hover_ticks = 0;
+            let mon = get_target_monitor_bounds(&s.monitor_strategy);
+            if !eval_edge_rearm_hysteresis(
+                &mut self.suppress_edge_wake_until_exit,
+                pt.x,
+                mon.monitor_rect.left,
+                mon.monitor_rect.right,
+                16,
+            ) {
+                self.edge_hover_started_at = None;
+                return;
+            }
             if self.last_hide_at.elapsed().as_millis() < 350 || s.is_manual_dnd_mode {
                 self.edge_hover_started_at = None;
                 return;
             }
-            let mon = get_target_monitor_bounds(&s.monitor_strategy);
-            let in_y = pt.y >= mon.work_rect.top + 24 && pt.y <= mon.work_rect.bottom - 24;
+            let (sb_y, sb_h) = compute_sidebar_vertical_span(
+                mon.work_rect,
+                s.sidebar_height_percent,
+                &s.sidebar_vertical_align,
+            );
+            let y_min = (sb_y - 16).max(mon.work_rect.top + 24);
+            let y_max = (sb_y + sb_h + 16).min(mon.work_rect.bottom - 24);
+            let in_y = pt.y >= y_min && pt.y <= y_max;
             let at_left = pt.x <= mon.monitor_rect.left + 6 && pt.x >= mon.monitor_rect.left - 2;
             let at_right = pt.x >= mon.monitor_rect.right - 6 && pt.x <= mon.monitor_rect.right + 2;
             let triggered_side = if is_auto {
@@ -4342,12 +5181,16 @@ impl WindowHost {
                 self.mouse_entered_after_show = true;
                 self.outside_hover_ticks = 0;
             } else {
-                let x_outside = if self.active_dock_left {
-                    pt.x > wr.right + 28
+                // Check both sides horizontally so moving across an internal dual-monitor seam onto
+                // the neighboring monitor retracts cleanly too, while keeping cursor parked on the
+                // active dock edge from fighting vertical bounds.
+                let x_outside = pt.x < wr.left - 28 || pt.x > wr.right + 28;
+                let on_active_edge = if self.active_dock_left {
+                    pt.x <= wr.left + 8 && pt.x >= wr.left - 4
                 } else {
-                    pt.x < wr.left - 28
+                    pt.x >= wr.right - 8 && pt.x <= wr.right + 4
                 };
-                let y_outside = pt.y < wr.top - 28 || pt.y > wr.bottom + 28;
+                let y_outside = !on_active_edge && (pt.y < wr.top - 28 || pt.y > wr.bottom + 28);
                 let moved_outside = x_outside || y_outside;
                 if self.mouse_entered_after_show && moved_outside {
                     self.outside_hover_ticks = self.outside_hover_ticks.saturating_add(1);
@@ -4618,10 +5461,25 @@ impl WindowHost {
             return;
         };
         let target = self.state.target_hwnd;
+        // Prefer live external foreground window for UIPI check (important in Pinned mode or owned popups!)
+        let live_uipi_target = unsafe {
+            let fg = GetForegroundWindow();
+            if !fg.0.is_null() {
+                let mut fg_pid = 0u32;
+                GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+                if fg_pid != 0 && fg_pid != GetCurrentProcessId() {
+                    fg
+                } else {
+                    target
+                }
+            } else {
+                target
+            }
+        };
         let settings = self.state.settings_mgr.settings.clone();
         let guard = self.state.clip_guard.clone();
         let keep_open = !self.is_centered_mode() && self.state.is_pinned;
-        let uipi_higher = check_window_uipi_mismatch(target) == UipiMismatch::TargetHigher;
+        let uipi_higher = check_window_uipi_mismatch(live_uipi_target) == UipiMismatch::TargetHigher;
         let file_mode = self.state.effective_file_mode(item.id);
         let eff_mode = if plain {
             FileOutputMode::Path
@@ -4966,11 +5824,7 @@ impl WindowHost {
                 }
             }
             CardMenuChoice::ToggleQueue => {
-                if let Some(pos) = self.state.paste_queue.iter().position(|q| q.id == item.id) {
-                    self.state.paste_queue.remove(pos);
-                } else {
-                    self.state.paste_queue.push(item.clone());
-                }
+                self.state.paste_queue.toggle_card_by_id(item.clone());
             }
             CardMenuChoice::TogglePin => {
                 let _ = self.state.db.toggle_pin(item.id);
@@ -4994,7 +5848,7 @@ impl WindowHost {
             }
             CardMenuChoice::Delete => {
                 let _ = self.state.db.delete_item(item.id);
-                self.state.paste_queue.retain(|q| q.id != item.id);
+                self.state.paste_queue.remove_by_card_id(item.id);
                 self.state.reload_all();
             }
         }
@@ -5273,12 +6127,9 @@ impl WindowHost {
             }
             UiAction::MultiAddToQueue => {
                 let items = self.state.selected_multi_items();
-                let mut added = 0usize;
+                let added = items.len();
                 for it in items {
-                    if !self.state.paste_queue.iter().any(|q| q.id == it.id) {
-                        self.state.paste_queue.push(it);
-                        added += 1;
-                    }
+                    self.state.paste_queue.push_back(it);
                 }
                 if added > 0 {
                     self.state.set_toast(tr_fmt1(&lang, "MultiQueuedToast", added));
@@ -5291,8 +6142,8 @@ impl WindowHost {
                     let n = ids.len();
                     for id in &ids {
                         let _ = self.state.db.delete_item(*id);
+                        self.state.paste_queue.remove_by_card_id(*id);
                     }
-                    self.state.paste_queue.retain(|q| !ids.contains(&q.id));
                     self.state.clear_multi_select();
                     self.state.reload_all();
                     self.state.set_toast(tr_fmt1(&lang, "MultiDeletedToast", n));
@@ -5304,7 +6155,8 @@ impl WindowHost {
             UiAction::CycleMultiCopySeparator => {
                 let next = match self.state.settings_mgr.settings.multi_copy_separator.as_str() {
                     "\n" => " ",
-                    " " => ", ",
+                    " " => "\t",
+                    "\t" => ", ",
                     _ => "\n",
                 };
                 self.state.settings_mgr.settings.multi_copy_separator = next.to_string();
@@ -5313,6 +6165,48 @@ impl WindowHost {
             UiAction::ToggleExternalBatch => {
                 self.toggle_external_batch();
                 return;
+            }
+            UiAction::ExternalBatchToggleMode => {
+                let next = if self.state.settings_mgr.settings.external_batch_auto_queue() {
+                    "Merge"
+                } else {
+                    "Queue"
+                };
+                self.state.settings_mgr.settings.external_batch_mode = next.to_string();
+                let _ = self.state.settings_mgr.save();
+                if next == "Queue"
+                    && self.state.external_batch_active
+                    && self.state.paste_queue.is_empty()
+                    && !self.state.external_batch_items.is_empty()
+                {
+                    let items = self.state.external_batch_items.clone();
+                    for it in items {
+                        self.state.paste_queue.push_back(it);
+                    }
+                }
+            }
+            UiAction::ExternalBatchUndoLast => {
+                let auto_queue = self.state.settings_mgr.settings.external_batch_auto_queue();
+                let mut undid = false;
+                if auto_queue {
+                    if self.state.paste_queue.undo_last().is_some() {
+                        let _ = self.state.external_batch_items.pop();
+                        undid = true;
+                    }
+                } else if self.state.external_batch_items.pop().is_some() {
+                    undid = true;
+                    if !self.state.external_batch_items.is_empty() {
+                        let _ = copy_multiple_items_to_clipboard(
+                            &self.state.external_batch_items,
+                            &self.state.settings_mgr.settings,
+                            &self.state.clip_guard,
+                        );
+                    }
+                }
+                if undid {
+                    self.update_tray_tooltip();
+                    self.state.set_toast(tr(&lang, "QueueUndoToast"));
+                }
             }
             UiAction::ExternalBatchCopyMerged => {
                 let items = self.state.external_batch_items.clone();
@@ -5336,12 +6230,9 @@ impl WindowHost {
             }
             UiAction::ExternalBatchQueue => {
                 let items = self.state.external_batch_items.clone();
-                let mut added = 0usize;
+                let added = items.len();
                 for it in items {
-                    if !self.state.paste_queue.iter().any(|q| q.id == it.id) {
-                        self.state.paste_queue.push(it);
-                        added += 1;
-                    }
+                    self.state.paste_queue.push_back(it);
                 }
                 self.state.external_batch_active = false;
                 self.update_tray_tooltip();
@@ -5354,14 +6245,102 @@ impl WindowHost {
                 self.update_tray_tooltip();
                 self.state.set_toast(tr(&lang, "ExtBatchOffToast"));
             }
+            UiAction::ToggleQueueExpanded => {
+                self.state.queue_expanded = !self.state.queue_expanded;
+                self.state.queue_drawer_offset = 0;
+            }
             UiAction::PasteNextQueue => {
-                if !self.state.paste_queue.is_empty() {
-                    let next = self.state.paste_queue.remove(0);
-                    self.paste_item(&next, false);
+                self.execute_paste_next_queue(false);
+                return;
+            }
+            UiAction::StepBackQueue => {
+                self.execute_step_back_queue(false);
+                return;
+            }
+            UiAction::DismissStepBackBanner => {
+                self.state.paste_queue.clear();
+                self.refresh_persistent_queue_hud();
+            }
+            UiAction::SkipNextQueue => {
+                if let Some((_skipped, next)) = self.state.paste_queue.skip_next() {
+                    let mask_sens = self.state.settings_mgr.settings.auto_mask_sensitive_data;
+                    let title = tr(&lang, "QueueSkippedHudTitle").to_string();
+                    let sub = next
+                        .as_ref()
+                        .map(|n| tr_fmt1(&lang, "QueueNextPrefix", &format_queue_preview(n, mask_sens, 34)))
+                        .unwrap_or_default();
+                    self.show_queue_hud(HudTone::Neutral, "跳过", &title, &sub, 1400);
+                    if self.state.paste_queue.is_empty() {
+                        self.state.queue_expanded = false;
+                    }
+                    self.sync_queue_runtime_state();
                 }
+            }
+            UiAction::PasteAllQueue => {
+                self.execute_paste_all_queue(false);
+                return;
+            }
+            UiAction::UndoLastQueue => {
+                if self.state.paste_queue.undo_last().is_some() {
+                    self.state.set_toast(tr(&lang, "QueueUndoToast"));
+                    if self.state.paste_queue.is_empty() {
+                        self.state.queue_expanded = false;
+                    }
+                    self.refresh_persistent_queue_hud();
+                }
+            }
+            UiAction::ToggleQueueOrder => {
+                let rev = self.state.paste_queue.toggle_reverse();
+                self.state.settings_mgr.settings.queue_paste_reverse = rev;
+                let _ = self.state.settings_mgr.save();
+                self.refresh_persistent_queue_hud();
+            }
+            UiAction::ToggleQueueLoop => {
+                let lp = self.state.paste_queue.toggle_loop_mode();
+                self.state.settings_mgr.settings.queue_loop_mode = lp;
+                if lp && self.state.settings_mgr.settings.queue_persist_in_loop {
+                    self.state.settings_mgr.settings.persisted_queue_ids =
+                        self.state.paste_queue.persisted_ids();
+                }
+                let _ = self.state.settings_mgr.save();
+                self.refresh_persistent_queue_hud();
+            }
+            UiAction::ToggleQueueBatchSep => {
+                let next = if self.state.settings_mgr.settings.queue_batch_uses_enter() {
+                    "Tab"
+                } else {
+                    "Enter"
+                };
+                self.state.settings_mgr.settings.queue_batch_paste_separator = next.to_string();
+                let _ = self.state.settings_mgr.save();
+            }
+            UiAction::QueueMoveSlot(disp_idx, delta) => {
+                let _ = self.state.paste_queue.move_display_slot(disp_idx, delta);
+                self.refresh_persistent_queue_hud();
+            }
+            UiAction::QueueRemoveSlot(disp_idx) => {
+                let _ = self.state.paste_queue.remove_display_slot(disp_idx);
+                if self.state.paste_queue.is_empty() {
+                    self.state.queue_expanded = false;
+                }
+                self.refresh_persistent_queue_hud();
+            }
+            UiAction::QueueJumpPasteSlot(disp_idx) => {
+                self.execute_jump_paste_queue_slot(disp_idx);
+                return;
+            }
+            UiAction::QueueDrawerPage(delta) => {
+                let total = self.state.paste_queue.len();
+                let max_off = total.saturating_sub(6);
+                let cur = self.state.queue_drawer_offset as isize;
+                let next = (cur + delta * 6).clamp(0, max_off as isize) as usize;
+                self.state.queue_drawer_offset = next;
             }
             UiAction::ClearQueue => {
                 self.state.paste_queue.clear();
+                self.state.queue_expanded = false;
+                self.state.queue_drawer_offset = 0;
+                self.refresh_persistent_queue_hud();
             }
             UiAction::SelectCard(idx) => {
                 self.state.selected_index = idx;
@@ -5466,7 +6445,7 @@ impl WindowHost {
             }
             UiAction::CardContextMenu(id) => {
                 if let Some(it) = self.find_card_by_id(id) {
-                    let in_q = self.state.paste_queue.iter().any(|q| q.id == id);
+                    let in_q = self.state.paste_queue.contains_card_id(id);
                     let rev = self.state.revealed_masks.contains(&id);
                     let auto_m = self.state.settings_mgr.settings.auto_mask_sensitive_data;
                     self.in_modal_dialog = true;
@@ -5487,7 +6466,7 @@ impl WindowHost {
             }
             UiAction::CardDelete(id) => {
                 let _ = self.state.db.delete_item(id);
-                self.state.paste_queue.retain(|q| q.id != id);
+                self.state.paste_queue.remove_by_card_id(id);
                 self.state.reload_all();
             }
             UiAction::MediaPrev => control_media(MediaAction::Previous),
@@ -5805,6 +6784,64 @@ impl WindowHost {
                 self.state.settings_mgr.settings.default_file_output_mode = mode.to_string();
                 let _ = self.state.settings_mgr.save();
             }
+            UiAction::SetExternalBatchMode(mode) => {
+                self.state.settings_mgr.settings.external_batch_mode = mode.to_string();
+                let _ = self.state.settings_mgr.save();
+            }
+            UiAction::SetQueueOrder(rev) => {
+                self.state.settings_mgr.settings.queue_paste_reverse = rev;
+                self.state.paste_queue.set_reverse(rev);
+                let _ = self.state.settings_mgr.save();
+            }
+            UiAction::SetQueueBatchSep(sep) => {
+                self.state.settings_mgr.settings.queue_batch_paste_separator = sep.to_string();
+                let _ = self.state.settings_mgr.save();
+            }
+            UiAction::SetQueueBatchSpeed(spd) => {
+                self.state.settings_mgr.settings.queue_batch_speed = spd.to_string();
+                let _ = self.state.settings_mgr.save();
+            }
+            UiAction::SetQueueAutoAdvance(adv) => {
+                self.state.settings_mgr.settings.queue_single_auto_advance = adv.to_string();
+                let _ = self.state.settings_mgr.save();
+            }
+            UiAction::ToggleQueuePlainText => {
+                let next = !self.state.settings_mgr.settings.queue_plain_text_only;
+                self.state.settings_mgr.settings.queue_plain_text_only = next;
+                let _ = self.state.settings_mgr.save();
+            }
+            UiAction::ToggleQueueTrimNewline => {
+                let next = !self.state.settings_mgr.settings.queue_trim_trailing_newline;
+                self.state.settings_mgr.settings.queue_trim_trailing_newline = next;
+                let _ = self.state.settings_mgr.save();
+            }
+            UiAction::ToggleQueueHud => {
+                let next = !self.state.settings_mgr.settings.enable_queue_hud;
+                self.state.settings_mgr.settings.enable_queue_hud = next;
+                if !next {
+                    self.queue_hud.hide();
+                } else {
+                    self.refresh_persistent_queue_hud();
+                }
+                let _ = self.state.settings_mgr.save();
+            }
+            UiAction::ToggleQueueHudPersistent => {
+                let next = !self.state.settings_mgr.settings.queue_hud_persistent;
+                self.state.settings_mgr.settings.queue_hud_persistent = next;
+                let _ = self.state.settings_mgr.save();
+                self.refresh_persistent_queue_hud();
+            }
+            UiAction::ToggleQueuePersistLoop => {
+                let next = !self.state.settings_mgr.settings.queue_persist_in_loop;
+                self.state.settings_mgr.settings.queue_persist_in_loop = next;
+                if next && self.state.settings_mgr.settings.queue_loop_mode {
+                    self.state.settings_mgr.settings.persisted_queue_ids =
+                        self.state.paste_queue.persisted_ids();
+                } else {
+                    self.state.settings_mgr.settings.persisted_queue_ids.clear();
+                }
+                let _ = self.state.settings_mgr.save();
+            }
             UiAction::SetDoubleClickAction(a) => {
                 self.state.settings_mgr.settings.double_click_action = a.to_string();
                 let _ = self.state.settings_mgr.save();
@@ -5934,6 +6971,16 @@ impl WindowHost {
                         return;
                     }
                     self.state.set_toast(tr(&lang, "ToastAdminRestartCancelled"));
+                }
+            }
+            UiAction::OpenGithubReleases => {
+                if open_url_or_uri(GITHUB_RELEASES_URL) {
+                    self.state.set_toast(tr(&lang, "ToastOpenedGithub"));
+                }
+            }
+            UiAction::OpenGithubRepo => {
+                if open_url_or_uri(GITHUB_REPO_URL) {
+                    self.state.set_toast(tr(&lang, "ToastOpenedGithub"));
                 }
             }
             UiAction::ExitApp => {
@@ -6279,30 +7326,36 @@ unsafe extern "system" fn main_wnd_proc(
         WM_SETCURSOR => {
             if let Some(h) = get_host(hwnd) {
                 if h.active_scrollbar.is_some() {
-                    if let Ok(cur) = LoadCursorW(None, IDC_ARROW) {
-                        let _ = SetCursor(cur);
-                    }
+                    let _ = SetCursor(h.cursors.arrow);
                     return LRESULT(1);
                 }
                 if let Some(rz) = h.active_resize {
-                    if let Ok(cur) = LoadCursorW(None, cursor_for_resize_ht(rz.edge)) {
-                        let _ = SetCursor(cur);
-                    }
+                    let _ = SetCursor(h.cursors.for_resize_ht(rz.edge));
+                    return LRESULT(1);
+                }
+                if h.alt_drag_paste.is_some() {
+                    let _ = SetCursor(h.cursors.no);
                     return LRESULT(1);
                 }
                 if h.state.card_reorder.is_some()
                     || h.active_window_move.map(|m| m.moved).unwrap_or(false)
                 {
-                    if let Ok(cur) = LoadCursorW(None, IDC_SIZEALL) {
-                        let _ = SetCursor(cur);
-                    }
+                    let _ = SetCursor(h.cursors.size_all);
                     return LRESULT(1);
                 }
                 let ht = (lparam.0 & 0xFFFF) as u32;
                 if is_resize_ht(ht) {
-                    if let Ok(cur) = LoadCursorW(None, cursor_for_resize_ht(ht)) {
-                        let _ = SetCursor(cur);
-                    }
+                    let _ = SetCursor(h.cursors.for_resize_ht(ht));
+                    return LRESULT(1);
+                }
+                if ht == HTCLIENT {
+                    // Explicitly own HTCLIENT cursor here so DefWindowProcW NEVER resets the
+                    // cursor back to class IDC_ARROW on every mouse move (kills 60-125Hz cursor flicker!).
+                    let _ = SetCursor(if h.hover_hand_cursor {
+                        h.cursors.hand
+                    } else {
+                        h.cursors.arrow
+                    });
                     return LRESULT(1);
                 }
             }
@@ -6334,9 +7387,7 @@ unsafe extern "system" fn main_wnd_proc(
                         });
                         let _ = SetCapture(hwnd);
                         let _ = SetTimer(hwnd, TIMER_DRAG_TRACK, 8, None);
-                        if let Ok(cur) = LoadCursorW(None, cursor_for_resize_ht(ht)) {
-                            let _ = SetCursor(cur);
-                        }
+                        let _ = SetCursor(h.cursors.for_resize_ht(ht));
                         return LRESULT(0);
                     }
                 }
@@ -6582,6 +7633,22 @@ unsafe extern "system" fn main_wnd_proc(
                 if h.state.recording_hotkey.is_some() {
                     return LRESULT(0);
                 }
+                // Mask bare Alt/Win keyup for ANY RegisterHotKey combo containing MOD_ALT (0x0001)
+                // or MOD_WIN (0x0008), preventing Excel's AutoFilter popup from closing on Alt release!
+                let hk_mods = (lparam.0 & 0xFFFF) as u32;
+                let already_masked = REG_ALT_MASK_SENT.swap(false, Ordering::SeqCst);
+                if !already_masked {
+                    let alt_down = (hk_mods & 0x0001) != 0
+                        && (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
+                    let win_down = (hk_mods & 0x0008) != 0
+                        && ((GetAsyncKeyState(VK_LWIN.0 as i32)
+                            | GetAsyncKeyState(VK_RWIN.0 as i32)) as u16
+                            & 0x8000)
+                            != 0;
+                    if alt_down || win_down {
+                        send_win_menu_mask_key();
+                    }
+                }
                 let id = wparam.0 as i32;
                 let global_end = BUILTIN_GLOBAL_HOTKEY_BASE + HotkeyAction::ALL_GLOBAL.len() as i32;
                 if id == WIN_V_HOTKEY_ID {
@@ -6632,6 +7699,9 @@ unsafe extern "system" fn main_wnd_proc(
                             h.dispatch_action(UiAction::ClearHistoryConfirm, 0.0);
                         }
                         TRAY_CMD_SETTINGS => h.show_window(true),
+                        TRAY_CMD_GITHUB_RELEASES => {
+                            let _ = open_url_or_uri(GITHUB_RELEASES_URL);
+                        }
                         TRAY_CMD_ELEVATE => {
                             h.dispatch_action(UiAction::RestartAsAdmin, 0.0);
                         }
@@ -6648,8 +7718,11 @@ unsafe extern "system" fn main_wnd_proc(
                     TIMER_EDGE_POLL => h.poll_edge_wake(),
                     TIMER_MEM_REFRESH => {
                         if h.visible && h.window_anim.is_none() {
-                            h.state.memory_text = get_formatted_memory_usage();
-                            h.invalidate();
+                            let next_mem = get_formatted_memory_usage();
+                            if next_mem != h.state.memory_text {
+                                h.state.memory_text = next_mem;
+                                h.invalidate();
+                            }
                         }
                     }
                     TIMER_HW_SYNC => {
@@ -6692,6 +7765,10 @@ unsafe extern "system" fn main_wnd_proc(
                     }
                     TIMER_DRAG_TRACK => h.tick_drag_track(),
                     TIMER_ANIM_WATCHDOG => h.step_window_anim(),
+                    TIMER_HUD_HIDE => {
+                        let _ = KillTimer(hwnd, TIMER_HUD_HIDE);
+                        h.refresh_persistent_queue_hud();
+                    }
                     _ => {}
                 }
             }
@@ -6716,10 +7793,11 @@ unsafe extern "system" fn main_wnd_proc(
                         h.invalidate();
                     }
                 } else {
-                    // Always restore global hotkeys (e.g. Alt+V) immediately if focus leaves while recording!
+                    // Always restore global hotkeys (e.g. Alt+V) AND WS_EX_NOACTIVATE immediately
+                    // whenever CopyBox loses focus so WS_EX_NOACTIVATE can NEVER leak cleared!
                     h.cancel_recording_hotkey();
+                    h.ensure_noactivate_style();
                     if h.visible && !h.in_modal_dialog {
-                        h.ensure_noactivate_style();
                         if !h.is_centered_mode() {
                             if !h.state.is_pinned
                                 && h.state.overlay == ActiveOverlay::None
@@ -6878,9 +7956,11 @@ unsafe extern "system" fn main_wnd_proc(
                             pt.x >= wr.left && pt.x <= wr.right && pt.y >= wr.top && pt.y <= wr.bottom
                         })
                         .unwrap_or(true);
-                    if let Ok(cur) = LoadCursorW(None, if inside { IDC_NO } else { IDC_CROSS }) {
-                        let _ = SetCursor(cur);
-                    }
+                    let _ = SetCursor(if inside {
+                        h.cursors.no
+                    } else {
+                        h.cursors.cross
+                    });
                     return LRESULT(0);
                 }
 
@@ -6896,9 +7976,7 @@ unsafe extern "system" fn main_wnd_proc(
                         h.finish_card_reorder(false);
                         return LRESULT(0);
                     }
-                    if let Ok(cur) = LoadCursorW(None, IDC_SIZEALL) {
-                        let _ = SetCursor(cur);
-                    }
+                    let _ = SetCursor(h.cursors.size_all);
                     h.update_card_reorder_at(dip_x, dip_y, true);
                     return LRESULT(0);
                 }
@@ -6921,9 +7999,7 @@ unsafe extern "system" fn main_wnd_proc(
                             h.in_modal_dialog = true;
                             let lang = h.state.lang().to_string();
                             h.state.set_toast(tr(&lang, "ToastAltDragPasteHint"));
-                            if let Ok(cur) = LoadCursorW(None, IDC_NO) {
-                                let _ = SetCursor(cur);
-                            }
+                            let _ = SetCursor(h.cursors.no);
                             h.invalidate();
                             return LRESULT(0);
                         }
@@ -6952,8 +8028,13 @@ unsafe extern "system" fn main_wnd_proc(
                     None => (false, None, None),
                 };
                 let cur_sb = h.state.hit_test_scrollbar(dip_x, dip_y).map(|s| s.target);
-                if let Ok(cur) = LoadCursorW(None, if hand { IDC_HAND } else { IDC_ARROW }) {
-                    let _ = SetCursor(cur);
+                if hand != h.hover_hand_cursor {
+                    h.hover_hand_cursor = hand;
+                    let _ = SetCursor(if hand {
+                        h.cursors.hand
+                    } else {
+                        h.cursors.arrow
+                    });
                 }
                 // Skip 95%+ of redundant full-window Direct2D repaints while gliding inside the same card/zone!
                 let sig = (cur_card, cur_act, cur_sb);
@@ -6968,8 +8049,10 @@ unsafe extern "system" fn main_wnd_proc(
             if let Some(h) = get_host(hwnd) {
                 h.tracking_mouse = false;
                 h.hover_pt = None;
+                h.hover_hand_cursor = false;
                 h.last_hover_sig = None;
                 h.pending_single_click_paste = None;
+                h.pending_dblclk_paste = None;
                 h.cancel_hover_preview();
                 h.invalidate();
             }
@@ -6977,6 +8060,7 @@ unsafe extern "system" fn main_wnd_proc(
         }
         WM_LBUTTONDOWN => {
             if let Some(h) = get_host(hwnd) {
+                h.pending_dblclk_paste = None;
                 h.last_hover_sig = None;
                 h.snap_open_anim_if_active();
                 h.cancel_hover_preview();
@@ -7146,6 +8230,7 @@ unsafe extern "system" fn main_wnd_proc(
                 h.state.edit_body_input.dragging_selection = false;
                 let had_drag_cap = h.drag_candidate.take().is_some();
                 let single_click_ci = h.pending_single_click_paste.take();
+                let dblclk_ci = h.pending_dblclk_paste.take();
                 if let Some(ci) = h.pending_multi_toggle.take() {
                     h.state.toggle_multi_select_card(ci);
                     h.invalidate();
@@ -7159,13 +8244,17 @@ unsafe extern "system" fn main_wnd_proc(
                     {
                         let _ = h.state.settings_mgr.save();
                     }
-                } else if had_drag_cap || had_edit_sel {
+                } else if had_drag_cap || had_edit_sel || dblclk_ci.is_some() {
                     let _ = ReleaseCapture();
                 }
                 if h.drag_restore_fg.is_some() {
                     h.restore_after_uipi_drag();
                 }
-                if let Some(ci) = single_click_ci {
+                if let Some(ci) = dblclk_ci {
+                    if let Some(item) = h.state.cards.get(ci).cloned() {
+                        h.paste_item(&item, false);
+                    }
+                } else if let Some(ci) = single_click_ci {
                     let raw_x = (lparam.0 & 0xFFFF) as i16 as i32;
                     let raw_y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
                     let dip_x = raw_x as f32 / h.dpi_scale;
@@ -7187,6 +8276,7 @@ unsafe extern "system" fn main_wnd_proc(
         WM_RBUTTONDOWN => {
             if let Some(h) = get_host(hwnd) {
                 h.pending_single_click_paste = None;
+                h.pending_dblclk_paste = None;
                 if h.active_scrollbar.is_some() {
                     h.finish_scrollbar_drag(false);
                     return LRESULT(0);
@@ -7237,6 +8327,7 @@ unsafe extern "system" fn main_wnd_proc(
                 }
                 h.drag_candidate = None;
                 h.pending_multi_toggle = None;
+                h.pending_dblclk_paste = None;
                 if h.state.dragging_slider.take().is_some() {
                     h.restore_after_uipi_drag();
                 }
@@ -7276,17 +8367,22 @@ unsafe extern "system" fn main_wnd_proc(
                         } else if h.state.settings_mgr.settings.single_click_paste {
                             // Single-click paste already fires cleanly on WM_LBUTTONUP;
                             // ignore duplicate double-click so rapid taps never paste twice.
+                        } else if h
+                            .state
+                            .settings_mgr
+                            .settings
+                            .double_click_action
+                            .eq_ignore_ascii_case("PasteAndHide")
+                        {
+                            // Defer hiding & pasting until the 2nd click's WM_LBUTTONUP so CopyBox
+                            // cleanly consumes the mouse release instead of leaking WM_LBUTTONUP onto
+                            // Excel's grid/popup underneath and colliding with VK_LBUTTON during Ctrl+V!
+                            h.drag_candidate = None;
+                            h.pending_single_click_paste = None;
+                            h.pending_dblclk_paste = Some(idx);
+                            let _ = SetCapture(hwnd);
                         } else if let Some(item) = h.state.cards.get(idx).cloned() {
-                            if h.state
-                                .settings_mgr
-                                .settings
-                                .double_click_action
-                                .eq_ignore_ascii_case("PasteAndHide")
-                            {
-                                h.paste_item(&item, false);
-                            } else {
-                                h.copy_item(&item, false);
-                            }
+                            h.copy_item(&item, false);
                         }
                     } else if matches!(act, UiAction::DragWindowHeader) {
                         h.state.focused = FocusedField::None;
@@ -7976,15 +9072,30 @@ unsafe extern "system" fn main_wnd_proc(
                     let g = h.hw_snap.lock().unwrap();
                     (g.brightness, g.volume, g.vol_muted, g.media.clone())
                 };
+                let mut changed = false;
                 if h.state.dragging_slider.is_none()
                     && h.last_slider_change.elapsed().as_millis() >= 750
                 {
-                    h.state.brightness = br;
-                    h.state.volume = vol;
-                    h.state.vol_muted = muted;
+                    if h.state.brightness != br {
+                        h.state.brightness = br;
+                        changed = true;
+                    }
+                    if h.state.volume != vol {
+                        h.state.volume = vol;
+                        changed = true;
+                    }
+                    if h.state.vol_muted != muted {
+                        h.state.vol_muted = muted;
+                        changed = true;
+                    }
                 }
-                h.state.media = media;
-                h.invalidate();
+                if h.state.media != media {
+                    h.state.media = media;
+                    changed = true;
+                }
+                if changed {
+                    h.invalidate();
+                }
             }
             LRESULT(0)
         }
@@ -8033,6 +9144,61 @@ unsafe extern "system" fn main_wnd_proc(
             if let Some(h) = get_host(hwnd) {
                 if h.state.recording_hotkey.is_none() {
                     h.execute_global_hotkey(HotkeyAction::ToggleWindow);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_APP_QUEUE_BATCH_DONE => {
+            if let Some(h) = get_host(hwnd) {
+                let payload = h.batch_done_result.lock().unwrap().take();
+                let lang = h.state.lang().to_string();
+                match payload {
+                    Some((pasted, BatchAbortReason::FocusChanged, remaining)) => {
+                        let rem_n = remaining.len();
+                        if !remaining.is_empty() && !h.state.paste_queue.loop_mode() {
+                            h.state.paste_queue.prepend_remaining(remaining);
+                        }
+                        h.sync_queue_runtime_state();
+                        let title = tr_fmt1(&lang, "QueueBatchAbortedFocusTitle", pasted);
+                        let sub = tr_fmt1(&lang, "QueueBatchAbortedFocusSub", rem_n);
+                        h.show_queue_hud(HudTone::Warn, "已暂停", &title, &sub, 2400);
+                        if h.visible {
+                            h.state.set_toast(title);
+                            h.invalidate();
+                        }
+                    }
+                    Some((pasted, BatchAbortReason::EscPressed, remaining)) => {
+                        let rem_n = remaining.len();
+                        if !remaining.is_empty() && !h.state.paste_queue.loop_mode() {
+                            h.state.paste_queue.prepend_remaining(remaining);
+                        }
+                        h.sync_queue_runtime_state();
+                        let title = tr_fmt1(&lang, "QueueBatchAbortedEscTitle", pasted);
+                        let sub = tr_fmt1(&lang, "QueueBatchAbortedEscSub", rem_n);
+                        h.show_queue_hud(HudTone::Neutral, "已中止", &title, &sub, 2000);
+                        if h.visible {
+                            h.state.set_toast(title);
+                            h.invalidate();
+                        }
+                    }
+                    _ => {
+                        let pasted = wparam.0;
+                        h.sync_queue_runtime_state();
+                        let title = tr_fmt1(&lang, "QueueBatchAllDoneHudTitle", pasted);
+                        h.show_queue_hud(HudTone::Done, "完成", &title, "", 1800);
+                        if h.visible {
+                            h.state.set_toast(title);
+                            h.invalidate();
+                        }
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_APP_QUEUE_NEXT_HOLD => {
+            if let Some(h) = get_host(hwnd) {
+                if h.state.recording_hotkey.is_none() {
+                    h.execute_paste_next_queue(true);
                 }
             }
             LRESULT(0)
@@ -8091,10 +9257,12 @@ unsafe extern "system" fn main_wnd_proc(
                 let _ = KillTimer(hwnd, TIMER_RESIZE_FLUSH);
                 let _ = KillTimer(hwnd, TIMER_DRAG_TRACK);
                 let _ = KillTimer(hwnd, TIMER_ANIM_WATCHDOG);
+                let _ = KillTimer(hwnd, TIMER_HUD_HIDE);
                 stop_vsync_anim_pacer(hwnd);
                 h.uninstall_outside_mouse_hook();
                 h.uninstall_all_kb_hooks();
                 h.preview_popup.destroy();
+                h.queue_hud.destroy();
                 h.thumbs.clear();
                 h.rt = None;
                 h.layered = None;
@@ -8218,6 +9386,8 @@ pub fn run_app(
             active_scrollbar: None,
             drag_restore_fg: None,
             dpi_scale: init_dpi_scale,
+            cursors: CachedCursors::load(),
+            hover_hand_cursor: false,
             hover_pt: None,
             last_hover_sig: None,
             tracking_mouse: false,
@@ -8225,7 +9395,9 @@ pub fn run_app(
             alt_drag_paste: None,
             pending_multi_toggle: None,
             pending_single_click_paste: None,
+            pending_dblclk_paste: None,
             edge_hover_started_at: None,
+            suppress_edge_wake_until_exit: false,
             outside_hover_ticks: 0,
             mouse_entered_after_show: false,
             last_hide_at: if start_silent {
@@ -8248,10 +9420,15 @@ pub fn run_app(
             anim_gen: 0,
             active_dock_left: init_dock_left,
             preview_popup: PreviewPopup::new(),
+            queue_hud: QueueHudWindow::new(),
+            boot_at: Instant::now(),
+            last_merge_collect_hash: String::new(),
+            last_merge_collect_ms: 0,
             pending_preview_card_id: None,
             pending_preview_idx: None,
             lan_queue: Arc::new(Mutex::new(Vec::new())),
             drop_queue: Arc::new(Mutex::new(Vec::new())),
+            batch_done_result: Arc::new(Mutex::new(None)),
             hw_snap: Arc::new(Mutex::new(HwSnapshot::default())),
         });
 
@@ -8280,6 +9457,7 @@ pub fn run_app(
         }
         let clip_ok = attach_clipboard_listener(hwnd);
         host.register_all_hotkeys();
+        host.restore_persisted_loop_queue();
         let _ = SetTimer(hwnd, TIMER_EDGE_POLL, 50, None);
 
         // Start cleanly in hidden/idle state + schedule post-shell-init trim
@@ -8501,7 +9679,10 @@ pub fn run_app(
             host.register_all_hotkeys();
             let win_v_cleanup_ok = !host.win_v_via_reg
                 && !WIN_V_HOOK_ARMED.load(Ordering::SeqCst)
-                && (host.kb_hook.is_none() || MAIN_HK_HOOK_ARMED.load(Ordering::SeqCst));
+                && (host.kb_hook.is_none()
+                    || MAIN_HK_HOOK_ARMED.load(Ordering::SeqCst)
+                    || REG_ALT_MASK_ARMED.load(Ordering::SeqCst)
+                    || QUEUE_NEXT_HK_ARMED.load(Ordering::SeqCst));
             let main_hk_armed_ok = host.main_hotkey_via_reg
                 || (MAIN_HK_HOOK_ARMED.load(Ordering::SeqCst) && host.kb_hook.is_some());
             host.state.settings_mgr.settings.takeover_win_v = orig_win_v;
@@ -8917,32 +10098,236 @@ mod edge_dwell_tests {
 
     #[test]
     fn test_noactivate_kb_capture_prevents_desktop_delete_leak_and_preserves_pinned_typing() {
-        // 1. Unpinned CopyBox open over Desktop (foreground = Desktop):
+        // 1. Unpinned CopyBox open over Desktop (foreground = Desktop, NOT renaming):
         //    Ctrl+A, Delete, Shift+Delete, Ctrl+X, Ctrl+C, Ctrl+M, P MUST be captured so NONE leak to Desktop!
-        assert!(eval_noactivate_kb_capture(b'A' as u16, true, false, false, false, false, false, false));
-        assert!(eval_noactivate_kb_capture(VK_DELETE.0, false, false, false, false, false, false, false));
-        assert!(eval_noactivate_kb_capture(VK_DELETE.0, false, false, true, false, false, false, false));
-        assert!(eval_noactivate_kb_capture(b'X' as u16, true, false, false, false, false, false, false));
-        assert!(eval_noactivate_kb_capture(b'C' as u16, true, false, false, false, false, false, false));
-        assert!(eval_noactivate_kb_capture(b'M' as u16, true, false, false, false, false, false, false));
-        assert!(eval_noactivate_kb_capture(b'P' as u16, false, false, false, false, false, false, false));
+        assert!(eval_noactivate_kb_capture(b'A' as u16, true, false, false, false, false, false, false, false, true));
+        assert!(eval_noactivate_kb_capture(VK_DELETE.0, false, false, false, false, false, false, false, false, true));
+        assert!(eval_noactivate_kb_capture(VK_DELETE.0, false, false, true, false, false, false, false, false, true));
+        assert!(eval_noactivate_kb_capture(b'X' as u16, true, false, false, false, false, false, false, false, true));
+        assert!(eval_noactivate_kb_capture(b'C' as u16, true, false, false, false, false, false, false, false, true));
+        assert!(eval_noactivate_kb_capture(b'M' as u16, true, false, false, false, false, false, false, false, true));
+        assert!(eval_noactivate_kb_capture(b'P' as u16, false, false, false, false, false, false, false, false, true));
 
         // 2. Pinned CopyBox with cursor INSIDE CopyBox OR Multi-Select active:
         //    Ctrl+A & Delete / Shift+Delete MUST still be captured (never wipe Desktop icons!)
-        assert!(eval_noactivate_kb_capture(b'A' as u16, true, false, false, false, true, true, false));
-        assert!(eval_noactivate_kb_capture(VK_DELETE.0, false, false, false, false, true, true, false));
-        assert!(eval_noactivate_kb_capture(VK_DELETE.0, false, false, true, false, true, false, true));
-        assert!(eval_noactivate_kb_capture(b'A' as u16, true, false, false, false, true, false, true));
+        assert!(eval_noactivate_kb_capture(b'A' as u16, true, false, false, false, true, true, false, false, false));
+        assert!(eval_noactivate_kb_capture(VK_DELETE.0, false, false, false, false, true, true, false, false, false));
+        assert!(eval_noactivate_kb_capture(VK_DELETE.0, false, false, true, false, true, false, true, false, false));
+        assert!(eval_noactivate_kb_capture(b'A' as u16, true, false, false, false, true, false, true, false, false));
 
         // 3. Pinned CopyBox with cursor OUTSIDE CopyBox and Multi-Select OFF:
         //    ALL keys pass straight through to the user's external app (Word/VS Code/Browser)!
-        assert!(!eval_noactivate_kb_capture(b'A' as u16, true, false, false, false, true, false, false));
-        assert!(!eval_noactivate_kb_capture(VK_DELETE.0, false, false, false, false, true, false, false));
-        assert!(!eval_noactivate_kb_capture(b'C' as u16, true, false, false, false, true, false, false));
-        assert!(!eval_noactivate_kb_capture(VK_RETURN.0, false, false, false, false, true, false, false));
-        assert!(!eval_noactivate_kb_capture(b'P' as u16, false, false, false, false, true, false, false));
+        assert!(!eval_noactivate_kb_capture(b'A' as u16, true, false, false, false, true, false, false, false, false));
+        assert!(!eval_noactivate_kb_capture(VK_DELETE.0, false, false, false, false, true, false, false, false, false));
+        assert!(!eval_noactivate_kb_capture(b'C' as u16, true, false, false, false, true, false, false, false, false));
+        assert!(!eval_noactivate_kb_capture(VK_RETURN.0, false, false, false, false, true, false, false, false, false));
+        assert!(!eval_noactivate_kb_capture(b'P' as u16, false, false, false, false, true, false, false, false, false));
 
         // 4. External batch global hotkey (Ctrl+Alt+C) is NEVER swallowed
-        assert!(!eval_noactivate_kb_capture(b'C' as u16, true, true, false, false, false, true, true));
+        assert!(!eval_noactivate_kb_capture(b'C' as u16, true, true, false, false, false, true, true, false, true));
+
+        // 5. Explorer F2 rename protection: F2 NEVER hijacks Explorer rename & steals focus when cursor is outside CopyBox!
+        assert!(!eval_noactivate_kb_capture(VK_F2.0, false, false, false, false, false, false, false, false, true));
+        assert!(eval_noactivate_kb_capture(VK_F2.0, false, false, false, false, false, true, false, false, true));
+
+        // 6. Active Explorer inline file-rename with cursor outside CopyBox:
+        //    - Editing/focus keys (F2, Ctrl+F, P, Ctrl+A, Delete, Ctrl+C, Ctrl+X) ALWAYS pass to Explorer!
+        //    - When opened by mouse hover (from_hotkey=false), Enter & 1~9 also pass to Explorer!
+        //    - When opened by Alt+V hotkey (from_hotkey=true), Enter / 1~9 / Esc / Up-Down still pick a card!
+        assert!(!eval_noactivate_kb_capture(VK_F2.0, false, false, false, false, false, false, false, true, true));
+        assert!(!eval_noactivate_kb_capture(b'F' as u16, true, false, false, false, false, false, false, true, true));
+        assert!(!eval_noactivate_kb_capture(b'P' as u16, false, false, false, false, false, false, false, true, true));
+        assert!(!eval_noactivate_kb_capture(b'A' as u16, true, false, false, false, false, false, false, true, true));
+        assert!(!eval_noactivate_kb_capture(VK_DELETE.0, false, false, false, false, false, false, false, true, true));
+        assert!(!eval_noactivate_kb_capture(b'1' as u16, false, false, false, false, false, false, false, true, false));
+        assert!(!eval_noactivate_kb_capture(VK_RETURN.0, false, false, false, false, false, false, false, true, false));
+        assert!(eval_noactivate_kb_capture(b'1' as u16, false, false, false, false, false, false, false, true, true));
+        assert!(eval_noactivate_kb_capture(VK_RETURN.0, false, false, false, false, false, false, false, true, true));
+        assert!(eval_noactivate_kb_capture(VK_ESCAPE.0, false, false, false, false, false, false, false, true, true));
+    }
+
+    #[test]
+    fn test_registered_alt_hotkey_mask_suppresses_excel_keytips() {
+        let mask_sent = AtomicBool::new(false);
+        let alt_mod = 1u32 << 1; // bit1 = alt
+        let ctrl_mod = 1u32 << 0; // bit0 = ctrl
+        let v_vk = b'V' as u16;
+
+        // 1. Registered Alt+V keydown injects 0xE8 mask immediately while Alt is still down
+        assert!(eval_registered_alt_hotkey_mask(
+            WM_SYSKEYDOWN,
+            v_vk,
+            false,
+            alt_mod,
+            alt_mod,
+            v_vk,
+            &mask_sent,
+        ));
+        assert!(mask_sent.load(Ordering::SeqCst));
+
+        // 2. Releasing Alt resets mask_sent cleanly without re-injecting
+        assert!(!eval_registered_alt_hotkey_mask(
+            WM_SYSKEYUP,
+            VK_LMENU.0,
+            false,
+            0,
+            alt_mod,
+            v_vk,
+            &mask_sent,
+        ));
+        assert!(!mask_sent.load(Ordering::SeqCst));
+
+        // 3. Synthetic/injected events and non-Alt/Win hotkeys (e.g. Ctrl+V) NEVER mask
+        assert!(!eval_registered_alt_hotkey_mask(
+            WM_SYSKEYDOWN,
+            v_vk,
+            true,
+            alt_mod,
+            alt_mod,
+            v_vk,
+            &mask_sent,
+        ));
+        assert!(!eval_registered_alt_hotkey_mask(
+            WM_KEYDOWN,
+            v_vk,
+            false,
+            ctrl_mod,
+            ctrl_mod,
+            v_vk,
+            &mask_sent,
+        ));
+        // 4. Wrong modifier combo (e.g. Ctrl+Alt+V when hotkey is Alt+V) NEVER masks
+        assert!(!eval_registered_alt_hotkey_mask(
+            WM_SYSKEYDOWN,
+            v_vk,
+            false,
+            ctrl_mod | alt_mod,
+            alt_mod,
+            v_vk,
+            &mask_sent,
+        ));
+    }
+
+    #[test]
+    fn test_hold_ctrl_alt_tap_v_queue_next_state_machine() {
+        let swallow_up = AtomicBool::new(false);
+        let ctrl_alt = (1u32 << 0) | (1u32 << 1);
+        let v_vk = b'V' as u16;
+
+        // 1. Tap #1: both physical & OS logical Ctrl+Alt are held -> PassThrough to RegisterHotKey (no duplicate!)
+        assert_eq!(
+            eval_hold_queue_next_hook(
+                WM_SYSKEYDOWN,
+                v_vk,
+                false,
+                true,
+                ctrl_alt,
+                ctrl_alt,
+                ctrl_alt,
+                v_vk,
+                &swallow_up
+            ),
+            HoldQueueNextDecision::PassThrough
+        );
+
+        // 2. Tap #2 while STILL holding physical Ctrl+Alt after synthetic Ctrl+V cleared OS logical mods (os_mods == 0):
+        //    MUST swallow V-down & trigger PasteNextQueue directly (never types literal 'v'!)
+        assert_eq!(
+            eval_hold_queue_next_hook(
+                WM_KEYDOWN,
+                v_vk,
+                false,
+                true,
+                ctrl_alt,
+                0,
+                ctrl_alt,
+                v_vk,
+                &swallow_up
+            ),
+            HoldQueueNextDecision::SwallowAndTrigger
+        );
+        // Key-repeat while V stays down -> SwallowOnly
+        assert_eq!(
+            eval_hold_queue_next_hook(
+                WM_KEYDOWN,
+                v_vk,
+                false,
+                true,
+                ctrl_alt,
+                0,
+                ctrl_alt,
+                v_vk,
+                &swallow_up
+            ),
+            HoldQueueNextDecision::SwallowOnly
+        );
+        // Matching V-up -> SwallowOnly & resets flag
+        assert_eq!(
+            eval_hold_queue_next_hook(
+                WM_KEYUP,
+                v_vk,
+                false,
+                true,
+                ctrl_alt,
+                0,
+                ctrl_alt,
+                v_vk,
+                &swallow_up
+            ),
+            HoldQueueNextDecision::SwallowOnly
+        );
+
+        // 3. When queue is empty (queue_active == false) -> ALWAYS PassThrough!
+        assert_eq!(
+            eval_hold_queue_next_hook(
+                WM_KEYDOWN,
+                v_vk,
+                false,
+                false,
+                ctrl_alt,
+                0,
+                ctrl_alt,
+                v_vk,
+                &swallow_up
+            ),
+            HoldQueueNextDecision::PassThrough
+        );
+    }
+
+    #[test]
+    fn test_edge_rearm_hysteresis_prevents_pop_hide_pop_bounce() {
+        let mut suppressed = true;
+        // Parked on right edge [1915..1920] after hiding -> stays suppressed forever (no bounce loop!)
+        assert!(!eval_edge_rearm_hysteresis(&mut suppressed, 1919, 0, 1920, 16));
+        assert!(suppressed);
+        assert!(!eval_edge_rearm_hysteresis(&mut suppressed, 1904, 0, 1920, 16));
+        assert!(suppressed);
+        // Parked on left edge [0..16] -> still suppressed
+        assert!(!eval_edge_rearm_hysteresis(&mut suppressed, 10, 0, 1920, 16));
+        assert!(suppressed);
+        // Moves > 16px inward -> cleanly re-arms edge wake!
+        assert!(eval_edge_rearm_hysteresis(&mut suppressed, 1850, 0, 1920, 16));
+        assert!(!suppressed);
+        // Once re-armed, returning to the right edge triggers immediately
+        assert!(eval_edge_rearm_hysteresis(&mut suppressed, 1919, 0, 1920, 16));
+        assert!(!suppressed);
+    }
+
+    #[test]
+    fn test_sidebar_vertical_span_alignment_bounds() {
+        let wr = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        assert_eq!(compute_sidebar_vertical_span(wr, 100, "Center"), (0, 1040));
+        let (y_top, h50) = compute_sidebar_vertical_span(wr, 50, "Top");
+        let (y_mid, _) = compute_sidebar_vertical_span(wr, 50, "Center");
+        let (y_bot, _) = compute_sidebar_vertical_span(wr, 50, "Bottom");
+        assert_eq!(h50, 520);
+        assert_eq!(y_top, 0);
+        assert_eq!(y_mid, 260);
+        assert_eq!(y_bot, 520);
     }
 }

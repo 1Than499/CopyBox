@@ -96,6 +96,18 @@ pub struct AppSettings {
     pub show_actions_module: bool,
     pub default_file_output_mode: String,
     pub multi_copy_separator: String,
+    pub external_batch_mode: String,
+    pub queue_paste_reverse: bool,
+    pub queue_loop_mode: bool,
+    pub queue_trim_trailing_newline: bool,
+    pub queue_batch_paste_separator: String,
+    pub queue_batch_speed: String,
+    pub queue_single_auto_advance: String,
+    pub queue_plain_text_only: bool,
+    pub enable_queue_hud: bool,
+    pub queue_hud_persistent: bool,
+    pub queue_persist_in_loop: bool,
+    pub persisted_queue_ids: Vec<i64>,
 
     pub backdrop_material: String,
     pub enable_sound_effects: bool,
@@ -155,6 +167,18 @@ impl Default for AppSettings {
             show_actions_module: true,
             default_file_output_mode: "File".to_string(),
             multi_copy_separator: "\n".to_string(),
+            external_batch_mode: "Queue".to_string(),
+            queue_paste_reverse: false,
+            queue_loop_mode: false,
+            queue_trim_trailing_newline: true,
+            queue_batch_paste_separator: "Tab".to_string(),
+            queue_batch_speed: "Balanced".to_string(),
+            queue_single_auto_advance: "None".to_string(),
+            queue_plain_text_only: false,
+            enable_queue_hud: true,
+            queue_hud_persistent: false,
+            queue_persist_in_loop: false,
+            persisted_queue_ids: Vec::new(),
             backdrop_material: "Default".to_string(),
             enable_sound_effects: false,
             scratchpad_content: String::new(),
@@ -191,6 +215,34 @@ impl Default for AppSettings {
 impl AppSettings {
     pub fn effective_default_file_output_mode(&self) -> FileOutputMode {
         FileOutputMode::from_str_lossy(&self.default_file_output_mode)
+    }
+
+    pub fn external_batch_auto_queue(&self) -> bool {
+        !self.external_batch_mode.eq_ignore_ascii_case("Merge")
+    }
+
+    pub fn queue_batch_uses_enter(&self) -> bool {
+        self.queue_batch_paste_separator.eq_ignore_ascii_case("Enter")
+    }
+
+    pub fn queue_batch_step_delay_ms(&self) -> u64 {
+        if self.queue_batch_speed.eq_ignore_ascii_case("Fast") {
+            80
+        } else if self.queue_batch_speed.eq_ignore_ascii_case("Compat") {
+            350
+        } else {
+            180
+        }
+    }
+
+    pub fn queue_single_auto_advance_mode(&self) -> &'static str {
+        if self.queue_single_auto_advance.eq_ignore_ascii_case("Tab") {
+            "Tab"
+        } else if self.queue_single_auto_advance.eq_ignore_ascii_case("Enter") {
+            "Enter"
+        } else {
+            "None"
+        }
     }
 
     pub fn is_sidebar_mode(&self) -> bool {
