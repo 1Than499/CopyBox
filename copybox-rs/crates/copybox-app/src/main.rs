@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use copybox_core::database::DatabaseService;
+use copybox_core::hotkeys::format_already_running_msg;
 use copybox_core::i18n::tr;
 use copybox_core::settings::{get_app_root_directory, SettingsManager};
 use copybox_ui::window_host::run_app;
@@ -33,7 +34,8 @@ fn install_crash_hook() {
     std::panic::set_hook(Box::new(|info| {
         let log_path = get_app_root_directory().join("crash.log");
         let entry = format!(
-            "[CopyBox v4.9.4 Panic]\n{info}\n----------------------------------------\n"
+            "[CopyBox v{} Panic]\n{info}\n----------------------------------------\n",
+            copybox_core::APP_VERSION
         );
         let _ = std::fs::OpenOptions::new()
             .create(true)
@@ -81,10 +83,8 @@ fn main() {
         match acquired {
             Some(g) => Some(g),
             None => {
-                show_info_box(
-                    tr(&lang, "AlreadyRunningTitle"),
-                    tr(&lang, "AlreadyRunningMsg"),
-                );
+                let msg = format_already_running_msg(&lang, &settings_mgr.settings);
+                show_info_box(tr(&lang, "AlreadyRunningTitle"), &msg);
                 return;
             }
         }

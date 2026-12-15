@@ -482,15 +482,29 @@ pub fn render_preview_card(
         true,
     );
 
-    // Source app name next to type pill
+    // Custom card title (prioritized) or source app name next to type pill
     let app_x = pill_r.x + pill_r.w + 8.0;
     let rel_time = format_relative_time(lang, item);
     let time_w = (c.gfx.measure_text_width(&rel_time, FontRole::Ui10) + 8.0).clamp(44.0, 84.0);
-    if !item.source_app.is_empty() {
-        let app_w = (card_r.x + card_r.w - 12.0 - time_w - app_x).max(20.0);
+    let hdr_w = (card_r.x + card_r.w - 12.0 - time_w - app_x).max(20.0);
+    if let Some(custom_title) = item.custom_title() {
+        let hdr_txt = if !item.source_app.is_empty() {
+            format!("{custom_title} · {}", item.source_app)
+        } else {
+            custom_title.to_string()
+        };
+        c.draw_text(
+            &hdr_txt,
+            RectF::new(app_x, card_r.y, hdr_w, header_h),
+            FontRole::Ui115Med,
+            th.accent,
+            TextAlign::Left,
+            true,
+        );
+    } else if !item.source_app.is_empty() {
         c.draw_text(
             &item.source_app,
-            RectF::new(app_x, card_r.y, app_w, header_h),
+            RectF::new(app_x, card_r.y, hdr_w, header_h),
             FontRole::Ui115Med,
             th.text_primary,
             TextAlign::Left,

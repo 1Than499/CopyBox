@@ -41,6 +41,7 @@ pub enum IconKind {
     FolderOpen,
     LayoutSwitch,
     Edit,
+    CompactList,
 }
 
 /// Crisp 16x16 monochrome linear icons matching DesignSystem.xaml (zero font glyph fallback issues)
@@ -349,6 +350,18 @@ pub fn draw_icon(c: &Canvas<'_>, icon: IconKind, r: RectF, color: Rgba) {
             line(7.8, 10.2, 5.6, 10.4);
             line(5.6, 10.4, 5.8, 8.2);
             line(5.8, 8.2, 11.6, 2.4);
+        }
+        IconKind::CompactList => {
+            // Crisp 3-row high-density horizontal strip list icon
+            let (d1x, d1y) = p(3.0, 4.0);
+            let (d2x, d2y) = p(3.0, 8.0);
+            let (d3x, d3y) = p(3.0, 12.0);
+            c.fill_circle(d1x, d1y, 1.05 * s, color);
+            c.fill_circle(d2x, d2y, 1.05 * s, color);
+            c.fill_circle(d3x, d3y, 1.05 * s, color);
+            line(5.8, 4.0, 13.6, 4.0);
+            line(5.8, 8.0, 13.6, 8.0);
+            line(5.8, 12.0, 13.6, 12.0);
         }
     }
 }

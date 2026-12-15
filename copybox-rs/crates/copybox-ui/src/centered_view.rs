@@ -1,3 +1,4 @@
+use copybox_core::hotkeys::format_toggle_hotkey_display;
 use copybox_core::i18n::{tr, tr_fmt1};
 use copybox_core::theme::Rgba;
 
@@ -9,11 +10,11 @@ use crate::sidebar_view::{
 };
 use crate::state::{ActiveOverlay, AppState, FocusedField, ScrollbarTarget, UiAction};
 use crate::widgets::{
-    draw_app_logo_mark, draw_beta_badge, draw_card, draw_card_drag_ghost, draw_drop_hover_overlay,
-    draw_external_batch_bar, draw_hover_tooltip, draw_icon_btn, draw_multi_select_bar,
-    draw_paste_queue_bar, draw_pill_btn, draw_resize_badge, draw_scrollbar, draw_text_input,
-    draw_toast, draw_toolbar_icon_btn, draw_window_chrome, external_batch_bar_height,
-    multi_select_bar_height, paste_queue_bar_height, ThemeRuntime,
+    compact_row_height, draw_app_logo_mark, draw_card, draw_card_drag_ghost, draw_compact_row,
+    draw_drop_hover_overlay, draw_external_batch_bar, draw_hover_tooltip, draw_icon_btn,
+    draw_multi_select_bar, draw_paste_queue_bar, draw_pill_btn, draw_resize_badge, draw_scrollbar,
+    draw_text_input, draw_toast, draw_toolbar_icon_btn, draw_window_chrome,
+    external_batch_bar_height, multi_select_bar_height, paste_queue_bar_height, ThemeRuntime,
 };
 
 pub fn render_centered(
@@ -83,9 +84,6 @@ pub fn render_centered(
         let lan_r = RectF::new(rx - bs, by, bs, bs);
         rx -= bs + 4.0;
         let lay_r = RectF::new(rx - bs, by, bs, bs);
-        let beta_w = (c.gfx.measure_text_width("Beta", FontRole::Ui10) + 12.0).clamp(34.0, 48.0);
-        let beta_r = RectF::new(lay_r.x - 8.0 - beta_w, (header_h - 17.0) * 0.5, beta_w, 17.0);
-        draw_beta_badge(c, &th, beta_r);
 
         draw_icon_btn(
             c,
@@ -229,22 +227,23 @@ pub fn render_centered(
         );
     }
 
-    // 2. Toolbar: Search + Category Pills + Multi/Batch/Scratchpad (responsive 1-row or 2-row when narrow!)
+    // 2. Toolbar: Search + Category Pills + Compact/Multi/Batch/Scratchpad (responsive 1-row or 2-row when narrow!)
     let pad = 16.0;
     let mut y = header_h + 12.0;
-    let btn_w = 30.0;
+    let btn_w = 29.0;
     let btn_gap = 5.0;
     let note_r = RectF::new(dip_w - pad - btn_w, y, btn_w, 32.0);
     let ext_r = RectF::new(note_r.x - btn_gap - btn_w, y, btn_w, 32.0);
     let multi_r = RectF::new(ext_r.x - btn_gap - btn_w, y, btn_w, 32.0);
+    let compact_r = RectF::new(multi_r.x - btn_gap - btn_w, y, btn_w, 32.0);
 
-    // Only share Search + Categories on 1 row when there is generous room (>= 740 DIP)
+    // Only share Search + Categories on 1 row when there is generous room (>= 760 DIP)
     // so all 6 built-in category pills never get clipped on medium-width windows (e.g. 638px)!
-    let wide_toolbar = dip_w >= 740.0;
+    let wide_toolbar = dip_w >= 760.0;
     let search_w = if wide_toolbar {
-        (dip_w * 0.34).clamp(210.0, 310.0)
+        (dip_w * 0.32).clamp(200.0, 295.0)
     } else {
-        (multi_r.x - 8.0 - pad).max(120.0)
+        (compact_r.x - 8.0 - pad).max(112.0)
     };
     let search_r = RectF::new(pad, y, search_w, 32.0);
     let search_state = st.search_input.clone();
@@ -265,6 +264,17 @@ pub fn render_centered(
         draw_icon_btn(c, st, &th, clr_r, IconKind::Close, false, false, h, UiAction::ClearSearch);
     }
 
+    let compact_active = st.settings_mgr.settings.compact_list_mode;
+    draw_toolbar_icon_btn(
+        c,
+        st,
+        &th,
+        compact_r,
+        IconKind::CompactList,
+        compact_active,
+        hover_pt.map(|(x, y)| compact_r.contains(x, y)).unwrap_or(false),
+        UiAction::ToggleCompactListMode,
+    );
     let multi_active = st.multi_select_mode || !st.selected_card_ids.is_empty();
     draw_toolbar_icon_btn(
         c,
@@ -299,7 +309,7 @@ pub fn render_centered(
 
     if wide_toolbar {
         let pills_x = search_r.x + search_r.w + 12.0;
-        let pills_r = RectF::new(pills_x, y + 4.0, (multi_r.x - 10.0 - pills_x).max(80.0), 24.0);
+        let pills_r = RectF::new(pills_x, y + 4.0, (compact_r.x - 10.0 - pills_x).max(80.0), 24.0);
         draw_category_pills(c, st, &th, pills_r, hover_pt);
         y += 38.0;
         let tags_r = RectF::new(pad, y, (dip_w - pad * 2.0).max(100.0), 22.0);
@@ -401,11 +411,20 @@ pub fn render_centered(
         }
     }
 
-    // 3. Responsive 1/2/3-Column Virtualized Card Grid
+    // 3. Responsive 1/2/3-Column Virtualized Card Grid (or High-Density Compact Strip List)
     let footer_h = 30.0;
     let grid_r = RectF::new(0.0, y, dip_w, (dip_h - footer_h - y).max(60.0));
     st.list_viewport = grid_r;
-    let cols = if dip_w < 540.0 {
+    let is_compact_list = st.settings_mgr.settings.compact_list_mode;
+    let cols = if is_compact_list {
+        if dip_w < 680.0 {
+            1usize
+        } else if dip_w >= 1100.0 {
+            3usize
+        } else {
+            2usize
+        }
+    } else if dip_w < 540.0 {
         1usize
     } else if dip_w >= 960.0 {
         3usize
@@ -413,11 +432,15 @@ pub fn render_centered(
         2usize
     };
     st.wide_cols = cols;
-    let gap = 10.0;
+    let gap = if is_compact_list { 5.0 } else { 10.0 };
     let col_w = ((dip_w - pad * 2.0 - gap * (cols as f32 - 1.0)) / cols as f32).max(160.0);
-    let card_h = (122.0 * (1.0 + (c.gfx.font_scale - 1.0) * 0.65))
-        .clamp(108.0, 158.0)
-        .round();
+    let card_h = if is_compact_list {
+        compact_row_height(c.gfx.font_scale) + 2.0
+    } else {
+        (122.0 * (1.0 + (c.gfx.font_scale - 1.0) * 0.65))
+            .clamp(108.0, 158.0)
+            .round()
+    };
     let rows = (st.cards.len() + cols - 1) / cols;
     let total_h = rows as f32 * (card_h + gap) + 12.0;
     st.list_max_scroll = (total_h - grid_r.h).max(0.0);
@@ -437,15 +460,12 @@ pub fn render_centered(
         let col = idx % cols;
         let cy = grid_r.y + 2.0 + row as f32 * row_stride - st.list_scroll_y;
         let cx = pad + col as f32 * (col_w + gap);
-        draw_card(
-            c,
-            st,
-            &th,
-            RectF::new(cx, cy, col_w, card_h),
-            idx,
-            grid_hover,
-            true,
-        );
+        let item_r = RectF::new(cx, cy, col_w, card_h);
+        if is_compact_list {
+            draw_compact_row(c, st, &th, item_r, idx, grid_hover);
+        } else {
+            draw_card(c, st, &th, item_r, idx, grid_hover, true);
+        }
     }
     st.pop_hit_clip();
     c.pop_clip();
@@ -469,9 +489,35 @@ pub fn render_centered(
     c.fill_bottom_rounded(footer_r, corner_r, th.header_bg);
     c.draw_line(0.0, footer_r.y + 0.5, dip_w, footer_r.y + 0.5, 1.0, th.border);
 
+    let hk_tip = format_toggle_hotkey_display(&st.settings_mgr.settings);
+    let hk_display = if hk_tip.is_empty() {
+        tr(&lang, "HotkeysUnbound").to_string()
+    } else {
+        hk_tip
+    };
+    let hk_w = (c.gfx.measure_text_width(&hk_display, FontRole::Mono10) + 6.0).clamp(44.0, 140.0);
+    let hk_x = dip_w - 16.0 - hk_w;
+    c.draw_text(
+        &hk_display,
+        RectF::new(hk_x, footer_r.y, hk_w, footer_h),
+        FontRole::Mono10,
+        th.text_secondary,
+        TextAlign::Right,
+        true,
+    );
+    let sep_x = hk_x - 10.0;
+    c.draw_text(
+        "·",
+        RectF::new(sep_x, footer_r.y, 10.0, footer_h),
+        FontRole::Ui105,
+        th.text_secondary,
+        TextAlign::Center,
+        true,
+    );
+
     let mem_str = st.memory_text.clone();
     let mem_w = c.gfx.measure_text_width(&mem_str, FontRole::Mono10) + 12.0;
-    let mem_r = RectF::new(dip_w - 16.0 - mem_w, footer_r.y + 4.0, mem_w, footer_h - 8.0);
+    let mem_r = RectF::new(sep_x - 2.0 - mem_w, footer_r.y + 4.0, mem_w, footer_h - 8.0);
     let mem_h = hover_pt.map(|(x, y)| mem_r.contains(x, y)).unwrap_or(false);
     if mem_h {
         c.fill_rounded(mem_r, 4.0, th.card_hover);
@@ -636,7 +682,7 @@ pub fn render_centered(
     draw_drop_hover_overlay(c, st, &th, bounds, corner_r);
     draw_resize_badge(c, st, &th, bounds);
     draw_card_drag_ghost(c, st, &th, bounds);
-    draw_toast(c, st, &th, bounds);
+    draw_toast(c, st, &th, bounds, hover_pt);
     draw_hover_tooltip(c, st, &th, bounds, hover_pt);
 
     // Crisp anti-aliased 1px outer border along the true 12px R-corner perimeter (concentric radius = corner_r - 0.5)

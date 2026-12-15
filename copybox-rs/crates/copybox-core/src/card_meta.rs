@@ -507,3 +507,112 @@ pub fn inspect_local_image_text_path(content: &str) -> Option<FileCardMeta> {
         None
     }
 }
+
+fn decode_file_uri_percent(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    let hex = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    };
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw.to_string())
+}
+
+/// Parses one or more newline-separated local Windows drive paths from plain text
+/// (supporting Explorer `Ctrl+Shift+C` double quotes, single quotes, forward slashes,
+/// and `file:///C:/...` URIs), strictly rejecting URLs, UNC network paths, relative paths,
+/// and non-path sentences.
+pub fn parse_local_file_path_candidates(raw: &str) -> Option<Vec<String>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lines: Vec<&str> = trimmed
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if lines.is_empty() || lines.len() > 64 {
+        return None;
+    }
+
+    let mut out = Vec::with_capacity(lines.len());
+    for line in lines {
+        if line.len() > 520 {
+            return None;
+        }
+        let unquoted = line
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .or_else(|| line.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+            .unwrap_or(line)
+            .trim();
+        if unquoted.is_empty() || unquoted.len() > 520 {
+            return None;
+        }
+
+        let decoded_buf: String;
+        let candidate = if unquoted.len() >= 10
+            && unquoted[..8].eq_ignore_ascii_case("file:///")
+        {
+            decoded_buf = decode_file_uri_percent(&unquoted[8..]);
+            decoded_buf.trim()
+        } else {
+            unquoted
+        };
+
+        let bytes = candidate.as_bytes();
+        // Require strict local Windows drive prefix (`C:\...` or `C:/...`), skipping slow UNC `\\server\...`
+        if bytes.len() < 3
+            || !bytes[0].is_ascii_alphabetic()
+            || bytes[1] != b':'
+            || (bytes[2] != b'\\' && bytes[2] != b'/')
+        {
+            return None;
+        }
+
+        let tail = &candidate[3..];
+        if tail
+            .chars()
+            .any(|c| matches!(c, '<' | '>' | '"' | '|' | '?' | '*' | '\0' | '\t'))
+        {
+            return None;
+        }
+
+        let mut normalized = candidate.replace('/', "\\");
+        while normalized.len() > 3 && normalized.ends_with('\\') {
+            normalized.pop();
+        }
+        out.push(normalized);
+    }
+
+    Some(out)
+}
+
+/// Returns normalized local file/folder paths ONLY when EVERY non-empty line in `raw`
+/// is a valid local Windows path AND actually exists on local disk (`fs::metadata`).
+pub fn extract_existing_local_file_paths(raw: &str) -> Option<Vec<String>> {
+    let candidates = parse_local_file_path_candidates(raw)?;
+    for p in &candidates {
+        if std::fs::metadata(Path::new(p)).is_err() {
+            return None;
+        }
+    }
+    Some(candidates)
+}

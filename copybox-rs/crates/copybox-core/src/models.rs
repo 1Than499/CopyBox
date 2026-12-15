@@ -93,8 +93,10 @@ pub struct AppSettings {
     pub monitor_strategy: String,
     pub auto_mask_sensitive_data: bool,
     pub enable_hover_preview: bool,
+    pub compact_list_mode: bool,
     pub show_actions_module: bool,
     pub default_file_output_mode: String,
+    pub detect_text_file_paths: bool,
     pub multi_copy_separator: String,
     pub external_batch_mode: String,
     pub queue_paste_reverse: bool,
@@ -164,8 +166,10 @@ impl Default for AppSettings {
             monitor_strategy: "FollowCursor".to_string(),
             auto_mask_sensitive_data: true,
             enable_hover_preview: true,
+            compact_list_mode: false,
             show_actions_module: true,
             default_file_output_mode: "File".to_string(),
+            detect_text_file_paths: true,
             multi_copy_separator: "\n".to_string(),
             external_batch_mode: "Queue".to_string(),
             queue_paste_reverse: false,
@@ -373,6 +377,103 @@ impl ClipboardItem {
 
     pub fn parsed_created_at(&self) -> DateTime<Local> {
         parse_iso_datetime(&self.created_at).unwrap_or_else(Local::now)
+    }
+
+    /// Returns `Some(title)` when ANY card type (Text, Code, Image, or File) carries a
+    /// user-customized name/note distinct from CopyBox's auto-generated summary.
+    pub fn custom_title(&self) -> Option<&str> {
+        let sum = self.summary.trim();
+        if sum.is_empty() {
+            return None;
+        }
+        if self.is_image() {
+            if sum.starts_with("[截图/图片]")
+                || sum.starts_with("[图片]")
+                || sum.starts_with("[Image]")
+                || sum == self.content.trim()
+            {
+                return None;
+            }
+            return Some(sum);
+        }
+        if self.is_file() {
+            if sum.starts_with("[文件]")
+                || sum.starts_with("[文件夹]")
+                || sum.starts_with("[文件列表]")
+                || sum.starts_with("[File]")
+                || sum.starts_with("[Folder]")
+                || sum.starts_with("[Files]")
+                || sum == self.content.trim()
+            {
+                return None;
+            }
+            return Some(sum);
+        }
+        let stripped = sum
+            .strip_prefix("[代码] ")
+            .or_else(|| sum.strip_prefix("[Code] "))
+            .unwrap_or(sum)
+            .trim();
+        let core = stripped.trim_end_matches("...").trim();
+        if core.is_empty() {
+            return None;
+        }
+        let mut norm = String::with_capacity(core.len() + 32);
+        for tok in self.content.split_whitespace() {
+            if !norm.is_empty() {
+                norm.push(' ');
+            }
+            norm.push_str(tok);
+            if norm.len() >= core.len() {
+                break;
+            }
+        }
+        if norm.starts_with(core) {
+            return None;
+        }
+        Some(sum)
+    }
+
+    /// Regenerates CopyBox's standard auto-summary for this card (used when clearing a custom name).
+    pub fn default_auto_summary(&self) -> String {
+        if self.is_image() {
+            return "[截图/图片]".to_string();
+        }
+        if self.is_file() {
+            let files: Vec<&str> = self
+                .content
+                .lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            let Some(&first) = files.first() else {
+                return "[文件]".to_string();
+            };
+            let first_path = std::path::Path::new(first);
+            let first_name = first_path
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| first.to_string());
+            return if files.len() == 1 {
+                if first_path.is_dir() {
+                    format!("[文件夹] {first_name}")
+                } else {
+                    format!("[文件] {first_name}")
+                }
+            } else {
+                format!("[文件列表] {first_name} 等 {} 项", files.len())
+            };
+        }
+        let mut s: String = self.content.split_whitespace().collect::<Vec<_>>().join(" ");
+        if s.chars().count() > 80 {
+            s = s.chars().take(80).collect::<String>() + "...";
+        }
+        if self.is_code() {
+            format!("[代码] {s}")
+        } else {
+            s
+        }
     }
 }
 

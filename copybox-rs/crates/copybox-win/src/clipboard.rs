@@ -6,7 +6,7 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use copybox_core::card_meta::detect_is_code;
+use copybox_core::card_meta::{detect_is_code, extract_existing_local_file_paths};
 use copybox_core::lan_crypto::sha256_hex;
 use copybox_core::models::{now_iso_string, AppSettings, ClipboardItem};
 use windows::core::{w, PCWSTR};
@@ -494,6 +494,13 @@ pub fn capture_current_clipboard(
 
     match raw {
         RawClip::Text(text) => {
+            // Upgrade copied existing local file/folder path(s) (e.g. Explorer Ctrl+Shift+C "Copy as path")
+            // directly into a full-featured File card when enabled, sharing identical normalized content & SHA-256.
+            if settings.detect_text_file_paths {
+                if let Some(files) = extract_existing_local_file_paths(&text) {
+                    return Some(build_file_clipboard_item(files, source_app, source_proc));
+                }
+            }
             let hash = sha256_hex(text.as_bytes());
             let is_code = detect_is_code(&text);
             let mut summary: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -545,37 +552,43 @@ pub fn capture_current_clipboard(
                 ..Default::default()
             })
         }
-        RawClip::Files(files) => {
-            let content = files.join("\r\n");
-            let hash = sha256_hex(content.as_bytes());
-            let first_path = Path::new(&files[0]);
-            let first_name = first_path
-                .file_name()
-                .map(|s| s.to_string_lossy().into_owned())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| files[0].clone());
-            let summary = if files.len() == 1 {
-                if first_path.is_dir() {
-                    format!("[文件夹] {first_name}")
-                } else {
-                    format!("[文件] {first_name}")
-                }
-            } else {
-                format!("[文件列表] {first_name} 等 {} 项", files.len())
-            };
-            Some(ClipboardItem {
-                item_type: "File".to_string(),
-                char_count: content.chars().count() as i64,
-                content,
-                summary,
-                source_app,
-                source_process: source_proc,
-                created_at: now_iso_string(),
-                sha256: hash,
-                ..Default::default()
-            })
-        }
+        RawClip::Files(files) => Some(build_file_clipboard_item(files, source_app, source_proc)),
         RawClip::None => None,
+    }
+}
+
+fn build_file_clipboard_item(
+    files: Vec<String>,
+    source_app: String,
+    source_process: String,
+) -> ClipboardItem {
+    let content = files.join("\r\n");
+    let hash = sha256_hex(content.as_bytes());
+    let first_path = Path::new(&files[0]);
+    let first_name = first_path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| files[0].clone());
+    let summary = if files.len() == 1 {
+        if first_path.is_dir() {
+            format!("[文件夹] {first_name}")
+        } else {
+            format!("[文件] {first_name}")
+        }
+    } else {
+        format!("[文件列表] {first_name} 等 {} 项", files.len())
+    };
+    ClipboardItem {
+        item_type: "File".to_string(),
+        char_count: content.chars().count() as i64,
+        content,
+        summary,
+        source_app,
+        source_process,
+        created_at: now_iso_string(),
+        sha256: hash,
+        ..Default::default()
     }
 }
 

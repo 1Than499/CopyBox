@@ -20,9 +20,15 @@ pub fn clean_queue_item_text(raw: &str, trim_single_line_newline: bool) -> Strin
 /// so API keys, passwords, ID cards, bank cards, and phone numbers never flash in plaintext on screen.
 pub fn format_queue_preview(item: &ClipboardItem, mask_sensitive: bool, max_chars: usize) -> String {
     if item.is_image() {
+        if let Some(title) = item.custom_title() {
+            return truncate_chars(&format!("[图] {title}"), max_chars);
+        }
         return "[图片]".to_string();
     }
     if item.is_file() {
+        if let Some(title) = item.custom_title() {
+            return truncate_chars(title, max_chars);
+        }
         let first = item
             .content
             .lines()

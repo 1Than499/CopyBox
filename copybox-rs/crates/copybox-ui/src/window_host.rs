@@ -4,12 +4,12 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, AtomicU64
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use copybox_core::card_meta::{analyze_card_meta, detect_is_code, try_format_json};
+use copybox_core::card_meta::{analyze_card_meta, detect_is_code, format_file_size, try_format_json};
 use copybox_core::database::DatabaseService;
 use copybox_core::hotkeys::{
-    effective_binding, find_conflict, format_gesture, is_modifier_vk, is_valid_for_scope,
-    match_in_app_hotkey, parse_gesture, reset_all_bindings, set_binding, HotkeyAction,
-    HotkeyScope,
+    effective_binding, find_conflict, format_gesture, format_tray_tooltip, is_modifier_vk,
+    is_valid_for_scope, match_in_app_hotkey, parse_gesture, reset_all_bindings, set_binding,
+    HotkeyAction, HotkeyScope,
 };
 use copybox_core::i18n::{tr, tr_fmt1, tr_fmt2};
 use copybox_core::lan_crypto::sha256_hex;
@@ -20,7 +20,8 @@ use copybox_core::profile_backup::{export_package, import_package};
 use copybox_core::qrcode::encode_to_matrix;
 use copybox_core::queue::format_queue_preview;
 use copybox_core::settings::SettingsManager;
-use copybox_core::theme::{is_light_theme, normalize_window_opacity};
+use copybox_core::text_transform::apply_text_transform;
+use copybox_core::theme::{is_light_theme_with_system, normalize_window_opacity};
 use copybox_core::{GITHUB_RELEASES_URL, GITHUB_REPO_URL};
 use copybox_win::clipboard::{
     attach_clipboard_listener, capture_current_clipboard, clear_system_clipboard,
@@ -47,19 +48,21 @@ use copybox_win::paste::{
 use copybox_win::sound::{play_copy_cue, play_pop_cue};
 use copybox_win::sys_ctrl::{
     check_window_uipi_mismatch, execute_custom_action, get_best_lan_ip, get_master_volume,
-    get_screen_brightness, open_file_in_shell, open_url_or_uri, restart_as_administrator,
-    reveal_file_in_explorer, set_screen_brightness, set_start_with_windows, toggle_master_mute,
-    toggle_mic_mute, toggle_windows_theme, UipiMismatch,
+    get_screen_brightness, is_windows_apps_light_theme, open_file_in_shell, open_url_or_uri,
+    restart_as_administrator, reveal_file_in_explorer, set_screen_brightness,
+    set_start_with_windows, toggle_master_mute, toggle_mic_mute, toggle_windows_theme,
+    UipiMismatch,
 };
 use copybox_win::tray::{
     TrayIcon, TRAY_CMD_CLEAR, TRAY_CMD_DND, TRAY_CMD_ELEVATE, TRAY_CMD_EXIT, TRAY_CMD_EXT_BATCH,
     TRAY_CMD_GITHUB_RELEASES, TRAY_CMD_PAUSE, TRAY_CMD_SETTINGS, TRAY_CMD_SHOW, WM_TRAY_ICON,
 };
 use copybox_win::window_fx::{
-    apply_window_backdrop, compute_cursor_popup_rect, does_rect_intersect_other_monitor,
-    get_cursor_pos, get_monitor_bounds_at_point, get_monitor_bounds_for_window,
-    get_target_monitor_bounds, get_window_rect, is_foreground_explorer_inline_rename,
-    is_foreground_fullscreen_or_game, is_foreground_transient_popup, resolve_cursor_wakeup_anchor,
+    apply_window_backdrop, compute_cursor_popup_rect, compute_cursor_popup_rect_with_caret,
+    does_rect_intersect_other_monitor, get_cursor_pos, get_monitor_bounds_at_point,
+    get_monitor_bounds_for_window, get_target_monitor_bounds, get_window_rect,
+    is_foreground_explorer_inline_rename, is_foreground_fullscreen_or_game,
+    is_foreground_transient_popup, resolve_cursor_wakeup_anchor_ex,
     supports_win11_system_backdrop, MonitorBounds,
 };
 use windows::core::{w, PCWSTR};
@@ -105,7 +108,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_DESTROY, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_HOTKEY,
     WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_NCLBUTTONDOWN,
-    WM_NCRBUTTONDOWN, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETICON, WM_SIZE,
+    WM_NCRBUTTONDOWN, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETICON,
+    WM_SETTINGCHANGE, WM_SIZE,
     WM_SIZING, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW, WS_EX_APPWINDOW,
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_POPUP,
     WS_SYSMENU,
@@ -953,6 +957,7 @@ const TIMER_RESIZE_FLUSH: usize = 10;
 const TIMER_DRAG_TRACK: usize = 11;
 const TIMER_ANIM_WATCHDOG: usize = 12;
 const TIMER_HUD_HIDE: usize = 13;
+const TIMER_UNDO_EXPIRE: usize = 14;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HostWindowMode {
@@ -1543,7 +1548,10 @@ impl WindowHost {
 
     fn apply_visual_chrome(&mut self) {
         self.chrome_dirty = false;
-        let dark = !is_light_theme(&self.state.settings_mgr.settings.theme_mode);
+        let dark = !is_light_theme_with_system(
+            &self.state.settings_mgr.settings.theme_mode,
+            self.state.system_is_light_theme,
+        );
         let backdrop = self.state.settings_mgr.settings.backdrop_material.clone();
         let want_layered = self.uses_layered_surface();
         let mut surface_changed = false;
@@ -1649,6 +1657,7 @@ impl WindowHost {
         }
         self.registered_custom_hotkeys = 0;
         self.sync_kb_hook();
+        self.update_tray_tooltip();
     }
 
     fn register_all_hotkeys(&mut self) {
@@ -1729,6 +1738,7 @@ impl WindowHost {
             }
         }
         self.sync_kb_hook();
+        self.update_tray_tooltip();
     }
 
     fn start_recording_hotkey(&mut self, action: HotkeyAction) {
@@ -2076,8 +2086,10 @@ impl WindowHost {
                 if let Some(it) = self.state.cards.get(self.state.selected_index).cloned() {
                     if !it.is_image() && !it.is_file() {
                         self.open_card_editor(&it);
-                        return true;
+                    } else {
+                        self.open_card_rename_dialog(&it);
                     }
+                    return true;
                 }
                 false
             }
@@ -2088,25 +2100,21 @@ impl WindowHost {
     fn update_tray_tooltip(&self) {
         let Some(ref t) = self.tray else { return };
         let lang = self.state.lang();
-        if self.state.external_batch_active {
-            let tip = format!(
-                "CopyBox · {}",
-                tr_fmt1(lang, "ExtBatchTitle", self.state.external_batch_items.len())
-            );
-            t.update_tooltip(&tip);
+        let s = &self.state.settings_mgr.settings;
+        let batch_cnt = if s.external_batch_auto_queue() {
+            self.state.paste_queue.len()
         } else {
-            let hk = effective_binding(&self.state.settings_mgr.settings, HotkeyAction::ToggleWindow);
-            let win_v = self.state.settings_mgr.settings.takeover_win_v;
-            match (win_v, hk.is_empty()) {
-                (true, true) => t.update_tooltip("CopyBox (Win+V)"),
-                (true, false) if !hk.eq_ignore_ascii_case("Win+V") => {
-                    t.update_tooltip(&format!("CopyBox (Win+V · {hk})"));
-                }
-                (true, false) => t.update_tooltip("CopyBox (Win+V)"),
-                (false, true) => t.update_tooltip("CopyBox"),
-                (false, false) => t.update_tooltip(&format!("CopyBox ({hk})")),
-            }
-        }
+            self.state.external_batch_items.len()
+        };
+        let is_paused = self.state.clip_guard.is_paused.load(Ordering::Relaxed);
+        let tip = format_tray_tooltip(
+            lang,
+            s,
+            self.state.external_batch_active,
+            batch_cnt,
+            is_paused,
+        );
+        t.update_tooltip(&tip);
     }
 
     fn show_queue_hud(
@@ -2605,7 +2613,7 @@ impl WindowHost {
                 (mon, x, x, y, w, h)
             }
             HostWindowMode::Cursor => {
-                let (anchor, _) = resolve_cursor_wakeup_anchor(s.prefer_text_caret);
+                let (anchor, caret_h) = resolve_cursor_wakeup_anchor_ex(s.prefer_text_caret);
                 let (dip_w, dip_h) = if s.cursor_uses_wide() {
                     (
                         s.cursor_wide_width_dip.clamp(420, 1400),
@@ -2618,8 +2626,13 @@ impl WindowHost {
                     )
                 };
                 let center_on = s.cursor_anchor.eq_ignore_ascii_case("CenterOnCursor");
-                let (mon, x, y, w, h) =
-                    compute_cursor_popup_rect(anchor, dip_w as f32, dip_h as f32, center_on);
+                let (mon, x, y, w, h) = compute_cursor_popup_rect_with_caret(
+                    anchor,
+                    caret_h,
+                    dip_w as f32,
+                    dip_h as f32,
+                    center_on,
+                );
                 self.dpi_scale = mon.dpi_scale_x.max(1.0) as f32;
                 (mon, x, x, y, w, h)
             }
@@ -4149,6 +4162,7 @@ impl WindowHost {
         self.sync_noactivate_kb_flags();
         KB_HOOK_ARMED.store(true, Ordering::SeqCst);
         self.sync_kb_hook();
+        self.update_tray_tooltip();
     }
 
     fn uninstall_noactivate_kb_hook(&mut self) {
@@ -4156,6 +4170,7 @@ impl WindowHost {
         KB_HOOK_MULTI_SELECT.store(false, Ordering::Relaxed);
         KB_HOOK_FROM_HOTKEY.store(false, Ordering::Relaxed);
         self.sync_kb_hook();
+        self.update_tray_tooltip();
     }
 
     fn uninstall_all_kb_hooks(&mut self) {
@@ -4174,6 +4189,7 @@ impl WindowHost {
         QUEUE_NEXT_ACTIVE.store(false, Ordering::SeqCst);
         QUEUE_NEXT_HOLD_SWALLOW_UP.store(false, Ordering::SeqCst);
         self.sync_kb_hook();
+        self.update_tray_tooltip();
     }
 
     fn handle_noactivate_key(&mut self, vk: u16, mods: isize) {
@@ -4282,16 +4298,21 @@ impl WindowHost {
         } else {
             self.state.wide_cols.max(1)
         };
+        let row_pitch = if self.state.settings_mgr.settings.compact_list_mode {
+            40.0
+        } else {
+            96.0
+        };
         if vk == VK_DOWN.0 {
             self.state.selected_index = (self.state.selected_index + cols).min(n - 1);
-            let est_y = (self.state.selected_index / cols) as f32 * 96.0;
+            let est_y = (self.state.selected_index / cols) as f32 * row_pitch;
             if est_y > self.state.list_scroll_y + 380.0 {
                 self.state.list_scroll_y = (est_y - 320.0).clamp(0.0, self.state.list_max_scroll);
             }
             self.invalidate();
         } else if vk == VK_UP.0 {
             self.state.selected_index = self.state.selected_index.saturating_sub(cols);
-            let est_y = (self.state.selected_index / cols) as f32 * 96.0;
+            let est_y = (self.state.selected_index / cols) as f32 * row_pitch;
             if est_y < self.state.list_scroll_y {
                 self.state.list_scroll_y = est_y.clamp(0.0, self.state.list_max_scroll);
             }
@@ -4306,6 +4327,8 @@ impl WindowHost {
             if let Some(it) = self.state.cards.get(self.state.selected_index).cloned() {
                 if !it.is_image() && !it.is_file() {
                     self.open_card_editor(&it);
+                } else {
+                    self.open_card_rename_dialog(&it);
                 }
             }
         } else if (b'1' as u16..=b'9' as u16).contains(&vk) {
@@ -4345,6 +4368,7 @@ impl WindowHost {
         self.state.memory_text = get_formatted_memory_usage();
 
         if open_settings {
+            self.state.refresh_storage_usage();
             if self.uses_compact_layout() {
                 self.state.sidebar_view = SidebarView::Settings;
             } else {
@@ -5656,6 +5680,54 @@ impl WindowHost {
         self.invalidate();
     }
 
+    fn open_card_rename_dialog(&mut self, item: &ClipboardItem) {
+        self.cancel_hover_preview();
+        self.cancel_recording_hotkey();
+        let cur_title = item.custom_title().unwrap_or("").to_string();
+        self.state.rename_card_id = Some(item.id);
+        self.state.rename_card_input.set_text(cur_title);
+        self.state.overlay = ActiveOverlay::RenameCard;
+        self.state.focused = FocusedField::RenameCardInput;
+        self.activate_for_input();
+        self.invalidate();
+    }
+
+    fn save_renamed_card(&mut self, clear: bool) {
+        let Some(id) = self.state.rename_card_id else {
+            self.state.overlay = ActiveOverlay::None;
+            self.state.focused = FocusedField::None;
+            self.invalidate();
+            return;
+        };
+        let lang = self.state.lang().to_string();
+        let target_item = self
+            .find_card_by_id(id)
+            .or_else(|| self.state.db.get_item_by_id(id).ok().flatten());
+        if let Some(it) = target_item {
+            let trimmed = if clear {
+                ""
+            } else {
+                self.state.rename_card_input.text.trim()
+            };
+            if trimmed.is_empty() {
+                let def_sum = it.default_auto_summary();
+                if self.state.db.update_item_summary(id, &def_sum).unwrap_or(false) {
+                    self.state.set_toast(tr(&lang, "ToastCardRenameCleared"));
+                }
+            } else if self.state.db.update_item_summary(id, trimmed).unwrap_or(false) {
+                self.state.set_toast(tr(&lang, "ToastCardRenamed"));
+            }
+        }
+        self.state.overlay = ActiveOverlay::None;
+        self.state.focused = FocusedField::None;
+        self.state.rename_card_id = None;
+        self.state.refresh_cards();
+        self.db_dirty = false;
+        play_copy_cue(&self.state.settings_mgr.settings);
+        self.ensure_noactivate_style();
+        self.invalidate();
+    }
+
     fn toggle_lan_server(&mut self) {
         if self.state.lan_server.is_some() {
             if self.state.overlay == ActiveOverlay::LanSync {
@@ -5765,6 +5837,52 @@ impl WindowHost {
         }
     }
 
+    fn delete_cards_with_undo(&mut self, ids: &[i64]) {
+        if ids.is_empty() {
+            return;
+        }
+        let backups = self
+            .state
+            .db
+            .delete_items_with_backup(ids)
+            .unwrap_or_default();
+        for id in ids {
+            self.state.paste_queue.remove_by_card_id(*id);
+        }
+        self.state.reload_all();
+        self.state.refresh_storage_usage();
+        if !backups.is_empty() {
+            self.state.toast = None;
+            self.state.set_undo_delete(backups);
+            unsafe {
+                let _ = SetTimer(self.hwnd, TIMER_UNDO_EXPIRE, 5100, None);
+            }
+        }
+    }
+
+    fn undo_last_delete(&mut self) {
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_UNDO_EXPIRE);
+        }
+        let Some(backups) = self.state.take_undo_delete() else {
+            return;
+        };
+        let lang = self.state.lang().to_string();
+        let restored = self
+            .state
+            .db
+            .restore_deleted_backups(&backups)
+            .unwrap_or(0);
+        if restored > 0 {
+            self.state.reload_all();
+            self.state.refresh_storage_usage();
+            play_pop_cue(&self.state.settings_mgr.settings);
+            self.state
+                .set_toast(tr_fmt1(&lang, "ToastUndoRestored", restored));
+        }
+        self.invalidate();
+    }
+
     fn handle_card_menu_choice(&mut self, item: &ClipboardItem, choice: CardMenuChoice) {
         let lang = self.state.lang().to_string();
         match choice {
@@ -5772,6 +5890,10 @@ impl WindowHost {
             CardMenuChoice::PastePlain => self.paste_item(item, true),
             CardMenuChoice::Edit => {
                 self.open_card_editor(item);
+                return;
+            }
+            CardMenuChoice::Rename => {
+                self.open_card_rename_dialog(item);
                 return;
             }
             CardMenuChoice::OpenUrl => {
@@ -5812,6 +5934,27 @@ impl WindowHost {
                     }
                 }
             }
+            CardMenuChoice::Transform(kind) => {
+                if let Some(transformed) = apply_text_transform(&item.content, kind) {
+                    self.state.clip_guard.suppress_internal(1200);
+                    if set_clipboard_text(&transformed) {
+                        play_copy_cue(&self.state.settings_mgr.settings);
+                        let collapsed: String = transformed
+                            .split_whitespace()
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        let preview: String = if collapsed.chars().count() > 28 {
+                            format!("{}…", collapsed.chars().take(28).collect::<String>())
+                        } else {
+                            collapsed
+                        };
+                        self.state
+                            .set_toast(tr_fmt1(&lang, "ToastTransformedCopied", preview));
+                    }
+                } else {
+                    self.state.set_toast(tr(&lang, "ToastTransformNoChange"));
+                }
+            }
             CardMenuChoice::PinScreen => {
                 if item.is_image() && spawn_pin_image_window(Path::new(&item.full_image_path)) {
                     self.state.set_toast(tr(&lang, "ToastPinOpened"));
@@ -5847,9 +5990,7 @@ impl WindowHost {
                 self.activate_for_input();
             }
             CardMenuChoice::Delete => {
-                let _ = self.state.db.delete_item(item.id);
-                self.state.paste_queue.remove_by_card_id(item.id);
-                self.state.reload_all();
+                self.delete_cards_with_undo(&[item.id]);
             }
         }
         self.invalidate();
@@ -5898,6 +6039,7 @@ impl WindowHost {
                 self.cancel_recording_hotkey();
                 self.state.settings_scroll_y = 0.0;
                 self.state.focused = FocusedField::None;
+                self.state.refresh_storage_usage();
                 if self.uses_compact_layout() {
                     self.state.sidebar_view = SidebarView::Settings;
                     self.sync_hw_timer();
@@ -5970,7 +6112,10 @@ impl WindowHost {
             }
             UiAction::ToggleLanOverlay => self.toggle_lan_server(),
             UiAction::QuickToggleTheme => {
-                let next = if is_light_theme(&self.state.settings_mgr.settings.theme_mode) {
+                let next = if is_light_theme_with_system(
+                    &self.state.settings_mgr.settings.theme_mode,
+                    self.state.system_is_light_theme,
+                ) {
                     "Dark"
                 } else {
                     "Light"
@@ -6034,6 +6179,15 @@ impl WindowHost {
                 self.state.overlay = ActiveOverlay::AddTag;
                 self.state.focused = FocusedField::AddTagName;
                 self.activate_for_input();
+            }
+            UiAction::ToggleCompactListMode => {
+                let s = &mut self.state.settings_mgr.settings;
+                s.compact_list_mode = !s.compact_list_mode;
+                let _ = self.state.settings_mgr.save();
+                self.cancel_hover_preview();
+                self.state.bump_cards_version();
+                self.state.list_scroll_y = 0.0;
+                play_pop_cue(&self.state.settings_mgr.settings);
             }
             UiAction::ToggleScratchpad => {
                 self.state.scratchpad_expanded = !self.state.scratchpad_expanded;
@@ -6139,14 +6293,8 @@ impl WindowHost {
             UiAction::MultiDeleteSelected => {
                 let ids = self.state.selected_card_ids.clone();
                 if !ids.is_empty() {
-                    let n = ids.len();
-                    for id in &ids {
-                        let _ = self.state.db.delete_item(*id);
-                        self.state.paste_queue.remove_by_card_id(*id);
-                    }
                     self.state.clear_multi_select();
-                    self.state.reload_all();
-                    self.state.set_toast(tr_fmt1(&lang, "MultiDeletedToast", n));
+                    self.delete_cards_with_undo(&ids);
                 }
             }
             UiAction::ClearMultiSelect => {
@@ -6424,6 +6572,12 @@ impl WindowHost {
                     return;
                 }
             }
+            UiAction::CardRename(id) => {
+                if let Some(it) = self.find_card_by_id(id) {
+                    self.open_card_rename_dialog(&it);
+                    return;
+                }
+            }
             UiAction::CardTogglePin(id) => {
                 let _ = self.state.db.toggle_pin(id);
                 self.state.reload_all();
@@ -6465,9 +6619,7 @@ impl WindowHost {
                 }
             }
             UiAction::CardDelete(id) => {
-                let _ = self.state.db.delete_item(id);
-                self.state.paste_queue.remove_by_card_id(id);
-                self.state.reload_all();
+                self.delete_cards_with_undo(&[id]);
             }
             UiAction::MediaPrev => control_media(MediaAction::Previous),
             UiAction::MediaPlayPause => {
@@ -6713,6 +6865,9 @@ impl WindowHost {
                 }
             }
             UiAction::SetTheme(theme) => {
+                if theme.eq_ignore_ascii_case("System") {
+                    self.state.system_is_light_theme = is_windows_apps_light_theme();
+                }
                 self.state.settings_mgr.settings.theme_mode = theme.to_string();
                 let _ = self.state.settings_mgr.save();
                 self.apply_visual_chrome();
@@ -6782,6 +6937,11 @@ impl WindowHost {
             }
             UiAction::SetDefaultFileOutputMode(mode) => {
                 self.state.settings_mgr.settings.default_file_output_mode = mode.to_string();
+                let _ = self.state.settings_mgr.save();
+            }
+            UiAction::ToggleDetectTextFilePaths => {
+                let s = &mut self.state.settings_mgr.settings;
+                s.detect_text_file_paths = !s.detect_text_file_paths;
                 let _ = self.state.settings_mgr.save();
             }
             UiAction::SetExternalBatchMode(mode) => {
@@ -6983,6 +7143,30 @@ impl WindowHost {
                     self.state.set_toast(tr(&lang, "ToastOpenedGithub"));
                 }
             }
+            UiAction::CleanOldImages => {
+                match self.state.db.clean_old_unpinned_images(14) {
+                    Ok((removed, freed)) if removed > 0 || freed > 0 => {
+                        self.state.reload_all();
+                        self.state.refresh_storage_usage();
+                        self.thumbs.clear();
+                        play_pop_cue(&self.state.settings_mgr.settings);
+                        self.state.set_toast(tr_fmt2(
+                            &lang,
+                            "ToastCleanedImages",
+                            removed,
+                            format_file_size(freed),
+                        ));
+                    }
+                    _ => {
+                        self.state.refresh_storage_usage();
+                        self.state.set_toast(tr(&lang, "ToastNoOldImages"));
+                    }
+                }
+            }
+            UiAction::UndoLastDelete => {
+                self.undo_last_delete();
+                return;
+            }
             UiAction::ExitApp => {
                 self.request_exit();
                 return;
@@ -6999,6 +7183,7 @@ impl WindowHost {
             UiAction::LanHideOverlay | UiAction::OverlayCancel => {
                 self.state.overlay = ActiveOverlay::None;
                 self.state.focused = FocusedField::None;
+                self.state.rename_card_id = None;
             }
             UiAction::LanStopService => {
                 if let Some(mut srv) = self.state.lan_server.take() {
@@ -7098,6 +7283,14 @@ impl WindowHost {
             }
             UiAction::EditCardSaveAndPaste => {
                 self.save_edited_card(false, true);
+                return;
+            }
+            UiAction::RenameCardSave => {
+                self.save_renamed_card(false);
+                return;
+            }
+            UiAction::RenameCardClear => {
+                self.save_renamed_card(true);
                 return;
             }
             UiAction::TrimMemoryNow => {
@@ -7533,6 +7726,26 @@ unsafe extern "system" fn main_wnd_proc(
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }
+        WM_SETTINGCHANGE => {
+            if let Some(h) = get_host(hwnd) {
+                let next_light = is_windows_apps_light_theme();
+                if next_light != h.state.system_is_light_theme {
+                    h.state.system_is_light_theme = next_light;
+                    if h.state
+                        .settings_mgr
+                        .settings
+                        .theme_mode
+                        .eq_ignore_ascii_case("System")
+                    {
+                        h.apply_visual_chrome();
+                        if h.visible {
+                            h.invalidate();
+                        }
+                    }
+                }
+            }
+            LRESULT(0)
+        }
         WM_DPICHANGED => {
             if let Some(h) = get_host(hwnd) {
                 let new_dpi = (wparam.0 & 0xFFFF) as u32;
@@ -7690,6 +7903,7 @@ unsafe extern "system" fn main_wnd_proc(
                         TRAY_CMD_EXT_BATCH => h.toggle_external_batch(),
                         TRAY_CMD_PAUSE => {
                             h.state.clip_guard.is_paused.store(!paused, Ordering::SeqCst);
+                            h.update_tray_tooltip();
                         }
                         TRAY_CMD_DND => {
                             h.state.settings_mgr.settings.is_manual_dnd_mode = !dnd;
@@ -7743,6 +7957,13 @@ unsafe extern "system" fn main_wnd_proc(
                     TIMER_RESIZE_BADGE => {
                         let _ = KillTimer(hwnd, TIMER_RESIZE_BADGE);
                         h.state.resize_badge = None;
+                        if h.visible && h.window_anim.is_none() {
+                            h.invalidate();
+                        }
+                    }
+                    TIMER_UNDO_EXPIRE => {
+                        let _ = KillTimer(hwnd, TIMER_UNDO_EXPIRE);
+                        h.state.undo_delete = None;
                         if h.visible && h.window_anim.is_none() {
                             h.invalidate();
                         }
@@ -8557,6 +8778,7 @@ unsafe extern "system" fn main_wnd_proc(
                     } else if h.state.overlay != ActiveOverlay::None {
                         h.state.overlay = ActiveOverlay::None;
                         h.state.focused = FocusedField::None;
+                        h.state.rename_card_id = None;
                         h.invalidate();
                     } else if h.uses_compact_layout()
                         && h.state.sidebar_view == SidebarView::Hotkeys
@@ -8777,6 +8999,10 @@ unsafe extern "system" fn main_wnd_proc(
                                 h.dispatch_action(UiAction::AddActionSave, 0.0);
                                 return LRESULT(0);
                             }
+                            FocusedField::RenameCardInput => {
+                                h.dispatch_action(UiAction::RenameCardSave, 0.0);
+                                return LRESULT(0);
+                            }
                             _ => return LRESULT(0),
                         }
                     }
@@ -8790,16 +9016,21 @@ unsafe extern "system" fn main_wnd_proc(
                             } else {
                                 h.state.wide_cols.max(1)
                             };
+                            let row_pitch = if h.state.settings_mgr.settings.compact_list_mode {
+                                40.0
+                            } else {
+                                96.0
+                            };
                             if vk == VK_DOWN.0 {
                                 h.state.selected_index = (h.state.selected_index + cols).min(n - 1);
-                                let est_y = (h.state.selected_index / cols) as f32 * 96.0;
+                                let est_y = (h.state.selected_index / cols) as f32 * row_pitch;
                                 if est_y > h.state.list_scroll_y + 380.0 {
                                     h.state.list_scroll_y =
                                         (est_y - 320.0).clamp(0.0, h.state.list_max_scroll);
                                 }
                             } else {
                                 h.state.selected_index = h.state.selected_index.saturating_sub(cols);
-                                let est_y = (h.state.selected_index / cols) as f32 * 96.0;
+                                let est_y = (h.state.selected_index / cols) as f32 * row_pitch;
                                 if est_y < h.state.list_scroll_y {
                                     h.state.list_scroll_y = est_y.clamp(0.0, h.state.list_max_scroll);
                                 }
@@ -8839,6 +9070,19 @@ unsafe extern "system" fn main_wnd_proc(
                     }
                 }
 
+                // Ctrl+Z quick undo for 5-second deleted cards (when no text input is focused)
+                if ctrl
+                    && !alt
+                    && !shift
+                    && !win
+                    && vk == b'Z' as u16
+                    && h.state.overlay == ActiveOverlay::None
+                    && h.state.undo_delete.is_some()
+                {
+                    h.undo_last_delete();
+                    return LRESULT(0);
+                }
+
                 // Quick font-size zoom via Ctrl + '=' / '-' / '0' (when not overridden by custom hotkey)
                 if ctrl && !alt && !win {
                     if vk == 0xBB || vk == 0x6B {
@@ -8855,13 +9099,15 @@ unsafe extern "system" fn main_wnd_proc(
                     }
                 }
 
-                // F2 quick edit on selected text card
+                // F2 quick edit (text/code) or rename/custom note (image/file) on selected card
                 if vk == VK_F2.0 && !ctrl && !alt && !shift && !win && h.state.overlay == ActiveOverlay::None {
                     if let Some(it) = h.state.cards.get(h.state.selected_index).cloned() {
                         if !it.is_image() && !it.is_file() {
                             h.open_card_editor(&it);
-                            return LRESULT(0);
+                        } else {
+                            h.open_card_rename_dialog(&it);
                         }
+                        return LRESULT(0);
                     }
                 }
 
@@ -8873,16 +9119,21 @@ unsafe extern "system" fn main_wnd_proc(
                     } else {
                         h.state.wide_cols.max(1)
                     };
+                    let row_pitch = if h.state.settings_mgr.settings.compact_list_mode {
+                        40.0
+                    } else {
+                        96.0
+                    };
                     if vk == VK_DOWN.0 {
                         h.state.selected_index = (h.state.selected_index + cols).min(n - 1);
-                        let est_y = (h.state.selected_index / cols) as f32 * 96.0;
+                        let est_y = (h.state.selected_index / cols) as f32 * row_pitch;
                         if est_y > h.state.list_scroll_y + 380.0 {
                             h.state.list_scroll_y = (est_y - 320.0).clamp(0.0, h.state.list_max_scroll);
                         }
                         h.invalidate();
                     } else if vk == VK_UP.0 {
                         h.state.selected_index = h.state.selected_index.saturating_sub(cols);
-                        let est_y = (h.state.selected_index / cols) as f32 * 96.0;
+                        let est_y = (h.state.selected_index / cols) as f32 * row_pitch;
                         if est_y < h.state.list_scroll_y {
                             h.state.list_scroll_y = est_y.clamp(0.0, h.state.list_max_scroll);
                         }
@@ -9352,7 +9603,13 @@ pub fn run_app(
             let _ = SendMessageW(hwnd, WM_SETICON, WPARAM(ICON_SMALL as usize), LPARAM(ic.0 as isize));
         }
 
-        let tooltip = tr(state.lang(), "TrayTooltip").to_string();
+        let tooltip = format_tray_tooltip(
+            state.lang(),
+            &state.settings_mgr.settings,
+            false,
+            0,
+            false,
+        );
         let tray = if self_test {
             None
         } else {

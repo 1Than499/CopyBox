@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use crate::i18n::{tr, tr_fmt1};
 use crate::models::AppSettings;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -616,6 +617,60 @@ pub fn match_in_app_hotkey(
         }
     }
     None
+}
+
+/// Formats the live window-toggle hotkey badge string (honoring `takeover_win_v` + custom `ToggleWindow`),
+/// e.g. `"Alt+V"`, `"Ctrl+`"`, `"Win+V · Ctrl+`"`, `"Win+V"`, or `""` when unbound.
+pub fn format_toggle_hotkey_display(settings: &AppSettings) -> String {
+    let hk = effective_binding(settings, HotkeyAction::ToggleWindow);
+    let win_v = settings.takeover_win_v;
+    match (win_v, hk.is_empty()) {
+        (true, true) => "Win+V".to_string(),
+        (true, false) if !hk.eq_ignore_ascii_case("Win+V") => format!("Win+V · {hk}"),
+        (true, false) => "Win+V".to_string(),
+        (false, true) => String::new(),
+        (false, false) => hk,
+    }
+}
+
+/// Formats the live system-tray hover tooltip string so startup AND every hotkey/language/batch
+/// update always display the user's real configured toggle shortcut (never stale `"Alt+V"`).
+pub fn format_tray_tooltip(
+    lang: &str,
+    settings: &AppSettings,
+    external_batch_active: bool,
+    external_batch_count: usize,
+    is_paused: bool,
+) -> String {
+    if external_batch_active {
+        return format!(
+            "CopyBox · {}",
+            tr_fmt1(lang, "ExtBatchTitle", external_batch_count)
+        );
+    }
+    let hk_disp = format_toggle_hotkey_display(settings);
+    if is_paused {
+        let paused = tr(lang, "TrayPausedTag");
+        if hk_disp.is_empty() {
+            format!("CopyBox ({paused})")
+        } else {
+            format!("CopyBox ({paused} · {hk_disp})")
+        }
+    } else if hk_disp.is_empty() {
+        "CopyBox".to_string()
+    } else {
+        format!("CopyBox ({hk_disp})")
+    }
+}
+
+/// Formats the single-instance "already running" dialog text using the real configured toggle hotkey.
+pub fn format_already_running_msg(lang: &str, settings: &AppSettings) -> String {
+    let hk_disp = format_toggle_hotkey_display(settings);
+    if hk_disp.is_empty() {
+        tr(lang, "AlreadyRunningMsgNoHk").to_string()
+    } else {
+        tr_fmt1(lang, "AlreadyRunningMsgFmt", &hk_disp)
+    }
 }
 
 #[cfg(test)]

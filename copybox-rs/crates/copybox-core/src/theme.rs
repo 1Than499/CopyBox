@@ -160,14 +160,32 @@ pub const OCEAN_SPEC: PaletteSpec = PaletteSpec {
     code_num: Rgb::new(0xC0, 0x84, 0xFC),
 };
 
+/// Resolves `"System"` dynamically against Windows' `AppsUseLightTheme` flag.
+pub fn resolve_theme_mode(theme_mode: &str, system_is_light: bool) -> &str {
+    if theme_mode.eq_ignore_ascii_case("System") {
+        if system_is_light {
+            "Light"
+        } else {
+            "Dark"
+        }
+    } else {
+        theme_mode
+    }
+}
+
 pub fn get_spec(theme_mode: &str) -> PaletteSpec {
-    if theme_mode.eq_ignore_ascii_case("Light") {
+    get_spec_with_system(theme_mode, false)
+}
+
+pub fn get_spec_with_system(theme_mode: &str, system_is_light: bool) -> PaletteSpec {
+    let eff = resolve_theme_mode(theme_mode, system_is_light);
+    if eff.eq_ignore_ascii_case("Light") {
         LIGHT_SPEC
-    } else if theme_mode.eq_ignore_ascii_case("Aurora") {
+    } else if eff.eq_ignore_ascii_case("Aurora") {
         AURORA_SPEC
-    } else if theme_mode.eq_ignore_ascii_case("Sunset") {
+    } else if eff.eq_ignore_ascii_case("Sunset") {
         SUNSET_SPEC
-    } else if theme_mode.eq_ignore_ascii_case("Ocean") {
+    } else if eff.eq_ignore_ascii_case("Ocean") {
         OCEAN_SPEC
     } else {
         DARK_SPEC
@@ -175,7 +193,11 @@ pub fn get_spec(theme_mode: &str) -> PaletteSpec {
 }
 
 pub fn is_light_theme(theme_mode: &str) -> bool {
-    theme_mode.eq_ignore_ascii_case("Light")
+    is_light_theme_with_system(theme_mode, false)
+}
+
+pub fn is_light_theme_with_system(theme_mode: &str, system_is_light: bool) -> bool {
+    resolve_theme_mode(theme_mode, system_is_light).eq_ignore_ascii_case("Light")
 }
 
 /// 0% transparency = 1.0 fully opaque; prevent bogus <= 0.001 values from clamping to 0.15 (85% transparency)

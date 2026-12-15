@@ -177,10 +177,37 @@ pub fn does_rect_intersect_other_monitor(candidate: RECT, owner_monitor: RECT) -
     rect_intersects_any_other_monitor(candidate, owner_monitor, &monitors)
 }
 
-/// Fast (< 0.05ms), non-blocking probe for the active text caret screen position in the foreground app.
+/// Pure validator for Win32 `GUITHREADINFO::rcCaret` rectangles so synthetic/bogus carets
+/// reported by Electron/Chromium/WeChat (e.g. `(0,0,1,1)` at root top-left or huge viewport rects)
+/// never hijack Cursor mode into jumping to a corner instead of following the real mouse cursor.
+pub fn is_plausible_caret_rect(rc: RECT, caret_is_root_hwnd: bool) -> bool {
+    let w = rc.right - rc.left;
+    let h = rc.bottom - rc.top;
+    if w < 0 || h < 0 {
+        return false;
+    }
+    if rc.left == 0 && rc.top == 0 && rc.right == 0 && rc.bottom == 0 {
+        return false;
+    }
+    // Real text carets are narrow bars/blocks, never huge panels
+    if w > 48 || h > 160 {
+        return false;
+    }
+    // Reject degenerate 1x1 / 2x2 origin stubs
+    if rc.left == 0 && rc.top == 0 && w <= 2 && h <= 2 {
+        return false;
+    }
+    // Reject root-window (0,0) synthetic Electron/Chromium carets (real child inputs have hwndCaret != fg or y > 2)
+    if caret_is_root_hwnd && rc.left <= 2 && rc.top <= 2 {
+        return false;
+    }
+    true
+}
+
+/// Fast (< 0.05ms), non-blocking probe for the active text caret screen position & height in the
+/// foreground app (`(bottom_left_screen_pt, caret_height_px)`).
 /// Uses `GetGUIThreadInfo` + `ClientToScreen` (never attaches thread input or blocks on hung apps).
-/// Returns `None` for apps that do not expose a Win32 caret (e.g. games, some Electron/WebGL views).
-pub fn get_active_text_caret_screen_pos() -> Option<POINT> {
+pub fn get_active_text_caret_anchor() -> Option<(POINT, i32)> {
     unsafe {
         let fg = GetForegroundWindow();
         if fg.0.is_null() {
@@ -202,9 +229,10 @@ pub fn get_active_text_caret_screen_pos() -> Option<POINT> {
             return None;
         }
         let rc = gui.rcCaret;
-        if rc.left == 0 && rc.top == 0 && rc.right == 0 && rc.bottom == 0 {
+        if !is_plausible_caret_rect(rc, gui.hwndCaret == fg) {
             return None;
         }
+        let caret_h = (rc.bottom - rc.top).clamp(14, 72);
         let mut pt = POINT {
             x: rc.left,
             y: rc.bottom.max(rc.top),
@@ -212,9 +240,9 @@ pub fn get_active_text_caret_screen_pos() -> Option<POINT> {
         if !ClientToScreen(gui.hwndCaret, &mut pt).as_bool() {
             return None;
         }
-        // Sanity check: caret must fall within (or closely near) the foreground window bounds
+        // Strict sanity check: caret must fall inside the foreground window bounds (tiny 16px tolerance)
         if let Some(fg_rc) = get_window_rect(fg) {
-            let pad = 64;
+            let pad = 16;
             if pt.x < fg_rc.left - pad
                 || pt.x > fg_rc.right + pad
                 || pt.y < fg_rc.top - pad
@@ -223,26 +251,39 @@ pub fn get_active_text_caret_screen_pos() -> Option<POINT> {
                 return None;
             }
         }
-        Some(pt)
+        Some((pt, caret_h))
     }
+}
+
+pub fn get_active_text_caret_screen_pos() -> Option<POINT> {
+    get_active_text_caret_anchor().map(|(pt, _)| pt)
+}
+
+/// Resolves the wakeup anchor point for `Cursor` mode: prefers active text caret if enabled and valid,
+/// returning `(anchor_pt, caret_height_px_if_caret)` and falling back cleanly to the mouse cursor.
+pub fn resolve_cursor_wakeup_anchor_ex(prefer_caret: bool) -> (POINT, Option<i32>) {
+    if prefer_caret {
+        if let Some((caret, caret_h)) = get_active_text_caret_anchor() {
+            return (caret, Some(caret_h));
+        }
+    }
+    let pt = get_cursor_pos().unwrap_or(POINT { x: 400, y: 300 });
+    (pt, None)
 }
 
 /// Resolves the wakeup anchor point for `Cursor` mode: prefers active text caret if enabled and valid,
 /// falling back cleanly with zero delay to the current mouse cursor position.
 pub fn resolve_cursor_wakeup_anchor(prefer_caret: bool) -> (POINT, bool) {
-    if prefer_caret {
-        if let Some(caret) = get_active_text_caret_screen_pos() {
-            return (caret, true);
-        }
-    }
-    let pt = get_cursor_pos().unwrap_or(POINT { x: 400, y: 300 });
-    (pt, false)
+    let (pt, ch) = resolve_cursor_wakeup_anchor_ex(prefer_caret);
+    (pt, ch.is_some())
 }
 
-/// Pure geometric placement for `Cursor` popup inside a monitor's `work_rect` with smart edge flipping
-/// and guaranteed anti-clip clamping.
-pub fn compute_cursor_popup_rect_in_bounds(
+/// Pure geometric placement for `Cursor` popup inside a monitor's `work_rect` with smart edge flipping,
+/// caret line-height preservation (so flipping upward never covers the line you're typing on),
+/// and guaranteed anti-clip clamping across mixed-DPI multi-monitor setups.
+pub fn compute_cursor_popup_rect_in_bounds_ex(
     anchor_pt: POINT,
+    caret_height_px: Option<i32>,
     mon: MonitorBounds,
     dip_w: f32,
     dip_h: f32,
@@ -259,15 +300,24 @@ pub fn compute_cursor_popup_rect_in_bounds(
     let (mut x, mut y) = if center_on_anchor {
         (anchor_pt.x - w / 2, anchor_pt.y - h / 2)
     } else {
-        let off_x = (12.0 * dpi).round() as i32;
-        let off_y = (14.0 * dpi).round() as i32;
+        let off_x = if caret_height_px.is_some() {
+            (6.0 * dpi).round() as i32
+        } else {
+            (12.0 * dpi).round() as i32
+        };
+        let off_y = if caret_height_px.is_some() {
+            (8.0 * dpi).round() as i32
+        } else {
+            (14.0 * dpi).round() as i32
+        };
         let mut px = anchor_pt.x + off_x;
         let mut py = anchor_pt.y + off_y;
         if px + w > wr.right - margin {
             px = anchor_pt.x - w - off_x;
         }
         if py + h > wr.bottom - margin {
-            py = anchor_pt.y - h - off_y;
+            let line_clear = caret_height_px.unwrap_or(0).max(0);
+            py = anchor_pt.y - line_clear - h - off_y;
         }
         (px, py)
     };
@@ -281,15 +331,42 @@ pub fn compute_cursor_popup_rect_in_bounds(
     (x, y, w, h)
 }
 
+pub fn compute_cursor_popup_rect_in_bounds(
+    anchor_pt: POINT,
+    mon: MonitorBounds,
+    dip_w: f32,
+    dip_h: f32,
+    center_on_anchor: bool,
+) -> (i32, i32, i32, i32) {
+    compute_cursor_popup_rect_in_bounds_ex(anchor_pt, None, mon, dip_w, dip_h, center_on_anchor)
+}
+
+pub fn compute_cursor_popup_rect_with_caret(
+    anchor_pt: POINT,
+    caret_height_px: Option<i32>,
+    dip_w: f32,
+    dip_h: f32,
+    center_on_anchor: bool,
+) -> (MonitorBounds, i32, i32, i32, i32) {
+    let mon = get_monitor_bounds_at_point(anchor_pt);
+    let (x, y, w, h) = compute_cursor_popup_rect_in_bounds_ex(
+        anchor_pt,
+        caret_height_px,
+        mon,
+        dip_w,
+        dip_h,
+        center_on_anchor,
+    );
+    (mon, x, y, w, h)
+}
+
 pub fn compute_cursor_popup_rect(
     anchor_pt: POINT,
     dip_w: f32,
     dip_h: f32,
     center_on_anchor: bool,
 ) -> (MonitorBounds, i32, i32, i32, i32) {
-    let mon = get_monitor_bounds_at_point(anchor_pt);
-    let (x, y, w, h) = compute_cursor_popup_rect_in_bounds(anchor_pt, mon, dip_w, dip_h, center_on_anchor);
-    (mon, x, y, w, h)
+    compute_cursor_popup_rect_with_caret(anchor_pt, None, dip_w, dip_h, center_on_anchor)
 }
 
 pub fn get_target_monitor_bounds(strategy: &str) -> MonitorBounds {
@@ -960,5 +1037,60 @@ mod tests {
             "Edit",
             &["SysListView32"]
         ));
+    }
+
+    #[test]
+    fn cursor_ga_caret_validation_and_flip_above_typing_line() {
+        // Synthetic Electron/Chromium corner stubs & huge rects MUST be rejected
+        assert!(!is_plausible_caret_rect(
+            RECT { left: 0, top: 0, right: 0, bottom: 0 },
+            false
+        ));
+        assert!(!is_plausible_caret_rect(
+            RECT { left: 0, top: 0, right: 1, bottom: 1 },
+            false
+        ));
+        assert!(!is_plausible_caret_rect(
+            RECT { left: 0, top: 0, right: 2, bottom: 20 },
+            true
+        ));
+        assert!(!is_plausible_caret_rect(
+            RECT { left: 10, top: 20, right: 600, bottom: 400 },
+            false
+        ));
+        // Real editor caret rect passes cleanly
+        assert!(is_plausible_caret_rect(
+            RECT { left: 240, top: 380, right: 242, bottom: 402 },
+            false
+        ));
+        assert!(is_plausible_caret_rect(
+            RECT { left: 120, top: 240, right: 122, bottom: 262 },
+            true
+        ));
+
+        // Flipping upward near bottom of a 150% DPI monitor clears the entire typing line (`caret_h`)
+        let mon = MonitorBounds {
+            monitor_rect: RECT { left: 0, top: 0, right: 2560, bottom: 1440 },
+            work_rect: RECT { left: 0, top: 0, right: 2560, bottom: 1380 },
+            dpi_scale_x: 1.5,
+            dpi_scale_y: 1.5,
+        };
+        let caret_bottom = POINT { x: 800, y: 1320 };
+        let caret_h = 30;
+        let (_x, y, _w, h) = compute_cursor_popup_rect_in_bounds_ex(
+            caret_bottom,
+            Some(caret_h),
+            mon,
+            360.0,
+            520.0,
+            false,
+        );
+        let caret_top = caret_bottom.y - caret_h;
+        assert!(
+            y + h <= caret_top,
+            "flipped cursor popup bottom ({}) must clear caret top ({caret_top})",
+            y + h
+        );
+        assert!(y >= mon.work_rect.top);
     }
 }

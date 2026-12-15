@@ -4,10 +4,35 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
+use chrono::{Duration as ChronoDuration, Local};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use uuid::Uuid;
 
 use crate::models::{now_iso_string, ClipboardItem, CustomTagItem, DbStats};
+use crate::pinyin_search::ParsedSearchQuery;
+
+/// Snapshot of a deleted clipboard card so a 5-second Undo (`Ctrl+Z` / Toast button)
+/// restores the row, its exact `SortOrder`, tags/pin state, and cached image bytes losslessly.
+#[derive(Debug, Clone)]
+pub struct DeletedCardBackup {
+    pub item: ClipboardItem,
+    pub sort_order: i64,
+    pub image_bytes: Option<Vec<u8>>,
+}
+
+/// Disk footprint breakdown for CopyBox's local SQLite database and managed image cache.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StorageUsageStats {
+    pub db_bytes: u64,
+    pub images_bytes: u64,
+    pub image_file_count: usize,
+}
+
+impl StorageUsageStats {
+    pub fn total_bytes(self) -> u64 {
+        self.db_bytes.saturating_add(self.images_bytes)
+    }
+}
 
 pub struct DatabaseService {
     inner: Mutex<DbInner>,
@@ -89,13 +114,22 @@ impl DatabaseService {
     ) -> rusqlite::Result<Vec<ClipboardItem>> {
         let guard = self.inner.lock().unwrap();
         let trimmed_search = search.trim();
-        let has_search = !trimmed_search.is_empty();
-        let search_lower = trimmed_search.to_lowercase();
+        let parsed_query = ParsedSearchQuery::parse(trimmed_search);
+        let has_search = !parsed_query.is_empty();
+
+        // Fast SQL-only path when search is empty OR a single pure non-ASCII literal term
+        // without structured `@app`/`#tag`/`/regex/`/`date:` filters.
+        let use_rust_filter = has_search
+            && (parsed_query.has_structured_filters()
+                || parsed_query.text_terms.len() > 1
+                || parsed_query.text_terms.iter().any(|t| {
+                    t.len() >= 2 && t.is_ascii() && t.bytes().all(|b| b.is_ascii_alphanumeric())
+                }));
 
         let mut conditions: Vec<String> = Vec::new();
         let mut bind_vals: Vec<String> = Vec::new();
 
-        if has_search {
+        if has_search && !use_rust_filter {
             let idx = bind_vals.len() + 1;
             conditions.push(format!(
                 "(Content LIKE ?{idx} OR Summary LIKE ?{idx} OR SourceApp LIKE ?{idx} OR CustomTag LIKE ?{idx} OR OcrText LIKE ?{idx})"
@@ -125,12 +159,18 @@ impl DatabaseService {
             format!("WHERE {}", conditions.join(" AND "))
         };
 
+        let sql_limit = if use_rust_filter {
+            limit.max(2000)
+        } else {
+            limit
+        };
+
         let sql = format!(
             "SELECT Id, ItemType, Content, Summary, SourceApp, SourceProcess, CreatedAt, IsPinned, CharCount, Sha256, CustomTag, OcrText
              FROM ClipboardItems
              {where_clause}
              ORDER BY IsPinned DESC, SortOrder DESC, CreatedAt DESC, Id DESC
-             LIMIT {limit}"
+             LIMIT {sql_limit}"
         );
 
         let mut stmt = guard.conn.prepare(&sql)?;
@@ -141,17 +181,33 @@ impl DatabaseService {
             read_item_row(row, &guard.storage_dir)
         })?;
 
+        let now = Local::now();
+        let search_lower = trimmed_search.to_lowercase();
         let mut out = Vec::new();
         for r in rows {
             let mut it = r?;
-            if it.is_image()
-                && has_search
-                && !it.ocr_text.trim().is_empty()
-                && it.ocr_text.to_lowercase().contains(&search_lower)
-            {
-                it.is_ocr_keyword_matched = true;
+            if use_rust_filter {
+                let (matched, ocr_hit) = parsed_query.matches_item(&it, now);
+                if !matched {
+                    continue;
+                }
+                if it.is_image() && ocr_hit {
+                    it.is_ocr_keyword_matched = true;
+                }
+                out.push(it);
+                if out.len() >= limit {
+                    break;
+                }
+            } else {
+                if it.is_image()
+                    && has_search
+                    && !it.ocr_text.trim().is_empty()
+                    && it.ocr_text.to_lowercase().contains(&search_lower)
+                {
+                    it.is_ocr_keyword_matched = true;
+                }
+                out.push(it);
             }
-            out.push(it);
         }
         Ok(out)
     }
@@ -289,6 +345,17 @@ impl DatabaseService {
         Ok(changed > 0)
     }
 
+    /// Updates ONLY the `Summary` (custom display name / note) of any card type (Text, Code,
+    /// Image, or File) without touching its `Content`, `ItemType`, `Sha256`, or image path.
+    pub fn update_item_summary(&self, id: i64, summary: &str) -> rusqlite::Result<bool> {
+        let guard = self.inner.lock().unwrap();
+        let changed = guard.conn.execute(
+            "UPDATE ClipboardItems SET Summary = ?1 WHERE Id = ?2",
+            params![summary, id],
+        )?;
+        Ok(changed > 0)
+    }
+
     /// Persists a user-reordered sequence of card IDs (in top-to-bottom display order,
     /// i.e. descending `SortOrder`) by reassigning their existing `SortOrder` slots cleanly
     /// without disturbing hidden/filtered-out items.
@@ -361,6 +428,224 @@ impl DatabaseService {
             .execute("DELETE FROM ClipboardItems WHERE Id = ?1", params![id])?;
         cleanup_orphan_images(&guard.conn, &guard.storage_dir);
         Ok(())
+    }
+
+    /// Deletes one or more items and captures lossless `DeletedCardBackup` snapshots (including
+    /// cached image PNG/WebP bytes if any) so the user can undo accidental deletion within 5s.
+    pub fn delete_items_with_backup(&self, ids: &[i64]) -> rusqlite::Result<Vec<DeletedCardBackup>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut guard = self.inner.lock().unwrap();
+        let storage_dir = guard.storage_dir.clone();
+        let mut backups = Vec::with_capacity(ids.len());
+        {
+            let mut stmt = guard.conn.prepare(
+                "SELECT Id, ItemType, Content, Summary, SourceApp, SourceProcess, CreatedAt, IsPinned, CharCount, Sha256, CustomTag, OcrText, COALESCE(SortOrder, 0)
+                 FROM ClipboardItems WHERE Id = ?1 LIMIT 1",
+            )?;
+            for &id in ids {
+                if let Some((item, sort_order)) = stmt
+                    .query_row(params![id], |row| {
+                        let it = read_item_row(row, &storage_dir)?;
+                        let so: i64 = row.get(12).unwrap_or(0);
+                        Ok((it, so))
+                    })
+                    .optional()?
+                {
+                    let image_bytes = if item.is_image() && !item.full_image_path.is_empty() {
+                        // Cap undo in-memory image snapshot at 12 MB per image to stay lightweight
+                        fs::metadata(&item.full_image_path)
+                            .ok()
+                            .filter(|m| m.len() <= 12 * 1024 * 1024)
+                            .and_then(|_| fs::read(&item.full_image_path).ok())
+                    } else {
+                        None
+                    };
+                    backups.push(DeletedCardBackup {
+                        item,
+                        sort_order,
+                        image_bytes,
+                    });
+                }
+            }
+        }
+        if backups.is_empty() {
+            return Ok(backups);
+        }
+        {
+            let tx = guard.conn.transaction()?;
+            {
+                let mut del = tx.prepare("DELETE FROM ClipboardItems WHERE Id = ?1")?;
+                for b in &backups {
+                    del.execute(params![b.item.id])?;
+                }
+            }
+            tx.commit()?;
+        }
+        cleanup_orphan_images(&guard.conn, &storage_dir);
+        Ok(backups)
+    }
+
+    /// Restores previously captured `DeletedCardBackup` snapshots back into SQLite and disk cache.
+    pub fn restore_deleted_backups(&self, backups: &[DeletedCardBackup]) -> rusqlite::Result<usize> {
+        if backups.is_empty() {
+            return Ok(0);
+        }
+        let mut guard = self.inner.lock().unwrap();
+        let storage_dir = guard.storage_dir.clone();
+        let mut restored = 0usize;
+
+        for b in backups {
+            if b.item.is_image() {
+                if let Some(ref bytes) = b.image_bytes {
+                    let target_path = storage_dir.join(&b.item.content);
+                    if !target_path.exists() {
+                        if let Some(parent) = target_path.parent() {
+                            let _ = fs::create_dir_all(parent);
+                        }
+                        let _ = fs::write(&target_path, bytes);
+                    }
+                }
+            }
+        }
+
+        let tx = guard.conn.transaction()?;
+        for b in backups {
+            let it = &b.item;
+            let n = tx.execute(
+                "INSERT OR IGNORE INTO ClipboardItems
+                 (Id, ItemType, Content, Summary, SourceApp, SourceProcess, CreatedAt, IsPinned, CharCount, Sha256, CustomTag, OcrText, SortOrder)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                params![
+                    it.id,
+                    it.item_type,
+                    it.content,
+                    it.summary,
+                    it.source_app,
+                    it.source_process,
+                    it.created_at,
+                    if it.is_pinned { 1 } else { 0 },
+                    it.char_count,
+                    it.sha256,
+                    it.custom_tag,
+                    it.ocr_text,
+                    b.sort_order,
+                ],
+            )?;
+            if n > 0 {
+                restored += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(restored)
+    }
+
+    /// Computes live disk space occupied by `clipboard.db` (+ WAL/SHM) and CopyBox-managed images.
+    pub fn get_storage_usage(&self) -> StorageUsageStats {
+        let guard = self.inner.lock().unwrap();
+        let mut db_bytes = fs::metadata(&guard.db_path).map(|m| m.len()).unwrap_or(0);
+        for suffix in ["-wal", "-shm"] {
+            let mut p = guard.db_path.as_os_str().to_os_string();
+            p.push(suffix);
+            db_bytes = db_bytes.saturating_add(fs::metadata(PathBuf::from(p)).map(|m| m.len()).unwrap_or(0));
+        }
+
+        let mut images_bytes = 0u64;
+        let mut image_file_count = 0usize;
+        let img_dir = guard.storage_dir.join("images");
+        if let Ok(rd) = fs::read_dir(&img_dir) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if !p.is_file() {
+                    continue;
+                }
+                let fname = p
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default();
+                if !is_copybox_managed_cache_image(fname) {
+                    continue;
+                }
+                image_file_count += 1;
+                if let Ok(meta) = ent.metadata() {
+                    images_bytes = images_bytes.saturating_add(meta.len());
+                }
+            }
+        }
+
+        StorageUsageStats {
+            db_bytes,
+            images_bytes,
+            image_file_count,
+        }
+    }
+
+    /// Reclaims storage by removing unpinned, untagged images older than `older_than_days`
+    /// (plus any orphaned CopyBox-managed cache files). Strictly protects pinned & tagged items
+    /// and never touches non-CopyBox user files.
+    pub fn clean_old_unpinned_images(&self, older_than_days: i64) -> rusqlite::Result<(usize, u64)> {
+        let before = self.get_storage_usage();
+        let guard = self.inner.lock().unwrap();
+        let cutoff = (Local::now() - ChronoDuration::days(older_than_days.max(0)))
+            .format("%Y-%m-%dT%H:%M:%S")
+            .to_string();
+
+        // Capture candidate relative image paths before deleting their rows so we can reclaim
+        // unreferenced managed cache files immediately (without waiting for the 15s grace cutoff).
+        let candidate_paths: Vec<String> = {
+            let mut stmt = guard.conn.prepare(
+                "SELECT Content FROM ClipboardItems
+                 WHERE ItemType = 'Image'
+                   AND IsPinned = 0
+                   AND (CustomTag IS NULL OR CustomTag = '')
+                   AND CreatedAt < ?1",
+            )?;
+            let rows = stmt.query_map(params![&cutoff], |r| r.get::<_, String>(0))?;
+            rows.filter_map(Result::ok).collect()
+        };
+
+        let deleted_rows = guard.conn.execute(
+            "DELETE FROM ClipboardItems
+             WHERE ItemType = 'Image'
+               AND IsPinned = 0
+               AND (CustomTag IS NULL OR CustomTag = '')
+               AND CreatedAt < ?1",
+            params![cutoff],
+        )?;
+
+        if deleted_rows > 0 {
+            let mut still_referenced: HashSet<String> = HashSet::new();
+            if let Ok(mut stmt) = guard
+                .conn
+                .prepare("SELECT Content FROM ClipboardItems WHERE ItemType = 'Image'")
+            {
+                if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+                    for rel in rows.flatten() {
+                        if let Some(fname) = Path::new(&rel).file_name() {
+                            still_referenced.insert(fname.to_string_lossy().to_ascii_lowercase());
+                        }
+                    }
+                }
+            }
+            for rel in candidate_paths {
+                let p = guard.storage_dir.join(&rel);
+                if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
+                    if is_copybox_managed_cache_image(fname)
+                        && !still_referenced.contains(&fname.to_ascii_lowercase())
+                    {
+                        let _ = fs::remove_file(&p);
+                    }
+                }
+            }
+            let _ = guard.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        }
+        cleanup_orphan_images(&guard.conn, &guard.storage_dir);
+        drop(guard);
+
+        let after = self.get_storage_usage();
+        let freed = before.total_bytes().saturating_sub(after.total_bytes());
+        Ok((deleted_rows, freed))
     }
 
     pub fn clear_all(&self) -> rusqlite::Result<()> {

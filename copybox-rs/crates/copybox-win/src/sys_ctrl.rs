@@ -153,6 +153,31 @@ pub fn set_screen_brightness(percent: i32) {
     }
 }
 
+/// Queries Windows' current app theme preference (`HKCU\...\Personalize\AppsUseLightTheme`).
+/// Returns `true` for Light theme, `false` for Dark theme (or when key is absent).
+pub fn is_windows_apps_light_theme() -> bool {
+    unsafe {
+        let subkey = w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey, 0, KEY_READ, &mut hkey).is_err() {
+            return false;
+        }
+        let mut val = 0u32;
+        let mut sz = size_of::<u32>() as u32;
+        let ok = RegQueryValueExW(
+            hkey,
+            w!("AppsUseLightTheme"),
+            None,
+            None,
+            Some(&mut val as *mut u32 as *mut u8),
+            Some(&mut sz),
+        )
+        .is_ok();
+        let _ = RegCloseKey(hkey);
+        ok && val != 0
+    }
+}
+
 /// Toggle Windows Light/Dark mode in HKCU Personalize; returns true if switched to Dark.
 pub fn toggle_windows_theme() -> Option<bool> {
     unsafe {

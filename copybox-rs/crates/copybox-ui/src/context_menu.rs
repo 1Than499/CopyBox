@@ -4,6 +4,9 @@ use copybox_core::card_meta::analyze_card_meta;
 use copybox_core::i18n::{tr, tr_fmt1};
 use copybox_core::models::{ClipboardItem, CustomTagItem};
 use copybox_core::sensitive::inspect_and_mask;
+use copybox_core::text_transform::{
+    convert_markdown_excel_table, convert_timestamp, text_contains_http_url, TextTransformKind,
+};
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL};
@@ -23,11 +26,13 @@ pub enum CardMenuChoice {
     Copy,
     PastePlain,
     Edit,
+    Rename,
     OpenUrl,
     OpenFile,
     RevealInExplorer,
     CopyFilePath,
     FormatJson,
+    Transform(TextTransformKind),
     PinScreen,
     ExtractOcr,
     ToggleMask,
@@ -55,6 +60,18 @@ const CMD_OPEN_FILE: u32 = 1013;
 const CMD_REVEAL_FILE: u32 = 1014;
 const CMD_COPY_FILE_PATH: u32 = 1015;
 const CMD_EDIT: u32 = 1016;
+const CMD_RENAME: u32 = 1017;
+const CMD_TF_CLEAN_URL: u32 = 1020;
+const CMD_TF_MERGE_PDF: u32 = 1021;
+const CMD_TF_DEDUP_LINES: u32 = 1022;
+const CMD_TF_SORT_LINES: u32 = 1023;
+const CMD_TF_TIMESTAMP: u32 = 1024;
+const CMD_TF_URL_CODEC: u32 = 1025;
+const CMD_TF_BASE64: u32 = 1026;
+const CMD_TF_MD_EXCEL: u32 = 1027;
+const CMD_TF_COLOR_HEX: u32 = 1028;
+const CMD_TF_COLOR_RGB: u32 = 1029;
+const CMD_TF_COLOR_HSL: u32 = 1030;
 const CMD_TAG_BASE: u32 = 2000;
 
 fn to_wide(s: &str) -> Vec<u16> {
@@ -91,6 +108,7 @@ pub fn show_card_context_menu(
             add(CMD_PASTE_PLAIN, tr(lang, "MenuPastePlainText"));
             add(CMD_EDIT, tr(lang, "MenuEditCard"));
         }
+        add(CMD_RENAME, tr(lang, "MenuRenameCard"));
         if item.is_file() {
             add(CMD_COPY_FILE_PATH, tr(lang, "MenuCopyFilePath"));
             add(CMD_OPEN_FILE, tr(lang, "MenuOpenFile"));
@@ -101,6 +119,74 @@ pub fn show_card_context_menu(
         }
         if meta.is_json {
             add(CMD_FORMAT_JSON, tr(lang, "MenuFormatJson"));
+        }
+        if !item.is_image() && !item.is_file() {
+            if let Ok(tf_sub) = CreatePopupMenu() {
+                let add_tf = |id: u32, text: &str| {
+                    let w = to_wide(text);
+                    let _ = AppendMenuW(tf_sub, MF_STRING, id as usize, PCWSTR(w.as_ptr()));
+                };
+                let sep_tf = || {
+                    let _ = AppendMenuW(tf_sub, MF_SEPARATOR, 0, PCWSTR::null());
+                };
+
+                let has_url = text_contains_http_url(&item.content);
+                let has_nl = item.content.contains('\n');
+                let has_ts = convert_timestamp(&item.content).is_some();
+                let has_tbl = convert_markdown_excel_table(&item.content).is_some();
+                let has_color = meta.color_swatch.is_some();
+
+                let mut added_top = false;
+                if has_url {
+                    add_tf(CMD_TF_CLEAN_URL, tr(lang, "TransformCleanUrl"));
+                    added_top = true;
+                }
+                if has_color {
+                    add_tf(CMD_TF_COLOR_HEX, tr(lang, "TransformColorHex"));
+                    add_tf(CMD_TF_COLOR_RGB, tr(lang, "TransformColorRgb"));
+                    add_tf(CMD_TF_COLOR_HSL, tr(lang, "TransformColorHsl"));
+                    added_top = true;
+                }
+                if has_ts {
+                    add_tf(CMD_TF_TIMESTAMP, tr(lang, "TransformTimestamp"));
+                    added_top = true;
+                }
+                if has_tbl {
+                    add_tf(CMD_TF_MD_EXCEL, tr(lang, "TransformMdExcel"));
+                    added_top = true;
+                }
+                if has_nl {
+                    add_tf(CMD_TF_MERGE_PDF, tr(lang, "TransformMergePdf"));
+                    add_tf(CMD_TF_DEDUP_LINES, tr(lang, "TransformDedupLines"));
+                    add_tf(CMD_TF_SORT_LINES, tr(lang, "TransformSortLines"));
+                    added_top = true;
+                }
+                if added_top {
+                    sep_tf();
+                }
+                if !has_url {
+                    add_tf(CMD_TF_CLEAN_URL, tr(lang, "TransformCleanUrl"));
+                }
+                if !has_nl {
+                    add_tf(CMD_TF_MERGE_PDF, tr(lang, "TransformMergePdf"));
+                }
+                add_tf(CMD_TF_URL_CODEC, tr(lang, "TransformUrlCodec"));
+                add_tf(CMD_TF_BASE64, tr(lang, "TransformBase64"));
+                if !has_ts {
+                    add_tf(CMD_TF_TIMESTAMP, tr(lang, "TransformTimestamp"));
+                }
+                if !has_tbl {
+                    add_tf(CMD_TF_MD_EXCEL, tr(lang, "TransformMdExcel"));
+                }
+
+                let tf_title = to_wide(tr(lang, "MenuTransformSub"));
+                let _ = AppendMenuW(
+                    hmenu,
+                    MF_POPUP,
+                    tf_sub.0 as usize,
+                    PCWSTR(tf_title.as_ptr()),
+                );
+            }
         }
         if item.is_image() {
             add(CMD_PIN_SCREEN, tr(lang, "MenuPinScreen"));
@@ -187,11 +273,23 @@ pub fn show_card_context_menu(
             CMD_COPY => Some(CardMenuChoice::Copy),
             CMD_PASTE_PLAIN => Some(CardMenuChoice::PastePlain),
             CMD_EDIT => Some(CardMenuChoice::Edit),
+            CMD_RENAME => Some(CardMenuChoice::Rename),
             CMD_OPEN_URL => Some(CardMenuChoice::OpenUrl),
             CMD_OPEN_FILE => Some(CardMenuChoice::OpenFile),
             CMD_REVEAL_FILE => Some(CardMenuChoice::RevealInExplorer),
             CMD_COPY_FILE_PATH => Some(CardMenuChoice::CopyFilePath),
             CMD_FORMAT_JSON => Some(CardMenuChoice::FormatJson),
+            CMD_TF_CLEAN_URL => Some(CardMenuChoice::Transform(TextTransformKind::CleanUrlTracking)),
+            CMD_TF_MERGE_PDF => Some(CardMenuChoice::Transform(TextTransformKind::MergePdfLines)),
+            CMD_TF_DEDUP_LINES => Some(CardMenuChoice::Transform(TextTransformKind::DedupLines)),
+            CMD_TF_SORT_LINES => Some(CardMenuChoice::Transform(TextTransformKind::SortLines)),
+            CMD_TF_TIMESTAMP => Some(CardMenuChoice::Transform(TextTransformKind::ConvertTimestamp)),
+            CMD_TF_URL_CODEC => Some(CardMenuChoice::Transform(TextTransformKind::UrlEncodeDecode)),
+            CMD_TF_BASE64 => Some(CardMenuChoice::Transform(TextTransformKind::Base64EncodeDecode)),
+            CMD_TF_MD_EXCEL => Some(CardMenuChoice::Transform(TextTransformKind::MarkdownExcelTable)),
+            CMD_TF_COLOR_HEX => Some(CardMenuChoice::Transform(TextTransformKind::ColorToHex)),
+            CMD_TF_COLOR_RGB => Some(CardMenuChoice::Transform(TextTransformKind::ColorToRgb)),
+            CMD_TF_COLOR_HSL => Some(CardMenuChoice::Transform(TextTransformKind::ColorToHsl)),
             CMD_PIN_SCREEN => Some(CardMenuChoice::PinScreen),
             CMD_OCR => Some(CardMenuChoice::ExtractOcr),
             CMD_TOGGLE_MASK => Some(CardMenuChoice::ToggleMask),

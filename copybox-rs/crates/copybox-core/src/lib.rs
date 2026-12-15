@@ -1,4 +1,4 @@
-pub const APP_VERSION: &str = "4.9.4";
+pub const APP_VERSION: &str = "4.9.5";
 pub const GITHUB_REPO_URL: &str = "https://github.com/1Than499/CopyBox";
 pub const GITHUB_RELEASES_URL: &str = "https://github.com/1Than499/CopyBox/releases";
 
@@ -10,11 +10,13 @@ pub mod lan_crypto;
 pub mod lan_sync;
 pub mod macros;
 pub mod models;
+pub mod pinyin_search;
 pub mod profile_backup;
 pub mod qrcode;
 pub mod queue;
 pub mod sensitive;
 pub mod settings;
+pub mod text_transform;
 pub mod theme;
 
 #[cfg(test)]
@@ -461,5 +463,481 @@ mod tests {
         assert!(!is_copybox_managed_cache_image("shortcut.lnk"));
         assert!(!is_copybox_managed_cache_image(&format!("{sha64}.jpg")));
         assert!(!is_copybox_managed_cache_image(&format!("{sha64}.txt")));
+    }
+
+    #[test]
+    fn test_dynamic_tray_tooltip_and_toggle_hotkey_display_v495() {
+        use hotkeys::{
+            format_already_running_msg, format_toggle_hotkey_display, format_tray_tooltip,
+            set_binding, HotkeyAction,
+        };
+        use models::AppSettings;
+
+        let mut s = AppSettings::default();
+        assert_eq!(format_toggle_hotkey_display(&s), "Alt+V");
+        assert_eq!(
+            format_tray_tooltip("zh-CN", &s, false, 0, false),
+            "CopyBox (Alt+V)"
+        );
+
+        // User changes main toggle shortcut to Ctrl+~ (VK_OEM_3 -> canonical "Ctrl+`")
+        set_binding(&mut s, HotkeyAction::ToggleWindow, "Ctrl+~");
+        assert_eq!(format_toggle_hotkey_display(&s), "Ctrl+`");
+        let tip = format_tray_tooltip("zh-CN", &s, false, 0, false);
+        assert_eq!(tip, "CopyBox (Ctrl+`)");
+        assert!(!tip.contains("Alt+V"));
+
+        let already_zh = format_already_running_msg("zh-CN", &s);
+        assert!(already_zh.contains("Ctrl+`"));
+        assert!(!already_zh.contains("Alt+V"));
+
+        // Paused state includes live shortcut in both locales
+        assert_eq!(
+            format_tray_tooltip("zh-CN", &s, false, 0, true),
+            "CopyBox (已暂停 · Ctrl+`)"
+        );
+        assert_eq!(
+            format_tray_tooltip("en-US", &s, false, 0, true),
+            "CopyBox (Paused · Ctrl+`)"
+        );
+
+        // Combined with Win+V takeover
+        s.takeover_win_v = true;
+        assert_eq!(
+            format_tray_tooltip("zh-CN", &s, false, 0, false),
+            "CopyBox (Win+V · Ctrl+`)"
+        );
+
+        // Unbound main hotkey without Win+V falls back cleanly (never stale Alt+V)
+        s.takeover_win_v = false;
+        set_binding(&mut s, HotkeyAction::ToggleWindow, "");
+        assert_eq!(format_toggle_hotkey_display(&s), "");
+        assert_eq!(format_tray_tooltip("zh-CN", &s, false, 0, false), "CopyBox");
+        assert!(!format_already_running_msg("en-US", &s).contains("Alt+V"));
+
+        // External batch active overrides tooltip with live batch count
+        let batch_tip = format_tray_tooltip("zh-CN", &s, true, 3, false);
+        assert!(batch_tip.contains('3'));
+    }
+
+    #[test]
+    fn test_universal_card_rename_and_summary_search_v495() {
+        let dir = temp_dir("rename_v495");
+        let db = DatabaseService::open(&dir).unwrap();
+
+        let mut text_it = ClipboardItem {
+            item_type: "Text".to_string(),
+            content: "税号 91110105MA00ABC123 招商银行北京分行".to_string(),
+            summary: "税号 91110105MA00ABC123 招商银行北京分行".to_string(),
+            sha256: "txt_sha_v495".to_string(),
+            ..Default::default()
+        };
+        let mut img_it = ClipboardItem {
+            item_type: "Image".to_string(),
+            content: "images\\fake_qr.png".to_string(),
+            summary: "[截图/图片] 640 × 640 px".to_string(),
+            sha256: "img_sha_v495".to_string(),
+            ..Default::default()
+        };
+        let mut file_it = ClipboardItem {
+            item_type: "File".to_string(),
+            content: "D:\\work\\final_v3_2026.pptx".to_string(),
+            summary: "[文件] final_v3_2026.pptx".to_string(),
+            sha256: "file_sha_v495".to_string(),
+            ..Default::default()
+        };
+        db.insert_item(&mut text_it).unwrap();
+        db.insert_item(&mut img_it).unwrap();
+        db.insert_item(&mut file_it).unwrap();
+
+        // Auto-generated summaries must NOT be misidentified as custom names
+        assert_eq!(text_it.custom_title(), None);
+        assert_eq!(img_it.custom_title(), None);
+        assert_eq!(file_it.custom_title(), None);
+
+        // Rename ALL three card types via update_item_summary
+        assert!(db.update_item_summary(text_it.id, "公司发票抬头").unwrap());
+        assert!(db.update_item_summary(img_it.id, "微信收款码").unwrap());
+        assert!(db.update_item_summary(file_it.id, "年度述职终版PPT").unwrap());
+
+        let t2 = db.get_item_by_id(text_it.id).unwrap().unwrap();
+        let i2 = db.get_item_by_id(img_it.id).unwrap().unwrap();
+        let f2 = db.get_item_by_id(file_it.id).unwrap().unwrap();
+
+        assert_eq!(t2.custom_title(), Some("公司发票抬头"));
+        assert_eq!(i2.custom_title(), Some("微信收款码"));
+        assert_eq!(f2.custom_title(), Some("年度述职终版PPT"));
+        // Content and ItemType must remain 100% intact
+        assert_eq!(i2.item_type, "Image");
+        assert_eq!(i2.content, "images\\fake_qr.png");
+        assert_eq!(f2.item_type, "File");
+        assert_eq!(f2.content, "D:\\work\\final_v3_2026.pptx");
+
+        // Search directly hits custom names across Text, Image, AND File cards
+        let hit_img = db.get_recent_items("收款码", "all", 20).unwrap();
+        assert_eq!(hit_img.len(), 1);
+        assert_eq!(hit_img[0].id, img_it.id);
+
+        let hit_file = db.get_recent_items("述职终版", "all", 20).unwrap();
+        assert_eq!(hit_file.len(), 1);
+        assert_eq!(hit_file[0].id, file_it.id);
+
+        let hit_text = db.get_recent_items("发票抬头", "all", 20).unwrap();
+        assert_eq!(hit_text.len(), 1);
+        assert_eq!(hit_text[0].id, text_it.id);
+
+        // Queue preview also surfaces custom names on Image and File items
+        assert_eq!(queue::format_queue_preview(&i2, true, 30), "[图] 微信收款码");
+        assert_eq!(queue::format_queue_preview(&f2, true, 30), "年度述职终版PPT");
+
+        // Restoring default auto-summary clears custom_title cleanly
+        let reset_img = i2.default_auto_summary();
+        let reset_file = f2.default_auto_summary();
+        db.update_item_summary(i2.id, &reset_img).unwrap();
+        db.update_item_summary(f2.id, &reset_file).unwrap();
+        assert_eq!(db.get_item_by_id(i2.id).unwrap().unwrap().custom_title(), None);
+        assert_eq!(db.get_item_by_id(f2.id).unwrap().unwrap().custom_title(), None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_pinyin_initials_and_quick_search_syntax_route_a() {
+        use chrono::{Duration, Local};
+        use pinyin_search::{extract_highlight_keyword, matches_pinyin_initials};
+
+        // Direct Pinyin initials (Simplified, Traditional, & polyphones!)
+        assert!(matches_pinyin_initials("季度预算审批表", "jdys"));
+        assert!(matches_pinyin_initials("微信收款码", "wxskm"));
+        assert!(matches_pinyin_initials("瀏覽器截圖", "llqjt"));
+        assert!(matches_pinyin_initials("重庆分公司", "cq"));
+        assert!(matches_pinyin_initials("重庆分公司", "zq"));
+        assert!(matches_pinyin_initials("招商银行北京分行", "zsyh"));
+        assert!(matches_pinyin_initials("招商银行北京分行", "zsyx"));
+        assert!(!matches_pinyin_initials("季度预算审批表", "zzzz"));
+
+        let dir = temp_dir("pinyin_route_a");
+        let db = DatabaseService::open(&dir).unwrap();
+
+        let now = Local::now();
+        let old_dt = (now - Duration::days(20))
+            .format("%Y-%m-%dT%H:%M:%S")
+            .to_string();
+
+        let mut c1 = ClipboardItem {
+            item_type: "Text".to_string(),
+            content: "2026年第四季度预算审批表请查收 13800138000".to_string(),
+            summary: "季度预算审批表".to_string(),
+            source_app: "WeChat".to_string(),
+            source_process: "WeChat".to_string(),
+            custom_tag: "财务工作".to_string(),
+            sha256: "py1".to_string(),
+            ..Default::default()
+        };
+        let mut c2 = ClipboardItem {
+            item_type: "Image".to_string(),
+            content: "images\\a.png".to_string(),
+            summary: "微信收款码".to_string(),
+            source_app: "微信".to_string(),
+            source_process: "WeChat".to_string(),
+            custom_tag: "常用".to_string(),
+            created_at: old_dt,
+            sha256: "py2".to_string(),
+            ..Default::default()
+        };
+        let mut c3 = ClipboardItem {
+            item_type: "Code".to_string(),
+            content: "fn main() { println!(\"hello\"); }".to_string(),
+            summary: "[代码] fn main()".to_string(),
+            source_app: "VS Code".to_string(),
+            source_process: "Code".to_string(),
+            custom_tag: "开发".to_string(),
+            sha256: "py3".to_string(),
+            ..Default::default()
+        };
+        db.insert_item(&mut c1).unwrap();
+        db.insert_item(&mut c2).unwrap();
+        db.insert_item(&mut c3).unwrap();
+
+        // 1. Pinyin initials search hits Chinese content & renamed Image cards
+        let r_jdys = db.get_recent_items("jdys", "all", 20).unwrap();
+        assert_eq!(r_jdys.len(), 1);
+        assert_eq!(r_jdys[0].id, c1.id);
+
+        let r_skm = db.get_recent_items("wxskm", "all", 20).unwrap();
+        assert_eq!(r_skm.len(), 1);
+        assert_eq!(r_skm[0].id, c2.id);
+
+        // 2. @app + Pinyin combo
+        let r_app = db.get_recent_items("@wechat jdys", "all", 20).unwrap();
+        assert_eq!(r_app.len(), 1);
+        assert_eq!(r_app[0].id, c1.id);
+
+        let r_app_py = db.get_recent_items("@wx", "all", 20).unwrap();
+        assert_eq!(r_app_py.len(), 1);
+        assert_eq!(r_app_py[0].id, c2.id);
+
+        // 3. #tag (direct & Pinyin)
+        let r_tag = db.get_recent_items("#cwgz", "all", 20).unwrap();
+        assert_eq!(r_tag.len(), 1);
+        assert_eq!(r_tag[0].id, c1.id);
+
+        // 4. /regex/ search
+        let r_re = db.get_recent_items("/138\\d{8}/", "all", 20).unwrap();
+        assert_eq!(r_re.len(), 1);
+        assert_eq!(r_re[0].id, c1.id);
+
+        // 5. Date shortcuts (@today / date:7d) exclude 20-day-old item
+        let r_today = db.get_recent_items("@today", "all", 20).unwrap();
+        assert!(r_today.iter().any(|x| x.id == c1.id));
+        assert!(!r_today.iter().any(|x| x.id == c2.id));
+
+        assert_eq!(extract_highlight_keyword("@wechat #财务 预算"), "预算");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_text_transforms_all_route_a() {
+        use text_transform::{apply_text_transform, TextTransformKind as K};
+
+        // 1. URL tracking params stripped while preserving functional params
+        let bili = "https://www.bilibili.com/video/BV1xx411c7mD?p=2&spm_id_from=333.1007&vd_source=abc123&buvid=xyz";
+        assert_eq!(
+            apply_text_transform(bili, K::CleanUrlTracking).as_deref(),
+            Some("https://www.bilibili.com/video/BV1xx411c7mD?p=2")
+        );
+        let embedded = "看这个链接 https://example.com/item?id=99&utm_source=wechat&utm_medium=social 很不错";
+        assert_eq!(
+            apply_text_transform(embedded, K::CleanUrlTracking).as_deref(),
+            Some("看这个链接 https://example.com/item?id=99 很不错")
+        );
+
+        // 2. PDF broken lines merged smartly (CJK no space, Latin space, de-hyphenate, keep paragraphs & lists)
+        let pdf = "这是一段从PDF\n复制出来的中文\n\nThis is a broken\nalgo-\nrithm line.\n- item 1\n- item 2";
+        assert_eq!(
+            apply_text_transform(pdf, K::MergePdfLines).as_deref(),
+            Some("这是一段从PDF复制出来的中文\n\nThis is a broken algorithm line.\n- item 1\n- item 2")
+        );
+
+        // 3. Dedup & Sort lines
+        assert_eq!(
+            apply_text_transform("b\na\nb\nc\na", K::DedupLines).as_deref(),
+            Some("b\na\nc")
+        );
+        assert_eq!(
+            apply_text_transform("banana\napple\ncherry", K::SortLines).as_deref(),
+            Some("apple\nbanana\ncherry")
+        );
+
+        // 4. Timestamp <-> Date round-trip
+        let date_str = apply_text_transform("1700000000", K::ConvertTimestamp).unwrap();
+        assert_eq!(date_str.len(), 19);
+        assert_eq!(
+            apply_text_transform(&date_str, K::ConvertTimestamp).as_deref(),
+            Some("1700000000")
+        );
+
+        // 5. URL & Base64 round-trips
+        let url_enc = apply_text_transform("CopyBox 剪贴板", K::UrlEncodeDecode).unwrap();
+        assert!(url_enc.contains("%20"));
+        assert_eq!(
+            apply_text_transform(&url_enc, K::UrlEncodeDecode).as_deref(),
+            Some("CopyBox 剪贴板")
+        );
+
+        let b64_enc = apply_text_transform("hello CopyBox 4.9.5", K::Base64EncodeDecode).unwrap();
+        assert_eq!(
+            apply_text_transform(&b64_enc, K::Base64EncodeDecode).as_deref(),
+            Some("hello CopyBox 4.9.5")
+        );
+
+        // 6. Excel TSV <-> Markdown Table round-trip
+        let tsv = "姓名\t部门\t分数\n张三\t研发\t98\n李四\t设计\t95";
+        let md = apply_text_transform(tsv, K::MarkdownExcelTable).unwrap();
+        assert!(md.contains("| 姓名 | 部门 | 分数 |"));
+        assert!(md.contains("| --- | --- | --- |"));
+        assert_eq!(
+            apply_text_transform(&md, K::MarkdownExcelTable).as_deref(),
+            Some(tsv)
+        );
+
+        // 7. Color HEX / RGB / HSL conversions
+        assert_eq!(
+            apply_text_transform("#2563eb", K::ColorToHex).as_deref(),
+            Some("#2563EB")
+        );
+        assert_eq!(
+            apply_text_transform("#2563eb", K::ColorToRgb).as_deref(),
+            Some("rgb(37, 99, 235)")
+        );
+        assert_eq!(
+            apply_text_transform("#2563eb", K::ColorToHsl).as_deref(),
+            Some("hsl(221, 83%, 53%)")
+        );
+    }
+
+    #[test]
+    fn test_delete_undo_backup_and_storage_usage_panel_route_a() {
+        use chrono::{Duration, Local};
+
+        let dir = temp_dir("undo_storage_route_a");
+        let img_dir = dir.join("images");
+        fs::create_dir_all(&img_dir).unwrap();
+
+        let db = DatabaseService::open(&dir).unwrap();
+
+        let sha_keep = "a".repeat(64);
+        let sha_old = "b".repeat(64);
+        let keep_png = img_dir.join(format!("{sha_keep}.png"));
+        let old_png = img_dir.join(format!("{sha_old}.png"));
+        let personal_jpg = img_dir.join("family_photo.jpg");
+        fs::write(&keep_png, vec![0x89u8; 4096]).unwrap();
+        fs::write(&old_png, vec![0x77u8; 8192]).unwrap();
+        fs::write(&personal_jpg, vec![0x55u8; 2048]).unwrap();
+
+        let mut pinned_img = ClipboardItem {
+            item_type: "Image".to_string(),
+            content: format!("images\\{sha_keep}.png"),
+            summary: "置顶收款码".to_string(),
+            is_pinned: true,
+            created_at: (Local::now() - Duration::days(40))
+                .format("%Y-%m-%dT%H:%M:%S")
+                .to_string(),
+            sha256: sha_keep.clone(),
+            ..Default::default()
+        };
+        let mut old_img = ClipboardItem {
+            item_type: "Image".to_string(),
+            content: format!("images\\{sha_old}.png"),
+            summary: "[截图/图片] 800 × 600 px".to_string(),
+            is_pinned: false,
+            created_at: (Local::now() - Duration::days(30))
+                .format("%Y-%m-%dT%H:%M:%S")
+                .to_string(),
+            sha256: sha_old.clone(),
+            ..Default::default()
+        };
+        db.insert_item(&mut pinned_img).unwrap();
+        db.insert_item(&mut old_img).unwrap();
+
+        // Storage usage counts ONLY CopyBox-managed cache images, ignoring personal files
+        let usage = db.get_storage_usage();
+        assert_eq!(usage.image_file_count, 2);
+        assert_eq!(usage.images_bytes, 4096 + 8192);
+        assert!(usage.db_bytes > 0);
+
+        // Delete with backup -> verify gone (simulate >15s orphan GC removing PNG) -> Undo restore -> verify DB row AND PNG bytes restored!
+        let backups = db.delete_items_with_backup(&[pinned_img.id]).unwrap();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(backups[0].image_bytes.as_ref().map(Vec::len), Some(4096));
+        assert!(db.get_item_by_id(pinned_img.id).unwrap().is_none());
+        let _ = fs::remove_file(&keep_png);
+        assert!(!keep_png.exists());
+
+        let restored = db.restore_deleted_backups(&backups).unwrap();
+        assert_eq!(restored, 1);
+        let back = db.get_item_by_id(pinned_img.id).unwrap().unwrap();
+        assert_eq!(back.summary, "置顶收款码");
+        assert!(back.is_pinned);
+        assert!(keep_png.exists());
+        assert_eq!(fs::read(&keep_png).unwrap().len(), 4096);
+
+        // Clean 14d+ unpinned images: removes old_img, strictly keeps pinned_img AND personal family_photo.jpg!
+        let (removed, freed) = db.clean_old_unpinned_images(14).unwrap();
+        assert_eq!(removed, 1);
+        assert!(freed >= 8192);
+        assert!(db.get_item_by_id(old_img.id).unwrap().is_none());
+        assert!(!old_png.exists());
+        assert!(db.get_item_by_id(pinned_img.id).unwrap().is_some());
+        assert!(keep_png.exists());
+        assert!(personal_jpg.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_follow_system_theme_resolution_route_a() {
+        use theme::{get_spec_with_system, is_light_theme_with_system};
+
+        assert!(is_light_theme_with_system("System", true));
+        assert!(get_spec_with_system("System", true).is_light);
+        assert!(!is_light_theme_with_system("System", false));
+        assert!(!get_spec_with_system("System", false).is_light);
+
+        // Explicit themes ignore system light/dark flag
+        assert!(!is_light_theme_with_system("Dark", true));
+        assert!(is_light_theme_with_system("Light", false));
+        assert!(!is_light_theme_with_system("Aurora", true));
+    }
+
+    #[test]
+    fn test_extract_existing_local_file_paths_for_file_cards() {
+        use card_meta::{extract_existing_local_file_paths, parse_local_file_path_candidates};
+
+        let dir = temp_dir("text_file_paths");
+        let sub = dir.join("sub folder");
+        fs::create_dir_all(&sub).unwrap();
+        let f1 = sub.join("report 2026.pdf");
+        let f2 = dir.join("diagram.png");
+        fs::write(&f1, b"%PDF-1.4").unwrap();
+        fs::write(&f2, b"\x89PNG").unwrap();
+
+        let p1 = f1.to_string_lossy().into_owned();
+        let p2 = f2.to_string_lossy().into_owned();
+        let sub_s = sub.to_string_lossy().into_owned();
+
+        // 1. Explorer Ctrl+Shift+C double-quoted single file
+        assert_eq!(
+            extract_existing_local_file_paths(&format!("\"{p1}\"")),
+            Some(vec![p1.clone()])
+        );
+        // 2. Multi-line quoted file list
+        assert_eq!(
+            extract_existing_local_file_paths(&format!("\"{p1}\"\r\n\"{p2}\"")),
+            Some(vec![p1.clone(), p2.clone()])
+        );
+        // 3. Forward-slash path (VS Code / Git Bash / Python) normalized to backslashes
+        let fwd = p2.replace('\\', "/");
+        assert_eq!(
+            extract_existing_local_file_paths(&fwd),
+            Some(vec![p2.clone()])
+        );
+        // 4. file:/// URI with %20 space encoding
+        let uri = format!("file:///{}", p1.replace('\\', "/").replace(' ', "%20"));
+        assert_eq!(
+            extract_existing_local_file_paths(&uri),
+            Some(vec![p1.clone()])
+        );
+        // 5. Existing local folder (with trailing slash stripped)
+        assert_eq!(
+            extract_existing_local_file_paths(&format!("{sub_s}\\")),
+            Some(vec![sub_s.clone()])
+        );
+
+        // 6. Strict false-positive guards: nonexistent files, UNC shares, URLs, commands, mixed text
+        let fake = dir.join("does_not_exist.txt");
+        assert_eq!(
+            extract_existing_local_file_paths(&fake.to_string_lossy()),
+            None
+        );
+        assert_eq!(
+            parse_local_file_path_candidates(r"\\192.168.1.10\share\secret.pdf"),
+            None
+        );
+        assert_eq!(
+            parse_local_file_path_candidates("https://example.com/a.pdf"),
+            None
+        );
+        assert_eq!(
+            parse_local_file_path_candidates(&format!("cd {sub_s}")),
+            None
+        );
+        assert_eq!(
+            extract_existing_local_file_paths(&format!("{p1}\nnot a file path")),
+            None
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

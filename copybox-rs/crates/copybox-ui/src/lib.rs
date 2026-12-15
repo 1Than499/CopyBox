@@ -1958,4 +1958,381 @@ mod tests {
             CoUninitialize();
         }
     }
+
+    #[test]
+    fn test_compact_list_mode_and_rename_overlay_v495() {
+        let _mem_guard = TEST_MEM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use crate::gfx::{LayeredSurface, ThumbCache};
+        use crate::state::{ActiveOverlay, FocusedField, UiAction};
+        use copybox_core::hotkeys::{set_binding, HotkeyAction};
+
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        {
+            let tmp_dir = std::env::temp_dir()
+                .join(format!("copybox_ui_v495_compact_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            let _ = std::fs::create_dir_all(&tmp_dir);
+            let db = Arc::new(DatabaseService::open(&tmp_dir).unwrap());
+            let _ = db.add_custom_tag("工作", "#");
+
+            // Seed 24 diverse items (pinned text, renamed image, renamed file, URL, code, color, regular items)
+            let sample_file = tmp_dir.join("Q4_Roadmap_Final.pdf");
+            let _ = std::fs::write(&sample_file, b"%PDF-1.4 sample");
+
+            for i in 0..24 {
+                let mut it = if i == 0 {
+                    ClipboardItem {
+                        item_type: "Text".to_string(),
+                        content: "税号 91110105MA00ABC123 · 开户行：招商银行北京分行".to_string(),
+                        summary: "公司发票抬头".to_string(),
+                        source_app: "WeChat".to_string(),
+                        is_pinned: true,
+                        custom_tag: "工作".to_string(),
+                        sha256: format!("v495_sha_{i}"),
+                        ..Default::default()
+                    }
+                } else if i == 1 {
+                    ClipboardItem {
+                        item_type: "Image".to_string(),
+                        content: "images\\qr.png".to_string(),
+                        summary: "微信收款码".to_string(),
+                        source_app: "SnippingTool".to_string(),
+                        is_pinned: true,
+                        sha256: format!("v495_sha_{i}"),
+                        ..Default::default()
+                    }
+                } else if i == 2 {
+                    ClipboardItem {
+                        item_type: "File".to_string(),
+                        content: sample_file.to_string_lossy().into_owned(),
+                        summary: "年度产品立项方案".to_string(),
+                        source_app: "Explorer".to_string(),
+                        sha256: format!("v495_sha_{i}"),
+                        ..Default::default()
+                    }
+                } else if i == 3 {
+                    ClipboardItem {
+                        item_type: "Text".to_string(),
+                        content: "https://github.com/1Than499/CopyBox/releases".to_string(),
+                        summary: "CopyBox 发布页".to_string(),
+                        source_app: "Edge".to_string(),
+                        sha256: format!("v495_sha_{i}"),
+                        ..Default::default()
+                    }
+                } else if i == 4 {
+                    ClipboardItem {
+                        item_type: "Code".to_string(),
+                        content: "pub fn compact_row_height(scale: f32) -> f32 { (34.0 * scale).round() }".to_string(),
+                        summary: "[代码] pub fn compact_row_height".to_string(),
+                        source_app: "Code".to_string(),
+                        sha256: format!("v495_sha_{i}"),
+                        ..Default::default()
+                    }
+                } else if i == 5 {
+                    ClipboardItem {
+                        item_type: "Text".to_string(),
+                        content: "#2563EB".to_string(),
+                        summary: "#2563EB".to_string(),
+                        source_app: "Figma".to_string(),
+                        sha256: format!("v495_sha_{i}"),
+                        ..Default::default()
+                    }
+                } else {
+                    ClipboardItem {
+                        item_type: "Text".to_string(),
+                        content: format!("第 {i} 条剪贴板历史记录 —— 紧凑单行模式高密度展示测试文本，支持悬停完整预览与快速直贴。"),
+                        summary: format!("第 {i} 条剪贴板历史记录 —— 紧凑单行模式高密度展示测试文本"),
+                        source_app: "Notepad".to_string(),
+                        sha256: format!("v495_sha_{i}"),
+                        ..Default::default()
+                    }
+                };
+                db.insert_item(&mut it).unwrap();
+            }
+
+            let mut settings_mgr = SettingsManager::load_with_root(tmp_dir.clone());
+            set_binding(&mut settings_mgr.settings, HotkeyAction::ToggleWindow, "Ctrl+~");
+            let guard = Arc::new(ClipboardGuard::new());
+            let mut st = AppState::new(settings_mgr, db, guard);
+
+            let gfx = GfxContext::new().expect("D2D/DWrite/WIC init");
+            let mut thumbs = ThumbCache::new();
+
+            // 1. Standard Card Mode baseline visible count in 360x740 Sidebar
+            let mut sb_surf = LayeredSurface::new(&gfx, 360, 740).unwrap();
+            sb_surf
+                .render_only(&gfx, &mut thumbs, 1.0, |c| {
+                    render_sidebar(c, &mut st, 360.0, 740.0, None);
+                })
+                .unwrap();
+            let standard_visible = st.card_rects.len();
+            assert!(
+                st.hit_zones
+                    .iter()
+                    .any(|z| z.action == UiAction::ToggleCompactListMode),
+                "Sidebar toolbar must expose ToggleCompactListMode button"
+            );
+
+            // 2. Compact Single-Row List Mode: dramatically higher visible density (>= 14 rows in 360x740!)
+            st.settings_mgr.settings.compact_list_mode = true;
+            st.bump_cards_version();
+            sb_surf
+                .render_only(&gfx, &mut thumbs, 1.0, |c| {
+                    render_sidebar(c, &mut st, 360.0, 740.0, None);
+                })
+                .unwrap();
+            let compact_visible = st.card_rects.len();
+            assert!(
+                compact_visible >= 14 && compact_visible >= standard_visible + 5,
+                "Compact list mode must show far more rows onscreen (standard={standard_visible}, compact={compact_visible})"
+            );
+            for &(_, r) in &st.card_rects {
+                assert!(r.h <= 38.0, "Compact row height must stay compact, got {}", r.h);
+            }
+            // Hovering the renamed Image row exposes CardRename quick button!
+            let img_row = st
+                .card_rects
+                .iter()
+                .find(|&&(idx, _)| st.cards[idx].is_image())
+                .map(|&(_, r)| r)
+                .expect("visible image row");
+            sb_surf
+                .render_only(&gfx, &mut thumbs, 1.0, |c| {
+                    render_sidebar(
+                        c,
+                        &mut st,
+                        360.0,
+                        740.0,
+                        Some((img_row.x + 24.0, img_row.y + img_row.h * 0.5)),
+                    );
+                })
+                .unwrap();
+            assert!(
+                st.hit_zones
+                    .iter()
+                    .any(|z| matches!(z.action, UiAction::CardRename(_))),
+                "Hovering Image row in compact mode must expose CardRename button"
+            );
+
+            // 3. Centered Compact List Mode (860x580) -> 2-column dense strips
+            st.settings_mgr.settings.window_mode = "Centered".to_string();
+            let mut cen_surf = LayeredSurface::new(&gfx, 860, 580).unwrap();
+            cen_surf
+                .render_only(&gfx, &mut thumbs, 1.0, |c| {
+                    render_centered(c, &mut st, 860.0, 580.0, None);
+                })
+                .unwrap();
+            assert_eq!(st.wide_cols, 2);
+            assert!(
+                st.card_rects.len() >= 18,
+                "Centered compact mode should display >= 18 rows at 860x580, got {}",
+                st.card_rects.len()
+            );
+            assert!(
+                st.hit_zones
+                    .iter()
+                    .any(|z| z.action == UiAction::ToggleCompactListMode),
+                "Centered toolbar must expose ToggleCompactListMode button"
+            );
+
+            // 4. Universal RenameCard Overlay renders cleanly with Input + Reset + Cancel + Save hit zones
+            st.settings_mgr.settings.window_mode = "Sidebar".to_string();
+            st.overlay = ActiveOverlay::RenameCard;
+            st.focused = FocusedField::RenameCardInput;
+            st.rename_card_input.set_text("微信收款码");
+            sb_surf
+                .render_only(&gfx, &mut thumbs, 1.0, |c| {
+                    render_sidebar(c, &mut st, 360.0, 740.0, None);
+                })
+                .unwrap();
+            assert!(st
+                .hit_zones
+                .iter()
+                .any(|z| z.action == UiAction::FocusField(FocusedField::RenameCardInput)));
+            assert!(st
+                .hit_zones
+                .iter()
+                .any(|z| z.action == UiAction::RenameCardSave));
+            assert!(st
+                .hit_zones
+                .iter()
+                .any(|z| z.action == UiAction::RenameCardClear));
+            assert!(st
+                .hit_zones
+                .iter()
+                .any(|z| z.action == UiAction::OverlayCancel));
+
+            // 5. Settings search for "紧凑" isolates ToggleCompactListMode setting row
+            st.overlay = ActiveOverlay::None;
+            st.sidebar_view = SidebarView::Settings;
+            st.settings_search_input.set_text("紧凑");
+            sb_surf
+                .render_only(&gfx, &mut thumbs, 1.0, |c| {
+                    render_sidebar(c, &mut st, 360.0, 740.0, None);
+                })
+                .unwrap();
+            assert!(
+                st.hit_zones
+                    .iter()
+                    .any(|z| z.action == UiAction::ToggleCompactListMode),
+                "Settings search '紧凑' must show Compact List Mode toggle"
+            );
+
+            // 6. Localized tooltips in zh-CN & en-US
+            let dummy = crate::gfx::RectF::new(0.0, 0.0, 28.0, 28.0);
+            st.settings_mgr.settings.language = "zh-CN".to_string();
+            assert!(
+                crate::widgets::tooltip_for_action(&st, &UiAction::ToggleCompactListMode, dummy)
+                    .unwrap()
+                    .contains("卡片")
+            );
+            assert!(
+                crate::widgets::tooltip_for_action(&st, &UiAction::CardRename(1), dummy)
+                    .unwrap()
+                    .contains("重命名")
+            );
+            st.settings_mgr.settings.language = "en-US".to_string();
+            assert!(
+                crate::widgets::tooltip_for_action(&st, &UiAction::ToggleCompactListMode, dummy)
+                    .unwrap()
+                    .contains("card")
+            );
+            assert!(
+                crate::widgets::tooltip_for_action(&st, &UiAction::CardRename(1), dummy)
+                    .unwrap()
+                    .contains("Rename")
+            );
+
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
+        unsafe {
+            CoUninitialize();
+        }
+    }
+
+    #[test]
+    fn test_route_a_undo_toast_system_theme_storage_panel_and_cursor_ga() {
+        let _mem_guard = TEST_MEM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use crate::gfx::{LayeredSurface, ThumbCache};
+        use crate::state::UiAction;
+        use crate::widgets::ThemeRuntime;
+
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        {
+            let tmp_dir = std::env::temp_dir()
+                .join(format!("copybox_ui_route_a_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            let _ = std::fs::create_dir_all(&tmp_dir);
+            let db = Arc::new(DatabaseService::open(&tmp_dir).unwrap());
+            let mut it = ClipboardItem {
+                item_type: "Text".to_string(),
+                content: "季度预算审批表".to_string(),
+                summary: "季度预算审批表".to_string(),
+                sha256: "ra1".to_string(),
+                ..Default::default()
+            };
+            db.insert_item(&mut it).unwrap();
+
+            let settings_mgr = SettingsManager::load_with_root(tmp_dir.clone());
+            let guard = Arc::new(ClipboardGuard::new());
+            let mut st = AppState::new(settings_mgr, db.clone(), guard);
+            st.refresh_storage_usage();
+
+            // 1. Follow System theme reacts immediately to system_is_light_theme
+            st.settings_mgr.settings.theme_mode = "System".to_string();
+            st.system_is_light_theme = true;
+            assert!(ThemeRuntime::from_state(&st).spec.is_light);
+            st.system_is_light_theme = false;
+            assert!(!ThemeRuntime::from_state(&st).spec.is_light);
+
+            let gfx = GfxContext::new().expect("D2D/DWrite/WIC init");
+            let mut thumbs = ThumbCache::new();
+            let mut sb_surf = LayeredSurface::new(&gfx, 360, 740).unwrap();
+
+            // 2. Interactive 5-second Undo Delete Toast exposes clickable UndoLastDelete button
+            let backups = db.delete_items_with_backup(&[it.id]).unwrap();
+            st.set_undo_delete(backups);
+            sb_surf
+                .render_only(&gfx, &mut thumbs, 1.0, |c| {
+                    render_sidebar(c, &mut st, 360.0, 740.0, None);
+                })
+                .unwrap();
+            assert!(
+                st.hit_zones.iter().any(|z| z.action == UiAction::UndoLastDelete),
+                "Undo Delete toast must expose clickable UndoLastDelete button"
+            );
+
+            // 3. Settings exposes Follow System theme button & Local Disk Usage cleaner button
+            st.sidebar_view = SidebarView::Settings;
+            st.settings_search_input.set_text("跟随系统");
+            sb_surf
+                .render_only(&gfx, &mut thumbs, 1.0, |c| {
+                    render_sidebar(c, &mut st, 360.0, 740.0, None);
+                })
+                .unwrap();
+            assert!(
+                st.hit_zones.iter().any(|z| z.action == UiAction::SetTheme("System")),
+                "Settings must expose Follow System theme option"
+            );
+
+            st.settings_search_input.set_text("空间");
+            sb_surf
+                .render_only(&gfx, &mut thumbs, 1.0, |c| {
+                    render_sidebar(c, &mut st, 360.0, 740.0, None);
+                })
+                .unwrap();
+            assert!(
+                st.hit_zones.iter().any(|z| z.action == UiAction::CleanOldImages),
+                "Settings storage usage panel must expose CleanOldImages button"
+            );
+
+            st.settings_search_input.set_text("文件地址");
+            sb_surf
+                .render_only(&gfx, &mut thumbs, 1.0, |c| {
+                    render_sidebar(c, &mut st, 360.0, 740.0, None);
+                })
+                .unwrap();
+            assert!(
+                st.hit_zones
+                    .iter()
+                    .any(|z| z.action == UiAction::ToggleDetectTextFilePaths),
+                "Settings search '文件地址' must expose ToggleDetectTextFilePaths toggle"
+            );
+
+            // 4. Cursor GA mode renders cleanly in both Compact and Wide layouts
+            st.sidebar_view = SidebarView::Clipboard;
+            st.settings_mgr.settings.window_mode = "Cursor".to_string();
+            st.settings_mgr.settings.cursor_panel_style = "Compact".to_string();
+            sb_surf
+                .render_only(&gfx, &mut thumbs, 1.0, |c| {
+                    render_sidebar(c, &mut st, 360.0, 560.0, None);
+                })
+                .unwrap();
+            assert!(st
+                .hit_zones
+                .iter()
+                .any(|z| z.action == UiAction::ToggleCursorPanelStyle));
+
+            st.settings_mgr.settings.cursor_panel_style = "Wide".to_string();
+            let mut wide_surf = LayeredSurface::new(&gfx, 780, 500).unwrap();
+            wide_surf
+                .render_only(&gfx, &mut thumbs, 1.0, |c| {
+                    render_centered(c, &mut st, 780.0, 500.0, None);
+                })
+                .unwrap();
+            assert!(st
+                .hit_zones
+                .iter()
+                .any(|z| z.action == UiAction::ToggleCursorPanelStyle));
+
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
+        unsafe {
+            CoUninitialize();
+        }
+    }
 }

@@ -7,7 +7,7 @@ use copybox_core::card_meta::{
     analyze_card_meta, inspect_file_paths, inspect_local_image_text_path, tokenize_code_preview,
     CardSmartMeta, CodeToken, FileCardMeta,
 };
-use copybox_core::database::DatabaseService;
+use copybox_core::database::{DatabaseService, DeletedCardBackup, StorageUsageStats};
 use copybox_core::hotkeys::HotkeyAction;
 use copybox_core::lan_sync::LanSyncServer;
 use copybox_core::models::{ClipboardItem, CustomTagItem, DbStats, FileOutputMode};
@@ -38,6 +38,7 @@ pub enum ActiveOverlay {
     AddTag,
     AddAction,
     EditCard,
+    RenameCard,
     CenteredSettings,
     CenteredHotkeys,
 }
@@ -57,6 +58,7 @@ pub enum FocusedField {
     AddActionHotkey,
     EditCardSummary,
     EditCardBody,
+    RenameCardInput,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,6 +99,7 @@ pub enum UiAction {
     OpenAddTagOverlay,
 
     // Scratchpad, Multi-select, External Batch & Queue
+    ToggleCompactListMode,
     ToggleScratchpad,
     CopyScratchpad,
     ClearScratchpad,
@@ -142,6 +145,7 @@ pub enum UiAction {
     SetCardFileMode(i64, FileOutputMode),
     CardCopy(i64),
     CardEdit(i64),
+    CardRename(i64),
     CardTogglePin(i64),
     CardAssignTagMenu(i64),
     CardContextMenu(i64),
@@ -209,6 +213,7 @@ pub enum UiAction {
     SetCloseAction(&'static str),
     ToggleSingleClickPaste,
     SetDefaultFileOutputMode(&'static str),
+    ToggleDetectTextFilePaths,
     SetExternalBatchMode(&'static str),
     SetQueueOrder(bool),
     SetQueueBatchSep(&'static str),
@@ -226,11 +231,15 @@ pub enum UiAction {
     StartBackfillOcr,
     ExportBackup,
     ImportBackup,
+    CleanOldImages,
     ClearHistoryConfirm,
     RestartAsAdmin,
     OpenGithubReleases,
     OpenGithubRepo,
     ExitApp,
+
+    // Undo Toast
+    UndoLastDelete,
 
     // Overlays
     LanCopyUrl,
@@ -247,6 +256,8 @@ pub enum UiAction {
     EditCardSave,
     EditCardSaveAsNew,
     EditCardSaveAndPaste,
+    RenameCardSave,
+    RenameCardClear,
 
     // Footer & Scrollbars
     TrimMemoryNow,
@@ -323,6 +334,7 @@ pub struct AppState {
     pub card_visual_cache: HashMap<i64, Arc<CachedCardVisual>>,
     pub sidebar_layout_ver: u64,
     pub sidebar_layout_fs_bits: u32,
+    pub sidebar_layout_compact: bool,
     pub sidebar_card_heights: Vec<f32>,
     pub sidebar_card_offsets: Vec<f32>,
     pub sidebar_total_h: f32,
@@ -333,6 +345,9 @@ pub struct AppState {
     pub queue_drawer_offset: usize,
     pub revealed_masks: HashSet<i64>,
     pub stats: DbStats,
+    pub storage_usage: StorageUsageStats,
+    pub system_is_light_theme: bool,
+    pub undo_delete: Option<(Vec<DeletedCardBackup>, Instant)>,
 
     pub active_category: String,
     pub selected_index: usize,
@@ -376,6 +391,10 @@ pub struct AppState {
     pub edit_orig_summary: String,
     pub edit_summary_input: TextFieldState,
     pub edit_body_input: MultilineTextField,
+
+    // Universal Card Rename / Custom Note modal fields (v4.9.5)
+    pub rename_card_id: Option<i64>,
+    pub rename_card_input: TextFieldState,
 
     // Scroll offsets
     pub list_scroll_y: f32,
@@ -455,6 +474,7 @@ impl AppState {
             card_visual_cache: HashMap::new(),
             sidebar_layout_ver: 0,
             sidebar_layout_fs_bits: 0,
+            sidebar_layout_compact: false,
             sidebar_card_heights: Vec::new(),
             sidebar_card_offsets: Vec::new(),
             sidebar_total_h: 10.0,
@@ -465,6 +485,9 @@ impl AppState {
             queue_drawer_offset: 0,
             revealed_masks: HashSet::new(),
             stats: DbStats::default(),
+            storage_usage: StorageUsageStats::default(),
+            system_is_light_theme: copybox_win::sys_ctrl::is_windows_apps_light_theme(),
+            undo_delete: None,
             active_category: "all".to_string(),
             selected_index: 0,
             hovered_card_idx: None,
@@ -497,6 +520,8 @@ impl AppState {
             edit_orig_summary: String::new(),
             edit_summary_input: TextFieldState::new(""),
             edit_body_input: MultilineTextField::new(""),
+            rename_card_id: None,
+            rename_card_input: TextFieldState::new(""),
             list_scroll_y: 0.0,
             list_max_scroll: 0.0,
             settings_scroll_y: 0.0,
@@ -559,6 +584,33 @@ impl AppState {
         self.custom_tags = self.db.get_custom_tags().unwrap_or_default();
         self.refresh_cards();
         self.stats = self.db.get_stats();
+    }
+
+    pub fn refresh_storage_usage(&mut self) {
+        self.storage_usage = self.db.get_storage_usage();
+    }
+
+    pub fn set_undo_delete(&mut self, backups: Vec<DeletedCardBackup>) {
+        if backups.is_empty() {
+            return;
+        }
+        self.undo_delete = Some((backups, Instant::now()));
+    }
+
+    /// Returns remaining deleted item count while the 5-second undo window is open;
+    /// automatically drops the snapshot once 5.0 seconds have elapsed so zero RAM lingers.
+    pub fn active_undo_delete_count(&mut self) -> Option<usize> {
+        if let Some((_, t0)) = &self.undo_delete {
+            if t0.elapsed().as_secs_f32() > 5.0 {
+                self.undo_delete = None;
+            }
+        }
+        self.undo_delete.as_ref().map(|(b, _)| b.len())
+    }
+
+    pub fn take_undo_delete(&mut self) -> Option<Vec<DeletedCardBackup>> {
+        let _ = self.active_undo_delete_count()?;
+        self.undo_delete.take().map(|(b, _)| b)
     }
 
     /// Computes how many rows to fetch from SQLite so selecting 200 / 500 / 1000 / Unlimited
@@ -858,6 +910,7 @@ impl AppState {
             FocusedField::AddActionCmd => Some(&mut self.add_action_cmd),
             FocusedField::AddActionHotkey => Some(&mut self.add_action_hotkey),
             FocusedField::EditCardSummary => Some(&mut self.edit_summary_input),
+            FocusedField::RenameCardInput => Some(&mut self.rename_card_input),
             FocusedField::EditCardBody | FocusedField::None => None,
         }
     }
