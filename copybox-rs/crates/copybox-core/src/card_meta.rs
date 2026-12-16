@@ -458,7 +458,7 @@ pub fn inspect_file_paths(content: &str, max_stat: usize) -> Option<FileCardMeta
         }
     }
 
-    let first = entries[0].clone();
+    let first = entries.first()?.clone();
     Some(FileCardMeta {
         total_count: paths.len(),
         existing_count,
@@ -569,9 +569,11 @@ pub fn parse_local_file_path_candidates(raw: &str) -> Option<Vec<String>> {
 
         let decoded_buf: String;
         let candidate = if unquoted.len() >= 10
-            && unquoted[..8].eq_ignore_ascii_case("file:///")
+            && unquoted
+                .get(..8)
+                .is_some_and(|p| p.eq_ignore_ascii_case("file:///"))
         {
-            decoded_buf = decode_file_uri_percent(&unquoted[8..]);
+            decoded_buf = decode_file_uri_percent(unquoted.get(8..).unwrap_or(""));
             decoded_buf.trim()
         } else {
             unquoted
@@ -587,7 +589,9 @@ pub fn parse_local_file_path_candidates(raw: &str) -> Option<Vec<String>> {
             return None;
         }
 
-        let tail = &candidate[3..];
+        let Some(tail) = candidate.get(3..) else {
+            return None;
+        };
         if tail
             .chars()
             .any(|c| matches!(c, '<' | '>' | '"' | '|' | '?' | '*' | '\0' | '\t'))

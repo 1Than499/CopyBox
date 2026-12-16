@@ -1,58 +1,52 @@
 <div align="center">
 
-# CopyBox 📦 v4.9.5
+# CopyBox 📦 v4.9.6
 
 **纯 Rust 原生打造的 Windows 10 / 11 极简效率抽屉、跟随鼠标浮窗 & 100% 本地离线隐私剪贴板管理器。**  
 *A blazingly fast, zero-dependency, 100% offline clipboard manager & productivity drawer for Windows 10/11 rewritten in pure Rust + Win32 / Direct2D 1.1 / DirectWrite.*
 
 [![Rust](https://img.shields.io/badge/Rust-Native%20Win32%20%2F%20Direct2D-DEA584?logo=rust&logoColor=white)](https://www.rust-lang.org/)
-[![Zero Dependencies](https://img.shields.io/badge/Single--File-3.49%20MB%20%7C%20Zero%20Runtime-10B981)](#)
+[![Zero Dependencies](https://img.shields.io/badge/Single--File-3.50%20MB%20%7C%20Zero%20Runtime-10B981)](#)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011-0078D4?logo=windows&logoColor=white)](https://microsoft.com/windows)
-[![Release](https://img.shields.io/badge/Release-v4.9.5-success?logo=github&logoColor=white)](https://github.com/1Than499/CopyBox/releases)
+[![Release](https://img.shields.io/badge/Release-v4.9.6-success?logo=github&logoColor=white)](https://github.com/1Than499/CopyBox/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Offline First](https://img.shields.io/badge/Privacy-100%25%20Offline-success.svg)](#)
 
-[ **✨ v4.9.5 更新说明** ](#-v495-更新说明-whats-new-in-v495) | [ **🇨🇳 简体中文** ](#-简体中文) | [ **🇺🇸 English** ](#-english)
+[ **✨ v4.9.6 更新说明** ](#-v496-更新说明-whats-new-in-v496) | [ **🇨🇳 简体中文** ](#-简体中文) | [ **🇺🇸 English** ](#-english)
 
 </div>
 
 ---
 
-## ✨ v4.9.5 更新说明 (What's New in v4.9.5)
+## ✨ v4.9.6 更新说明 (What's New in v4.9.6)
 
-**CopyBox v4.9.5** 全面聚焦高频日常效率与社区高赞反馈（含 Issue #21 & #22）：带来 **紧凑单行列表视图、全类型卡片自定义命名与搜索、零依赖拼音首字母与 `@/#///日期` 快捷筛选、一键文本清洗/开发者变换、删除 5 秒撤回与存储空间面板、跟随系统深浅色、本地文件路径自动升级文件卡片**，并正式将 **「跟随鼠标模式」摘掉 Beta 转正**（单文件仍仅 `3.49 MB`，零外部依赖）：
+**CopyBox v4.9.6** 是一次面向社区反馈的**紧急稳定修复与高频细节优化版**（完整响应 Issue #27 / #26 / #25 / #24），彻底根治 `v4.9.5` 复制中文文本触发的静默闪退问题，并同步带来系统滚轮速度自适应、隐藏系统托盘图标开关与跟随鼠标「居中靠右」对齐（单文件仍仅 `3.50 MB`，零外部依赖）：
 
-### 🆕 新增功能
-1. **📋 紧凑单行列表视图（高密度横条模式 · Issue #22）**：
-   - 搜索栏右侧新增一键切换图标按钮，偏好设置同步提供开关（支持设置搜索「紧凑 / 单行 / 横条」）；单行高度约 34–36 DIP，同屏可见条目数提升 2.5–3 倍；
-   - 保留左侧缩略图（图片/本地图片文件）、色值色块、文件/文件夹/代码/链接/敏感盾牌标识、置顶强调条、多选与队列角标，优先显示自定义名称 + 行内预览，悬停完整联动大窗预览、拖拽换位、OLE 拖出与单击直贴，居中宽屏自动 1/2/3 列自适应。
-2. **✏️ 全类型卡片自定义命名 / 备注与直接搜索（Issue #22）**：
-   - 文本、代码、图片、文件全类型卡片均支持通过右键 / `···` 菜单「**重命名 / 自定义备注**」、图片/文件卡片悬停编辑按钮或 `F2` / `E` 快捷键快速自定义名称与一键恢复默认；
-   - 自定义名称优先展示于标准卡片、紧凑横条、悬浮预览大窗、拖拽浮卡与粘贴队列预览中，搜索框可直接按自定义名称秒搜图片与文件。
-3. **🔍 拼音首字母搜索 + 快捷筛选语法**：
-   - 零外部依赖内嵌 `20.5 KB` O(1) 全量汉字拼音首字母索引表（覆盖 `U+4E00..=U+9FFF` 全部 20,942 个简繁体汉字及常用多音字，输入 `jdys` 秒搜「季度预算审批表」，`cq`/`zq` 均可命中「重庆」）；
-   - 搜索框原生支持 `@应用`（如 `@wechat` / `@wx`）、`#标签`（如 `#工作` / `#gz`）、`/正则/`（如 `/138\d{8}/`）与日期快捷过滤（`@today` / `@今天` / `@7天` / `date:30d`），支持多条件自由组合。
-4. **✨ 卡片一键「文本清洗 / 开发者变换」**：
-   - 文本/代码卡片右键与 `···` 菜单新增智能情境子菜单，自动置顶最相关操作：一键去除 B 站 / UTM / 电商 / 社媒链接追踪参数（保留 `p`/`v`/`id` 等有效参数）、智能合并 PDF 复制断行、按行去重/排序、Unix 时间戳 ↔ 日期互转、URL / Base64 编解码切换、Markdown 表格 ↔ Excel TSV 互转、色值 `HEX / RGB / HSL` 转换，点击即清洗复制并弹窗预览。
-5. **↩️ 删除 5 秒撤回 Toast（`Ctrl+Z`）+ 本地空间占用面板**：
-   - 单删或批量删除后底部弹出 5 秒交互式撤回 Toast，支持点击 **`[撤销 Ctrl+Z]`** 或按 `Ctrl+Z` 无损恢复卡片顺序、置顶、标签与图片缓存（超时自动释放快照内存，零后台开销）；
-   - 「设置 → 存储」新增本地空间占用卡片（直观显示数据库大小、图片缓存张数与体积）及一键 **「清理 14 天前未置顶图片」**（严格保护置顶/标签卡片，绝不触碰非 CopyBox 缓存文件）。
-6. **🌗 跟随 Windows 系统自动切换深浅色主题**：
-   - 「设置 → 外观」新增 **「跟随系统」** 主题选项，零开销监听系统 `WM_SETTINGCHANGE` 消息，Windows 昼夜切换时自动实时同步深浅色配色与 DWM 边框材质。
-7. **📂 复制本地文件路径文本自动识别为文件卡片**：
-   - 复制本地真实存在的文件/文件夹地址（兼容资源管理器 `Ctrl+Shift+C` 双引号、多行路径、正斜杠与 `file:///` URI，自动跳过 UNC 网络盘防卡顿）时自动升级为完整 `File` 文件卡片，无缝享有「文件 / 路径 / 共存 / 连贴」四态切换与真实文件粘贴/拖拽能力；「设置 → 存储」提供独立开关（默认开启）。
+### 🛠️ 紧急修复与稳定性加固
+1. **🚨 彻底修复复制中文文本导致程序突然意外退出（Issue #27）**：
+   - 根治 `v4.9.5` 新增本地文件路径识别器（`parse_local_file_path_candidates`）在解析 ≥ 4 个汉字的中文文本时按原始字节下标硬切片（`&unquoted[..8]`）触发 UTF-8 字符边界 `panic` 导致进程无弹窗静默退出的严重问题；
+   - 同步排查并全仓加固其余非安全 UTF-8 字节切片（`database.rs` / `lan_sync.rs`）、空文件列表切片、`clamp(min > max)` 极端窗口边界及异常零尺寸图片防除零保护，并在 `crash.log` 中补充时间戳与线程信息。
+2. **🖱️ 鼠标滚轮步长跟随 Windows 系统「每次滚动行数」设置（Issue #26）**：
+   - 彻底告别原先写死的 `46 DIP/格`，启动时自动查询 Windows `SPI_GETWHEELSCROLLLINES` 并在收到 `WM_SETTINGCHANGE` 时实时同步；
+   - 按系统行数等比换算（默认 3 行保持原 `46 DIP`，调至 13 行约 `199 DIP`），同时完整适配 `WHEEL_PAGESCROLL`（一次滚动一屏），一次性覆盖历史列表、设置页、快捷键页、标签栏与多行编辑器。
+3. **🏷️ 任务管理器进程名称与版本号自动同步**：
+   - 改造 Windows PE 资源编译脚本（`build.rs`），每次构建自动从 `Cargo.toml` 生成 `FileDescription`（如 `CopyBox v4.9.6 Native Clipboard Manager`）、`FileVersion` 与 `ProductVersion`，彻底修复任务管理器停留在 `v4.9.1` 的问题并保证后续所有版本永久自动同步。
 
-### 🛠️ 问题修复与体验优化
-1. **⌨️ 修复自定义主快捷键后系统托盘与提示仍显示 `Alt+V`（Issue #21）**：
-   - 启动创建托盘图标、修改/录制/重置快捷键、接管 `Win+V`、暂停/恢复监听、单实例重复启动弹窗以及侧边栏/居中模式底栏均统一动态读取真实生效的唤出快捷键，彻底告别写死的 `Alt+V`。
-2. **🎯 「跟随鼠标模式」摘掉 Beta 正式转正**：
-   - 新增 Win32 光标矩形合法性校验，精准过滤 Electron / Chromium / 微信等应用在左上角上报的伪造 `(0,0)` 或超大尺寸虚拟光标并稳定回退真实鼠标位置；贴近屏幕底边向上翻转弹出时保留文本行高避免遮挡当前正在输入的行；正式移除顶栏与设置页全部 `Beta` 标签。
+### 🆕 新增体验优化
+1. **⌨️ 搜索栏与全部单行输入框补齐完整全选 / 复制 / 剪切 / 选区交互**：
+   - 主搜索栏、设置搜索栏、卡片重命名、自定义标签、随手记等输入框全面支持 `Ctrl+A` 全选（亦支持双击输入框一键全选）、`Ctrl+C` 复制、`Ctrl+X` 剪切、`Ctrl+V` 覆盖粘贴以及 `Shift + ←/→/Home/End` 键盘拖选，并配备清晰的主题强调色选区高亮。
+2. **🔕 新增「显示系统托盘图标」开关与防锁死兜底（Issue #25）**：
+   - 「设置 → 行为与存储」新增独立开关（支持设置搜索「托盘 / 隐藏」），关闭后程序继续后台常驻且快捷键正常呼出，彻底释放拥挤的任务栏通知区，开关即点即生效无需重启；
+   - 内置防锁死安全机制：关闭后提示“可用热键呼出，在设置页底部退出”，且当全局热键失效或无任何可唤出路径时自动保留托盘图标，绝不会把用户锁在外面。
+3. **📐 跟随鼠标模式新增「居中靠右」唤出对齐（Issue #24）**：
+   - 「设置 → 唤出对齐位置」扩充为 3 档选项：**`光标旁` / `居中靠右` / `居中对准`**；
+   - 选择 **「居中靠右」** 时窗口固定出现在鼠标/输入光标右侧且垂直居中，既顺手又绝不遮挡当前输入位置，贴近屏幕右边缘时自动翻转到左侧并避让光标。
 
 ---
 
 <p align="center">
-  <img src="assets/v492_file_mode_wide_dark.png" alt="CopyBox v4.9.5 文件卡片独立四态输出模式宽屏深色界面 (4-Way File Output Mode Wide Dark UI)" width="62%" />
-  <img src="assets/v492_file_mode_compact_light.png" alt="CopyBox v4.9.5 文件卡片四态胶囊窄屏浅色界面 (4-Way File Output Mode Compact Light UI)" width="35%" />
+  <img src="assets/v492_file_mode_wide_dark.png" alt="CopyBox v4.9.6 文件卡片独立四态输出模式宽屏深色界面 (4-Way File Output Mode Wide Dark UI)" width="62%" />
+  <img src="assets/v492_file_mode_compact_light.png" alt="CopyBox v4.9.6 文件卡片四态胶囊窄屏浅色界面 (4-Way File Output Mode Compact Light UI)" width="35%" />
 </p>
 <p align="center">
   <em>上左：宽屏深色实机界面（文件卡片四态胶囊「文件 / 路径 / 共存 / 连贴」、本地图片缩略图与方案 B 连贴悬停说明） &nbsp;|&nbsp; 上右：精简浅色实机界面（各文件卡片独立切换状态与模式提示）</em><br/>
@@ -60,9 +54,9 @@
 </p>
 
 <p align="center">
-  <img src="assets/v49_editor_dark.png" alt="CopyBox v4.9.5 原生 Direct2D 多行文本在线编辑器 (Native Multiline Inline Editor)" width="32%" />
-  <img src="assets/v49_settings_cursor.png" alt="CopyBox v4.9.5 偏好设置与顶部实时搜索 (Preferences & Real-Time Settings Search)" width="32%" />
-  <img src="assets/v49_actions_dark.png" alt="CopyBox v4.9.5 快捷看板与硬件控制 (Quick Dashboard & Hardware Sliders)" width="32%" />
+  <img src="assets/v49_editor_dark.png" alt="CopyBox v4.9.6 原生 Direct2D 多行文本在线编辑器 (Native Multiline Inline Editor)" width="32%" />
+  <img src="assets/v49_settings_cursor.png" alt="CopyBox v4.9.6 偏好设置与顶部实时搜索 (Preferences & Real-Time Settings Search)" width="32%" />
+  <img src="assets/v49_actions_dark.png" alt="CopyBox v4.9.6 快捷看板与硬件控制 (Quick Dashboard & Hardware Sliders)" width="32%" />
 </p>
 <p align="center">
   <em>下左：原生 Direct2D 多行文本在线编辑器 &nbsp;|&nbsp; 下中：偏好设置（顶部实时搜索与窗口/存储行为定制） &nbsp;|&nbsp; 下右：快捷看板（媒体控制、系统磁贴与亮度/音量滑块）</em><br/>
@@ -74,8 +68,8 @@
 ### 📥 绿色便携免安装版下载 (零依赖，双击即用)
 无需安装 `.NET Runtime`、Git 或任何第三方运行库，解压即用，数据默认随程序根目录便携存储，不写系统注册表：
 
-[![Download Portable Zip](https://img.shields.io/badge/下载便携压缩包-CopyBox--v4.9.5--Portable.zip-0078D4?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/1Than499/CopyBox/releases/download/v4.9.5/CopyBox-v4.9.5-Windows-x64-Portable.zip)  
-[![Direct EXE](https://img.shields.io/badge/直接下载单文件-CopyBox.exe%20(v4.9.5%20·%203.49MB)-10B981?style=for-the-badge&logo=rust&logoColor=white)](https://github.com/1Than499/CopyBox/releases/download/v4.9.5/CopyBox.exe)
+[![Download Portable Zip](https://img.shields.io/badge/下载便携压缩包-CopyBox--v4.9.6--Portable.zip-0078D4?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/1Than499/CopyBox/releases/download/v4.9.6/CopyBox-v4.9.6-Windows-x64-Portable.zip)  
+[![Direct EXE](https://img.shields.io/badge/直接下载单文件-CopyBox.exe%20(v4.9.6%20·%203.50MB)-10B981?style=for-the-badge&logo=rust&logoColor=white)](https://github.com/1Than499/CopyBox/releases/download/v4.9.6/CopyBox.exe)
 
 *(历史版本可通过顶部 **Branches** 切换查看对应分支，或查阅右侧 [📦 GitHub Releases 发行版列表](https://github.com/1Than499/CopyBox/releases))*
 
@@ -85,11 +79,11 @@
 
 # 🇨🇳 简体中文
 
-## 🌟 为什么选择 CopyBox 4.9.5？
+## 🌟 为什么选择 CopyBox 4.9.6？
 
 在日常使用 Windows 时，自带的剪贴板历史经常呼出迟缓、图片加载卡顿、缺少快速搜索和常用内容置顶功能；而市面上大多数第三方剪贴板工具不仅体积臃肿（基于 Electron 动辄占用几百兆内存），甚至强制捆绑云端同步，让密码、API Token、私信记录等极度敏感的数据面临泄露风险。
 
-**CopyBox 4.9.5 全面进化**，它不仅是一个极速轻量的离线隐私剪贴板，更是 Windows 桌面边缘优雅的 **多屏自适应生产力抽屉**：
+**CopyBox 4.9.6 全面进化**，它不仅是一个极速轻量的离线隐私剪贴板，更是 Windows 桌面边缘优雅的 **多屏自适应生产力抽屉**：
 1. **绝对隐私，100% 纯本地离线 + 敏感信息自动遮罩**：不发起任何网络请求、不收集任何用户遥测，所有历史数据物理留存在本地磁盘；自动识别 API Key、密码、银行卡、身份证、手机号并在卡片上安全打码，防止录屏、投屏或旁人窥屏泄密；
 2. **多显示器智能跨屏 & 左右贴边自由定制**：支持 **跟随鼠标所在显示器唤醒（智能多屏）** 或 **固定主显示器唤醒**，内置 Per-Monitor DPI 独立缩放适配；支持 **屏幕右侧贴边** 与 **屏幕左侧贴边** 一键切换；
 3. **全屏防误触与游戏“免打扰模式”**：自动感知 Direct3D 独占全屏游戏、无边框全屏游戏/视频/演示并暂停鼠标边缘唤醒，杜绝打游戏甩鼠标误触弹窗，同时支持托盘与设置面板一键开启强制免打扰；
@@ -201,7 +195,7 @@ CopyBox 拥有精心打磨的 Fluent 视觉系统，在双形态设置中心均�
   - `IAudioEndpointVolume` (WASAPI) & `PowrProf`：系统主音量/麦克风静音与硬件屏幕亮度双向控制
   - `GetProcessMemoryInfo(PROCESS_MEMORY_COUNTERS_EX2)` & `EmptyWorkingSet`：原生专用工作集实时读数与一键物理页回收
 - **本地存储**：`rusqlite (bundled)` 静态内嵌 SQLite 3（开启 **WAL 并发预写日志模式**，100% 兼容旧版 `clipboard.db` / `clipvault.db`）
-- **打包形态**：零外部 DLL 依赖的单文件原生可执行程序（`3.49 MB`）
+- **打包形态**：零外部 DLL 依赖的单文件原生可执行程序（`3.50 MB`）
 
 ---
 
@@ -228,7 +222,7 @@ dotnet publish -c Release -r win-x64 --self-contained false -p:PublishSingleFile
 
 ## 📁 本地数据目录规范
 
-CopyBox v4.9.5 默认采用便携式根目录存储（与 `CopyBox.exe` 同目录），当你使用默认路径或自定义保存路径后，会在本地维护清晰的数据拓扑：
+CopyBox v4.9.6 默认采用便携式根目录存储（与 `CopyBox.exe` 同目录），当你使用默认路径或自定义保存路径后，会在本地维护清晰的数据拓扑：
 
 ```text
 CopyBox/
@@ -247,43 +241,36 @@ CopyBox/
 
 # 🇺🇸 English
 
-## ✨ What's New in v4.9.5
+## ✨ What's New in v4.9.6
 
-**CopyBox v4.9.5** delivers high-impact daily workflow upgrades alongside top community requests (Issues #21 & #22): **Compact Single-Row List View, Universal Card Renaming & Search, Zero-Dependency Pinyin Initials & Quick Filter Search Syntax, One-Click Text Cleaning & Developer Transforms, 5-Second Undo Delete Toast & Local Disk Usage Panel, Follow Windows System Light/Dark Theme, Automatic File-Card Recognition for Copied Local File Paths**, and **Cursor Mode Graduation out of Beta** — still packed into a single **`3.49 MB`** zero-dependency executable:
+**CopyBox v4.9.6** is an urgent stability hotfix and community polish release (resolving Issues #27, #26, #25, and #24), eliminating the `v4.9.5` silent crash when copying Chinese text while adding Windows system scroll-lines support, a Hide System Tray Icon toggle with anti-lockout protection, and **Right Center** popup alignment in Cursor Follow mode — still in a single **`3.50 MB`** zero-dependency executable:
 
-### 🆕 New Features
-1. **📋 Compact Single-Row List View (High-Density Strip Mode · Issue #22)**:
-   - Toggle effortlessly via the new toolbar icon next to the search bar or in Settings (searchable via `compact / list / row / ditto`); compact 34–36 DIP rows show 2.5–3× more items onscreen simultaneously.
-   - Retains mini thumbnails (images & local image files), color swatches, file/folder/code/URL/sensitive indicators, pinned accent bars, queue badges, prioritized custom titles + inline previews, full hover preview popup support, drag-to-reorder, OLE drag-out, single-click paste, and responsive 1/2/3-column strips in Centered mode.
-2. **✏️ Universal Card Renaming / Custom Notes & Direct Search (Issue #22)**:
-   - Text, Code, Image, and File cards ALL support custom naming via the right-click / `···` menu (**Rename / Custom Note**), hover edit button on Image/File cards, or `F2` / `E` shortcut, with one-click reset to default.
-   - Custom names render prominently across Standard Cards, Compact Rows, Hover Preview Popups, drag ghosts, and Paste Queue previews, and are directly searchable in the search bar.
-3. **🔍 Pinyin Initials Search + Quick Filter Syntax**:
-   - Embeds a zero-dependency `20.5 KB` O(1) CJK Pinyin initials lookup table covering all 20,942 BMP Chinese characters (Simplified, Traditional, and common polyphones) so typing ASCII initials like `jdys` instantly finds `季度预算审批表`.
-   - Native structured filters right inside the search box: `@app` (e.g. `@wechat`, `@code`), `#tag` (e.g. `#work`), `/regex/` (e.g. `/138\d{8}/`), and date shortcuts (`@today`, `@7d`, `date:30d`), freely combinable with keywords.
-4. **✨ One-Click Text Cleaning & Developer Transforms**:
-   - Added a smart contextual **Clean & Transform** submenu on Text/Code cards that surfaces the most relevant transforms at the top: strip Bilibili/UTM/social/e-commerce URL tracking parameters (preserving functional keys like `p`/`v`/`id`), smart PDF broken-line merging, line deduplication & sorting, Unix Timestamp ↔ Date conversion, URL & Base64 encode/decode toggle, Markdown Table ↔ Excel TSV conversion, and Color `HEX / RGB / HSL` copy.
-5. **↩️ 5-Second Undo Delete Toast (`Ctrl+Z`) + Local Disk Usage Panel**:
-   - Deleting one or multiple cards shows an interactive 5-second toast with a clickable **`Undo Ctrl+Z`** button (and `Ctrl+Z` keyboard shortcut) that losslessly restores rows, sort order, pin/tag state, and cached image bytes before automatically releasing memory on expiry.
-   - Added a **Local Disk Usage** card under Settings → Storage showing SQLite DB size and cached image count/size, plus one-click **Clean 14d+ Unpinned Images** (strictly protecting pinned/tagged cards and never touching non-CopyBox files).
-6. **🌗 Follow Windows System Light/Dark Theme**:
-   - Added a **System** theme mode under Settings → Appearance that listens to `WM_SETTINGCHANGE` with zero background polling, automatically switching CopyBox's theme and DWM chrome whenever Windows toggles Light/Dark mode.
-7. **📂 Recognize Copied Local File Paths as Full File Cards**:
-   - Copying existing local file/folder paths as plain text (supporting Explorer `Ctrl+Shift+C` double quotes, multi-line paths, forward slashes, and `file:///` URIs while skipping UNC network paths) automatically upgrades them into full `File` cards with the 4-way `File / Path / Dual / Seq` selector and native `CF_HDROP` paste/drag support; toggleable under Settings → Storage (enabled by default).
+### 🛠️ Critical Fixes & Hardening
+1. **🚨 Fixed Unexpected Silent Exit on Copying Chinese Text (Issue #27)**:
+   - Fixed the `v4.9.5` regression in `parse_local_file_path_candidates` where slicing `&unquoted[..8]` on raw UTF-8 byte offsets panicked whenever copied text started with 4+ Chinese characters (where byte 8 lands inside the 3rd CJK character), causing an instant silent abort in release builds.
+   - Audited and hardened remaining UTF-8 slices (`database.rs`, `lan_sync.rs`), empty file list handling, `clamp(min > max)` edge guards across UI widgets, zero-dimension image guards, and enriched `crash.log` with timestamps and thread names.
+2. **🖱️ Respect Windows System Mouse Wheel Scroll Lines (Issue #26)**:
+   - Replaced the hardcoded `46 DIP/notch` scroll step with live `SystemParametersInfoW(SPI_GETWHEELSCROLLLINES)` scaling (automatically refreshed on `WM_SETTINGCHANGE`), including full `WHEEL_PAGESCROLL` (scroll one screen at a time) support across the card list, Settings, Hotkeys, category/tag bars, and the multiline editor.
+3. **🏷️ Automatic Task Manager Version & Process Name Sync**:
+   - Upgraded `copybox-app/build.rs` to generate Windows `VS_VERSION_INFO` resources (`FileDescription`, `FileVersion`, `ProductVersion`) directly from `Cargo.toml` on every build, fixing the stale `v4.9.1` Task Manager label permanently for all future releases.
 
-### 🛠️ Fixes & Refinements
-1. **⌨️ Dynamic System Tray Tooltip & Footer Shortcut Display (Issue #21)**:
-   - Startup tray initialization, hotkey edits/resets, `Win+V` takeover, pause toggle, single-instance already-running dialog, and Sidebar/Centered footers now all dynamically reflect the real configured toggle shortcut instead of hardcoded `Alt+V`.
-2. **🎯 Cursor Mode Graduated Out of Beta (GA)**:
-   - Added `is_plausible_caret_rect` validation to reject synthetic `(0,0)` or oversized Electron/Chromium/WeChat caret rectangles so Cursor mode reliably falls back to the mouse pointer; upward edge-flipping near the bottom of the screen now preserves active text line height (`caret_height_px`) so it never covers the line you are typing on; removed all `Beta` badges across headers and Settings.
+### 🆕 New Refinements
+1. **⌨️ Full Select-All / Copy / Cut / Shift-Selection in Search & Input Boxes**:
+   - Search bar, Settings search, card rename, tag inputs, and scratchpad now support `Ctrl+A` (plus double-click to select all), `Ctrl+C` copy, `Ctrl+X` cut, `Ctrl+V` replace selection, and `Shift + Left/Right/Home/End` with crisp theme-accent selection highlighting.
+2. **🔕 "Show System Tray Icon" Toggle with Anti-Lockout Safety (Issue #25)**:
+   - Added a live **Show system tray icon** toggle under Settings (searchable via `tray / hide / icon`) so hotkey-driven users can keep the Windows notification area clean with zero restart required.
+   - Built-in anti-lockout fallback: automatically keeps the tray icon visible if no global wake path (toggle hotkey, `Win+V` takeover, or Sidebar edge wake) is active.
+3. **📐 Cursor Follow "Right Center" Popup Alignment (Issue #24)**:
+   - Expanded **Popup anchor** under Settings to 3 options: **`Near cursor` / `Right Center` / `Centered`**.
+   - **`Right Center`** positions the popup cleanly to the right of your mouse/caret and vertically centered on it (auto-flipping to the left near the right screen edge) so it never covers your active typing position.
 
 ---
 
-## 🌟 Why CopyBox 4.9.5?
+## 🌟 Why CopyBox 4.9.6?
 
 Windows' built-in clipboard history frequently suffers from sluggish popups, slow thumbnail loading, and a lack of quick search or pinning capabilities. Most third-party alternatives are bloated Electron apps that consume hundreds of megabytes of RAM while forcing mandatory cloud synchronization—exposing sensitive credentials, private notes, and source code tokens to potential data leaks.
 
-**CopyBox 4.9.5 is a major milestone release**: combining a lightweight, 100% offline privacy clipboard manager with **Compact Single-Row List View**, **Universal Card Renaming**, **Pinyin & Quick-Filter Search**, **One-Click Text Transforms**, **5-Second Undo Delete**, **Sequential Copy & Paste Queue**, **Native Offline OCR**, **Phone-to-PC QR LAN Quick Drop**, and **Windows 11 Native Mica/Acrylic Backdrops**.
+**CopyBox 4.9.6 is a rock-solid native release**: combining a lightweight, 100% offline privacy clipboard manager with **Compact Single-Row List View**, **Universal Card Renaming**, **Pinyin & Quick-Filter Search**, **One-Click Text Transforms**, **5-Second Undo Delete**, **Sequential Copy & Paste Queue**, **Native Offline OCR**, **Phone-to-PC QR LAN Quick Drop**, and **Windows 11 Native Mica/Acrylic Backdrops**.
 
 1. **🖼️ Native Offline OCR & Visual Image Search**: Powered by Windows' built-in `Windows.Media.Ocr` engine (0MB extra binary size, 100% offline). Automatically indexes text inside copied screenshots so you can search for images by typing any word inside them, or click **`[ 📝 Extract Text ]`** on any image card to copy its text;
 2. **📱 Phone-to-PC QR Code LAN Quick Drop & AES-256-GCM Sync**: Click **`📱`** in the top bar to display an offline QR code generated in-memory. Scan with your phone camera/browser on the same Wi-Fi to send text or photos directly to your PC clipboard or copy PC items to your phone—zero app install required on mobile, zero cloud servers;
@@ -358,7 +345,7 @@ Windows' built-in clipboard history frequently suffers from sluggish popups, slo
 
 ---
 
-## 🚀 Build from Source (v4.9.5 Rust Native)
+## 🚀 Build from Source (v4.9.6 Rust Native)
 
 ```bash
 git clone https://github.com/1Than499/CopyBox.git
@@ -367,7 +354,7 @@ cargo test --workspace
 cargo build -p copybox-app --release
 ```
 
-The standalone zero-dependency executable (`3.49 MB`) is generated at `copybox-rs/target/release/CopyBox.exe` (and staged at `publish/CopyBox.exe`).
+The standalone zero-dependency executable (`3.50 MB`) is generated at `copybox-rs/target/release/CopyBox.exe` (and staged at `publish/CopyBox.exe`).
 
 ---
 

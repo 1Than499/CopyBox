@@ -33,8 +33,11 @@ fn show_info_box(title: &str, msg: &str) {
 fn install_crash_hook() {
     std::panic::set_hook(Box::new(|info| {
         let log_path = get_app_root_directory().join("crash.log");
+        let ts = copybox_core::models::now_iso_string();
+        let thread = std::thread::current();
+        let thread_name = thread.name().unwrap_or("unnamed");
         let entry = format!(
-            "[CopyBox v{} Panic]\n{info}\n----------------------------------------\n",
+            "[CopyBox v{} Panic @ {ts} thread={thread_name}]\n{info}\n----------------------------------------\n",
             copybox_core::APP_VERSION
         );
         let _ = std::fs::OpenOptions::new()

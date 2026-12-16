@@ -498,7 +498,7 @@ pub fn capture_current_clipboard(
             // directly into a full-featured File card when enabled, sharing identical normalized content & SHA-256.
             if settings.detect_text_file_paths {
                 if let Some(files) = extract_existing_local_file_paths(&text) {
-                    return Some(build_file_clipboard_item(files, source_app, source_proc));
+                    return build_file_clipboard_item(files, source_app, source_proc);
                 }
             }
             let hash = sha256_hex(text.as_bytes());
@@ -552,7 +552,7 @@ pub fn capture_current_clipboard(
                 ..Default::default()
             })
         }
-        RawClip::Files(files) => Some(build_file_clipboard_item(files, source_app, source_proc)),
+        RawClip::Files(files) => build_file_clipboard_item(files, source_app, source_proc),
         RawClip::None => None,
     }
 }
@@ -561,15 +561,16 @@ fn build_file_clipboard_item(
     files: Vec<String>,
     source_app: String,
     source_process: String,
-) -> ClipboardItem {
+) -> Option<ClipboardItem> {
+    let first_raw = files.first()?;
     let content = files.join("\r\n");
     let hash = sha256_hex(content.as_bytes());
-    let first_path = Path::new(&files[0]);
+    let first_path = Path::new(first_raw);
     let first_name = first_path
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| files[0].clone());
+        .unwrap_or_else(|| first_raw.clone());
     let summary = if files.len() == 1 {
         if first_path.is_dir() {
             format!("[文件夹] {first_name}")
@@ -579,7 +580,7 @@ fn build_file_clipboard_item(
     } else {
         format!("[文件列表] {first_name} 等 {} 项", files.len())
     };
-    ClipboardItem {
+    Some(ClipboardItem {
         item_type: "File".to_string(),
         char_count: content.chars().count() as i64,
         content,
@@ -589,7 +590,7 @@ fn build_file_clipboard_item(
         created_at: now_iso_string(),
         sha256: hash,
         ..Default::default()
-    }
+    })
 }
 
 fn is_transient_chat_image_file(files: &[String], source_proc: &str) -> bool {

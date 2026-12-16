@@ -497,6 +497,49 @@ pub fn draw_text_input(
     } else {
         FontRole::Ui115
     };
+    let line_pitch = (12.0 * c.gfx.font_scale * 1.42).max(15.0);
+    let caret_h = (15.0 * c.gfx.ui_font_scale).clamp(13.0, 20.0);
+
+    // Draw crisp selection highlight behind text when focused and a selection exists
+    if focused {
+        if let Some((sel_lo, sel_hi)) = state.selection_range() {
+            let sel_bg = th.accent.with_alpha_override(if th.spec.is_light { 72 } else { 102 });
+            if !multiline {
+                let x0 = text_rect.x + c.gfx.measure_text_width(state.prefix_up_to_char(sel_lo), role);
+                let x1 = text_rect.x + c.gfx.measure_text_width(state.prefix_up_to_char(sel_hi), role);
+                let sx0 = x0.clamp(text_rect.x, text_rect.x + text_rect.w);
+                let sx1 = x1.clamp(sx0, text_rect.x + text_rect.w);
+                let sel_h = (caret_h + 4.0).min(rect.h - 4.0).max(12.0);
+                let sel_y = rect.y + (rect.h - sel_h) * 0.5;
+                if sx1 > sx0 + 0.5 {
+                    c.fill_rounded(RectF::new(sx0, sel_y, sx1 - sx0, sel_h), 3.0, sel_bg);
+                }
+            } else {
+                let mut line_char_start = 0usize;
+                for (li, line) in state.text.split('\n').enumerate() {
+                    let line_chars = line.chars().count();
+                    let line_char_end = line_char_start + line_chars;
+                    let ov_lo = sel_lo.max(line_char_start);
+                    let ov_hi = sel_hi.min(line_char_end);
+                    if ov_hi > ov_lo {
+                        let pre_lo: String = line.chars().take(ov_lo - line_char_start).collect();
+                        let pre_hi: String = line.chars().take(ov_hi - line_char_start).collect();
+                        let x0 = (text_rect.x + c.gfx.measure_text_width(&pre_lo, role))
+                            .clamp(text_rect.x, text_rect.x + text_rect.w);
+                        let x1 = (text_rect.x + c.gfx.measure_text_width(&pre_hi, role))
+                            .clamp(x0, text_rect.x + text_rect.w);
+                        let ly = text_rect.y + li as f32 * line_pitch;
+                        if ly < text_rect.y + text_rect.h && x1 > x0 + 0.5 {
+                            let lh = caret_h.min((text_rect.y + text_rect.h - ly).max(1.0));
+                            c.fill_rounded(RectF::new(x0, ly, x1 - x0, lh), 2.5, sel_bg);
+                        }
+                    }
+                    line_char_start = line_char_end + 1;
+                }
+            }
+        }
+    }
+
     if state.text.is_empty() {
         c.draw_text(
             placeholder,
@@ -527,8 +570,6 @@ pub fn draw_text_input(
         };
         let cx_off = c.gfx.measure_text_width(last_line, role);
         let cx = (text_rect.x + cx_off).min(text_rect.x + text_rect.w - 1.0);
-        let line_pitch = (12.0 * c.gfx.font_scale * 1.42).max(15.0);
-        let caret_h = (15.0 * c.gfx.ui_font_scale).clamp(13.0, 20.0);
         let cy1 = if multiline {
             (text_rect.y + line_idx * line_pitch).min(text_rect.y + text_rect.h - caret_h)
         } else {
@@ -1068,7 +1109,7 @@ pub fn draw_card(
                     if si + 1 == slots && fm.total_count > slots {
                         let extra = format!("+{}", fm.total_count - slots);
                         let bw = (c.gfx.measure_text_width(&extra, FontRole::Mono10) + 10.0)
-                            .clamp(24.0, slot_w - 6.0);
+                            .clamp(24.0, (slot_w - 6.0).max(24.0));
                         let br = RectF::new(sr.x + sr.w - bw - 4.0, sr.y + sr.h - 19.0, bw, 15.0);
                         c.fill_rounded(br, 4.0, Rgba::new(0x11, 0x13, 0x18, 200));
                         c.draw_text(
@@ -1249,8 +1290,8 @@ pub fn draw_card(
             let bar_h = 20.0;
             let bar_y = rect.y + rect.h - bar_h - 6.0;
             let bar_x = rect.x + pad_x;
-            let bar_w = ((max_lbl_w + 11.0) * 4.0 + 4.0)
-                .clamp(134.0, (rect.w - pad_x * 2.0).min(182.0));
+            let max_bar = (rect.w - pad_x * 2.0).clamp(80.0, 182.0);
+            let bar_w = ((max_lbl_w + 11.0) * 4.0 + 4.0).clamp(max_bar.min(134.0), max_bar);
             let bar_r = RectF::new(bar_x, bar_y, bar_w, bar_h);
             c.fill_rounded(bar_r, 6.0, th.input_bg);
             c.stroke_rounded(bar_r.inset(0.5), 5.5, 1.0, th.border.with_alpha_override(165));
@@ -2878,7 +2919,9 @@ pub fn compute_scrollbar_layout(
         return None;
     }
     let total_h = track.h + max_scroll;
-    let thumb_h = ((track.h / total_h) * track.h).clamp(28.0, track.h * 0.75);
+    let max_thumb = (track.h * 0.75).max(12.0);
+    let min_thumb = 28.0_f32.min(max_thumb);
+    let thumb_h = ((track.h / total_h) * track.h).clamp(min_thumb, max_thumb);
     let travel = (track.h - thumb_h).max(1.0);
     let ratio = (scroll_y / max_scroll).clamp(0.0, 1.0);
     let ty = track.y + travel * ratio;
@@ -2969,7 +3012,8 @@ pub fn draw_drop_hover_overlay(
         c.stroke_rounded(bounds.inset(2.0), 4.0, 2.0, th.accent);
     }
     let hint = tr(lang, "DropZoneHint");
-    let tw = (c.gfx.measure_text_width(hint, FontRole::Ui115Med) + 44.0).clamp(160.0, bounds.w - 32.0);
+    let tw = (c.gfx.measure_text_width(hint, FontRole::Ui115Med) + 44.0)
+        .clamp(120.0, (bounds.w - 32.0).max(120.0));
     let ph = 36.0;
     let pr = RectF::new(
         bounds.x + (bounds.w - tw) * 0.5,
@@ -3158,7 +3202,8 @@ pub fn draw_resize_badge(c: &Canvas<'_>, st: &mut AppState, th: &ThemeRuntime, b
     } else {
         format!("{dip_w} × {dip_h}")
     };
-    let tw = (c.gfx.measure_text_width(&label, FontRole::Mono10) + 18.0).clamp(74.0, bounds.w - 24.0);
+    let tw = (c.gfx.measure_text_width(&label, FontRole::Mono10) + 18.0)
+        .clamp(74.0, (bounds.w - 24.0).max(74.0));
     let bh = 22.0;
     let r = RectF::new(
         bounds.x + bounds.w - tw - 10.0,
@@ -3196,7 +3241,7 @@ pub fn draw_card_drag_ghost(
     };
     let lang = st.lang();
     let max_w = (bounds.w - 24.0).max(160.0).min(300.0);
-    let gw = drag.card_size_dip.0.clamp(192.0, max_w);
+    let gw = drag.card_size_dip.0.clamp(192.0_f32.min(max_w), max_w);
     let gh = 60.0;
     let gx = (drag.cursor_dip.0 - drag.grab_offset_dip.0.min(gw * 0.65))
         .clamp(bounds.x + 8.0, (bounds.x + bounds.w - gw - 8.0).max(bounds.x + 8.0));
@@ -3406,7 +3451,8 @@ pub fn draw_toast(
     }
 
     let msg = active_msg.unwrap();
-    let tw = (c.gfx.measure_text_width(&msg, FontRole::Ui115Med) + 28.0).clamp(80.0, bounds.w - 40.0);
+    let tw = (c.gfx.measure_text_width(&msg, FontRole::Ui115Med) + 28.0)
+        .clamp(80.0, (bounds.w - 40.0).max(80.0));
     let th_h = 28.0;
     let r = RectF::new(
         bounds.x + (bounds.w - tw) * 0.5,

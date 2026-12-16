@@ -2335,4 +2335,89 @@ mod tests {
             CoUninitialize();
         }
     }
+
+    #[test]
+    fn test_v496_cursor_right_center_and_hide_tray_settings_ui() {
+        let _mem_guard = TEST_MEM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        {
+            use crate::state::UiAction;
+
+            let tmp_dir = std::env::temp_dir().join("copybox_v496_ui_test");
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            std::fs::create_dir_all(&tmp_dir).unwrap();
+
+            let mut settings_mgr = SettingsManager::load_with_root(tmp_dir.clone());
+            settings_mgr.settings.window_mode = "Cursor".to_string();
+            settings_mgr.settings.cursor_anchor = "RightCenterOfCursor".to_string();
+            settings_mgr.settings.show_tray_icon = true;
+            settings_mgr.settings.theme_mode = "Dark".to_string();
+            let db = Arc::new(DatabaseService::open(&tmp_dir).unwrap());
+            let clip_guard = Arc::new(ClipboardGuard::new());
+            let mut st = AppState::new(settings_mgr, db, clip_guard);
+            st.sidebar_view = SidebarView::Settings;
+
+            let gfx = GfxContext::new().expect("GfxContext init");
+            let preview_dir = PathBuf::from(r"D:\bank\.worktrees\v4.9.5\copybox-rs\target\ui_previews");
+            let _ = std::fs::create_dir_all(&preview_dir);
+
+            // 1. Settings search "居中靠右" -> exposes all 3 anchor buttons cleanly even at narrow 320 DIP
+            st.settings_search_input.set_text("居中靠右");
+            gfx.render_offscreen_png(
+                320,
+                420,
+                1.5,
+                &preview_dir.join("v496_settings_anchor_320_dark.png"),
+                |c| {
+                    render_sidebar(c, &mut st, 320.0, 420.0, None);
+                },
+            )
+            .unwrap();
+            assert!(st
+                .hit_zones
+                .iter()
+                .any(|z| z.action == UiAction::SetCursorAnchor("NearCursor")));
+            assert!(st
+                .hit_zones
+                .iter()
+                .any(|z| z.action == UiAction::SetCursorAnchor("RightCenterOfCursor")));
+            assert!(st
+                .hit_zones
+                .iter()
+                .any(|z| z.action == UiAction::SetCursorAnchor("CenterOnCursor")));
+
+            // 2. Settings search "托盘" -> exposes ShowTrayIcon toggle + hint cleanly at 320 DIP
+            st.settings_search_input.set_text("托盘");
+            gfx.render_offscreen_png(
+                320,
+                420,
+                1.5,
+                &preview_dir.join("v496_settings_tray_320_dark.png"),
+                |c| {
+                    render_sidebar(c, &mut st, 320.0, 420.0, None);
+                },
+            )
+            .unwrap();
+            assert!(st
+                .hit_zones
+                .iter()
+                .any(|z| z.action == UiAction::ToggleShowTrayIcon));
+
+            // 3. Tiny scrollbar height clamp regression (24..36 DIP must never panic!)
+            let sb = crate::widgets::compute_scrollbar_layout(
+                crate::gfx::RectF::new(0.0, 0.0, 320.0, 26.0),
+                0.0,
+                100.0,
+                false,
+            );
+            assert!(sb.is_some());
+
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
+        unsafe {
+            CoUninitialize();
+        }
+    }
 }

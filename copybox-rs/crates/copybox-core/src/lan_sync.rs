@@ -211,8 +211,11 @@ fn handle_http_client(
     let mut content_length: usize = 0;
     for line in lines {
         if let Some(rest) = line.strip_prefix("Content-Length:").or_else(|| {
-            if line.len() >= 15 && line[..15].eq_ignore_ascii_case("content-length:") {
-                Some(&line[15..])
+            if line
+                .get(..15)
+                .is_some_and(|p| p.eq_ignore_ascii_case("content-length:"))
+            {
+                line.get(15..)
             } else {
                 None
             }

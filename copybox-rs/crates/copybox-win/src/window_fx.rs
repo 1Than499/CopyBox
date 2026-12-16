@@ -27,8 +27,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, BringWindowToTop, GetAncestor, GetClassNameW, GetCursorPos,
     GetForegroundWindow, GetGUIThreadInfo, GetParent, GetWindow, GetWindowLongPtrW,
     GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-    SetForegroundWindow, SetWindowLongPtrW, ShowWindow, ASFW_ANY, GA_ROOT, GUITHREADINFO,
-    GUI_INMENUMODE, GUI_POPUPMENUMODE, GWL_EXSTYLE, GW_HWNDPREV, SW_RESTORE, SW_SHOW,
+    SetForegroundWindow, SetWindowLongPtrW, ShowWindow, SystemParametersInfoW, ASFW_ANY, GA_ROOT,
+    GUITHREADINFO, GUI_INMENUMODE, GUI_POPUPMENUMODE, GWL_EXSTYLE, GW_HWNDPREV,
+    SPI_GETWHEELSCROLLLINES, SW_RESTORE, SW_SHOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
     WS_EX_NOACTIVATE,
 };
 
@@ -278,6 +279,163 @@ pub fn resolve_cursor_wakeup_anchor(prefer_caret: bool) -> (POINT, bool) {
     (pt, ch.is_some())
 }
 
+/// Windows `WHEEL_PAGESCROLL` sentinel (`0xFFFFFFFF`) returned by `SPI_GETWHEELSCROLLLINES`
+/// when the user selects "One screen at a time" in Windows Mouse Settings.
+pub const WHEEL_PAGESCROLL_SENTINEL: u32 = u32::MAX;
+
+/// Queries Windows `SPI_GETWHEELSCROLLLINES` (`Settings -> Mouse -> Lines to scroll each time`).
+/// Returns `WHEEL_PAGESCROLL_SENTINEL` (`0xFFFFFFFF`) for page-scroll mode, `0` if wheel scrolling
+/// is disabled, or defaults to `3` if the Win32 query fails.
+pub fn get_system_wheel_scroll_lines() -> u32 {
+    let mut lines: u32 = 3;
+    unsafe {
+        if SystemParametersInfoW(
+            SPI_GETWHEELSCROLLLINES,
+            0,
+            Some(&mut lines as *mut u32 as *mut c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+        .is_ok()
+        {
+            return lines;
+        }
+    }
+    3
+}
+
+/// Converts a mouse wheel notch delta (`+1.0` = scroll up, `-1.0` = scroll down) into a scroll
+/// offset delta in DIPs, honoring Windows `SPI_GETWHEELSCROLLLINES` (including `WHEEL_PAGESCROLL`).
+/// At the Windows default of 3 lines/notch this yields the exact historical `46.0 DIP/notch` feel.
+pub fn compute_wheel_scroll_step_dip(
+    delta_notches: f32,
+    system_lines: u32,
+    viewport_h_dip: f32,
+) -> f32 {
+    if !delta_notches.is_finite() || delta_notches == 0.0 || system_lines == 0 {
+        return 0.0;
+    }
+    if system_lines == WHEEL_PAGESCROLL_SENTINEL {
+        let page_step = (viewport_h_dip * 0.85).clamp(160.0, 680.0);
+        return -delta_notches * page_step;
+    }
+    let clamped_lines = system_lines.clamp(1, 100) as f32;
+    let dip_per_line = 46.0 / 3.0;
+    -delta_notches * dip_per_line * clamped_lines
+}
+
+/// Popup anchor alignment strategy for Cursor Follow mode (`CursorAnchor` setting).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CursorAnchorMode {
+    /// Appears adjacent below-right of the cursor/caret, flipping when near monitor edges.
+    NearCursor,
+    /// Appears to the right of the cursor/caret, vertically centered on it (flips left near right edge).
+    RightCenter,
+    /// Centered directly over the cursor/caret.
+    CenterOnCursor,
+}
+
+impl CursorAnchorMode {
+    pub fn from_setting(raw: &str) -> Self {
+        if raw.eq_ignore_ascii_case("CenterOnCursor") {
+            Self::CenterOnCursor
+        } else if raw.eq_ignore_ascii_case("RightCenterOfCursor")
+            || raw.eq_ignore_ascii_case("RightCenter")
+        {
+            Self::RightCenter
+        } else {
+            Self::NearCursor
+        }
+    }
+}
+
+/// Pure geometric placement for `Cursor` popup inside a monitor's `work_rect` supporting
+/// `NearCursor`, `RightCenter` (right of cursor, vertically centered, auto-flipping left near
+/// right edge without covering the caret/cursor), and `CenterOnCursor`, with caret line-height
+/// preservation and guaranteed anti-clip clamping across mixed-DPI multi-monitor setups.
+pub fn compute_cursor_popup_rect_for_anchor_in_bounds(
+    anchor_pt: POINT,
+    caret_height_px: Option<i32>,
+    mon: MonitorBounds,
+    dip_w: f32,
+    dip_h: f32,
+    anchor_mode: CursorAnchorMode,
+) -> (i32, i32, i32, i32) {
+    let dpi = mon.dpi_scale_x.max(1.0) as f32;
+    let wr = mon.work_rect;
+    let margin = (8.0 * dpi).round() as i32;
+    let max_w = (wr.right - wr.left - margin * 2).max(260);
+    let max_h = (wr.bottom - wr.top - margin * 2).max(260);
+    let w = ((dip_w * dpi).round() as i32).clamp(260, max_w);
+    let h = ((dip_h * dpi).round() as i32).clamp(260, max_h);
+
+    let (mut x, mut y) = match anchor_mode {
+        CursorAnchorMode::CenterOnCursor => (anchor_pt.x - w / 2, anchor_pt.y - h / 2),
+        CursorAnchorMode::RightCenter => {
+            let off_x = if caret_height_px.is_some() {
+                (10.0 * dpi).round() as i32
+            } else {
+                (14.0 * dpi).round() as i32
+            };
+            let mut px = anchor_pt.x + off_x;
+            if px + w > wr.right - margin {
+                px = anchor_pt.x - w - off_x;
+            }
+            let mid_y = anchor_pt.y - caret_height_px.unwrap_or(0).max(0) / 2;
+            let py = mid_y - h / 2;
+            (px, py)
+        }
+        CursorAnchorMode::NearCursor => {
+            let off_x = if caret_height_px.is_some() {
+                (6.0 * dpi).round() as i32
+            } else {
+                (12.0 * dpi).round() as i32
+            };
+            let off_y = if caret_height_px.is_some() {
+                (8.0 * dpi).round() as i32
+            } else {
+                (14.0 * dpi).round() as i32
+            };
+            let mut px = anchor_pt.x + off_x;
+            let mut py = anchor_pt.y + off_y;
+            if px + w > wr.right - margin {
+                px = anchor_pt.x - w - off_x;
+            }
+            if py + h > wr.bottom - margin {
+                let line_clear = caret_height_px.unwrap_or(0).max(0);
+                py = anchor_pt.y - line_clear - h - off_y;
+            }
+            (px, py)
+        }
+    };
+
+    let min_x = wr.left + margin;
+    let max_x = (wr.right - margin - w).max(min_x);
+    let min_y = wr.top + margin;
+    let max_y = (wr.bottom - margin - h).max(min_y);
+    x = x.clamp(min_x, max_x);
+    y = y.clamp(min_y, max_y);
+    (x, y, w, h)
+}
+
+pub fn compute_cursor_popup_rect_for_anchor(
+    anchor_pt: POINT,
+    caret_height_px: Option<i32>,
+    dip_w: f32,
+    dip_h: f32,
+    anchor_mode: CursorAnchorMode,
+) -> (MonitorBounds, i32, i32, i32, i32) {
+    let mon = get_monitor_bounds_at_point(anchor_pt);
+    let (x, y, w, h) = compute_cursor_popup_rect_for_anchor_in_bounds(
+        anchor_pt,
+        caret_height_px,
+        mon,
+        dip_w,
+        dip_h,
+        anchor_mode,
+    );
+    (mon, x, y, w, h)
+}
+
 /// Pure geometric placement for `Cursor` popup inside a monitor's `work_rect` with smart edge flipping,
 /// caret line-height preservation (so flipping upward never covers the line you're typing on),
 /// and guaranteed anti-clip clamping across mixed-DPI multi-monitor setups.
@@ -289,46 +447,19 @@ pub fn compute_cursor_popup_rect_in_bounds_ex(
     dip_h: f32,
     center_on_anchor: bool,
 ) -> (i32, i32, i32, i32) {
-    let dpi = mon.dpi_scale_x.max(1.0) as f32;
-    let wr = mon.work_rect;
-    let margin = (8.0 * dpi).round() as i32;
-    let max_w = (wr.right - wr.left - margin * 2).max(260);
-    let max_h = (wr.bottom - wr.top - margin * 2).max(260);
-    let w = ((dip_w * dpi).round() as i32).clamp(260, max_w);
-    let h = ((dip_h * dpi).round() as i32).clamp(260, max_h);
-
-    let (mut x, mut y) = if center_on_anchor {
-        (anchor_pt.x - w / 2, anchor_pt.y - h / 2)
+    let mode = if center_on_anchor {
+        CursorAnchorMode::CenterOnCursor
     } else {
-        let off_x = if caret_height_px.is_some() {
-            (6.0 * dpi).round() as i32
-        } else {
-            (12.0 * dpi).round() as i32
-        };
-        let off_y = if caret_height_px.is_some() {
-            (8.0 * dpi).round() as i32
-        } else {
-            (14.0 * dpi).round() as i32
-        };
-        let mut px = anchor_pt.x + off_x;
-        let mut py = anchor_pt.y + off_y;
-        if px + w > wr.right - margin {
-            px = anchor_pt.x - w - off_x;
-        }
-        if py + h > wr.bottom - margin {
-            let line_clear = caret_height_px.unwrap_or(0).max(0);
-            py = anchor_pt.y - line_clear - h - off_y;
-        }
-        (px, py)
+        CursorAnchorMode::NearCursor
     };
-
-    let min_x = wr.left + margin;
-    let max_x = (wr.right - margin - w).max(min_x);
-    let min_y = wr.top + margin;
-    let max_y = (wr.bottom - margin - h).max(min_y);
-    x = x.clamp(min_x, max_x);
-    y = y.clamp(min_y, max_y);
-    (x, y, w, h)
+    compute_cursor_popup_rect_for_anchor_in_bounds(
+        anchor_pt,
+        caret_height_px,
+        mon,
+        dip_w,
+        dip_h,
+        mode,
+    )
 }
 
 pub fn compute_cursor_popup_rect_in_bounds(
@@ -1092,5 +1223,58 @@ mod tests {
             y + h
         );
         assert!(y >= mon.work_rect.top);
+    }
+
+    #[test]
+    fn cursor_anchor_right_center_and_wheel_scroll_lines_work() {
+        let mon = MonitorBounds {
+            monitor_rect: RECT { left: 0, top: 0, right: 1920, bottom: 1080 },
+            work_rect: RECT { left: 0, top: 0, right: 1920, bottom: 1040 },
+            dpi_scale_x: 1.0,
+            dpi_scale_y: 1.0,
+        };
+        assert_eq!(
+            CursorAnchorMode::from_setting("RightCenterOfCursor"),
+            CursorAnchorMode::RightCenter
+        );
+
+        // Normal screen middle: window sits to the right of cursor, vertically centered on cursor
+        let cur = POINT { x: 600, y: 500 };
+        let (x, y, w, h) = compute_cursor_popup_rect_for_anchor_in_bounds(
+            cur,
+            None,
+            mon,
+            360.0,
+            500.0,
+            CursorAnchorMode::RightCenter,
+        );
+        assert!(x > cur.x, "window left ({x}) must sit to the right of cursor ({})", cur.x);
+        assert!(((y + h / 2) - cur.y).abs() <= 1, "window must be vertically centered on cursor");
+        assert_eq!((w, h), (360, 500));
+
+        // Near right edge: flips cleanly to the left of cursor instead of covering cursor
+        let cur_right = POINT { x: 1800, y: 500 };
+        let (x2, y2, w2, h2) = compute_cursor_popup_rect_for_anchor_in_bounds(
+            cur_right,
+            None,
+            mon,
+            360.0,
+            500.0,
+            CursorAnchorMode::RightCenter,
+        );
+        assert!(
+            x2 + w2 < cur_right.x,
+            "flipped RightCenter window right ({}) must stay clear of cursor ({})",
+            x2 + w2,
+            cur_right.x
+        );
+        assert!(((y2 + h2 / 2) - cur_right.y).abs() <= 1);
+
+        // System mouse wheel lines conversion (#26)
+        assert!((compute_wheel_scroll_step_dip(-1.0, 3, 400.0) - 46.0).abs() < 0.01);
+        assert!((compute_wheel_scroll_step_dip(-1.0, 13, 400.0) - (46.0 / 3.0 * 13.0)).abs() < 0.05);
+        assert_eq!(compute_wheel_scroll_step_dip(-1.0, 0, 400.0), 0.0);
+        let page = compute_wheel_scroll_step_dip(-1.0, WHEEL_PAGESCROLL_SENTINEL, 500.0);
+        assert!((page - 425.0).abs() < 0.5, "WHEEL_PAGESCROLL expected ~425 DIP, got {page}");
     }
 }

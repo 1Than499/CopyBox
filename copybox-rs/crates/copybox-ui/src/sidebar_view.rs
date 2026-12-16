@@ -1401,8 +1401,9 @@ pub fn draw_settings_content(
             &[
                 tr(&lang, "CursorAnchorTitle"),
                 tr(&lang, "CursorAnchorNear"),
+                tr(&lang, "CursorAnchorRightCenter"),
                 tr(&lang, "CursorAnchorCenter"),
-                "唤出 位置 对齐 光标旁 居中对准 cursor anchor near center",
+                "唤出 位置 对齐 光标旁 居中靠右 右侧居中 居中对准 cursor anchor near right center",
             ],
         );
     let m_caret = (s.is_cursor_mode() || searching)
@@ -1666,6 +1667,14 @@ pub fn draw_settings_content(
             "关闭 托盘 退出 close action tray exit",
         ],
     );
+    let m_show_tray = settings_match(
+        &q,
+        &[
+            tr(&lang, "ShowTrayIconCheck"),
+            tr(&lang, "ShowTrayIconHint"),
+            "系统托盘 托盘图标 隐藏托盘 通知区 show hide tray icon taskbar notification",
+        ],
+    );
     let m_deactivate = settings_match(
         &q,
         &[
@@ -1772,6 +1781,7 @@ pub fn draw_settings_content(
         || m_queue
         || m_dblclick
         || m_close_act
+        || m_show_tray
         || m_deactivate
         || m_storage
         || m_ocr
@@ -1855,6 +1865,8 @@ pub fn draw_settings_content(
         );
         y += 18.0;
         let is_center_anchor = s.cursor_anchor.eq_ignore_ascii_case("CenterOnCursor");
+        let is_right_center = s.cursor_anchor.eq_ignore_ascii_case("RightCenterOfCursor")
+            || s.cursor_anchor.eq_ignore_ascii_case("RightCenter");
         draw_segmented(
             c,
             st,
@@ -1863,8 +1875,13 @@ pub fn draw_settings_content(
             &[
                 (
                     tr(&lang, "CursorAnchorNear"),
-                    !is_center_anchor,
+                    !is_center_anchor && !is_right_center,
                     UiAction::SetCursorAnchor("NearCursor"),
+                ),
+                (
+                    tr(&lang, "CursorAnchorRightCenter"),
+                    is_right_center,
+                    UiAction::SetCursorAnchor("RightCenterOfCursor"),
                 ),
                 (
                     tr(&lang, "CursorAnchorCenter"),
@@ -2933,6 +2950,29 @@ pub fn draw_settings_content(
             hover_in,
         );
         y += 32.0;
+    }
+
+    if m_show_tray {
+        draw_toggle_row(
+            c,
+            st,
+            th,
+            RectF::new(scroll_area.x + pad, y, w, 28.0),
+            tr(&lang, "ShowTrayIconCheck"),
+            s.show_tray_icon,
+            hover_in,
+            UiAction::ToggleShowTrayIcon,
+        );
+        y += 28.0;
+        c.draw_text(
+            tr(&lang, "ShowTrayIconHint"),
+            RectF::new(scroll_area.x + pad + 2.0, y, w - 4.0, 16.0),
+            FontRole::Ui10,
+            th.text_secondary,
+            TextAlign::Left,
+            true,
+        );
+        y += 20.0;
     }
 
     if m_deactivate {

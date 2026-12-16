@@ -141,8 +141,11 @@ impl DatabaseService {
         if !cat.is_empty() && !cat.eq_ignore_ascii_case("all") {
             if cat.eq_ignore_ascii_case("pinned") {
                 conditions.push("IsPinned = 1".to_string());
-            } else if cat.len() >= 4 && cat[..4].eq_ignore_ascii_case("tag:") {
-                let tag_name = cat[4..].trim().to_string();
+            } else if cat
+                .get(..4)
+                .is_some_and(|p| p.eq_ignore_ascii_case("tag:"))
+            {
+                let tag_name = cat.get(4..).unwrap_or("").trim().to_string();
                 let idx = bind_vals.len() + 1;
                 conditions.push(format!("LOWER(CustomTag) = LOWER(?{idx})"));
                 bind_vals.push(tag_name);

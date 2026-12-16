@@ -58,12 +58,13 @@ use copybox_win::tray::{
     TRAY_CMD_GITHUB_RELEASES, TRAY_CMD_PAUSE, TRAY_CMD_SETTINGS, TRAY_CMD_SHOW, WM_TRAY_ICON,
 };
 use copybox_win::window_fx::{
-    apply_window_backdrop, compute_cursor_popup_rect, compute_cursor_popup_rect_with_caret,
-    does_rect_intersect_other_monitor, get_cursor_pos, get_monitor_bounds_at_point,
-    get_monitor_bounds_for_window, get_target_monitor_bounds, get_window_rect,
-    is_foreground_explorer_inline_rename, is_foreground_fullscreen_or_game,
-    is_foreground_transient_popup, resolve_cursor_wakeup_anchor_ex,
-    supports_win11_system_backdrop, MonitorBounds,
+    apply_window_backdrop, compute_cursor_popup_rect, compute_cursor_popup_rect_for_anchor,
+    compute_wheel_scroll_step_dip, does_rect_intersect_other_monitor, get_cursor_pos,
+    get_monitor_bounds_at_point, get_monitor_bounds_for_window, get_system_wheel_scroll_lines,
+    get_target_monitor_bounds, get_window_rect, is_foreground_explorer_inline_rename,
+    is_foreground_fullscreen_or_game, is_foreground_transient_popup,
+    resolve_cursor_wakeup_anchor_ex, supports_win11_system_backdrop, CursorAnchorMode,
+    MonitorBounds,
 };
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -1243,6 +1244,24 @@ fn is_taskbar_window(hwnd: HWND) -> bool {
     }
 }
 
+/// Pure tray-icon visibility policy (#25):
+/// returns `(effective_show_tray, fell_back_for_safety)`.
+/// When the user hides the tray icon, automatically falls back to keeping it visible if NO
+/// global wake path (toggle hotkey, Win+V takeover, or sidebar edge wake) is active so users
+/// can never accidentally lock themselves out of CopyBox.
+fn resolve_tray_icon_visibility(
+    setting_show_tray: bool,
+    has_wake_path: bool,
+) -> (bool, bool) {
+    if setting_show_tray {
+        (true, false)
+    } else if has_wake_path {
+        (false, false)
+    } else {
+        (true, true)
+    }
+}
+
 struct WindowHost {
     hwnd: HWND,
     gfx: Option<GfxContext>,
@@ -1251,6 +1270,9 @@ struct WindowHost {
     thumbs: ThumbCache,
     state: AppState,
     tray: Option<TrayIcon>,
+    tray_icon_handle: Option<HICON>,
+    is_self_test: bool,
+    wheel_scroll_lines: u32,
     styled_mode: HostWindowMode,
     surface_is_layered: bool,
     last_layered_ok: bool,
@@ -1738,7 +1760,57 @@ impl WindowHost {
             }
         }
         self.sync_kb_hook();
+        self.sync_tray_icon_visibility(false);
         self.update_tray_tooltip();
+    }
+
+    fn has_active_wake_path(&self) -> bool {
+        let hook_live = self.kb_hook.is_some();
+        let main_hook_live = hook_live && MAIN_HK_HOOK_ARMED.load(Ordering::Relaxed);
+        let win_v_hook_live = hook_live && WIN_V_HOOK_ARMED.load(Ordering::Relaxed);
+        self.main_hotkey_via_reg
+            || self.win_v_via_reg
+            || main_hook_live
+            || win_v_hook_live
+            || self.is_sidebar_mode()
+    }
+
+    /// Synchronizes system tray icon presence live according to `ShowTrayIcon` (#25),
+    /// with automatic anti-lockout fallback whenever no global wake path is active.
+    fn sync_tray_icon_visibility(&mut self, notify_toast: bool) {
+        if self.is_self_test {
+            self.tray = None;
+            return;
+        }
+        let want = self.state.settings_mgr.settings.show_tray_icon;
+        let (effective_show, fell_back) =
+            resolve_tray_icon_visibility(want, self.has_active_wake_path());
+        if effective_show {
+            if self.tray.is_none() {
+                let s = &self.state.settings_mgr.settings;
+                let batch_cnt = if s.external_batch_auto_queue() {
+                    self.state.paste_queue.len()
+                } else {
+                    self.state.external_batch_items.len()
+                };
+                let is_paused = self.state.clip_guard.is_paused.load(Ordering::Relaxed);
+                let tooltip = format_tray_tooltip(
+                    self.state.lang(),
+                    s,
+                    self.state.external_batch_active,
+                    batch_cnt,
+                    is_paused,
+                );
+                self.tray = Some(TrayIcon::add(self.hwnd, self.tray_icon_handle, &tooltip));
+            }
+            if notify_toast && fell_back {
+                let lang = self.state.lang().to_string();
+                self.state.set_toast(tr(&lang, "ToastTrayFallbackShown"));
+            }
+        } else if self.tray.take().is_some() && notify_toast {
+            let lang = self.state.lang().to_string();
+            self.state.set_toast(tr(&lang, "ToastTrayHiddenHint"));
+        }
     }
 
     fn start_recording_hotkey(&mut self, action: HotkeyAction) {
@@ -2625,13 +2697,13 @@ impl WindowHost {
                         s.cursor_compact_height_dip.clamp(360, 980),
                     )
                 };
-                let center_on = s.cursor_anchor.eq_ignore_ascii_case("CenterOnCursor");
-                let (mon, x, y, w, h) = compute_cursor_popup_rect_with_caret(
+                let anchor_mode = CursorAnchorMode::from_setting(&s.cursor_anchor);
+                let (mon, x, y, w, h) = compute_cursor_popup_rect_for_anchor(
                     anchor,
                     caret_h,
                     dip_w as f32,
                     dip_h as f32,
-                    center_on,
+                    anchor_mode,
                 );
                 self.dpi_scale = mon.dpi_scale_x.max(1.0) as f32;
                 (mon, x, x, y, w, h)
@@ -6149,6 +6221,9 @@ impl WindowHost {
             UiAction::FocusField(f) => {
                 self.state.focused = f;
                 if f != FocusedField::None {
+                    if let Some(tf) = self.state.active_text_field_mut() {
+                        tf.clear_selection();
+                    }
                     self.activate_for_input();
                 } else {
                     self.ensure_noactivate_style();
@@ -6719,6 +6794,7 @@ impl WindowHost {
                     }
                     self.sync_hw_timer();
                     self.sync_window_mode_styles(true);
+                    self.sync_tray_icon_visibility(false);
                     return;
                 }
             }
@@ -6929,6 +7005,12 @@ impl WindowHost {
             UiAction::SetCloseAction(a) => {
                 self.state.settings_mgr.settings.close_action = a.to_string();
                 let _ = self.state.settings_mgr.save();
+            }
+            UiAction::ToggleShowTrayIcon => {
+                let s = &mut self.state.settings_mgr.settings;
+                s.show_tray_icon = !s.show_tray_icon;
+                let _ = self.state.settings_mgr.save();
+                self.sync_tray_icon_visibility(true);
             }
             UiAction::ToggleSingleClickPaste => {
                 let s = &mut self.state.settings_mgr.settings;
@@ -7728,6 +7810,7 @@ unsafe extern "system" fn main_wnd_proc(
         }
         WM_SETTINGCHANGE => {
             if let Some(h) = get_host(hwnd) {
+                h.wheel_scroll_lines = get_system_wheel_scroll_lines();
                 let next_light = is_windows_apps_light_theme();
                 if next_light != h.state.system_is_light_theme {
                     h.state.system_is_light_theme = next_light;
@@ -8581,6 +8664,17 @@ unsafe extern "system" fn main_wnd_proc(
                 if let Some((_, zone)) = h.state.hit_test(dip_x, dip_y) {
                     let act = zone.action.clone();
                     let card_idx = zone.card_idx;
+                    if let UiAction::FocusField(f) = act {
+                        if f != FocusedField::None && f != FocusedField::EditCardBody {
+                            h.state.focused = f;
+                            h.activate_for_input();
+                            if let Some(tf) = h.state.active_text_field_mut() {
+                                tf.select_all();
+                            }
+                            h.invalidate();
+                            return LRESULT(0);
+                        }
+                    }
                     if let Some(idx) = card_idx {
                         if h.state.multi_select_mode {
                             h.state.toggle_multi_select_card(idx);
@@ -8673,7 +8767,16 @@ unsafe extern "system" fn main_wnd_proc(
                     }
                     return LRESULT(0);
                 }
-                let step = -delta * 46.0;
+                let viewport_h = if h.state.list_viewport.h > 80.0 {
+                    h.state.list_viewport.h
+                } else {
+                    420.0
+                };
+                let step = compute_wheel_scroll_step_dip(delta, h.wheel_scroll_lines, viewport_h);
+                if step == 0.0 {
+                    return LRESULT(0);
+                }
+                let h_step = step.clamp(-220.0, 220.0);
                 if let Some((cx, cy)) = h.state.card_reorder.as_ref().map(|d| d.cursor_dip) {
                     h.state.list_scroll_y =
                         (h.state.list_scroll_y + step).clamp(0.0, h.state.list_max_scroll);
@@ -8704,10 +8807,10 @@ unsafe extern "system" fn main_wnd_proc(
                     // Horizontal scroll built-in category row or custom tag-groups row when wheeling over either bar
                     if h.state.pills_rect.contains(px, py) && h.state.pills_max_scroll > 0.0 {
                         h.state.pills_scroll_x =
-                            (h.state.pills_scroll_x + step).clamp(0.0, h.state.pills_max_scroll);
+                            (h.state.pills_scroll_x + h_step).clamp(0.0, h.state.pills_max_scroll);
                     } else if h.state.tags_rect.contains(px, py) && h.state.tags_max_scroll > 0.0 {
                         h.state.tags_scroll_x =
-                            (h.state.tags_scroll_x + step).clamp(0.0, h.state.tags_max_scroll);
+                            (h.state.tags_scroll_x + h_step).clamp(0.0, h.state.tags_max_scroll);
                     } else {
                         h.state.list_scroll_y =
                             (h.state.list_scroll_y + step).clamp(0.0, h.state.list_max_scroll);
@@ -8937,6 +9040,47 @@ unsafe extern "system" fn main_wnd_proc(
                         }
                     }
 
+                    if ctrl && !alt && !shift && vk == b'A' as u16 {
+                        if let Some(f) = h.state.active_text_field_mut() {
+                            f.select_all();
+                            h.invalidate();
+                        }
+                        return LRESULT(0);
+                    }
+                    if ctrl && !alt && !shift && vk == b'C' as u16 {
+                        let to_copy = h.state.active_text_field_mut().and_then(|f| {
+                            let s = f.selected_text().unwrap_or(f.text.as_str());
+                            if s.is_empty() {
+                                None
+                            } else {
+                                Some(s.to_string())
+                            }
+                        });
+                        if let Some(text) = to_copy {
+                            h.state.clip_guard.suppress_internal(800);
+                            if set_clipboard_text(&text) {
+                                play_copy_cue(&h.state.settings_mgr.settings);
+                                let lang = h.state.lang().to_string();
+                                h.state.set_toast(tr(&lang, "ToastCopied"));
+                                h.invalidate();
+                            }
+                        }
+                        return LRESULT(0);
+                    }
+                    if ctrl && !alt && !shift && vk == b'X' as u16 {
+                        let cut_text = h.state.active_text_field_mut().and_then(|f| {
+                            let sel = f.selected_text()?.to_string();
+                            f.delete_selection();
+                            Some(sel)
+                        });
+                        if let Some(text) = cut_text {
+                            h.state.clip_guard.suppress_internal(800);
+                            let _ = set_clipboard_text(&text);
+                            play_copy_cue(&h.state.settings_mgr.settings);
+                            h.on_text_changed();
+                        }
+                        return LRESULT(0);
+                    }
                     if ctrl && vk == VK_V.0 {
                         if let Some(clip) = get_clipboard_text() {
                             let is_multi = matches!(
@@ -9046,13 +9190,13 @@ unsafe extern "system" fn main_wnd_proc(
                         } else if vk == VK_DELETE.0 {
                             edited = f.delete();
                         } else if vk == VK_LEFT.0 {
-                            f.move_left();
+                            f.move_left_ext(shift);
                         } else if vk == VK_RIGHT.0 {
-                            f.move_right();
+                            f.move_right_ext(shift);
                         } else if vk == VK_HOME.0 {
-                            f.move_home();
+                            f.move_home_ext(shift);
                         } else if vk == VK_END.0 {
-                            f.move_end();
+                            f.move_end_ext(shift);
                         }
                         if edited {
                             h.on_text_changed();
@@ -9603,17 +9747,19 @@ pub fn run_app(
             let _ = SendMessageW(hwnd, WM_SETICON, WPARAM(ICON_SMALL as usize), LPARAM(ic.0 as isize));
         }
 
-        let tooltip = format_tray_tooltip(
-            state.lang(),
-            &state.settings_mgr.settings,
-            false,
-            0,
-            false,
-        );
-        let tray = if self_test {
+        let tray_icon_handle = app_icon_small.or(app_icon_big);
+        let init_wheel_lines = get_system_wheel_scroll_lines();
+        let tray = if self_test || !state.settings_mgr.settings.show_tray_icon {
             None
         } else {
-            Some(TrayIcon::add(hwnd, app_icon_small.or(app_icon_big), &tooltip))
+            let tooltip = format_tray_tooltip(
+                state.lang(),
+                &state.settings_mgr.settings,
+                false,
+                0,
+                false,
+            );
+            Some(TrayIcon::add(hwnd, tray_icon_handle, &tooltip))
         };
 
         let init_dpi_scale = get_target_monitor_bounds(&state.settings_mgr.settings.monitor_strategy)
@@ -9632,6 +9778,9 @@ pub fn run_app(
             thumbs: ThumbCache::new(),
             state,
             tray,
+            tray_icon_handle,
+            is_self_test: self_test,
+            wheel_scroll_lines: init_wheel_lines,
             styled_mode: HostWindowMode::Sidebar,
             surface_is_layered: true,
             last_layered_ok: false,
@@ -10586,5 +10735,14 @@ mod edge_dwell_tests {
         assert_eq!(y_top, 0);
         assert_eq!(y_mid, 260);
         assert_eq!(y_bot, 520);
+    }
+
+    #[test]
+    fn test_tray_icon_visibility_policy_and_anti_lockout_fallback() {
+        assert_eq!(resolve_tray_icon_visibility(true, true), (true, false));
+        assert_eq!(resolve_tray_icon_visibility(true, false), (true, false));
+        assert_eq!(resolve_tray_icon_visibility(false, true), (false, false));
+        // Anti-lockout safety: if user hid tray icon but NO wake path is active, auto-restore!
+        assert_eq!(resolve_tray_icon_visibility(false, false), (true, true));
     }
 }

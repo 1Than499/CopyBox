@@ -129,7 +129,7 @@ impl QueueHudWindow {
         let margin_b = (42.0 * dpi_scale).round() as i32;
         let margin_x = (12.0 * dpi_scale).round() as i32;
         let x = (work.left + ((work.right - work.left - px_w) / 2))
-            .clamp(work.left + margin_x, (work.right - px_w - margin_x).max(work.left));
+            .clamp(work.left + margin_x, (work.right - px_w - margin_x).max(work.left + margin_x));
         let y = (work.bottom - px_h - margin_b).max(work.top + margin_x);
 
         if self.surface.is_none() {

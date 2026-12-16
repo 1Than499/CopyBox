@@ -211,6 +211,7 @@ pub enum UiAction {
     ToggleDeduplicate,
     SetMaxHistory(i32),
     SetCloseAction(&'static str),
+    ToggleShowTrayIcon,
     ToggleSingleClickPaste,
     SetDefaultFileOutputMode(&'static str),
     ToggleDetectTextFilePaths,

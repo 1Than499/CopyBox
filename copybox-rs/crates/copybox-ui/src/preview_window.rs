@@ -326,8 +326,9 @@ pub fn compute_preview_dip_size(
     let meta = analyze_card_meta(&item.content, item.is_image(), item.is_file());
 
     if item.is_image() {
-        let (iw, ih) = probe_image_dimensions(gfx, Path::new(&item.full_image_path))
+        let (raw_iw, raw_ih) = probe_image_dimensions(gfx, Path::new(&item.full_image_path))
             .unwrap_or((360, 240));
+        let (iw, ih) = (raw_iw.max(1), raw_ih.max(1));
         let max_img_w = 400.0f32;
         let max_img_h = if item.has_ocr_text() { 268.0 } else { 320.0 };
         let scale = (max_img_w / iw as f32).min(max_img_h / ih as f32).min(1.0);
@@ -344,7 +345,8 @@ pub fn compute_preview_dip_size(
     }
 
     if let Some((img_path, _)) = resolve_local_image_preview(item) {
-        let (iw, ih) = probe_image_dimensions(gfx, Path::new(&img_path)).unwrap_or((360, 240));
+        let (raw_iw, raw_ih) = probe_image_dimensions(gfx, Path::new(&img_path)).unwrap_or((360, 240));
+        let (iw, ih) = (raw_iw.max(1), raw_ih.max(1));
         let max_img_w = 400.0f32;
         let max_img_h = 296.0f32;
         let scale = (max_img_w / iw as f32).min(max_img_h / ih as f32).min(1.0);

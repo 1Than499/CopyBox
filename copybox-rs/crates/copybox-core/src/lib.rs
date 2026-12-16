@@ -1,4 +1,4 @@
-pub const APP_VERSION: &str = "4.9.5";
+pub const APP_VERSION: &str = "4.9.6";
 pub const GITHUB_REPO_URL: &str = "https://github.com/1Than499/CopyBox";
 pub const GITHUB_RELEASES_URL: &str = "https://github.com/1Than499/CopyBox/releases";
 
@@ -937,6 +937,59 @@ mod tests {
             extract_existing_local_file_paths(&format!("{p1}\nnot a file path")),
             None
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_local_file_path_parser_utf8_cjk_emoji_never_panics() {
+        use crate::card_meta::{extract_existing_local_file_paths, parse_local_file_path_candidates};
+
+        // Regression for v4.9.5 crash: `unquoted[..8]` panicked whenever copying any 4+ char Chinese
+        // phrase (e.g. "这是一个测试" where byte 8 falls inside the 3rd CJK char bytes 6..9).
+        let samples = [
+            "这是一个测试",
+            "用户反馈v4.9.5版本会造成突然的程序意外退出",
+            "复制一段中文内容测试会不会崩溃",
+            "123456你好世界",
+            "1234567你好",
+            "😀😀😀😀",
+            "a😀😀b",
+            "\"这是一个带引号的中文句子\"",
+            "'这也是单引号中文内容'",
+            "file:///中文路径测试",
+            "你好\n世界\n第三行中文文本内容",
+            "中文",
+            "a",
+            "",
+        ];
+        for s in samples {
+            assert_eq!(parse_local_file_path_candidates(s), None, "unexpected hit for: {s}");
+            assert_eq!(extract_existing_local_file_paths(s), None, "unexpected hit for: {s}");
+        }
+        // Valid file:/// URI with Chinese folder parses cleanly as a candidate and is rejected by disk check
+        assert_eq!(
+            parse_local_file_path_candidates("file:///C:/不存在的中文目录/测试.txt"),
+            Some(vec![r"C:\不存在的中文目录\测试.txt".to_string()])
+        );
+        assert_eq!(
+            extract_existing_local_file_paths("file:///C:/不存在的中文目录/测试.txt"),
+            None
+        );
+
+        // Also verify real local files with Chinese filenames still upgrade cleanly!
+        let dir = temp_dir("cjk_local_file_path");
+        let cn_file = dir.join("测试文档_2026.txt");
+        fs::write(&cn_file, b"ok").unwrap();
+        let cn_str = cn_file.to_string_lossy().into_owned();
+        assert_eq!(
+            extract_existing_local_file_paths(&format!("\"{cn_str}\"")),
+            Some(vec![cn_str.clone()])
+        );
+
+        // Also verify database category filter with non-ASCII prefix never panics
+        let db = DatabaseService::open(&dir).unwrap();
+        assert!(db.get_recent_items("", "中文分类", 20).is_ok());
 
         let _ = fs::remove_dir_all(&dir);
     }
