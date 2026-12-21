@@ -143,8 +143,31 @@ pub fn inspect_and_mask(input: &str) -> SensitiveInspection {
     })
 }
 
+/// Zero-allocation fast boolean check for auto-rules / burn-after-reading.
+pub fn contains_sensitive_data(input: &str) -> bool {
+    if input.trim().is_empty() {
+        return false;
+    }
+    if re_private_key().is_match(input)
+        || re_api_key().is_match(input)
+        || re_bearer().is_match(input)
+        || re_password_kv().is_match(input)
+        || re_conn_secret().is_match(input)
+    {
+        return true;
+    }
+    for re in [re_id_card(), re_bank_card(), re_phone()] {
+        for m in re.find_iter(input) {
+            if has_digit_boundary(input, m.start(), m.end()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Fast-path inspection for card rendering: returns `None` with ZERO `String` allocations
-/// when no sensitive pattern matches!
+/// when no sensitive pattern matches, and uses single-pass `replace_all` to avoid scanning twice!
 pub fn inspect_if_sensitive(input: &str) -> Option<SensitiveInspection> {
     if input.trim().is_empty() {
         return None;
@@ -153,59 +176,48 @@ pub fn inspect_if_sensitive(input: &str) -> Option<SensitiveInspection> {
     let mut detected = false;
     let mut badge_key: &'static str = "";
 
-    if re_private_key().is_match(&text) {
+    if let Cow::Owned(replaced) = re_private_key().replace_all(
+        &text,
+        "-----BEGIN PRIVATE KEY-----\n••••••••••••••••••••••••••••••••\n-----END PRIVATE KEY-----",
+    ) {
         detected = true;
         badge_key = "MaskTagSecret";
-        let replaced = re_private_key()
-            .replace_all(
-                &text,
-                "-----BEGIN PRIVATE KEY-----\n••••••••••••••••••••••••••••••••\n-----END PRIVATE KEY-----",
-            )
-            .into_owned();
         text = Cow::Owned(replaced);
     }
-    if re_api_key().is_match(&text) {
+    if let Cow::Owned(replaced) =
+        re_api_key().replace_all(&text, |c: &Captures| mask_token_middle(&c[0], 5, 4))
+    {
         detected = true;
         if badge_key.is_empty() {
             badge_key = "MaskTagApiKey";
         }
-        let replaced = re_api_key()
-            .replace_all(&text, |c: &Captures| mask_token_middle(&c[0], 5, 4))
-            .into_owned();
         text = Cow::Owned(replaced);
     }
-    if re_bearer().is_match(&text) {
+    if let Cow::Owned(replaced) = re_bearer().replace_all(&text, |c: &Captures| {
+        format!("{}{}", &c[1], mask_token_middle(&c[2], 5, 4))
+    }) {
         detected = true;
         if badge_key.is_empty() {
             badge_key = "MaskTagApiKey";
         }
-        let replaced = re_bearer()
-            .replace_all(&text, |c: &Captures| {
-                format!("{}{}", &c[1], mask_token_middle(&c[2], 5, 4))
-            })
-            .into_owned();
         text = Cow::Owned(replaced);
     }
-    if re_password_kv().is_match(&text) {
+    if let Cow::Owned(replaced) = re_password_kv().replace_all(&text, |c: &Captures| {
+        format!("{}{}", &c[1], mask_password_value(&c[2]))
+    }) {
         detected = true;
         if badge_key.is_empty() {
             badge_key = "MaskTagPassword";
         }
-        let replaced = re_password_kv()
-            .replace_all(&text, |c: &Captures| {
-                format!("{}{}", &c[1], mask_password_value(&c[2]))
-            })
-            .into_owned();
         text = Cow::Owned(replaced);
     }
-    if re_conn_secret().is_match(&text) {
+    if let Cow::Owned(replaced) = re_conn_secret().replace_all(&text, |c: &Captures| {
+        format!("{}••••••••{}", &c[1], &c[3])
+    }) {
         detected = true;
         if badge_key.is_empty() {
             badge_key = "MaskTagPassword";
         }
-        let replaced = re_conn_secret()
-            .replace_all(&text, |c: &Captures| format!("{}••••••••{}", &c[1], &c[3]))
-            .into_owned();
         text = Cow::Owned(replaced);
     }
     let (id_hit, next_id) = replace_with_digit_boundary(&text, re_id_card(), |v| {

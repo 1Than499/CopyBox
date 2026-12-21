@@ -1,25 +1,37 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use copybox_core::card_meta::analyze_card_meta;
+use copybox_core::hotkeys::{effective_binding, HotkeyAction};
 use copybox_core::i18n::{tr, tr_fmt1};
-use copybox_core::models::{ClipboardItem, CustomTagItem};
+use copybox_core::models::{ClipboardItem, CustomTagItem, SnippetItem};
 use copybox_core::sensitive::inspect_and_mask;
 use copybox_core::text_transform::{
     convert_markdown_excel_table, convert_timestamp, text_contains_http_url, TextTransformKind,
 };
+use copybox_core::APP_VERSION;
+use copybox_win::tray::{
+    TRAY_CMD_CLEAR, TRAY_CMD_CLEAR_SYS_CLIP, TRAY_CMD_DND, TRAY_CMD_ELEVATE, TRAY_CMD_EXIT,
+    TRAY_CMD_EXT_BATCH, TRAY_CMD_GITHUB_RELEASES, TRAY_CMD_PAUSE, TRAY_CMD_SETTINGS, TRAY_CMD_SHOW,
+};
 use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL};
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
-    FileOpenDialog, FileSaveDialog, IFileOpenDialog, IFileSaveDialog, FOS_FORCEFILESYSTEM,
-    FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
+    FileOpenDialog, FileSaveDialog, IFileOpenDialog, IFileSaveDialog, IShellItem,
+    SHCreateItemFromParsingName, FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST,
+    FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, MessageBoxW, SetForegroundWindow,
-    TrackPopupMenuEx, IDYES, MB_ICONQUESTION, MB_YESNO, MF_POPUP, MF_SEPARATOR, MF_STRING,
-    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN,
+    MessageBoxW, IDYES, MB_ICONQUESTION, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO,
 };
+
+use crate::gfx::GfxContext;
+use crate::icons::IconKind;
+use crate::popup_menu::{
+    show_themed_popup_menu, PopupMenuEntry, PopupMenuHeader, PopupMenuItem, PopupPlacement,
+};
+use crate::state::AppState;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CardMenuChoice {
@@ -38,9 +50,25 @@ pub enum CardMenuChoice {
     ToggleMask,
     ToggleQueue,
     TogglePin,
+    SaveToSnippets,
+    ShowQrCode,
     AssignTag(String),
     ClearTag,
     CreateNewTag,
+    Delete,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnippetMenuChoice {
+    Paste,
+    Copy,
+    Edit,
+    PinScreen,
+    TogglePin,
+    MoveUp,
+    MoveDown,
+    Enqueue,
+    ShowQrCode,
     Delete,
 }
 
@@ -61,6 +89,8 @@ const CMD_REVEAL_FILE: u32 = 1014;
 const CMD_COPY_FILE_PATH: u32 = 1015;
 const CMD_EDIT: u32 = 1016;
 const CMD_RENAME: u32 = 1017;
+const CMD_SAVE_TO_SNIPPETS: u32 = 1018;
+const CMD_SHOW_QR: u32 = 1019;
 const CMD_TF_CLEAN_URL: u32 = 1020;
 const CMD_TF_MERGE_PDF: u32 = 1021;
 const CMD_TF_DEDUP_LINES: u32 = 1022;
@@ -78,8 +108,429 @@ fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 
+/// Builds the CopyBox-styled System Tray popup menu header & entries (default `Ctrl+Alt+C` label).
+pub fn build_tray_context_menu(
+    lang: &str,
+    is_paused: bool,
+    is_dnd: bool,
+    is_ext_batch: bool,
+    is_elevated: bool,
+) -> (PopupMenuHeader, Vec<PopupMenuEntry>) {
+    build_tray_context_menu_with_hotkey(
+        lang,
+        is_paused,
+        is_dnd,
+        is_ext_batch,
+        is_elevated,
+        None,
+    )
+}
+
+/// Builds the System Tray popup menu with a dynamically formatted `ExternalBatch` shortcut label.
+pub fn build_tray_context_menu_with_hotkey(
+    lang: &str,
+    is_paused: bool,
+    is_dnd: bool,
+    is_ext_batch: bool,
+    is_elevated: bool,
+    ext_batch_hotkey: Option<&str>,
+) -> (PopupMenuHeader, Vec<PopupMenuEntry>) {
+    let is_en = lang.to_ascii_lowercase().starts_with("en");
+    let status_badge = if is_paused {
+        Some((
+            if is_en { "Paused" } else { "已暂停" }.to_string(),
+            true,
+        ))
+    } else if is_dnd {
+        Some((
+            if is_en { "DND" } else { "免打扰" }.to_string(),
+            true,
+        ))
+    } else if is_ext_batch {
+        Some((
+            if is_en { "Queue" } else { "队列中" }.to_string(),
+            false,
+        ))
+    } else {
+        Some((
+            if is_en { "Active" } else { "监听中" }.to_string(),
+            false,
+        ))
+    };
+
+    let header = PopupMenuHeader {
+        title: tr(lang, "AppTitle").to_string(),
+        version: format!("v{APP_VERSION}"),
+        status_badge,
+    };
+
+    let pause_label = if is_paused {
+        tr(lang, "TrayResume")
+    } else {
+        tr(lang, "TrayPause")
+    };
+    let pause_icon = if is_paused {
+        IconKind::Play
+    } else {
+        IconKind::Pause
+    };
+
+    let ext_batch_label = match ext_batch_hotkey.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(hk) => tr_fmt1(lang, "TrayExtBatchDyn", hk),
+        None => tr(lang, "TrayExtBatch").to_string(),
+    };
+    let mut entries = vec![
+        PopupMenuEntry::Item(
+            PopupMenuItem::new(TRAY_CMD_SHOW, tr(lang, "TrayShow")).icon(IconKind::AppWindow),
+        ),
+        PopupMenuEntry::Separator,
+        PopupMenuEntry::Item(
+            PopupMenuItem::new(TRAY_CMD_EXT_BATCH, ext_batch_label)
+                .icon(IconKind::LayersPlus)
+                .checked(is_ext_batch),
+        ),
+        PopupMenuEntry::Item(
+            PopupMenuItem::new(TRAY_CMD_PAUSE, pause_label)
+                .icon(pause_icon)
+                .checked(is_paused),
+        ),
+        PopupMenuEntry::Item(
+            PopupMenuItem::new(TRAY_CMD_DND, tr(lang, "TrayDndMode"))
+                .icon(IconKind::BellOff)
+                .checked(is_dnd),
+        ),
+        PopupMenuEntry::Separator,
+        PopupMenuEntry::Item(
+            PopupMenuItem::new(TRAY_CMD_CLEAR_SYS_CLIP, tr(lang, "TrayClearSysClip"))
+                .icon(IconKind::Broom),
+        ),
+        PopupMenuEntry::Item(
+            PopupMenuItem::new(TRAY_CMD_CLEAR, tr(lang, "TrayClear")).icon(IconKind::Trash),
+        ),
+        PopupMenuEntry::Item(
+            PopupMenuItem::new(TRAY_CMD_SETTINGS, tr(lang, "TraySettings"))
+                .icon(IconKind::Settings),
+        ),
+        PopupMenuEntry::Item(
+            PopupMenuItem::new(TRAY_CMD_GITHUB_RELEASES, tr(lang, "TrayGithubReleases"))
+                .icon(IconKind::Globe),
+        ),
+    ];
+
+    if is_elevated {
+        entries.push(PopupMenuEntry::Item(
+            PopupMenuItem::new(0, tr(lang, "TrayAlreadyAdmin"))
+                .icon(IconKind::Shield)
+                .checked(true)
+                .disabled(true),
+        ));
+    } else {
+        entries.push(PopupMenuEntry::Item(
+            PopupMenuItem::new(TRAY_CMD_ELEVATE, tr(lang, "TrayRestartAsAdmin"))
+                .icon(IconKind::Shield),
+        ));
+    }
+
+    entries.push(PopupMenuEntry::Separator);
+    entries.push(PopupMenuEntry::Item(
+        PopupMenuItem::new(TRAY_CMD_EXIT, tr(lang, "TrayExit"))
+            .icon(IconKind::Power)
+            .danger(true),
+    ));
+
+    (header, entries)
+}
+
+pub fn show_tray_context_menu(
+    gfx: &GfxContext,
+    st: &AppState,
+    lang: &str,
+    is_paused: bool,
+    is_dnd: bool,
+    is_ext_batch: bool,
+    is_elevated: bool,
+) -> u32 {
+    let ext_hk = effective_binding(&st.settings_mgr.settings, HotkeyAction::ExternalBatch);
+    let (header, entries) = build_tray_context_menu_with_hotkey(
+        lang,
+        is_paused,
+        is_dnd,
+        is_ext_batch,
+        is_elevated,
+        Some(ext_hk.as_str()),
+    );
+    show_themed_popup_menu(gfx, st, Some(header), entries, PopupPlacement::TrayUpward).unwrap_or(0)
+}
+
+/// Builds the CopyBox-styled Card right-click menu (including cascaded Transform & Tag submenus).
+pub fn build_card_context_menu(
+    lang: &str,
+    item: &ClipboardItem,
+    tags: &[CustomTagItem],
+    in_queue: bool,
+    auto_mask: bool,
+    is_revealed: bool,
+) -> Vec<PopupMenuEntry> {
+    let mut entries: Vec<PopupMenuEntry> = Vec::new();
+    let meta = analyze_card_meta(&item.content, item.is_image(), item.is_file());
+    let is_sens = !item.is_image()
+        && !item.is_file()
+        && auto_mask
+        && inspect_and_mask(&item.content).is_sensitive;
+
+    entries.push(PopupMenuEntry::Item(
+        PopupMenuItem::new(CMD_COPY, tr(lang, "MenuCopy")).icon(IconKind::Copy),
+    ));
+    if !item.is_image() && !item.is_file() {
+        entries.push(PopupMenuEntry::Item(
+            PopupMenuItem::new(CMD_PASTE_PLAIN, tr(lang, "MenuPastePlainText"))
+                .icon(IconKind::Clipboard),
+        ));
+        entries.push(PopupMenuEntry::Item(
+            PopupMenuItem::new(CMD_EDIT, tr(lang, "MenuEditCard")).icon(IconKind::Edit),
+        ));
+    }
+    entries.push(PopupMenuEntry::Item(
+        PopupMenuItem::new(CMD_RENAME, tr(lang, "MenuRenameCard")).icon(IconKind::Note),
+    ));
+    if item.is_file() {
+        entries.push(PopupMenuEntry::Item(
+            PopupMenuItem::new(CMD_COPY_FILE_PATH, tr(lang, "MenuCopyFilePath"))
+                .icon(IconKind::Link),
+        ));
+        entries.push(PopupMenuEntry::Item(
+            PopupMenuItem::new(CMD_OPEN_FILE, tr(lang, "MenuOpenFile")).icon(IconKind::FileDoc),
+        ));
+        entries.push(PopupMenuEntry::Item(
+            PopupMenuItem::new(CMD_REVEAL_FILE, tr(lang, "MenuRevealInExplorer"))
+                .icon(IconKind::FolderOpen),
+        ));
+    }
+    if meta.extracted_url.is_some() {
+        entries.push(PopupMenuEntry::Item(
+            PopupMenuItem::new(CMD_OPEN_URL, tr(lang, "MenuOpenUrl")).icon(IconKind::Globe),
+        ));
+    }
+    if meta.is_json {
+        entries.push(PopupMenuEntry::Item(
+            PopupMenuItem::new(CMD_FORMAT_JSON, tr(lang, "MenuFormatJson")).icon(IconKind::Code),
+        ));
+    }
+    if !item.is_image() && !item.is_file() {
+        let mut tf_sub: Vec<PopupMenuEntry> = Vec::new();
+        let has_url = text_contains_http_url(&item.content);
+        let has_nl = item.content.contains('\n');
+        let has_ts = convert_timestamp(&item.content).is_some();
+        let has_tbl = convert_markdown_excel_table(&item.content).is_some();
+        let has_color = meta.color_swatch.is_some();
+
+        let mut added_top = false;
+        if has_url {
+            tf_sub.push(PopupMenuEntry::Item(
+                PopupMenuItem::new(CMD_TF_CLEAN_URL, tr(lang, "TransformCleanUrl"))
+                    .icon(IconKind::Link),
+            ));
+            added_top = true;
+        }
+        if has_color {
+            tf_sub.push(PopupMenuEntry::Item(
+                PopupMenuItem::new(CMD_TF_COLOR_HEX, tr(lang, "TransformColorHex"))
+                    .icon(IconKind::Sparkles),
+            ));
+            tf_sub.push(PopupMenuEntry::Item(
+                PopupMenuItem::new(CMD_TF_COLOR_RGB, tr(lang, "TransformColorRgb"))
+                    .icon(IconKind::Sparkles),
+            ));
+            tf_sub.push(PopupMenuEntry::Item(
+                PopupMenuItem::new(CMD_TF_COLOR_HSL, tr(lang, "TransformColorHsl"))
+                    .icon(IconKind::Sparkles),
+            ));
+            added_top = true;
+        }
+        if has_ts {
+            tf_sub.push(PopupMenuEntry::Item(
+                PopupMenuItem::new(CMD_TF_TIMESTAMP, tr(lang, "TransformTimestamp"))
+                    .icon(IconKind::Sparkles),
+            ));
+            added_top = true;
+        }
+        if has_tbl {
+            tf_sub.push(PopupMenuEntry::Item(
+                PopupMenuItem::new(CMD_TF_MD_EXCEL, tr(lang, "TransformMdExcel"))
+                    .icon(IconKind::Grid),
+            ));
+            added_top = true;
+        }
+        if has_nl {
+            tf_sub.push(PopupMenuEntry::Item(
+                PopupMenuItem::new(CMD_TF_MERGE_PDF, tr(lang, "TransformMergePdf"))
+                    .icon(IconKind::CompactList),
+            ));
+            tf_sub.push(PopupMenuEntry::Item(
+                PopupMenuItem::new(CMD_TF_DEDUP_LINES, tr(lang, "TransformDedupLines"))
+                    .icon(IconKind::CompactList),
+            ));
+            tf_sub.push(PopupMenuEntry::Item(
+                PopupMenuItem::new(CMD_TF_SORT_LINES, tr(lang, "TransformSortLines"))
+                    .icon(IconKind::CompactList),
+            ));
+            added_top = true;
+        }
+        if added_top {
+            tf_sub.push(PopupMenuEntry::Separator);
+        }
+        if !has_url {
+            tf_sub.push(PopupMenuEntry::Item(
+                PopupMenuItem::new(CMD_TF_CLEAN_URL, tr(lang, "TransformCleanUrl"))
+                    .icon(IconKind::Link),
+            ));
+        }
+        if !has_nl {
+            tf_sub.push(PopupMenuEntry::Item(
+                PopupMenuItem::new(CMD_TF_MERGE_PDF, tr(lang, "TransformMergePdf"))
+                    .icon(IconKind::CompactList),
+            ));
+        }
+        tf_sub.push(PopupMenuEntry::Item(
+            PopupMenuItem::new(CMD_TF_URL_CODEC, tr(lang, "TransformUrlCodec"))
+                .icon(IconKind::Code),
+        ));
+        tf_sub.push(PopupMenuEntry::Item(
+            PopupMenuItem::new(CMD_TF_BASE64, tr(lang, "TransformBase64")).icon(IconKind::Code),
+        ));
+        if !has_ts {
+            tf_sub.push(PopupMenuEntry::Item(
+                PopupMenuItem::new(CMD_TF_TIMESTAMP, tr(lang, "TransformTimestamp"))
+                    .icon(IconKind::Sparkles),
+            ));
+        }
+        if !has_tbl {
+            tf_sub.push(PopupMenuEntry::Item(
+                PopupMenuItem::new(CMD_TF_MD_EXCEL, tr(lang, "TransformMdExcel"))
+                    .icon(IconKind::Grid),
+            ));
+        }
+
+        entries.push(PopupMenuEntry::Item(
+            PopupMenuItem::new(0, tr(lang, "MenuTransformSub"))
+                .icon(IconKind::Sparkles)
+                .submenu(tf_sub),
+        ));
+    }
+    if !item.is_file() {
+        entries.push(PopupMenuEntry::Item(
+            PopupMenuItem::new(CMD_PIN_SCREEN, tr(lang, "MenuPinScreen"))
+                .icon(IconKind::PinScreen),
+        ));
+    }
+    if item.is_image() {
+        entries.push(PopupMenuEntry::Item(
+            PopupMenuItem::new(CMD_OCR, tr(lang, "OcrExtractBtn")).icon(IconKind::Ocr),
+        ));
+    }
+    if is_sens {
+        entries.push(PopupMenuEntry::Item(
+            PopupMenuItem::new(
+                CMD_TOGGLE_MASK,
+                if is_revealed {
+                    tr(lang, "MenuToggleMaskHide")
+                } else {
+                    tr(lang, "MenuToggleMaskShow")
+                },
+            )
+            .icon(IconKind::Eye),
+        ));
+    }
+
+    entries.push(PopupMenuEntry::Separator);
+    entries.push(PopupMenuEntry::Item(
+        PopupMenuItem::new(
+            CMD_TOGGLE_QUEUE,
+            if in_queue {
+                tr(lang, "MenuDequeue")
+            } else {
+                tr(lang, "MenuEnqueue")
+            },
+        )
+        .icon(IconKind::LayersPlus)
+        .checked(in_queue),
+    ));
+    entries.push(PopupMenuEntry::Item(
+        PopupMenuItem::new(
+            CMD_TOGGLE_PIN,
+            if item.is_pinned {
+                tr(lang, "MenuUnpin")
+            } else {
+                tr(lang, "MenuPin")
+            },
+        )
+        .icon(IconKind::Pin)
+        .checked(item.is_pinned),
+    ));
+    entries.push(PopupMenuEntry::Item(
+        PopupMenuItem::new(CMD_SAVE_TO_SNIPPETS, tr(lang, "MenuSaveToSnippets"))
+            .icon(IconKind::Star),
+    ));
+    if !item.is_image() && !item.is_file() {
+        entries.push(PopupMenuEntry::Item(
+            PopupMenuItem::new(CMD_SHOW_QR, tr(lang, "MenuShowQrCode")).icon(IconKind::QrCode),
+        ));
+    }
+
+    // Tag assignment submenu
+    let tag_sub = build_tag_assign_entries(lang, item, tags);
+    entries.push(PopupMenuEntry::Item(
+        PopupMenuItem::new(0, tr(lang, "TagAssignBtnTip"))
+            .icon(IconKind::Tag)
+            .submenu(tag_sub),
+    ));
+
+    entries.push(PopupMenuEntry::Separator);
+    entries.push(PopupMenuEntry::Item(
+        PopupMenuItem::new(CMD_DELETE, tr(lang, "MenuDelete"))
+            .icon(IconKind::Trash)
+            .danger(true),
+    ));
+
+    entries
+}
+
+fn build_tag_assign_entries(
+    lang: &str,
+    item: &ClipboardItem,
+    tags: &[CustomTagItem],
+) -> Vec<PopupMenuEntry> {
+    let mut sub: Vec<PopupMenuEntry> = Vec::new();
+    for (idx, t) in tags.iter().enumerate() {
+        let is_cur = item.custom_tag == t.tag_name;
+        sub.push(PopupMenuEntry::Item(
+            PopupMenuItem::new(CMD_TAG_BASE + idx as u32, &t.tag_name)
+                .icon(IconKind::Tag)
+                .checked(is_cur),
+        ));
+    }
+    if item.has_custom_tag() {
+        if !sub.is_empty() {
+            sub.push(PopupMenuEntry::Separator);
+        }
+        sub.push(PopupMenuEntry::Item(
+            PopupMenuItem::new(CMD_CLEAR_TAG, tr_fmt1(lang, "TagRemoveItem", &item.custom_tag))
+                .icon(IconKind::Close)
+                .danger(true),
+        ));
+    }
+    if !sub.is_empty() {
+        sub.push(PopupMenuEntry::Separator);
+    }
+    sub.push(PopupMenuEntry::Item(
+        PopupMenuItem::new(CMD_NEW_TAG, tr(lang, "TagCreateNewMenu")).icon(IconKind::Plus),
+    ));
+    sub
+}
+
 pub fn show_card_context_menu(
-    hwnd: HWND,
+    gfx: &GfxContext,
+    st: &AppState,
     lang: &str,
     item: &ClipboardItem,
     tags: &[CustomTagItem],
@@ -87,314 +538,176 @@ pub fn show_card_context_menu(
     auto_mask: bool,
     is_revealed: bool,
 ) -> Option<CardMenuChoice> {
-    unsafe {
-        let hmenu = CreatePopupMenu().ok()?;
-        let add = |id: u32, text: &str| {
-            let w = to_wide(text);
-            let _ = AppendMenuW(hmenu, MF_STRING, id as usize, PCWSTR(w.as_ptr()));
-        };
-        let sep = || {
-            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
-        };
+    // Snapshot tag names by value BEFORE entering the modal Win32 message loop so no re-entrant
+    // state refresh can ever invalidate the `tags` slice across the popup lifetime!
+    let tag_names: Vec<String> = tags.iter().map(|t| t.tag_name.clone()).collect();
+    let entries = build_card_context_menu(lang, item, tags, in_queue, auto_mask, is_revealed);
+    let cmd = show_themed_popup_menu(gfx, st, None, entries, PopupPlacement::CursorStandard)?;
 
-        let meta = analyze_card_meta(&item.content, item.is_image(), item.is_file());
-        let is_sens = !item.is_image()
-            && !item.is_file()
-            && auto_mask
-            && inspect_and_mask(&item.content).is_sensitive;
-
-        add(CMD_COPY, tr(lang, "MenuCopy"));
-        if !item.is_image() && !item.is_file() {
-            add(CMD_PASTE_PLAIN, tr(lang, "MenuPastePlainText"));
-            add(CMD_EDIT, tr(lang, "MenuEditCard"));
+    match cmd {
+        CMD_COPY => Some(CardMenuChoice::Copy),
+        CMD_PASTE_PLAIN => Some(CardMenuChoice::PastePlain),
+        CMD_EDIT => Some(CardMenuChoice::Edit),
+        CMD_RENAME => Some(CardMenuChoice::Rename),
+        CMD_OPEN_URL => Some(CardMenuChoice::OpenUrl),
+        CMD_OPEN_FILE => Some(CardMenuChoice::OpenFile),
+        CMD_REVEAL_FILE => Some(CardMenuChoice::RevealInExplorer),
+        CMD_COPY_FILE_PATH => Some(CardMenuChoice::CopyFilePath),
+        CMD_FORMAT_JSON => Some(CardMenuChoice::FormatJson),
+        CMD_TF_CLEAN_URL => Some(CardMenuChoice::Transform(TextTransformKind::CleanUrlTracking)),
+        CMD_TF_MERGE_PDF => Some(CardMenuChoice::Transform(TextTransformKind::MergePdfLines)),
+        CMD_TF_DEDUP_LINES => Some(CardMenuChoice::Transform(TextTransformKind::DedupLines)),
+        CMD_TF_SORT_LINES => Some(CardMenuChoice::Transform(TextTransformKind::SortLines)),
+        CMD_TF_TIMESTAMP => Some(CardMenuChoice::Transform(TextTransformKind::ConvertTimestamp)),
+        CMD_TF_URL_CODEC => Some(CardMenuChoice::Transform(TextTransformKind::UrlEncodeDecode)),
+        CMD_TF_BASE64 => Some(CardMenuChoice::Transform(TextTransformKind::Base64EncodeDecode)),
+        CMD_TF_MD_EXCEL => Some(CardMenuChoice::Transform(
+            TextTransformKind::MarkdownExcelTable,
+        )),
+        CMD_TF_COLOR_HEX => Some(CardMenuChoice::Transform(TextTransformKind::ColorToHex)),
+        CMD_TF_COLOR_RGB => Some(CardMenuChoice::Transform(TextTransformKind::ColorToRgb)),
+        CMD_TF_COLOR_HSL => Some(CardMenuChoice::Transform(TextTransformKind::ColorToHsl)),
+        CMD_PIN_SCREEN => Some(CardMenuChoice::PinScreen),
+        CMD_OCR => Some(CardMenuChoice::ExtractOcr),
+        CMD_TOGGLE_MASK => Some(CardMenuChoice::ToggleMask),
+        CMD_TOGGLE_QUEUE => Some(CardMenuChoice::ToggleQueue),
+        CMD_TOGGLE_PIN => Some(CardMenuChoice::TogglePin),
+        CMD_SAVE_TO_SNIPPETS => Some(CardMenuChoice::SaveToSnippets),
+        CMD_SHOW_QR => Some(CardMenuChoice::ShowQrCode),
+        CMD_CLEAR_TAG => Some(CardMenuChoice::ClearTag),
+        CMD_NEW_TAG => Some(CardMenuChoice::CreateNewTag),
+        CMD_DELETE => Some(CardMenuChoice::Delete),
+        n if n >= CMD_TAG_BASE => {
+            let idx = (n - CMD_TAG_BASE) as usize;
+            tag_names.get(idx).cloned().map(CardMenuChoice::AssignTag)
         }
-        add(CMD_RENAME, tr(lang, "MenuRenameCard"));
-        if item.is_file() {
-            add(CMD_COPY_FILE_PATH, tr(lang, "MenuCopyFilePath"));
-            add(CMD_OPEN_FILE, tr(lang, "MenuOpenFile"));
-            add(CMD_REVEAL_FILE, tr(lang, "MenuRevealInExplorer"));
-        }
-        if meta.extracted_url.is_some() {
-            add(CMD_OPEN_URL, tr(lang, "MenuOpenUrl"));
-        }
-        if meta.is_json {
-            add(CMD_FORMAT_JSON, tr(lang, "MenuFormatJson"));
-        }
-        if !item.is_image() && !item.is_file() {
-            if let Ok(tf_sub) = CreatePopupMenu() {
-                let add_tf = |id: u32, text: &str| {
-                    let w = to_wide(text);
-                    let _ = AppendMenuW(tf_sub, MF_STRING, id as usize, PCWSTR(w.as_ptr()));
-                };
-                let sep_tf = || {
-                    let _ = AppendMenuW(tf_sub, MF_SEPARATOR, 0, PCWSTR::null());
-                };
-
-                let has_url = text_contains_http_url(&item.content);
-                let has_nl = item.content.contains('\n');
-                let has_ts = convert_timestamp(&item.content).is_some();
-                let has_tbl = convert_markdown_excel_table(&item.content).is_some();
-                let has_color = meta.color_swatch.is_some();
-
-                let mut added_top = false;
-                if has_url {
-                    add_tf(CMD_TF_CLEAN_URL, tr(lang, "TransformCleanUrl"));
-                    added_top = true;
-                }
-                if has_color {
-                    add_tf(CMD_TF_COLOR_HEX, tr(lang, "TransformColorHex"));
-                    add_tf(CMD_TF_COLOR_RGB, tr(lang, "TransformColorRgb"));
-                    add_tf(CMD_TF_COLOR_HSL, tr(lang, "TransformColorHsl"));
-                    added_top = true;
-                }
-                if has_ts {
-                    add_tf(CMD_TF_TIMESTAMP, tr(lang, "TransformTimestamp"));
-                    added_top = true;
-                }
-                if has_tbl {
-                    add_tf(CMD_TF_MD_EXCEL, tr(lang, "TransformMdExcel"));
-                    added_top = true;
-                }
-                if has_nl {
-                    add_tf(CMD_TF_MERGE_PDF, tr(lang, "TransformMergePdf"));
-                    add_tf(CMD_TF_DEDUP_LINES, tr(lang, "TransformDedupLines"));
-                    add_tf(CMD_TF_SORT_LINES, tr(lang, "TransformSortLines"));
-                    added_top = true;
-                }
-                if added_top {
-                    sep_tf();
-                }
-                if !has_url {
-                    add_tf(CMD_TF_CLEAN_URL, tr(lang, "TransformCleanUrl"));
-                }
-                if !has_nl {
-                    add_tf(CMD_TF_MERGE_PDF, tr(lang, "TransformMergePdf"));
-                }
-                add_tf(CMD_TF_URL_CODEC, tr(lang, "TransformUrlCodec"));
-                add_tf(CMD_TF_BASE64, tr(lang, "TransformBase64"));
-                if !has_ts {
-                    add_tf(CMD_TF_TIMESTAMP, tr(lang, "TransformTimestamp"));
-                }
-                if !has_tbl {
-                    add_tf(CMD_TF_MD_EXCEL, tr(lang, "TransformMdExcel"));
-                }
-
-                let tf_title = to_wide(tr(lang, "MenuTransformSub"));
-                let _ = AppendMenuW(
-                    hmenu,
-                    MF_POPUP,
-                    tf_sub.0 as usize,
-                    PCWSTR(tf_title.as_ptr()),
-                );
-            }
-        }
-        if item.is_image() {
-            add(CMD_PIN_SCREEN, tr(lang, "MenuPinScreen"));
-            add(CMD_OCR, tr(lang, "OcrExtractBtn"));
-        }
-        if is_sens {
-            add(
-                CMD_TOGGLE_MASK,
-                if is_revealed {
-                    tr(lang, "MenuToggleMaskHide")
-                } else {
-                    tr(lang, "MenuToggleMaskShow")
-                },
-            );
-        }
-
-        sep();
-        add(
-            CMD_TOGGLE_QUEUE,
-            if in_queue {
-                tr(lang, "MenuDequeue")
-            } else {
-                tr(lang, "MenuEnqueue")
-            },
-        );
-        add(
-            CMD_TOGGLE_PIN,
-            if item.is_pinned {
-                tr(lang, "MenuUnpin")
-            } else {
-                tr(lang, "MenuPin")
-            },
-        );
-
-        // Tag submenu
-        if let Ok(sub) = CreatePopupMenu() {
-            for (idx, t) in tags.iter().enumerate() {
-                let mark = if item.custom_tag == t.tag_name { "✓ " } else { "" };
-                let label = to_wide(&format!("{mark}{}", t.tag_name));
-                let _ = AppendMenuW(
-                    sub,
-                    MF_STRING,
-                    (CMD_TAG_BASE + idx as u32) as usize,
-                    PCWSTR(label.as_ptr()),
-                );
-            }
-            if item.has_custom_tag() {
-                let _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
-                let rm = to_wide(&tr_fmt1(lang, "TagRemoveItem", &item.custom_tag));
-                let _ = AppendMenuW(sub, MF_STRING, CMD_CLEAR_TAG as usize, PCWSTR(rm.as_ptr()));
-            }
-            let _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
-            let nw = to_wide(tr(lang, "TagCreateNewMenu"));
-            let _ = AppendMenuW(sub, MF_STRING, CMD_NEW_TAG as usize, PCWSTR(nw.as_ptr()));
-
-            let sub_title = to_wide(tr(lang, "TagAssignBtnTip"));
-            let _ = AppendMenuW(
-                hmenu,
-                MF_POPUP,
-                sub.0 as usize,
-                PCWSTR(sub_title.as_ptr()),
-            );
-        }
-
-        sep();
-        add(CMD_DELETE, tr(lang, "MenuDelete"));
-
-        let mut pt = POINT::default();
-        let _ = GetCursorPos(&mut pt);
-        let _ = SetForegroundWindow(hwnd);
-        let cmd = TrackPopupMenuEx(
-            hmenu,
-            (TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD).0,
-            pt.x,
-            pt.y,
-            hwnd,
-            None,
-        )
-        .0 as u32;
-        let _ = DestroyMenu(hmenu);
-
-        match cmd {
-            0 => None,
-            CMD_COPY => Some(CardMenuChoice::Copy),
-            CMD_PASTE_PLAIN => Some(CardMenuChoice::PastePlain),
-            CMD_EDIT => Some(CardMenuChoice::Edit),
-            CMD_RENAME => Some(CardMenuChoice::Rename),
-            CMD_OPEN_URL => Some(CardMenuChoice::OpenUrl),
-            CMD_OPEN_FILE => Some(CardMenuChoice::OpenFile),
-            CMD_REVEAL_FILE => Some(CardMenuChoice::RevealInExplorer),
-            CMD_COPY_FILE_PATH => Some(CardMenuChoice::CopyFilePath),
-            CMD_FORMAT_JSON => Some(CardMenuChoice::FormatJson),
-            CMD_TF_CLEAN_URL => Some(CardMenuChoice::Transform(TextTransformKind::CleanUrlTracking)),
-            CMD_TF_MERGE_PDF => Some(CardMenuChoice::Transform(TextTransformKind::MergePdfLines)),
-            CMD_TF_DEDUP_LINES => Some(CardMenuChoice::Transform(TextTransformKind::DedupLines)),
-            CMD_TF_SORT_LINES => Some(CardMenuChoice::Transform(TextTransformKind::SortLines)),
-            CMD_TF_TIMESTAMP => Some(CardMenuChoice::Transform(TextTransformKind::ConvertTimestamp)),
-            CMD_TF_URL_CODEC => Some(CardMenuChoice::Transform(TextTransformKind::UrlEncodeDecode)),
-            CMD_TF_BASE64 => Some(CardMenuChoice::Transform(TextTransformKind::Base64EncodeDecode)),
-            CMD_TF_MD_EXCEL => Some(CardMenuChoice::Transform(TextTransformKind::MarkdownExcelTable)),
-            CMD_TF_COLOR_HEX => Some(CardMenuChoice::Transform(TextTransformKind::ColorToHex)),
-            CMD_TF_COLOR_RGB => Some(CardMenuChoice::Transform(TextTransformKind::ColorToRgb)),
-            CMD_TF_COLOR_HSL => Some(CardMenuChoice::Transform(TextTransformKind::ColorToHsl)),
-            CMD_PIN_SCREEN => Some(CardMenuChoice::PinScreen),
-            CMD_OCR => Some(CardMenuChoice::ExtractOcr),
-            CMD_TOGGLE_MASK => Some(CardMenuChoice::ToggleMask),
-            CMD_TOGGLE_QUEUE => Some(CardMenuChoice::ToggleQueue),
-            CMD_TOGGLE_PIN => Some(CardMenuChoice::TogglePin),
-            CMD_CLEAR_TAG => Some(CardMenuChoice::ClearTag),
-            CMD_NEW_TAG => Some(CardMenuChoice::CreateNewTag),
-            CMD_DELETE => Some(CardMenuChoice::Delete),
-            n if n >= CMD_TAG_BASE => {
-                let idx = (n - CMD_TAG_BASE) as usize;
-                tags.get(idx).map(|t| CardMenuChoice::AssignTag(t.tag_name.clone()))
-            }
-            _ => None,
-        }
+        _ => None,
     }
 }
 
 pub fn show_tag_assign_menu(
-    hwnd: HWND,
+    gfx: &GfxContext,
+    st: &AppState,
     lang: &str,
     item: &ClipboardItem,
     tags: &[CustomTagItem],
 ) -> Option<CardMenuChoice> {
-    unsafe {
-        let hmenu = CreatePopupMenu().ok()?;
-        for (idx, t) in tags.iter().enumerate() {
-            let mark = if item.custom_tag == t.tag_name { "✓ " } else { "" };
-            let label = to_wide(&format!("{mark}{}", t.tag_name));
-            let _ = AppendMenuW(
-                hmenu,
-                MF_STRING,
-                (CMD_TAG_BASE + idx as u32) as usize,
-                PCWSTR(label.as_ptr()),
-            );
+    let tag_names: Vec<String> = tags.iter().map(|t| t.tag_name.clone()).collect();
+    let entries = build_tag_assign_entries(lang, item, tags);
+    let cmd = show_themed_popup_menu(gfx, st, None, entries, PopupPlacement::CursorStandard)?;
+    match cmd {
+        CMD_CLEAR_TAG => Some(CardMenuChoice::ClearTag),
+        CMD_NEW_TAG => Some(CardMenuChoice::CreateNewTag),
+        n if n >= CMD_TAG_BASE => {
+            let idx = (n - CMD_TAG_BASE) as usize;
+            tag_names.get(idx).cloned().map(CardMenuChoice::AssignTag)
         }
-        if item.has_custom_tag() {
-            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
-            let rm = to_wide(&tr_fmt1(lang, "TagRemoveItem", &item.custom_tag));
-            let _ = AppendMenuW(hmenu, MF_STRING, CMD_CLEAR_TAG as usize, PCWSTR(rm.as_ptr()));
-        }
-        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
-        let nw = to_wide(tr(lang, "TagCreateNewMenu"));
-        let _ = AppendMenuW(hmenu, MF_STRING, CMD_NEW_TAG as usize, PCWSTR(nw.as_ptr()));
-
-        let mut pt = POINT::default();
-        let _ = GetCursorPos(&mut pt);
-        let _ = SetForegroundWindow(hwnd);
-        let cmd = TrackPopupMenuEx(
-            hmenu,
-            (TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD).0,
-            pt.x,
-            pt.y,
-            hwnd,
-            None,
-        )
-        .0 as u32;
-        let _ = DestroyMenu(hmenu);
-
-        match cmd {
-            0 => None,
-            CMD_CLEAR_TAG => Some(CardMenuChoice::ClearTag),
-            CMD_NEW_TAG => Some(CardMenuChoice::CreateNewTag),
-            n if n >= CMD_TAG_BASE => {
-                let idx = (n - CMD_TAG_BASE) as usize;
-                tags.get(idx).map(|t| CardMenuChoice::AssignTag(t.tag_name.clone()))
-            }
-            _ => None,
-        }
+        _ => None,
     }
 }
 
-pub fn show_tag_delete_menu(hwnd: HWND, lang: &str, tag_name: &str) -> bool {
-    unsafe {
-        let Ok(hmenu) = CreatePopupMenu() else {
-            return false;
-        };
-        let label = to_wide(&tr_fmt1(lang, "TagDeleteMenu", tag_name));
-        let _ = AppendMenuW(hmenu, MF_STRING, 1, PCWSTR(label.as_ptr()));
-        let mut pt = POINT::default();
-        let _ = GetCursorPos(&mut pt);
-        let _ = SetForegroundWindow(hwnd);
-        let cmd = TrackPopupMenuEx(
-            hmenu,
-            (TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD).0,
-            pt.x,
-            pt.y,
-            hwnd,
-            None,
-        )
-        .0 as u32;
-        let _ = DestroyMenu(hmenu);
-        cmd == 1
+pub fn show_snippet_context_menu(
+    gfx: &GfxContext,
+    st: &AppState,
+    lang: &str,
+    snippet: &SnippetItem,
+) -> Option<SnippetMenuChoice> {
+    const S_PASTE: u32 = 3001;
+    const S_COPY: u32 = 3002;
+    const S_EDIT: u32 = 3003;
+    const S_PIN: u32 = 3004;
+    const S_UP: u32 = 3005;
+    const S_DOWN: u32 = 3006;
+    const S_QUEUE: u32 = 3007;
+    const S_DEL: u32 = 3008;
+    const S_QR: u32 = 3009;
+    const S_PIN_SCREEN: u32 = 3010;
+
+    let mut entries = vec![
+        PopupMenuEntry::Item(
+            PopupMenuItem::new(S_PASTE, tr(lang, "MenuSnippetPaste")).icon(IconKind::Clipboard),
+        ),
+        PopupMenuEntry::Item(
+            PopupMenuItem::new(S_COPY, tr(lang, "MenuSnippetCopy")).icon(IconKind::Copy),
+        ),
+        PopupMenuEntry::Item(
+            PopupMenuItem::new(S_EDIT, tr(lang, "MenuSnippetEdit")).icon(IconKind::Edit),
+        ),
+        PopupMenuEntry::Separator,
+        PopupMenuEntry::Item(
+            PopupMenuItem::new(
+                S_PIN,
+                if snippet.is_pinned {
+                    tr(lang, "MenuSnippetUnpin")
+                } else {
+                    tr(lang, "MenuSnippetPin")
+                },
+            )
+            .icon(IconKind::Pin)
+            .checked(snippet.is_pinned),
+        ),
+        PopupMenuEntry::Item(
+            PopupMenuItem::new(S_UP, tr(lang, "MenuSnippetMoveUp")).icon(IconKind::ArrowUp),
+        ),
+        PopupMenuEntry::Item(
+            PopupMenuItem::new(S_DOWN, tr(lang, "MenuSnippetMoveDown")).icon(IconKind::ArrowDown),
+        ),
+        PopupMenuEntry::Item(
+            PopupMenuItem::new(S_QUEUE, tr(lang, "MenuSnippetEnqueue")).icon(IconKind::LayersPlus),
+        ),
+    ];
+    if !snippet.is_file() {
+        entries.push(PopupMenuEntry::Item(
+            PopupMenuItem::new(S_PIN_SCREEN, tr(lang, "MenuPinScreen"))
+                .icon(IconKind::PinScreen),
+        ));
     }
+    if !snippet.is_image() && !snippet.is_file() {
+        entries.push(PopupMenuEntry::Item(
+            PopupMenuItem::new(S_QR, tr(lang, "MenuShowQrCode")).icon(IconKind::QrCode),
+        ));
+    }
+    entries.push(PopupMenuEntry::Separator);
+    entries.push(PopupMenuEntry::Item(
+        PopupMenuItem::new(S_DEL, tr(lang, "MenuSnippetDelete"))
+            .icon(IconKind::Trash)
+            .danger(true),
+    ));
+
+    let cmd = show_themed_popup_menu(gfx, st, None, entries, PopupPlacement::CursorStandard)?;
+    match cmd {
+        S_PASTE => Some(SnippetMenuChoice::Paste),
+        S_COPY => Some(SnippetMenuChoice::Copy),
+        S_EDIT => Some(SnippetMenuChoice::Edit),
+        S_PIN_SCREEN => Some(SnippetMenuChoice::PinScreen),
+        S_PIN => Some(SnippetMenuChoice::TogglePin),
+        S_UP => Some(SnippetMenuChoice::MoveUp),
+        S_DOWN => Some(SnippetMenuChoice::MoveDown),
+        S_QUEUE => Some(SnippetMenuChoice::Enqueue),
+        S_QR => Some(SnippetMenuChoice::ShowQrCode),
+        S_DEL => Some(SnippetMenuChoice::Delete),
+        _ => None,
+    }
+}
+
+pub fn show_tag_delete_menu(gfx: &GfxContext, st: &AppState, lang: &str, tag_name: &str) -> bool {
+    let entries = vec![PopupMenuEntry::Item(
+        PopupMenuItem::new(1, tr_fmt1(lang, "TagDeleteMenu", tag_name))
+            .icon(IconKind::Trash)
+            .danger(true),
+    )];
+    show_themed_popup_menu(gfx, st, None, entries, PopupPlacement::CursorStandard) == Some(1)
 }
 
 pub fn confirm_dialog(hwnd: HWND, title: &str, msg: &str) -> bool {
     unsafe {
         let t = to_wide(title);
         let m = to_wide(msg);
-        MessageBoxW(
-            hwnd,
-            PCWSTR(m.as_ptr()),
-            PCWSTR(t.as_ptr()),
-            MB_YESNO | MB_ICONQUESTION,
-        ) == IDYES
+        let mut flags = MB_YESNO | MB_ICONQUESTION;
+        if hwnd.0.is_null() {
+            flags |= MB_SETFOREGROUND | MB_TOPMOST;
+        }
+        MessageBoxW(hwnd, PCWSTR(m.as_ptr()), PCWSTR(t.as_ptr()), flags) == IDYES
     }
 }
 
@@ -425,6 +738,15 @@ pub fn pick_folder(hwnd: HWND) -> Option<PathBuf> {
 }
 
 pub fn pick_open_file(hwnd: HWND, filter_name: &str, filter_spec: &str) -> Option<PathBuf> {
+    pick_open_file_with_dir(hwnd, filter_name, filter_spec, None)
+}
+
+pub fn pick_open_file_with_dir(
+    hwnd: HWND,
+    filter_name: &str,
+    filter_spec: &str,
+    initial_dir: Option<&Path>,
+) -> Option<PathBuf> {
     unsafe {
         let dlg: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL).ok()?;
         let opts = dlg.GetOptions().ok()?;
@@ -437,6 +759,14 @@ pub fn pick_open_file(hwnd: HWND, filter_name: &str, filter_spec: &str) -> Optio
             pszSpec: PCWSTR(s.as_ptr()),
         }];
         let _ = dlg.SetFileTypes(&filters);
+        if let Some(dir) = initial_dir.filter(|d| d.is_dir()) {
+            let dir_w = to_wide(&dir.to_string_lossy());
+            if let Ok(folder) =
+                SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(dir_w.as_ptr()), None)
+            {
+                let _ = dlg.SetFolder(&folder);
+            }
+        }
         dlg.Show(hwnd).ok()?;
         let item = dlg.GetResult().ok()?;
         let ps = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;

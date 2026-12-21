@@ -95,7 +95,17 @@ pub struct AppSettings {
     pub auto_mask_sensitive_data: bool,
     pub enable_hover_preview: bool,
     pub compact_list_mode: bool,
+    pub card_density: String,
     pub show_actions_module: bool,
+    pub enable_legacy_system_actions: bool,
+    pub hide_pinned_in_clipboard_list: bool,
+    pub enable_text_expander: bool,
+    pub text_expander_prefix: String,
+    pub auto_clean_url_tracking: bool,
+    pub auto_merge_pdf_lines: bool,
+    pub auto_tag_by_source_app: bool,
+    pub sensitive_burn_after_mins: i32,
+    pub custom_auto_rules: Vec<crate::auto_rules::AutoRuleItem>,
     pub default_file_output_mode: String,
     pub detect_text_file_paths: bool,
     pub multi_copy_separator: String,
@@ -115,6 +125,7 @@ pub struct AppSettings {
     pub backdrop_material: String,
     pub enable_sound_effects: bool,
     pub scratchpad_content: String,
+    pub lan_fixed_token: String,
 
     pub custom_actions: Vec<CustomActionItem>,
 }
@@ -169,7 +180,17 @@ impl Default for AppSettings {
             auto_mask_sensitive_data: true,
             enable_hover_preview: true,
             compact_list_mode: false,
-            show_actions_module: true,
+            card_density: "Comfortable".to_string(),
+            show_actions_module: false,
+            enable_legacy_system_actions: false,
+            hide_pinned_in_clipboard_list: false,
+            enable_text_expander: false,
+            text_expander_prefix: ";;".to_string(),
+            auto_clean_url_tracking: false,
+            auto_merge_pdf_lines: false,
+            auto_tag_by_source_app: false,
+            sensitive_burn_after_mins: 0,
+            custom_auto_rules: Vec::new(),
             default_file_output_mode: "File".to_string(),
             detect_text_file_paths: true,
             multi_copy_separator: "\n".to_string(),
@@ -188,6 +209,7 @@ impl Default for AppSettings {
             backdrop_material: "Default".to_string(),
             enable_sound_effects: false,
             scratchpad_content: String::new(),
+            lan_fixed_token: String::new(),
             custom_actions: vec![
                 CustomActionItem {
                     id: "screenclip".to_string(),
@@ -279,6 +301,55 @@ impl AppSettings {
         self.sidebar_edge_delay_ms.clamp(0, 2000) as u32
     }
 
+    /// Returns the normalized 3-tier card display density: `"Comfortable"`, `"Compact"`, or `"SingleLine"`.
+    /// Preserves 100% compatibility with legacy `compact_list_mode: true` configs and tests.
+    pub fn effective_card_density(&self) -> &'static str {
+        if self.compact_list_mode || self.card_density.eq_ignore_ascii_case("SingleLine") {
+            "SingleLine"
+        } else if self.card_density.eq_ignore_ascii_case("Compact") {
+            "Compact"
+        } else {
+            "Comfortable"
+        }
+    }
+
+    pub fn card_density_code(&self) -> u8 {
+        match self.effective_card_density() {
+            "Compact" => 1,
+            "SingleLine" => 2,
+            _ => 0,
+        }
+    }
+
+    pub fn is_single_line_mode(&self) -> bool {
+        self.effective_card_density() == "SingleLine"
+    }
+
+    pub fn is_compact_card_density(&self) -> bool {
+        self.effective_card_density() == "Compact"
+    }
+
+    pub fn set_card_density(&mut self, density: &str) {
+        let norm = if density.eq_ignore_ascii_case("SingleLine") {
+            "SingleLine"
+        } else if density.eq_ignore_ascii_case("Compact") {
+            "Compact"
+        } else {
+            "Comfortable"
+        };
+        self.card_density = norm.to_string();
+        self.compact_list_mode = norm == "SingleLine";
+    }
+
+    /// Cycles through the 3 card density tiers: Comfortable -> Compact -> SingleLine -> Comfortable.
+    pub fn next_card_density(&self) -> &'static str {
+        match self.effective_card_density() {
+            "Comfortable" => "Compact",
+            "Compact" => "SingleLine",
+            _ => "Comfortable",
+        }
+    }
+
     pub fn reset_window_sizes(&mut self) {
         self.sidebar_width_dip = 360;
         self.centered_width_dip = 860;
@@ -287,6 +358,48 @@ impl AppSettings {
         self.cursor_compact_height_dip = 560;
         self.cursor_wide_width_dip = 780;
         self.cursor_wide_height_dip = 500;
+    }
+
+    /// Clamps numeric/enum/string settings into safe, valid bounds after load or backup import.
+    pub fn sanitize(&mut self) {
+        self.window_opacity = crate::theme::normalize_window_opacity(self.window_opacity);
+        if !self.background_overlay_opacity.is_finite() {
+            self.background_overlay_opacity = 0.65;
+        }
+        self.background_overlay_opacity = self.background_overlay_opacity.clamp(0.0, 1.0);
+        self.font_size_percent = self.font_size_percent.clamp(70, 200);
+        if self.max_history_count != 0 {
+            self.max_history_count = self.max_history_count.clamp(50, 50_000);
+        }
+        self.sidebar_height_percent = self.sidebar_height_percent.clamp(35, 100);
+        self.sidebar_edge_delay_ms = self.sidebar_edge_delay_ms.clamp(0, 2000);
+        self.sidebar_width_dip = self.sidebar_width_dip.clamp(280, 620);
+        self.centered_width_dip = self.centered_width_dip.clamp(420, 1800);
+        self.centered_height_dip = self.centered_height_dip.clamp(360, 1200);
+        self.cursor_compact_width_dip = self.cursor_compact_width_dip.clamp(320, 560);
+        self.cursor_compact_height_dip = self.cursor_compact_height_dip.clamp(360, 980);
+        self.cursor_wide_width_dip = self.cursor_wide_width_dip.clamp(420, 1400);
+        self.cursor_wide_height_dip = self.cursor_wide_height_dip.clamp(360, 1050);
+        self.sensitive_burn_after_mins = self.sensitive_burn_after_mins.clamp(0, 1440);
+        self.lan_fixed_token = crate::lan_sync::validate_lan_fixed_token(&self.lan_fixed_token)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let norm_density = self.effective_card_density();
+        self.card_density = norm_density.to_string();
+        self.compact_list_mode = norm_density == "SingleLine";
+        let pref = self.text_expander_prefix.trim();
+        if pref.is_empty() || pref.len() > 8 || !pref.is_ascii() {
+            self.text_expander_prefix = ";;".to_string();
+        } else if pref != self.text_expander_prefix {
+            self.text_expander_prefix = pref.to_string();
+        }
+        for rule in &mut self.custom_auto_rules {
+            rule.action_burn_mins = rule.action_burn_mins.clamp(0, 1440);
+            if rule.id.trim().is_empty() {
+                rule.id = Uuid::new_v4().simple().to_string();
+            }
+        }
     }
 }
 
@@ -329,6 +442,8 @@ pub struct ClipboardItem {
     pub sha256: String,
     pub custom_tag: String,
     pub ocr_text: String,
+    #[serde(default)]
+    pub expires_at: String,
     #[serde(skip)]
     pub full_image_path: String,
     #[serde(skip)]
@@ -350,6 +465,7 @@ impl Default for ClipboardItem {
             sha256: String::new(),
             custom_tag: String::new(),
             ocr_text: String::new(),
+            expires_at: String::new(),
             full_image_path: String::new(),
             is_ocr_keyword_matched: false,
         }
@@ -357,6 +473,25 @@ impl Default for ClipboardItem {
 }
 
 impl ClipboardItem {
+    /// Returns a compact burn-after-reading countdown badge (e.g. `"5m"`, `"<1m"`) if this
+    /// unpinned item has an active `expires_at` deadline.
+    pub fn burn_countdown_badge(&self) -> Option<String> {
+        if self.is_pinned || self.expires_at.trim().is_empty() {
+            return None;
+        }
+        let exp = parse_iso_datetime(&self.expires_at)?;
+        let rem_secs = (exp - Local::now()).num_seconds();
+        if rem_secs <= 0 {
+            Some("<1m".to_string())
+        } else if rem_secs < 60 {
+            Some(format!("{rem_secs}s"))
+        } else if rem_secs < 3600 {
+            Some(format!("{}m", (rem_secs + 59) / 60))
+        } else {
+            Some(format!("{}h", (rem_secs + 3599) / 3600))
+        }
+    }
+
     pub fn is_image(&self) -> bool {
         self.item_type.eq_ignore_ascii_case("Image")
     }
@@ -458,7 +593,8 @@ impl ClipboardItem {
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| first.to_string());
             return if files.len() == 1 {
-                if first_path.is_dir() {
+                let is_unc = first.starts_with("\\\\") || first.starts_with("//");
+                if !is_unc && first_path.is_dir() {
                     format!("[文件夹] {first_name}")
                 } else {
                     format!("[文件] {first_name}")
@@ -467,9 +603,35 @@ impl ClipboardItem {
                 format!("[文件列表] {first_name} 等 {} 项", files.len())
             };
         }
-        let mut s: String = self.content.split_whitespace().collect::<Vec<_>>().join(" ");
-        if s.chars().count() > 80 {
-            s = s.chars().take(80).collect::<String>() + "...";
+        let mut s = String::with_capacity(96);
+        let mut count = 0usize;
+        let mut prev_ws = true;
+        let mut truncated = false;
+        for ch in self.content.chars() {
+            if ch.is_whitespace() {
+                if !prev_ws {
+                    if count >= 80 {
+                        truncated = true;
+                        break;
+                    }
+                    s.push(' ');
+                    count += 1;
+                    prev_ws = true;
+                }
+            } else {
+                if count >= 80 {
+                    truncated = true;
+                    break;
+                }
+                s.push(ch);
+                count += 1;
+                prev_ws = false;
+            }
+        }
+        let s = s.trim_end();
+        let mut s = s.to_string();
+        if truncated {
+            s.push_str("...");
         }
         if self.is_code() {
             format!("[代码] {s}")
@@ -497,6 +659,230 @@ impl Default for CustomTagItem {
             tag_icon: "🏷️".to_string(),
             sort_order: 0,
             created_at: now_iso_string(),
+        }
+    }
+}
+
+/// Persistent reusable text / dynamic-macro / image / file / queue-group snippet in the v5.0.0 Snippets library.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct SnippetItem {
+    pub id: i64,
+    pub snippet_type: String,
+    pub title: String,
+    pub content: String,
+    pub folder: String,
+    pub shortcut_alias: String,
+    pub is_pinned: bool,
+    pub use_count: i64,
+    pub sort_order: i64,
+    pub created_at: String,
+    pub updated_at: String,
+    #[serde(skip)]
+    pub full_image_path: String,
+}
+
+impl Default for SnippetItem {
+    fn default() -> Self {
+        let now = now_iso_string();
+        Self {
+            id: 0,
+            snippet_type: "Text".to_string(),
+            title: String::new(),
+            content: String::new(),
+            folder: String::new(),
+            shortcut_alias: String::new(),
+            is_pinned: false,
+            use_count: 0,
+            sort_order: 0,
+            created_at: now.clone(),
+            updated_at: now,
+            full_image_path: String::new(),
+        }
+    }
+}
+
+impl SnippetItem {
+    pub fn is_image(&self) -> bool {
+        self.snippet_type.eq_ignore_ascii_case("Image")
+    }
+
+    pub fn is_file(&self) -> bool {
+        self.snippet_type.eq_ignore_ascii_case("File")
+    }
+
+    pub fn is_queue_group(&self) -> bool {
+        self.snippet_type.eq_ignore_ascii_case("QueueGroup")
+    }
+
+    pub fn has_macros(&self) -> bool {
+        !self.is_image() && !self.is_file() && crate::macros::contains_macro(&self.content)
+    }
+
+    pub fn has_input_prompts(&self) -> bool {
+        !self.is_image() && !self.is_file() && crate::macros::has_input_prompts(&self.content)
+    }
+
+    /// Decodes steps of a `"QueueGroup"` form-fill preset (JSON string array with clean line fallback).
+    pub fn queue_steps(&self) -> Vec<String> {
+        let trimmed = self.content.trim();
+        if trimmed.starts_with('[') {
+            if let Ok(vec) = serde_json::from_str::<Vec<String>>(trimmed) {
+                let clean: Vec<String> = vec.into_iter().filter(|s| !s.is_empty()).collect();
+                if !clean.is_empty() {
+                    return clean;
+                }
+            }
+        }
+        self.content
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect()
+    }
+
+    pub fn encode_queue_steps(steps: &[String]) -> String {
+        serde_json::to_string(steps).unwrap_or_else(|_| steps.join("\n"))
+    }
+
+    pub fn display_title(&self) -> String {
+        let t = self.title.trim();
+        if !t.is_empty() {
+            return t.to_string();
+        }
+        if self.is_image() {
+            return "[常用图片]".to_string();
+        }
+        if self.is_file() {
+            let first = self.content.lines().map(str::trim).find(|s| !s.is_empty()).unwrap_or("");
+            if let Some(name) = std::path::Path::new(first).file_name().map(|s| s.to_string_lossy().into_owned()) {
+                if !name.is_empty() {
+                    return name;
+                }
+            }
+            return "[常用文件]".to_string();
+        }
+        if self.is_queue_group() {
+            let steps = self.queue_steps();
+            return format!("连贴组合 ({} 步)", steps.len());
+        }
+        let compact: String = self
+            .content
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if compact.chars().count() > 42 {
+            format!("{}...", compact.chars().take(42).collect::<String>())
+        } else {
+            compact
+        }
+    }
+
+    /// Converts this snippet into a synthetic `ClipboardItem` so it reuses the exact
+    /// focus-preserving paste, macro-expansion, UIPI guard, plain-text paste, and OLE drag pipeline.
+    pub fn to_clipboard_item(&self) -> ClipboardItem {
+        let item_type = if self.is_image() {
+            "Image"
+        } else if self.is_file() {
+            "File"
+        } else if crate::card_meta::detect_is_code(&self.content) {
+            "Code"
+        } else {
+            "Text"
+        };
+        ClipboardItem {
+            id: -self.id.abs().max(1),
+            item_type: item_type.to_string(),
+            content: self.content.clone(),
+            summary: self.display_title(),
+            source_app: if self.folder.trim().is_empty() {
+                "Snippets".to_string()
+            } else {
+                self.folder.trim().to_string()
+            },
+            source_process: "CopyBox".to_string(),
+            created_at: self.updated_at.clone(),
+            is_pinned: self.is_pinned,
+            char_count: self.content.chars().count() as i64,
+            sha256: String::new(),
+            custom_tag: self.folder.clone(),
+            ocr_text: String::new(),
+            expires_at: String::new(),
+            full_image_path: self.full_image_path.clone(),
+            is_ocr_keyword_matched: false,
+        }
+    }
+
+    /// Built-in 1-click starter templates users can optionally load from the empty Snippets screen.
+    pub fn starter_templates(lang: &str) -> Vec<SnippetItem> {
+        let now = now_iso_string();
+        if lang == "en-US" {
+            vec![
+                SnippetItem {
+                    title: "Daily Standup Log".to_string(),
+                    content: "## Daily Update ({{date}} {{weekday}})\n- Done: \n- Next: \n- Blockers: None".to_string(),
+                    folder: "Work".to_string(),
+                    shortcut_alias: "daily".to_string(),
+                    is_pinned: true,
+                    created_at: now.clone(),
+                    updated_at: now.clone(),
+                    ..Default::default()
+                },
+                SnippetItem {
+                    title: "AI Code Review Prompt".to_string(),
+                    content: "Please review the following code for bugs, edge cases, and readability, and propose concise improvements:\n\n```\n{{clipboard}}\n```".to_string(),
+                    folder: "Prompt".to_string(),
+                    shortcut_alias: "review".to_string(),
+                    is_pinned: false,
+                    created_at: now.clone(),
+                    updated_at: now.clone(),
+                    ..Default::default()
+                },
+                SnippetItem {
+                    title: "Quick Polite Reply".to_string(),
+                    content: "Hi {{input:Name=there}},\nThanks for reaching out! I've received this on {{date}} and will follow up shortly.\nBest regards,".to_string(),
+                    folder: "Reply".to_string(),
+                    shortcut_alias: "reply".to_string(),
+                    is_pinned: false,
+                    created_at: now.clone(),
+                    updated_at: now,
+                    ..Default::default()
+                },
+            ]
+        } else {
+            vec![
+                SnippetItem {
+                    title: "每日工作日报".to_string(),
+                    content: "## 工作日报（{{date}} {{weekday}}）\n- 今日完成：\n- 明日计划：\n- 风险阻塞：无".to_string(),
+                    folder: "工作".to_string(),
+                    shortcut_alias: "daily".to_string(),
+                    is_pinned: true,
+                    created_at: now.clone(),
+                    updated_at: now.clone(),
+                    ..Default::default()
+                },
+                SnippetItem {
+                    title: "AI 代码审查 Prompt".to_string(),
+                    content: "请帮我审查下面这段代码，重点指出潜在 Bug、边界条件与性能隐患，并给出精简优化建议：\n\n```\n{{clipboard}}\n```".to_string(),
+                    folder: "Prompt".to_string(),
+                    shortcut_alias: "review".to_string(),
+                    is_pinned: false,
+                    created_at: now.clone(),
+                    updated_at: now.clone(),
+                    ..Default::default()
+                },
+                SnippetItem {
+                    title: "礼貌通用回复模板".to_string(),
+                    content: "你好 {{input:称呼=老师}}，\n信息已于 {{date}} {{time}} 收到，我这边核对完成后第一时间同步给你，辛苦稍等！".to_string(),
+                    folder: "常用话术".to_string(),
+                    shortcut_alias: "reply".to_string(),
+                    is_pinned: false,
+                    created_at: now.clone(),
+                    updated_at: now,
+                    ..Default::default()
+                },
+            ]
         }
     }
 }
@@ -529,7 +915,7 @@ pub fn parse_iso_datetime(raw: &str) -> Option<DateTime<Local>> {
         "%Y-%m-%dT%H:%M:%S",
     ] {
         if let Ok(naive) = NaiveDateTime::parse_from_str(trimmed, fmt) {
-            if let Some(dt) = Local.from_local_datetime(&naive).single() {
+            if let Some(dt) = Local.from_local_datetime(&naive).earliest() {
                 return Some(dt);
             }
         }

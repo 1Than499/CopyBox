@@ -113,6 +113,7 @@ unsafe fn alloc_hglobal_bytes(data: &[u8]) -> windows::core::Result<STGMEDIUM> {
     let hmem = GlobalAlloc(GMEM_MOVEABLE, alloc_len)?;
     let dst = GlobalLock(hmem) as *mut u8;
     if dst.is_null() {
+        let _ = windows::Win32::Foundation::GlobalFree(hmem);
         return Err(E_OUTOFMEMORY.into());
     }
     if data.is_empty() {
@@ -340,6 +341,7 @@ impl IDataObject_Impl for CopyBoxDragData_Impl {
                     let hmem = GlobalAlloc(GMEM_MOVEABLE, total)?;
                     let dst = GlobalLock(hmem) as *mut u8;
                     if dst.is_null() {
+                        let _ = windows::Win32::Foundation::GlobalFree(hmem);
                         return Err(E_OUTOFMEMORY.into());
                     }
                     let df = DROPFILES {
@@ -555,6 +557,10 @@ fn try_build_shell_data_object(
     let normalized: Vec<String> = paths.iter().map(|p| normalize_win32_path(p)).collect();
     let mut shared_parent: Option<String> = None;
     for p in &normalized {
+        // Never block the STA UI thread probing offline SMB/UNC network paths!
+        if p.starts_with("\\\\") || p.starts_with("//") {
+            return None;
+        }
         let path_obj = Path::new(p);
         if !path_obj.exists() {
             return None;
@@ -759,19 +765,21 @@ fn extract_dropped_payload(data: &IDataObject) -> Option<DroppedPayload> {
         let f_hdrop = make_hglobal_format(CF_HDROP.0);
         if let Ok(mut med) = data.GetData(&f_hdrop) {
             let mut files = Vec::new();
-            let hglobal = med.u.hGlobal;
-            if !hglobal.is_invalid() {
-                let hdrop = HDROP(hglobal.0);
-                let count = DragQueryFileW(hdrop, u32::MAX, None);
-                for i in 0..count {
-                    let needed = DragQueryFileW(hdrop, i, None);
-                    if needed > 0 {
-                        let mut buf = vec![0u16; (needed + 1) as usize];
-                        let got = DragQueryFileW(hdrop, i, Some(&mut buf));
-                        if got > 0 {
-                            let s = String::from_utf16_lossy(&buf[..got as usize]);
-                            if !s.trim().is_empty() {
-                                files.push(s);
+            if med.tymed == TYMED_HGLOBAL.0 as u32 {
+                let hglobal = med.u.hGlobal;
+                if !hglobal.is_invalid() {
+                    let hdrop = HDROP(hglobal.0);
+                    let count = DragQueryFileW(hdrop, u32::MAX, None);
+                    for i in 0..count {
+                        let needed = DragQueryFileW(hdrop, i, None);
+                        if needed > 0 {
+                            let mut buf = vec![0u16; (needed + 1) as usize];
+                            let got = DragQueryFileW(hdrop, i, Some(&mut buf));
+                            if got > 0 {
+                                let s = String::from_utf16_lossy(&buf[..got as usize]);
+                                if !s.trim().is_empty() {
+                                    files.push(s);
+                                }
                             }
                         }
                     }
@@ -787,19 +795,23 @@ fn extract_dropped_payload(data: &IDataObject) -> Option<DroppedPayload> {
         let f_text = make_hglobal_format(CF_UNICODETEXT.0);
         if let Ok(mut med) = data.GetData(&f_text) {
             let mut extracted = None;
-            let hglobal = med.u.hGlobal;
-            if !hglobal.is_invalid() {
-                let bytes = GlobalSize(hglobal);
-                let ptr = GlobalLock(hglobal) as *const u16;
-                if !ptr.is_null() && bytes >= 2 {
-                    let max_u16 = bytes / 2;
-                    let slice = std::slice::from_raw_parts(ptr, max_u16);
-                    let len = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
-                    let s = String::from_utf16_lossy(&slice[..len]);
-                    if !s.trim().is_empty() {
-                        extracted = Some(s);
+            if med.tymed == TYMED_HGLOBAL.0 as u32 {
+                let hglobal = med.u.hGlobal;
+                if !hglobal.is_invalid() {
+                    let bytes = GlobalSize(hglobal);
+                    let ptr = GlobalLock(hglobal) as *const u16;
+                    if !ptr.is_null() {
+                        if bytes >= 2 {
+                            let max_u16 = bytes / 2;
+                            let slice = std::slice::from_raw_parts(ptr, max_u16);
+                            let len = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+                            let s = String::from_utf16_lossy(&slice[..len]);
+                            if !s.trim().is_empty() {
+                                extracted = Some(s);
+                            }
+                        }
+                        let _ = GlobalUnlock(hglobal);
                     }
-                    let _ = GlobalUnlock(hglobal);
                 }
             }
             ReleaseStgMedium(&mut med);
@@ -824,7 +836,8 @@ impl IDropTarget_Impl for CopyBoxDropTarget_Impl {
         self.can_accept.store(accepted, Ordering::SeqCst);
         if !pdweffect.is_null() {
             unsafe {
-                *pdweffect = if accepted {
+                let allowed = *pdweffect;
+                *pdweffect = if accepted && (allowed.0 & DROPEFFECT_COPY.0) != 0 {
                     DROPEFFECT_COPY
                 } else {
                     DROPEFFECT_NONE
@@ -847,7 +860,8 @@ impl IDropTarget_Impl for CopyBoxDropTarget_Impl {
             !IS_INTERNAL_DRAG.load(Ordering::Relaxed) && self.can_accept.load(Ordering::Relaxed);
         if !pdweffect.is_null() {
             unsafe {
-                *pdweffect = if accepted {
+                let allowed = *pdweffect;
+                *pdweffect = if accepted && (allowed.0 & DROPEFFECT_COPY.0) != 0 {
                     DROPEFFECT_COPY
                 } else {
                     DROPEFFECT_NONE
@@ -887,7 +901,12 @@ impl IDropTarget_Impl for CopyBoxDropTarget_Impl {
         if let Some(p) = payload {
             if !pdweffect.is_null() {
                 unsafe {
-                    *pdweffect = DROPEFFECT_COPY;
+                    let allowed = *pdweffect;
+                    *pdweffect = if (allowed.0 & DROPEFFECT_COPY.0) != 0 {
+                        DROPEFFECT_COPY
+                    } else {
+                        DROPEFFECT_NONE
+                    };
                 }
             }
             (self.cb)(DropTargetEvent::Dropped(p));
@@ -1026,7 +1045,7 @@ pub fn verify_shell_data_object_on_real_file(real_path: &Path) -> bool {
 mod marshal_tests {
     use super::*;
     use std::sync::mpsc;
-    use windows::core::{Interface, IUnknown};
+    use windows::core::Interface;
     use windows::Win32::Foundation::HGLOBAL;
     use windows::Win32::System::Com::IStream;
     use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
@@ -1136,8 +1155,9 @@ mod marshal_tests {
                         return Err("proxy EnumFormatEtc returned 0 formats".to_string());
                     }
 
+                    drop(en);
+                    drop(proxy);
                     OleUninitialize();
-                    let _ = IUnknown::from(proxy);
                 }
                 Ok(())
             })();

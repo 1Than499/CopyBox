@@ -41,7 +41,24 @@ pub enum IconKind {
     FolderOpen,
     LayoutSwitch,
     Edit,
+    DensityComfortable,
+    DensityCompact,
     CompactList,
+    Star,
+    Broom,
+    QrCode,
+    Lock,
+    Check,
+    ChevronRight,
+    ArrowUp,
+    ArrowDown,
+    Power,
+    Shield,
+    Globe,
+    BellOff,
+    Sparkles,
+    AppWindow,
+    Code,
 }
 
 /// Crisp 16x16 monochrome linear icons matching DesignSystem.xaml (zero font glyph fallback issues)
@@ -351,6 +368,17 @@ pub fn draw_icon(c: &Canvas<'_>, icon: IconKind, r: RectF, color: Rgba) {
             line(5.6, 10.4, 5.8, 8.2);
             line(5.8, 8.2, 11.6, 2.4);
         }
+        IconKind::DensityComfortable => {
+            // 2 generous stacked card outlines for Comfortable density
+            rect_s(2.4, 2.4, 11.2, 4.7, 1.5);
+            rect_s(2.4, 8.9, 11.2, 4.7, 1.5);
+        }
+        IconKind::DensityCompact => {
+            // 3 sleek dense card strips for Compact density
+            rect_s(2.4, 2.2, 11.2, 2.9, 1.1);
+            rect_s(2.4, 6.55, 11.2, 2.9, 1.1);
+            rect_s(2.4, 10.9, 11.2, 2.9, 1.1);
+        }
         IconKind::CompactList => {
             // Crisp 3-row high-density horizontal strip list icon
             let (d1x, d1y) = p(3.0, 4.0);
@@ -362,6 +390,145 @@ pub fn draw_icon(c: &Canvas<'_>, icon: IconKind, r: RectF, color: Rgba) {
             line(5.8, 4.0, 13.6, 4.0);
             line(5.8, 8.0, 13.6, 8.0);
             line(5.8, 12.0, 13.6, 12.0);
+        }
+        IconKind::Star => {
+            // Crisp 5-point star outline for the v5.0.0 Snippets & Favorites tab
+            let pts = [
+                (8.0f32, 2.2f32),
+                (9.8, 5.9),
+                (13.8, 6.4),
+                (10.9, 9.2),
+                (11.6, 13.2),
+                (8.0, 11.3),
+                (4.4, 13.2),
+                (5.1, 9.2),
+                (2.2, 6.4),
+                (6.2, 5.9),
+            ];
+            for i in 0..pts.len() {
+                let (x1, y1) = pts[i];
+                let (x2, y2) = pts[(i + 1) % pts.len()];
+                line(x1, y1, x2, y2);
+            }
+        }
+        IconKind::Broom => {
+            // Crisp diagonal sweeper/clear icon for Clear System Clipboard
+            line(10.6, 2.4, 7.2, 7.0);
+            line(4.4, 7.0, 10.6, 7.0);
+            line(4.4, 7.0, 2.8, 12.8);
+            line(10.6, 7.0, 12.4, 12.8);
+            line(2.8, 12.8, 12.4, 12.8);
+            line(6.2, 9.4, 5.6, 12.8);
+            line(9.0, 9.4, 9.6, 12.8);
+        }
+        IconKind::QrCode => {
+            rect_s(2.2, 2.2, 4.6, 4.6, 0.7);
+            rect_s(9.2, 2.2, 4.6, 4.6, 0.7);
+            rect_s(2.2, 9.2, 4.6, 4.6, 0.7);
+            line(9.4, 9.4, 11.4, 9.4);
+            line(13.6, 9.4, 13.6, 13.6);
+            line(9.4, 11.6, 11.8, 11.6);
+            line(11.4, 13.6, 13.6, 13.6);
+        }
+        IconKind::Lock => {
+            rect_s(3.2, 7.2, 9.6, 6.4, 1.4);
+            line(5.2, 7.2, 5.2, 4.8);
+            line(10.8, 7.2, 10.8, 4.8);
+            line(5.2, 4.8, 6.4, 3.2);
+            line(10.8, 4.8, 9.6, 3.2);
+            line(6.4, 3.2, 9.6, 3.2);
+        }
+        IconKind::Check => {
+            line(3.2, 8.4, 6.6, 11.8);
+            line(6.6, 11.8, 12.8, 4.4);
+        }
+        IconKind::ChevronRight => {
+            line(6.0, 3.8, 10.4, 8.0);
+            line(10.4, 8.0, 6.0, 12.2);
+        }
+        IconKind::ArrowUp => {
+            line(8.0, 3.2, 8.0, 12.8);
+            line(4.4, 6.8, 8.0, 3.2);
+            line(11.6, 6.8, 8.0, 3.2);
+        }
+        IconKind::ArrowDown => {
+            line(8.0, 3.2, 8.0, 12.8);
+            line(4.4, 9.2, 8.0, 12.8);
+            line(11.6, 9.2, 8.0, 12.8);
+        }
+        IconKind::Power => {
+            line(8.0, 2.2, 8.0, 7.6);
+            // Open power arc (~280 deg) made of crisp symmetric segments
+            let pts = [
+                (11.2, 4.2),
+                (13.0, 6.6),
+                (13.0, 9.8),
+                (11.0, 12.4),
+                (8.0, 13.4),
+                (5.0, 12.4),
+                (3.0, 9.8),
+                (3.0, 6.6),
+                (4.8, 4.2),
+            ];
+            for w in pts.windows(2) {
+                line(w[0].0, w[0].1, w[1].0, w[1].1);
+            }
+        }
+        IconKind::Shield => {
+            line(8.0, 2.2, 13.0, 4.2);
+            line(13.0, 4.2, 12.4, 9.2);
+            line(12.4, 9.2, 8.0, 13.6);
+            line(8.0, 13.6, 3.6, 9.2);
+            line(3.6, 9.2, 3.0, 4.2);
+            line(3.0, 4.2, 8.0, 2.2);
+            line(5.8, 8.0, 7.4, 9.6);
+            line(7.4, 9.6, 10.4, 6.2);
+        }
+        IconKind::Globe => {
+            let (cx, cy) = p(8.0, 8.0);
+            c.stroke_circle(cx, cy, 5.4 * s, st, color);
+            line(2.8, 8.0, 13.2, 8.0);
+            line(8.0, 2.6, 8.0, 13.4);
+            line(5.6, 3.2, 5.6, 12.8);
+            line(10.4, 3.2, 10.4, 12.8);
+        }
+        IconKind::BellOff => {
+            line(8.0, 2.2, 8.0, 3.4);
+            line(5.2, 4.4, 8.0, 3.4);
+            line(8.0, 3.4, 10.8, 4.4);
+            line(10.8, 4.4, 11.6, 10.0);
+            line(4.4, 10.0, 5.2, 4.4);
+            line(3.2, 11.4, 12.8, 11.4);
+            line(6.8, 13.2, 9.2, 13.2);
+            line(2.6, 2.8, 13.4, 13.2);
+        }
+        IconKind::Sparkles => {
+            // Crisp 4-point primary star + small accent star
+            line(7.2, 2.4, 8.4, 6.6);
+            line(8.4, 6.6, 12.6, 7.8);
+            line(12.6, 7.8, 8.4, 9.0);
+            line(8.4, 9.0, 7.2, 13.2);
+            line(7.2, 13.2, 6.0, 9.0);
+            line(6.0, 9.0, 1.8, 7.8);
+            line(1.8, 7.8, 6.0, 6.6);
+            line(6.0, 6.6, 7.2, 2.4);
+            line(12.2, 2.4, 12.2, 5.0);
+            line(10.9, 3.7, 13.5, 3.7);
+        }
+        IconKind::AppWindow => {
+            rect_s(2.4, 3.0, 11.2, 10.0, 1.8);
+            line(2.6, 6.0, 13.4, 6.0);
+            let (d1x, d1y) = p(4.4, 4.5);
+            let (d2x, d2y) = p(6.2, 4.5);
+            c.fill_circle(d1x, d1y, 0.7 * s, color);
+            c.fill_circle(d2x, d2y, 0.7 * s, color);
+        }
+        IconKind::Code => {
+            line(5.8, 4.6, 2.6, 8.0);
+            line(2.6, 8.0, 5.8, 11.4);
+            line(10.2, 4.6, 13.4, 8.0);
+            line(13.4, 8.0, 10.2, 11.4);
+            line(8.8, 3.4, 7.2, 12.6);
         }
     }
 }

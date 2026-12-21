@@ -5,17 +5,76 @@ use copybox_core::theme::Rgba;
 use crate::gfx::{Canvas, FontRole, RectF, TextAlign};
 use crate::icons::{draw_icon, IconKind};
 use crate::sidebar_view::{
-    draw_active_overlay, draw_category_pills, draw_hotkeys_content, draw_settings_content,
-    draw_tag_group_bar,
+    draw_active_overlay, draw_category_pills, draw_hotkeys_content, draw_main_tab_switcher,
+    draw_settings_content, draw_sidebar_actions, draw_snippets_view, draw_tag_group_bar,
 };
-use crate::state::{ActiveOverlay, AppState, FocusedField, ScrollbarTarget, UiAction};
+use crate::state::{
+    ActiveOverlay, AppState, FocusedField, ScrollbarTarget, SidebarView, UiAction,
+};
 use crate::widgets::{
-    compact_row_height, draw_app_logo_mark, draw_card, draw_card_drag_ghost, draw_compact_row,
-    draw_drop_hover_overlay, draw_external_batch_bar, draw_hover_tooltip, draw_icon_btn,
-    draw_multi_select_bar, draw_paste_queue_bar, draw_pill_btn, draw_resize_badge, draw_scrollbar,
-    draw_text_input, draw_toast, draw_toolbar_icon_btn, draw_window_chrome,
-    external_batch_bar_height, multi_select_bar_height, paste_queue_bar_height, ThemeRuntime,
+    card_height_for_density, compact_row_height, draw_app_logo_mark, draw_card,
+    draw_card_drag_ghost, draw_clipboard_empty_state, draw_compact_row, draw_drop_hover_overlay, draw_external_batch_bar,
+    draw_hover_tooltip, draw_icon_btn, draw_multi_select_bar, draw_paste_queue_bar,
+    draw_pill_btn, draw_resize_badge, draw_scrollbar, draw_text_input, draw_toast,
+    draw_toolbar_icon_btn, draw_window_chrome, external_batch_bar_height,
+    multi_select_bar_height, paste_queue_bar_height, ThemeRuntime,
 };
+
+/// Computes and caches O(1) prefix-sum row offsets for the Wide / Centered grid where
+/// each row adapts cleanly to the tallest card in that row (1, 2, or 3 columns!).
+fn ensure_wide_layout(st: &mut AppState, cols: usize, font_sc: f32, gap: f32, density_code: u8) {
+    let cols = cols.max(1);
+    let fs_bits = font_sc.to_bits();
+    let count = st.cards.len();
+    let rows = (count + cols - 1) / cols;
+    if st.wide_layout_ver == st.cards_version
+        && st.wide_layout_fs_bits == fs_bits
+        && st.wide_layout_cols == cols
+        && st.wide_layout_density == density_code
+        && st.wide_row_heights.len() == rows
+        && st.wide_row_offsets.len() == rows
+    {
+        return;
+    }
+    st.wide_row_heights.clear();
+    st.wide_row_offsets.clear();
+    st.wide_row_heights.reserve(rows);
+    st.wide_row_offsets.reserve(rows);
+
+    let single_h = compact_row_height(font_sc) + 2.0;
+    let is_compact = density_code == 1;
+    let is_single = density_code == 2;
+    let mut y = 0.0f32;
+    for row in 0..rows {
+        let row_h = if is_single {
+            single_h
+        } else {
+            let start = row * cols;
+            let end = (start + cols).min(count);
+            let mut max_h = 0.0f32;
+            for it in &st.cards[start..end] {
+                let h = card_height_for_density(
+                    it,
+                    st.file_meta_cache.get(&it.id),
+                    font_sc,
+                    is_compact,
+                );
+                if h > max_h {
+                    max_h = h;
+                }
+            }
+            max_h.max(48.0)
+        };
+        st.wide_row_offsets.push(y);
+        st.wide_row_heights.push(row_h);
+        y += row_h + gap;
+    }
+    st.wide_total_h = y + 12.0;
+    st.wide_layout_ver = st.cards_version;
+    st.wide_layout_fs_bits = fs_bits;
+    st.wide_layout_cols = cols;
+    st.wide_layout_density = density_code;
+}
 
 pub fn render_centered(
     c: &mut Canvas<'_>,
@@ -27,9 +86,12 @@ pub fn render_centered(
     st.hit_zones.clear();
     st.hit_clip_stack.clear();
     st.active_scrollbars.clear();
+    st.text_field_layouts.clear();
     st.card_rects.clear();
     st.list_viewport = RectF::default();
+    st.snippet_list_viewport = RectF::default();
     st.pills_rect = RectF::default();
+    st.snippet_pills_rect = RectF::default();
     st.tags_rect = RectF::default();
     st.hovered_card_idx = None;
     st.hovered_card_rect = None;
@@ -55,34 +117,54 @@ pub fn render_centered(
     let drag_r = RectF::new(0.0, 0.0, dip_w, header_h);
     st.push_hit(drag_r, UiAction::DragWindowHeader, false);
 
-    // Unified Concept-A layered glass clipboard logo mark + title
-    draw_app_logo_mark(c, 14.0, 13.0);
-    c.draw_text(
-        tr(&lang, "AppTitle"),
-        RectF::new(42.0, 0.0, 120.0, header_h),
-        FontRole::Title13Semi,
-        th.text_primary,
-        TextAlign::Left,
-        true,
-    );
+    // Unified v5.0.0 Top Segmented Tabs ([Clipboard | Snippets] + optional legacy [Actions]).
+    // ALWAYS visible across ALL legal Wide widths (down to 420 DIP in Cursor Wide mode!):
+    // when header space is tight, keep the crisp Concept-A logo mark and hide the "CopyBox" text
+    // so the segmented capsule still gets its full comfortable width with zero overlap.
+    let show_legacy = st.settings_mgr.settings.enable_legacy_system_actions;
+    let compact_hdr_btns = is_cursor && show_legacy && dip_w < 500.0;
+    let bs = if compact_hdr_btns { 22.0 } else { 26.0 };
+    let b_gap = if compact_hdr_btns { 2.0 } else { 4.0 };
+    let by = (header_h - bs) * 0.5;
+    let right_ctrl_count = if is_cursor { 6.0 } else { 5.0 };
+    let right_ctrl_left =
+        dip_w - 12.0 - (right_ctrl_count * bs + (right_ctrl_count - 1.0) * b_gap) - 8.0;
+    let seg_pref_w = if show_legacy { 236.0 } else { 184.0 };
+    let seg_min_with_title = if show_legacy { 196.0 } else { 150.0 };
+    let show_title = (right_ctrl_left - 118.0) >= seg_min_with_title;
+
+    // Unified Concept-A layered glass clipboard logo mark (+ title when header has comfortable room)
+    draw_app_logo_mark(c, if show_title { 14.0 } else { 12.0 }, 13.0);
+    if show_title {
+        c.draw_text(
+            tr(&lang, "AppTitle"),
+            RectF::new(42.0, 0.0, 74.0, header_h),
+            FontRole::Title13Semi,
+            th.text_primary,
+            TextAlign::Left,
+            true,
+        );
+    }
+
+    let seg_x = if show_title { 118.0 } else { 40.0 };
+    let seg_w = (right_ctrl_left - seg_x).clamp(112.0, seg_pref_w);
+    draw_main_tab_switcher(c, st, &th, RectF::new(seg_x, 7.0, seg_w, 32.0), hover_pt);
 
     // Right controls (100% consistent left-to-right order between Compact & Wide!):
     // - Centered:      [LAN] [Theme] [Settings] [Minimize] [Close]
-    // - Cursor (Wide): [Beta] [LayoutSwitch] [LAN] [Theme] [Pin] [Settings] [Close]
-    let by = 10.0;
-    let bs = 26.0;
+    // - Cursor (Wide): [LayoutSwitch] [LAN] [Theme] [Pin] [Settings] [Close]
     let mut rx = dip_w - 12.0;
     let close_r = RectF::new(rx - bs, by, bs, bs);
-    rx -= bs + 4.0;
+    rx -= bs + b_gap;
     if is_cursor {
         let set_r = RectF::new(rx - bs, by, bs, bs);
-        rx -= bs + 4.0;
+        rx -= bs + b_gap;
         let pin_r = RectF::new(rx - bs, by, bs, bs);
-        rx -= bs + 4.0;
+        rx -= bs + b_gap;
         let thm_r = RectF::new(rx - bs, by, bs, bs);
-        rx -= bs + 4.0;
+        rx -= bs + b_gap;
         let lan_r = RectF::new(rx - bs, by, bs, bs);
-        rx -= bs + 4.0;
+        rx -= bs + b_gap;
         let lay_r = RectF::new(rx - bs, by, bs, bs);
 
         draw_icon_btn(
@@ -227,7 +309,19 @@ pub fn render_centered(
         );
     }
 
-    // 2. Toolbar: Search + Category Pills + Compact/Multi/Batch/Scratchpad (responsive 1-row or 2-row when narrow!)
+    // 2. Main Body routed by unified top-level tab (Clipboard / Snippets / legacy Actions)
+    let footer_h = 30.0;
+    let body_r = RectF::new(0.0, header_h, dip_w, (dip_h - header_h - footer_h).max(60.0));
+    if st.sidebar_view == SidebarView::Snippets {
+        draw_snippets_view(c, st, &th, body_r, hover_pt, true);
+    } else if st.sidebar_view == SidebarView::Actions
+        && st.settings_mgr.settings.enable_legacy_system_actions
+    {
+        let aw = (dip_w - 32.0).clamp(280.0, 460.0);
+        let ar = RectF::new((dip_w - aw) * 0.5, body_r.y, aw, body_r.h);
+        draw_sidebar_actions(c, st, &th, ar, hover_pt);
+    } else {
+    // 2a. Toolbar: Search + Category Pills + Compact/Multi/Batch/Scratchpad (responsive 1-row or 2-row when narrow!)
     let pad = 16.0;
     let mut y = header_h + 12.0;
     let btn_w = 29.0;
@@ -264,14 +358,18 @@ pub fn render_centered(
         draw_icon_btn(c, st, &th, clr_r, IconKind::Close, false, false, h, UiAction::ClearSearch);
     }
 
-    let compact_active = st.settings_mgr.settings.compact_list_mode;
+    let (density_icon, density_active) = match st.settings_mgr.settings.effective_card_density() {
+        "Compact" => (IconKind::DensityCompact, true),
+        "SingleLine" => (IconKind::CompactList, true),
+        _ => (IconKind::DensityComfortable, false),
+    };
     draw_toolbar_icon_btn(
         c,
         st,
         &th,
         compact_r,
-        IconKind::CompactList,
-        compact_active,
+        density_icon,
+        density_active,
         hover_pt.map(|(x, y)| compact_r.contains(x, y)).unwrap_or(false),
         UiAction::ToggleCompactListMode,
     );
@@ -411,12 +509,12 @@ pub fn render_centered(
         }
     }
 
-    // 3. Responsive 1/2/3-Column Virtualized Card Grid (or High-Density Compact Strip List)
-    let footer_h = 30.0;
+    // 3. Responsive 1/2/3-Column Virtualized Row-Adaptive Card Grid (or High-Density Single-Line Strip List)
     let grid_r = RectF::new(0.0, y, dip_w, (dip_h - footer_h - y).max(60.0));
     st.list_viewport = grid_r;
-    let is_compact_list = st.settings_mgr.settings.compact_list_mode;
-    let cols = if is_compact_list {
+    let density_code = st.settings_mgr.settings.card_density_code();
+    let is_single_line = density_code == 2;
+    let cols = if is_single_line {
         if dip_w < 680.0 {
             1usize
         } else if dip_w >= 1100.0 {
@@ -432,39 +530,80 @@ pub fn render_centered(
         2usize
     };
     st.wide_cols = cols;
-    let gap = if is_compact_list { 5.0 } else { 10.0 };
-    let col_w = ((dip_w - pad * 2.0 - gap * (cols as f32 - 1.0)) / cols as f32).max(160.0);
-    let card_h = if is_compact_list {
-        compact_row_height(c.gfx.font_scale) + 2.0
-    } else {
-        (122.0 * (1.0 + (c.gfx.font_scale - 1.0) * 0.65))
-            .clamp(108.0, 158.0)
-            .round()
+    let gap = match density_code {
+        2 => 5.0,
+        1 => 7.0,
+        _ => 8.0,
     };
-    let rows = (st.cards.len() + cols - 1) / cols;
-    let total_h = rows as f32 * (card_h + gap) + 12.0;
-    st.list_max_scroll = (total_h - grid_r.h).max(0.0);
+    let col_w = ((dip_w - pad * 2.0 - gap * (cols as f32 - 1.0)) / cols as f32).max(160.0);
+    let font_sc = c.gfx.font_scale;
+    ensure_wide_layout(st, cols, font_sc, gap, density_code);
+    st.list_max_scroll = (st.wide_total_h - grid_r.h).max(0.0);
     st.list_scroll_y = st.list_scroll_y.clamp(0.0, st.list_max_scroll);
 
     c.push_clip(grid_r);
     st.push_hit_clip(grid_r);
     let grid_hover = hover_pt.filter(|&(hx, hy)| grid_r.contains(hx, hy));
     let count = st.cards.len();
-    let row_stride = (card_h + gap).max(1.0);
-    let first_row = ((st.list_scroll_y - 22.0).max(0.0) / row_stride).floor() as usize;
-    let last_row = ((st.list_scroll_y + grid_r.h + 22.0).max(0.0) / row_stride).ceil() as usize;
-    let start_idx = first_row.saturating_mul(cols).min(count);
-    let end_idx = last_row.saturating_add(1).saturating_mul(cols).min(count);
-    for idx in start_idx..end_idx {
-        let row = idx / cols;
-        let col = idx % cols;
-        let cy = grid_r.y + 2.0 + row as f32 * row_stride - st.list_scroll_y;
-        let cx = pad + col as f32 * (col_w + gap);
-        let item_r = RectF::new(cx, cy, col_w, card_h);
-        if is_compact_list {
-            draw_compact_row(c, st, &th, item_r, idx, grid_hover);
+    if count == 0 {
+        draw_clipboard_empty_state(c, st, &th, grid_r, grid_hover);
+    }
+    let rows = st.wide_row_offsets.len();
+    let vis_top = (st.list_scroll_y - 22.0).max(0.0);
+    let vis_bot = st.list_scroll_y + grid_r.h + 22.0;
+
+    // O(log N) binary search for first visible row in row-adaptive layout
+    let mut lo = 0usize;
+    let mut hi = rows;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if st.wide_row_offsets[mid] + st.wide_row_heights[mid] < vis_top {
+            lo = mid + 1;
         } else {
-            draw_card(c, st, &th, item_r, idx, grid_hover, true);
+            hi = mid;
+        }
+    }
+
+    // Pass 1: warm file/local-image metadata for visible rows BEFORE drawing so row heights & scroll
+    // stay 100% consistent across all cards drawn in this frame.
+    let pre_ver = st.cards_version;
+    for row in lo..rows {
+        if st.wide_row_offsets[row] > vis_bot {
+            break;
+        }
+        let start = row * cols;
+        let end = (start + cols).min(count);
+        for idx in start..end {
+            st.ensure_file_meta_for_card(idx);
+        }
+    }
+    if st.cards_version != pre_ver {
+        ensure_wide_layout(st, cols, font_sc, gap, density_code);
+        st.list_max_scroll = (st.wide_total_h - grid_r.h).max(0.0);
+        st.list_scroll_y = st.list_scroll_y.clamp(0.0, st.list_max_scroll);
+    }
+    let rows = st.wide_row_offsets.len();
+    let vis_bot = st.list_scroll_y + grid_r.h + 22.0;
+
+    // Pass 2: render visible rows with coherent geometry
+    for row in lo..rows {
+        let start = row * cols;
+        let end = (start + cols).min(count);
+        let row_top = st.wide_row_offsets[row];
+        let row_h = st.wide_row_heights[row];
+        if row_top > vis_bot {
+            break;
+        }
+        let cy = grid_r.y + 2.0 + row_top - st.list_scroll_y;
+        for idx in start..end {
+            let col = idx - start;
+            let cx = pad + col as f32 * (col_w + gap);
+            let item_r = RectF::new(cx, cy, col_w, row_h);
+            if is_single_line {
+                draw_compact_row(c, st, &th, item_r, idx, grid_hover);
+            } else {
+                draw_card(c, st, &th, item_r, idx, grid_hover, true);
+            }
         }
     }
     st.pop_hit_clip();
@@ -483,6 +622,7 @@ pub fn render_centered(
         hover_pt,
         sb_reserve,
     );
+    }
 
     // 4. Footer Bar (30px)
     let footer_r = RectF::new(0.0, dip_h - footer_h, dip_w, footer_h);
@@ -532,7 +672,11 @@ pub fn render_centered(
     );
     st.push_hit(mem_r, UiAction::TrimMemoryNow, true);
 
-    let count_str = format!("{} ·", tr_fmt1(&lang, "SidebarRecordCount", st.cards.len()));
+    let count_str = if st.sidebar_view == SidebarView::Snippets {
+        format!("{} ·", tr_fmt1(&lang, "SnippetsCountFmt", st.snippets_nav_total()))
+    } else {
+        format!("{} ·", tr_fmt1(&lang, "SidebarRecordCount", st.cards.len()))
+    };
     c.draw_text(
         &count_str,
         RectF::new(mem_r.x - 86.0, footer_r.y, 82.0, footer_h),

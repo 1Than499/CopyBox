@@ -52,21 +52,44 @@ pub fn format_queue_preview(item: &ClipboardItem, mask_sensitive: bool, max_char
         };
         return truncate_chars(&label, max_chars);
     }
+    // Slice a bounded prefix BEFORE regex masking / whitespace collapsing so 1MB+ clips stay O(1)
+    let sample_limit = (max_chars.saturating_mul(6)).clamp(160, 1024);
+    let sample: String = item.content.chars().take(sample_limit).collect();
     let display = if mask_sensitive {
-        let m = inspect_and_mask(&item.content);
+        let m = inspect_and_mask(&sample);
         if m.is_sensitive {
             m.masked_text
         } else {
-            item.content.clone()
+            sample
         }
     } else {
-        item.content.clone()
+        sample
     };
-    let collapsed: String = display
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    truncate_chars(collapsed.trim(), max_chars)
+    let mut collapsed = String::with_capacity(max_chars.saturating_mul(4).min(256));
+    let mut count = 0usize;
+    let mut prev_ws = true;
+    for ch in display.chars() {
+        if ch.is_whitespace() {
+            if !prev_ws {
+                if count >= max_chars {
+                    collapsed.push('…');
+                    return collapsed;
+                }
+                collapsed.push(' ');
+                count += 1;
+                prev_ws = true;
+            }
+        } else {
+            if count >= max_chars {
+                collapsed.push('…');
+                return collapsed;
+            }
+            collapsed.push(ch);
+            count += 1;
+            prev_ws = false;
+        }
+    }
+    collapsed.trim_end().to_string()
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
@@ -232,7 +255,11 @@ impl PasteQueueState {
         if self.loop_mode {
             let total = self.items.len();
             let item = self.items[raw_idx].clone();
-            let seq_num = ((self.cursor + disp_idx) % total) + 1;
+            let cur_pos = (self.cursor + disp_idx) % total;
+            let seq_num = cur_pos + 1;
+            let next_cursor = (cur_pos + 1) % total;
+            let wrapped_loop = next_cursor == 0;
+            self.cursor = next_cursor;
             let next_item = self.peek_next().cloned();
             Some(QueueTakeResult {
                 item,
@@ -240,7 +267,7 @@ impl PasteQueueState {
                 session_total: total,
                 remaining: total,
                 next_item,
-                wrapped_loop: false,
+                wrapped_loop,
             })
         } else {
             let session_total = self.session_pasted + self.items.len();
@@ -320,10 +347,28 @@ impl PasteQueueState {
     }
 
     pub fn remove_by_card_id(&mut self, id: i64) {
+        let old_len = self.items.len();
+        let old_cursor = if old_len > 0 { self.cursor % old_len } else { 0 };
+        let removed_before = if self.loop_mode && old_cursor > 0 {
+            if self.reverse {
+                (0..old_cursor)
+                    .filter(|&bp| self.items[old_len - 1 - bp].id == id)
+                    .count()
+            } else {
+                (0..old_cursor)
+                    .filter(|&bp| self.items[bp].id == id)
+                    .count()
+            }
+        } else {
+            0
+        };
         self.items.retain(|q| q.id != id);
+        self.pasted_history.retain(|q| q.id != id);
         if self.items.is_empty() {
             self.cursor = 0;
             self.session_pasted = 0;
+        } else if self.loop_mode {
+            self.cursor = old_cursor.saturating_sub(removed_before) % self.items.len();
         } else {
             self.cursor %= self.items.len();
         }
@@ -382,12 +427,22 @@ impl PasteQueueState {
     }
 
     pub fn remove_display_slot(&mut self, disp_idx: usize) -> Option<ClipboardItem> {
+        let old_len = self.items.len();
         let order = self.display_order_raw_indices();
         let &raw_idx = order.get(disp_idx)?;
+        let old_cursor = if old_len > 0 { self.cursor % old_len } else { 0 };
+        let base_pos = (old_cursor + disp_idx) % old_len;
         let removed = self.items.remove(raw_idx);
         if self.items.is_empty() {
             self.cursor = 0;
             self.session_pasted = 0;
+        } else if self.loop_mode {
+            let next_cur = if base_pos < old_cursor {
+                old_cursor - 1
+            } else {
+                old_cursor
+            };
+            self.cursor = next_cur % self.items.len();
         } else {
             self.cursor %= self.items.len();
         }
@@ -622,5 +677,33 @@ mod tests {
         assert_eq!(qloop.peek_next().unwrap().content, "Y");
         assert_eq!(qloop.step_back().unwrap().content, "X");
         assert_eq!(qloop.peek_next().unwrap().content, "X");
+    }
+
+    #[test]
+    fn loop_mode_jump_slot_and_remove_before_cursor_preserve_sequence() {
+        // 1. Clicking slot #2 ("C") in loop mode advances cursor cleanly to "D" (slot #3)
+        let mut q = PasteQueueState::new(false, true);
+        q.push_back(mk(1, "A", "ha"));
+        q.push_back(mk(2, "B", "hb"));
+        q.push_back(mk(3, "C", "hc"));
+        q.push_back(mk(4, "D", "hd"));
+        let jumped = q.take_display_slot(2).unwrap();
+        assert_eq!(jumped.item.content, "C");
+        assert_eq!(jumped.next_item.as_ref().unwrap().content, "D");
+        assert_eq!(q.peek_next().unwrap().content, "D");
+
+        // 2. Removing an item BEFORE cursor ("A") must decrement cursor so "D" is NOT skipped!
+        q.remove_by_card_id(1);
+        assert_eq!(q.peek_next().unwrap().content, "D");
+
+        // 3. Removing a display slot that sits behind cursor ("B") via remove_display_slot also preserves "D"
+        let order = q.display_order_raw_indices();
+        let b_disp = order
+            .iter()
+            .position(|&ri| q.items[ri].content == "B")
+            .unwrap();
+        let rem = q.remove_display_slot(b_disp).unwrap();
+        assert_eq!(rem.content, "B");
+        assert_eq!(q.peek_next().unwrap().content, "D");
     }
 }

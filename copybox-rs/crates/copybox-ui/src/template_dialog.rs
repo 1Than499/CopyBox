@@ -16,11 +16,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
-    GetWindowLongPtrW, LoadCursorW, RegisterClassW, SendMessageW, SetForegroundWindow,
-    SetWindowLongPtrW, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA,
-    HTCAPTION, IDC_ARROW, MSG, SW_SHOW, WM_CHAR, WM_IME_STARTCOMPOSITION, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_NCLBUTTONDOWN, WM_PAINT, WM_SIZE, WNDCLASSW, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    GetWindowLongPtrW, IsWindow, LoadCursorW, PostQuitMessage, RegisterClassW, SendMessageW,
+    SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
+    GWLP_USERDATA, HTCAPTION, IDC_ARROW, MSG, SW_SHOW, WM_CHAR, WM_CLOSE, WM_DESTROY,
+    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_NCLBUTTONDOWN, WM_PAINT,
+    WM_SIZE, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::gfx::{Canvas, FontRole, GfxContext, RectF, TextAlign, ThumbCache};
@@ -137,16 +137,27 @@ pub fn show_template_input_dialog(
         let _ = SetFocus(hwnd);
         let _ = InvalidateRect(hwnd, None, false);
 
-        // Local modal Win32 message loop until confirmed or cancelled
+        // Local modal Win32 message loop until confirmed, cancelled, or window closed (Alt+F4 safe!)
         let mut msg = MSG::default();
-        while !data.done && GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        while !data.done {
+            let ret = GetMessageW(&mut msg, None, 0, 0);
+            if ret.0 <= 0 {
+                if ret.0 == 0 {
+                    PostQuitMessage(msg.wParam.0 as i32);
+                }
+                break;
+            }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
 
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-        data.rt = None;
-        let _ = DestroyWindow(hwnd);
+        if IsWindow(hwnd).as_bool() {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            data.rt = None;
+            let _ = DestroyWindow(hwnd);
+        } else {
+            data.rt = None;
+        }
 
         if data.confirmed {
             let mut out = HashMap::new();
@@ -203,8 +214,14 @@ unsafe extern "system" fn tpl_wnd_proc(
             if let Some(d) = get_tpl_data(hwnd) {
                 let px = (lparam.0 & 0xFFFF) as i16 as f32 / d.dpi_scale;
                 let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / d.dpi_scale;
+                let prev_btns = d
+                    .hover_pt
+                    .map(|(ox, oy)| (d.ok_rect.contains(ox, oy), d.cancel_rect.contains(ox, oy)));
+                let next_btns = Some((d.ok_rect.contains(px, py), d.cancel_rect.contains(px, py)));
                 d.hover_pt = Some((px, py));
-                let _ = InvalidateRect(hwnd, None, false);
+                if prev_btns != next_btns {
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
             }
             LRESULT(0)
         }
@@ -300,6 +317,20 @@ unsafe extern "system" fn tpl_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_CLOSE => {
+            if let Some(d) = get_tpl_data(hwnd) {
+                d.confirmed = false;
+                d.done = true;
+            }
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            if let Some(d) = get_tpl_data(hwnd) {
+                d.done = true;
+            }
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            LRESULT(0)
+        }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
 }
@@ -312,6 +343,11 @@ unsafe fn paint_tpl_dialog(hwnd: HWND, d: &mut TplDialogData) {
     let dip_w = (rc.right - rc.left) as f32 / d.dpi_scale;
     let dip_h = (rc.bottom - rc.top) as f32 / d.dpi_scale;
 
+    if d.rt.is_none() {
+        let px_w = (rc.right - rc.left).max(1) as u32;
+        let px_h = (rc.bottom - rc.top).max(1) as u32;
+        d.rt = d.gfx.create_hwnd_target(hwnd, px_w, px_h, 96.0 * d.dpi_scale).ok();
+    }
     let Some(ref rt) = d.rt else { return };
     rt.BeginDraw();
     let mut thumbs = ThumbCache::new();
@@ -421,5 +457,9 @@ unsafe fn paint_tpl_dialog(hwnd: HWND, d: &mut TplDialogData) {
         true,
     );
 
-    let _ = rt.EndDraw(None, None);
+    if rt.EndDraw(None, None).is_err() {
+        // Recover cleanly from D2DERR_RECREATE_TARGET (screen lock / RDP / GPU TDR)
+        d.rt = None;
+        let _ = InvalidateRect(hwnd, None, false);
+    }
 }

@@ -2,16 +2,19 @@ use std::mem::size_of;
 
 use copybox_core::i18n::tr;
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, POINT};
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, POINT, WPARAM,
+};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
     NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, LoadIconW, SetForegroundWindow,
-    TrackPopupMenuEx, HICON, IDI_APPLICATION, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING,
-    MF_UNCHECKED, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, WM_APP,
+    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, LoadIconW, PostMessageW,
+    SetForegroundWindow, TrackPopupMenuEx, HICON, IDI_APPLICATION, MF_CHECKED, MF_GRAYED,
+    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, WM_APP,
+    WM_NULL,
 };
 
 pub const WM_TRAY_ICON: u32 = WM_APP + 101;
@@ -24,6 +27,7 @@ pub const TRAY_CMD_EXIT: u32 = 1006;
 pub const TRAY_CMD_EXT_BATCH: u32 = 1007;
 pub const TRAY_CMD_ELEVATE: u32 = 1008;
 pub const TRAY_CMD_GITHUB_RELEASES: u32 = 1009;
+pub const TRAY_CMD_CLEAR_SYS_CLIP: u32 = 1010;
 
 pub struct SingleInstanceGuard {
     handle: HANDLE,
@@ -76,6 +80,10 @@ impl TrayIcon {
         }
     }
 
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
     pub fn update_tooltip(&self, tooltip: &str) {
         if !self.active {
             return;
@@ -91,6 +99,22 @@ impl TrayIcon {
         unsafe {
             let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
         }
+    }
+
+    /// Re-registers the tray icon after Windows Explorer restarts (`TaskbarCreated` message).
+    pub fn re_add(&mut self, icon: Option<HICON>, tooltip: &str) {
+        let mut nid = NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: self.hwnd,
+            uID: self.id,
+            uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
+            uCallbackMessage: WM_TRAY_ICON,
+            hIcon: icon
+                .unwrap_or_else(|| unsafe { LoadIconW(None, IDI_APPLICATION).unwrap_or_default() }),
+            ..Default::default()
+        };
+        write_tip(&mut nid.szTip, tooltip);
+        self.active = unsafe { Shell_NotifyIconW(NIM_ADD, &nid).as_bool() };
     }
 
     pub fn show_context_menu(
@@ -130,6 +154,12 @@ impl TrayIcon {
             };
             add_item(TRAY_CMD_PAUSE, pause_label, Some(is_paused), false);
             add_item(TRAY_CMD_DND, tr(lang, "TrayDndMode"), Some(is_dnd), false);
+            add_item(
+                TRAY_CMD_CLEAR_SYS_CLIP,
+                tr(lang, "TrayClearSysClip"),
+                None,
+                false,
+            );
             add_item(TRAY_CMD_CLEAR, tr(lang, "TrayClear"), None, false);
             add_item(TRAY_CMD_SETTINGS, tr(lang, "TraySettings"), None, false);
             add_item(
@@ -157,6 +187,8 @@ impl TrayIcon {
                 self.hwnd,
                 None,
             );
+            // KB135788: force clean task switch so next tray popup never fails to dismiss
+            let _ = PostMessageW(self.hwnd, WM_NULL, WPARAM(0), LPARAM(0));
             let _ = DestroyMenu(menu);
             cmd.0 as u32
         }

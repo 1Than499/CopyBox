@@ -2,7 +2,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::models::AppSettings;
-use crate::theme::normalize_window_opacity;
 
 pub fn get_app_root_directory() -> PathBuf {
     if let Ok(exe) = std::env::current_exe() {
@@ -75,24 +74,24 @@ impl SettingsManager {
 
     fn settings_sanitize_write(&self, target: &Path) -> std::io::Result<()> {
         let mut copy = self.settings.clone();
-        copy.window_opacity = normalize_window_opacity(copy.window_opacity);
+        copy.sanitize();
         let json = serde_json::to_string_pretty(&copy)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
 
-        let write_atomic = |path: &Path| -> std::io::Result<()> {
-            if let Some(parent) = path.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            let tmp = path.with_extension("json.tmp");
-            fs::write(&tmp, &json)?;
-            fs::rename(&tmp, path)
-        };
-
-        if write_atomic(target).is_ok() {
+        if write_text_file_atomic(target, &json).is_ok() {
             return Ok(());
         }
+        // Only fall back to %LOCALAPPDATA% when the target directory itself is not writable;
+        // if target already exists and was merely transiently locked, surface the error instead of
+        // silently writing to a shadow location that next startup would ignore.
+        if target.exists() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "settings.json locked by another process",
+            ));
+        }
         let fallback = get_local_app_data_dir().join("CopyBox").join("settings.json");
-        write_atomic(&fallback)
+        write_text_file_atomic(&fallback, &json)
     }
 
     pub fn set_follow_app_directory(&mut self, follow: bool, migrate: bool) -> bool {
@@ -155,18 +154,27 @@ fn load_settings_from_root(app_root: &Path) -> AppSettings {
         if let Ok(raw_json) = fs::read_to_string(&target_file) {
             // Strip optional UTF-8 BOM from C# files
             let json = raw_json.trim_start_matches('\u{feff}');
-            if let Ok(mut settings) = serde_json::from_str::<AppSettings>(json) {
-                settings.window_opacity = normalize_window_opacity(settings.window_opacity);
+            // Tolerate legacy / hand-edited explicit `null` top-level fields by stripping nulls before deserializing
+            let parsed_val = serde_json::from_str::<serde_json::Value>(json).ok();
+            let has_follow_prop = parsed_val
+                .as_ref()
+                .and_then(|v| v.as_object().map(|o| o.contains_key("FollowAppDirectory")))
+                .unwrap_or(false);
+            let parsed_settings = if let Some(mut val) = parsed_val {
+                if let Some(obj) = val.as_object_mut() {
+                    obj.retain(|_, v| !v.is_null());
+                }
+                serde_json::from_value::<AppSettings>(val).ok()
+            } else {
+                serde_json::from_str::<AppSettings>(json).ok()
+            };
+            if let Some(mut settings) = parsed_settings {
+                settings.sanitize();
                 settings.portable_mode = true;
 
                 let default_root = get_default_storage_path_for(app_root);
                 let default_root_str = default_root.to_string_lossy().into_owned();
                 let original_dir = settings.storage_directory.clone();
-
-                let has_follow_prop = serde_json::from_str::<serde_json::Value>(json)
-                    .ok()
-                    .and_then(|v| v.as_object().map(|o| o.contains_key("FollowAppDirectory")))
-                    .unwrap_or(false);
 
                 let norm_orig = normalize_path_str(&original_dir);
                 let is_legacy_default = !original_dir.trim().is_empty()
@@ -213,10 +221,14 @@ fn load_settings_from_root(app_root: &Path) -> AppSettings {
                     != normalize_path_str(&settings.storage_directory);
                 if loaded_from_legacy || !has_follow_prop || path_updated {
                     if let Ok(out) = serde_json::to_string_pretty(&settings) {
-                        let _ = fs::write(&local_config, out);
+                        let _ = write_text_file_atomic(&local_config, &out);
                     }
                 }
                 return settings;
+            } else {
+                // Never silently destroy a corrupted settings.json — preserve a .corrupt.bak copy first!
+                let bak = target_file.with_extension("json.corrupt.bak");
+                let _ = fs::copy(&target_file, &bak);
             }
         }
     }
@@ -228,9 +240,49 @@ fn load_settings_from_root(app_root: &Path) -> AppSettings {
         try_migrate_directory_contents(&legacy_data_1, &default_root);
     }
     if let Ok(out) = serde_json::to_string_pretty(&default_settings) {
-        let _ = fs::write(&local_config, out);
+        let _ = write_text_file_atomic(&local_config, &out);
     }
     default_settings
+}
+
+fn write_text_file_atomic(path: &Path, content: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let stem = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("settings.json");
+    let tmp = path.with_file_name(format!("{stem}.{pid}.{seq}.tmp"));
+
+    {
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(content.as_bytes())?;
+        let _ = f.sync_all();
+    }
+
+    let mut last_err = None;
+    for attempt in 0..4 {
+        match fs::rename(&tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 3 {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            }
+        }
+    }
+    let _ = fs::remove_file(&tmp);
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::Other, "atomic rename failed")
+    }))
 }
 
 pub fn try_migrate_directory_contents(old_path: &Path, new_path: &Path) {
@@ -244,16 +296,29 @@ pub fn try_migrate_directory_contents(old_path: &Path, new_path: &Path) {
     }
     let _ = fs::create_dir_all(new_path);
 
+    let copy_db_with_wal = |src: &Path, dst: &Path| {
+        if fs::copy(src, dst).is_ok() {
+            let mut src_wal = src.as_os_str().to_os_string();
+            src_wal.push("-wal");
+            let src_wal_p = PathBuf::from(src_wal);
+            if src_wal_p.exists() {
+                let mut dst_wal = dst.as_os_str().to_os_string();
+                dst_wal.push("-wal");
+                let _ = fs::copy(&src_wal_p, PathBuf::from(dst_wal));
+            }
+        }
+    };
+
     let old_db = old_path.join("clipboard.db");
     let new_db = new_path.join("clipboard.db");
     let new_alias = new_path.join("clipvault.db");
     if old_db.exists() && !new_db.exists() && !new_alias.exists() {
-        let _ = fs::copy(&old_db, &new_db);
+        copy_db_with_wal(&old_db, &new_db);
     }
 
     let old_alias = old_path.join("clipvault.db");
     if old_alias.exists() && !new_db.exists() && !new_alias.exists() {
-        let _ = fs::copy(&old_alias, &new_alias);
+        copy_db_with_wal(&old_alias, &new_alias);
     }
 
     let old_images = old_path.join("images");

@@ -425,4 +425,157 @@ mod tests {
         ];
         assert_eq!(select_best_lan_ip(&candidates).as_deref(), Some("192.168.31.23"));
     }
+
+    #[test]
+    fn test_issue28_startup_approved_runasadmin_sid_and_task_scheduler_xml() {
+        use std::path::Path;
+        use sys_ctrl::{
+            build_startup_task_xml, compat_flags_contain_runasadmin, evaluate_startup_diagnostics,
+            format_startup_command, get_current_user_sid, is_startup_approved_disabled,
+            is_valid_windows_sid, parse_startup_task_xml, StartupHealth, StartupTaskInfo,
+            StartupTaskProbe,
+        };
+
+        // 1. Windows 10/11 StartupApproved\Run binary bit semantics
+        assert!(!is_startup_approved_disabled(&[]));
+        assert!(!is_startup_approved_disabled(&[0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+        assert!(!is_startup_approved_disabled(&[0x06, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+        assert!(is_startup_approved_disabled(&[0x03, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+        assert!(is_startup_approved_disabled(&[0x07, 0x01, 0x02, 0x03]));
+
+        // 2. AppCompatFlags\Layers RUNASADMIN parser & SID validation (blocks XML injection)
+        assert!(compat_flags_contain_runasadmin("~ RUNASADMIN HIGHDPIAWARE"));
+        assert!(compat_flags_contain_runasadmin("runasadmin"));
+        assert!(!compat_flags_contain_runasadmin("~ HIGHDPIAWARE WIN8RTM"));
+        assert!(is_valid_windows_sid("S-1-5-21-3623811015-3361044348-30300820-1013"));
+        assert!(!is_valid_windows_sid(""));
+        assert!(!is_valid_windows_sid("S-1-5"));
+        assert!(!is_valid_windows_sid("S-1-5-21</UserId><Exec>"));
+
+        // 3. Pure Win32 current user SID retrieval (no subprocess)
+        let sid = get_current_user_sid().expect("current user SID must resolve");
+        assert!(is_valid_windows_sid(&sid), "unexpected SID format: {sid}");
+
+        // 4. Task Scheduler XML generation & roundtrip parsing with spaces, CJK, and `&`
+        let exe = Path::new(r"D:\工具 & 软件\Copy Box\CopyBox.exe");
+        let xml_admin = build_startup_task_xml(&sid, exe, true);
+        assert!(xml_admin.contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"));
+        assert!(xml_admin.contains("<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>"));
+        assert!(xml_admin.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
+        assert!(xml_admin.contains("<Delay>PT2S</Delay>"));
+        assert!(xml_admin.contains("<Arguments>--silent</Arguments>"));
+        assert!(xml_admin.contains("工具 &amp; 软件"));
+        let parsed_admin = parse_startup_task_xml(&xml_admin).expect("parse admin task XML");
+        assert_eq!(parsed_admin.exe_path, r"D:\工具 & 软件\Copy Box\CopyBox.exe");
+        assert!(parsed_admin.highest_available);
+        assert!(parsed_admin.enabled);
+
+        let xml_user = build_startup_task_xml(&sid, exe, false);
+        let parsed_user = parse_startup_task_xml(&xml_user).expect("parse least-privilege XML");
+        assert!(!parsed_user.highest_available);
+        assert!(parsed_user.enabled);
+
+        // 5. Diagnostic state machine covers all failure modes, UAC Split-Token, ACL unreadable, & multi-copy
+        let cmd_cur = format_startup_command(exe);
+        let cmd_old = format_startup_command(Path::new(r"C:\Old\CopyBox.exe"));
+        let absent = StartupTaskProbe::Absent;
+
+        assert_eq!(
+            evaluate_startup_diagnostics(false, exe, &absent, None, false, false, true).health,
+            StartupHealth::Disabled
+        );
+        // Multi-copy isolation: setting=false when another copy owns Run or Task must stay Disabled (no false warning!)
+        assert_eq!(
+            evaluate_startup_diagnostics(false, exe, &absent, Some(&cmd_old), false, false, true)
+                .health,
+            StartupHealth::Disabled
+        );
+        let task_other = StartupTaskProbe::Present(StartupTaskInfo {
+            exe_path: r"C:\Old\CopyBox.exe".to_string(),
+            highest_available: true,
+            enabled: true,
+        });
+        assert_eq!(
+            evaluate_startup_diagnostics(false, exe, &task_other, None, false, false, true).health,
+            StartupHealth::Disabled
+        );
+        // Standard healthy Registry Run
+        assert_eq!(
+            evaluate_startup_diagnostics(true, exe, &absent, Some(&cmd_cur), false, false, true)
+                .health,
+            StartupHealth::RegistryRunOk
+        );
+        // Disabled in Task Manager StartupApproved\Run
+        assert_eq!(
+            evaluate_startup_diagnostics(true, exe, &absent, Some(&cmd_cur), true, false, true)
+                .health,
+            StartupHealth::BlockedByStartupApproved
+        );
+        // RUNASADMIN under UAC Split-Token -> BlockedByRunAsAdmin
+        assert_eq!(
+            evaluate_startup_diagnostics(true, exe, &absent, Some(&cmd_cur), false, true, true)
+                .health,
+            StartupHealth::BlockedByRunAsAdmin
+        );
+        // UAC disabled (built-in Admin / TokenElevationTypeDefault) -> Explorer runs elevated too, so RegistryRunOk!
+        assert_eq!(
+            evaluate_startup_diagnostics(true, exe, &absent, Some(&cmd_cur), false, true, false)
+                .health,
+            StartupHealth::RegistryRunOk
+        );
+        assert_eq!(
+            evaluate_startup_diagnostics(true, exe, &absent, Some(&cmd_old), false, false, true)
+                .health,
+            StartupHealth::PathMismatchOrTaskDisabled
+        );
+        assert_eq!(
+            evaluate_startup_diagnostics(true, exe, &absent, None, false, false, true).health,
+            StartupHealth::NotRegistered
+        );
+
+        let task_hi = StartupTaskProbe::Present(StartupTaskInfo {
+            exe_path: r"D:\工具 & 软件\Copy Box\CopyBox.exe".to_string(),
+            highest_available: true,
+            enabled: true,
+        });
+        assert_eq!(
+            evaluate_startup_diagnostics(true, exe, &task_hi, None, false, true, true).health,
+            StartupHealth::TaskSchedulerOk {
+                highest_available: true
+            }
+        );
+
+        let task_low = StartupTaskProbe::Present(StartupTaskInfo {
+            exe_path: r"D:\工具 & 软件\Copy Box\CopyBox.exe".to_string(),
+            highest_available: false,
+            enabled: true,
+        });
+        assert_eq!(
+            evaluate_startup_diagnostics(true, exe, &task_low, None, false, false, true).health,
+            StartupHealth::TaskSchedulerOk {
+                highest_available: false
+            }
+        );
+        // LeastPrivilege task cannot satisfy RUNASADMIN compatibility flag under UAC Split-Token!
+        assert_eq!(
+            evaluate_startup_diagnostics(true, exe, &task_low, None, false, true, true).health,
+            StartupHealth::BlockedByRunAsAdmin
+        );
+        // Non-elevated ACL unreadable task must never falsely report NotRegistered!
+        assert_eq!(
+            evaluate_startup_diagnostics(
+                true,
+                exe,
+                &StartupTaskProbe::PresentUnreadable,
+                None,
+                false,
+                false,
+                true,
+            )
+            .health,
+            StartupHealth::TaskSchedulerOk {
+                highest_available: false
+            }
+        );
+    }
 }

@@ -21,7 +21,9 @@ pub enum TextTransformKind {
 }
 
 /// Known analytics / social-share / tracking query parameter keys stripped by `CleanUrlTracking`.
-/// Functional keys like `v`, `p`, `q`, `id`, `page`, `list`, `t`, `wd`, `keyword` are strictly preserved.
+/// Functional / auth / signature keys like `v`, `p`, `q`, `id`, `page`, `list`, `t`, `wd`, `keyword`,
+/// `ts` (signed CDN/API timestamps), `xsec_token`/`xsec_source` (Xiaohongshu required auth tokens),
+/// and `chksm` (WeChat article checksum) are strictly preserved.
 const TRACKING_PARAM_EXACT: &[&str] = &[
     "spm",
     "spm_id_from",
@@ -41,7 +43,6 @@ const TRACKING_PARAM_EXACT: &[&str] = &[
     "up_id",
     "is_story_h5",
     "bbid",
-    "ts",
     "fbclid",
     "gclid",
     "gbraid",
@@ -54,8 +55,6 @@ const TRACKING_PARAM_EXACT: &[&str] = &[
     "igshid",
     "si",
     "scm",
-    "xsec_token",
-    "xsec_source",
     "app_platform",
     "xhsshare",
     "bxsign",
@@ -65,7 +64,6 @@ const TRACKING_PARAM_EXACT: &[&str] = &[
     "sourcetype",
     "isappinstalled",
     "nsukey",
-    "chksm",
     "poc_token",
     "ref_src",
     "ref_url",
@@ -98,6 +96,7 @@ fn clean_single_url(url: &str) -> String {
     };
     let base = &without_frag[..q_pos];
     let query = &without_frag[q_pos + 1..];
+    let mut removed_any = false;
     let kept: Vec<&str> = query
         .split('&')
         .filter(|pair| {
@@ -105,9 +104,17 @@ fn clean_single_url(url: &str) -> String {
                 return false;
             }
             let key = pair.split('=').next().unwrap_or("").trim().to_ascii_lowercase();
-            !is_tracking_param(&key)
+            if is_tracking_param(&key) {
+                removed_any = true;
+                false
+            } else {
+                true
+            }
         })
         .collect();
+    if !removed_any {
+        return url.to_string();
+    }
 
     let mut out = String::with_capacity(url.len());
     out.push_str(base);

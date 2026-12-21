@@ -14,9 +14,12 @@ use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
 use windows::Win32::Graphics::Gdi::{BITMAPINFOHEADER, BI_BITFIELDS, BI_RGB};
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_ContainerFormatPng, GUID_WICPixelFormat32bppBGRA,
-    IWICImagingFactory, WICBitmapCacheOnLoad, WICBitmapEncoderNoCache, WICDecodeMetadataCacheOnLoad,
+    IWICImagingFactory, WICBitmapEncoderNoCache, WICDecodeMetadataCacheOnLoad,
 };
-use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
+use windows::Win32::System::Com::StructuredStorage::{CreateStreamOnHGlobal, GetHGlobalFromStream};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
+};
 use windows::Win32::System::DataExchange::{
     AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData,
     IsClipboardFormatAvailable, OpenClipboard, RemoveClipboardFormatListener, SetClipboardData,
@@ -80,16 +83,16 @@ impl ClipboardGuard {
     }
 
     pub fn suppress_internal(&self, duration_ms: u64) {
-        self.suppress_until_ms
-            .store(now_ms() + duration_ms, Ordering::SeqCst);
+        let deadline = now_ms().saturating_add(duration_ms);
+        self.suppress_until_ms.fetch_max(deadline, Ordering::SeqCst);
     }
 
     pub fn notify_internal_image(&self, w: i32, h: i32, duration_ms: u64) {
         self.suppress_internal(duration_ms);
         self.last_img_w.store(w, Ordering::SeqCst);
         self.last_img_h.store(h, Ordering::SeqCst);
-        self.last_img_until_ms
-            .store(now_ms() + duration_ms, Ordering::SeqCst);
+        let deadline = now_ms().saturating_add(duration_ms);
+        self.last_img_until_ms.fetch_max(deadline, Ordering::SeqCst);
     }
 
     pub fn is_suppressed(&self) -> bool {
@@ -503,9 +506,35 @@ pub fn capture_current_clipboard(
             }
             let hash = sha256_hex(text.as_bytes());
             let is_code = detect_is_code(&text);
-            let mut summary: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-            if summary.chars().count() > 80 {
-                summary = summary.chars().take(80).collect::<String>() + "...";
+            let mut summary = String::with_capacity(96);
+            let mut sc = 0usize;
+            let mut prev_ws = true;
+            let mut truncated = false;
+            for ch in text.chars() {
+                if ch.is_whitespace() {
+                    if !prev_ws {
+                        if sc >= 80 {
+                            truncated = true;
+                            break;
+                        }
+                        summary.push(' ');
+                        sc += 1;
+                        prev_ws = true;
+                    }
+                } else {
+                    if sc >= 80 {
+                        truncated = true;
+                        break;
+                    }
+                    summary.push(ch);
+                    sc += 1;
+                    prev_ws = false;
+                }
+            }
+            let trimmed_end = summary.trim_end().len();
+            summary.truncate(trimmed_end);
+            if truncated {
+                summary.push_str("...");
             }
             let summary = if is_code {
                 format!("[代码] {summary}")
@@ -698,6 +727,15 @@ unsafe fn read_hdrop_locked() -> Vec<String> {
     out
 }
 
+struct GlobalLockGuard(HGLOBAL);
+impl Drop for GlobalLockGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = GlobalUnlock(self.0);
+        }
+    }
+}
+
 unsafe fn extract_dib_locked() -> Option<(i32, i32, Vec<u8>)> {
     let h = GetClipboardData(CF_DIBV5.0 as u32)
         .or_else(|_| GetClipboardData(CF_DIB.0 as u32))
@@ -711,41 +749,53 @@ unsafe fn extract_dib_locked() -> Option<(i32, i32, Vec<u8>)> {
     if base.is_null() {
         return None;
     }
+    let _unlock = GlobalLockGuard(hmem);
 
     let bih = ptr::read_unaligned(base as *const BITMAPINFOHEADER);
+    let hdr_sz = bih.biSize as usize;
+    if hdr_sz < size_of::<BITMAPINFOHEADER>() || hdr_sz > total_sz {
+        return None;
+    }
+    if bih.biCompression != BI_RGB.0 && bih.biCompression != BI_BITFIELDS.0 {
+        return None;
+    }
     let w = bih.biWidth;
     let h_signed = bih.biHeight;
-    let h_abs = h_signed.abs();
+    let h_abs = h_signed.checked_abs()?;
     let top_down = h_signed < 0;
     let bpp = bih.biBitCount;
 
     if w <= 0 || h_abs <= 0 || w > 16384 || h_abs > 16384 || (bpp != 24 && bpp != 32) {
-        let _ = GlobalUnlock(hmem);
         return None;
     }
 
-    let mut offset = bih.biSize as usize;
-    if bih.biCompression == BI_BITFIELDS.0 && bih.biSize == size_of::<BITMAPINFOHEADER>() as u32 {
-        offset += 12;
+    let mut offset = hdr_sz;
+    if bih.biCompression == BI_BITFIELDS.0 && hdr_sz == size_of::<BITMAPINFOHEADER>() {
+        offset = offset.checked_add(12)?;
     } else if bih.biClrUsed > 0 {
-        offset += (bih.biClrUsed as usize) * 4;
+        let pal = (bih.biClrUsed as usize).checked_mul(4)?;
+        offset = offset.checked_add(pal)?;
     }
 
-    let src_stride = (((w as usize) * (bpp as usize) + 31) / 32) * 4;
-    if offset + src_stride * (h_abs as usize) > total_sz {
-        let _ = GlobalUnlock(hmem);
+    let w_usize = w as usize;
+    let h_usize = h_abs as usize;
+    let src_stride = (w_usize.checked_mul(bpp as usize)?.checked_add(31)? / 32).checked_mul(4)?;
+    let src_bytes = src_stride.checked_mul(h_usize)?;
+    if offset.checked_add(src_bytes)? > total_sz {
         return None;
     }
 
-    let mut bgra = vec![0u8; (w as usize) * (h_abs as usize) * 4];
-    for row in 0..(h_abs as usize) {
-        let src_row = if top_down { row } else { h_abs as usize - 1 - row };
+    let dst_row_bytes = w_usize.checked_mul(4)?;
+    let dst_total = dst_row_bytes.checked_mul(h_usize)?;
+    let mut bgra = vec![0u8; dst_total];
+    for row in 0..h_usize {
+        let src_row = if top_down { row } else { h_usize - 1 - row };
         let src_ptr = base.add(offset + src_row * src_stride);
-        let dst_row = &mut bgra[row * (w as usize) * 4..(row + 1) * (w as usize) * 4];
+        let dst_row = &mut bgra[row * dst_row_bytes..(row + 1) * dst_row_bytes];
         if bpp == 32 {
-            ptr::copy_nonoverlapping(src_ptr, dst_row.as_mut_ptr(), (w as usize) * 4);
+            ptr::copy_nonoverlapping(src_ptr, dst_row.as_mut_ptr(), dst_row_bytes);
         } else {
-            for x in 0..(w as usize) {
+            for x in 0..w_usize {
                 dst_row[x * 4] = *src_ptr.add(x * 3);
                 dst_row[x * 4 + 1] = *src_ptr.add(x * 3 + 1);
                 dst_row[x * 4 + 2] = *src_ptr.add(x * 3 + 2);
@@ -754,7 +804,6 @@ unsafe fn extract_dib_locked() -> Option<(i32, i32, Vec<u8>)> {
         }
     }
 
-    let _ = GlobalUnlock(hmem);
     Some((w, h_abs, bgra))
 }
 
@@ -770,23 +819,179 @@ pub fn fix_dib_zero_alpha(bgra: &mut [u8]) {
     }
 }
 
+static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn unique_temp_file(prefix: &str, ext: &str) -> std::path::PathBuf {
+    let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    std::env::temp_dir().join(format!("{prefix}_{nanos}_{seq}.{ext}"))
+}
+
+pub(crate) struct ComThreadGuard(bool);
+
+impl ComThreadGuard {
+    pub(crate) fn enter() -> Self {
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        // S_OK or S_FALSE means this call initialized COM (or incremented its refcount) and must uninit.
+        // RPC_E_CHANGED_MODE means STA is already active on this thread; COM calls still succeed, do NOT uninit.
+        Self(hr.is_ok())
+    }
+}
+
+impl Drop for ComThreadGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+/// Fast-path parser for uncompressed 24bpp/32bpp `CF_DIB` / `CF_DIBV5` byte slices into top-down BGRA.
+fn parse_dib_24_32_to_bgra(dib: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    if dib.len() < size_of::<BITMAPINFOHEADER>() {
+        return None;
+    }
+    let bih = unsafe { ptr::read_unaligned(dib.as_ptr() as *const BITMAPINFOHEADER) };
+    let w = bih.biWidth;
+    let h_signed = bih.biHeight;
+    let h_abs = h_signed.checked_abs()?;
+    let top_down = h_signed < 0;
+    let bpp = bih.biBitCount;
+
+    if w <= 0
+        || h_abs <= 0
+        || w > 16384
+        || h_abs > 16384
+        || (bpp != 24 && bpp != 32)
+        || (bih.biCompression != BI_RGB.0 && bih.biCompression != BI_BITFIELDS.0)
+        || (bih.biSize as usize) < size_of::<BITMAPINFOHEADER>()
+    {
+        return None;
+    }
+
+    // For BI_BITFIELDS with custom non-BGRA channel masks, let WIC decode via BMP wrapper instead.
+    if bih.biCompression == BI_BITFIELDS.0 && bpp == 32 && dib.len() >= 52 {
+        let r_mask = u32::from_le_bytes([dib[40], dib[41], dib[42], dib[43]]);
+        let g_mask = u32::from_le_bytes([dib[44], dib[45], dib[46], dib[47]]);
+        let b_mask = u32::from_le_bytes([dib[48], dib[49], dib[50], dib[51]]);
+        if (r_mask, g_mask, b_mask) != (0x00FF_0000, 0x0000_FF00, 0x0000_00FF) {
+            return None;
+        }
+    }
+
+    let mut offset = bih.biSize as usize;
+    if bih.biCompression == BI_BITFIELDS.0 && bih.biSize == size_of::<BITMAPINFOHEADER>() as u32 {
+        offset = offset.checked_add(12)?;
+    } else if bih.biClrUsed > 0 {
+        offset = offset.checked_add((bih.biClrUsed as usize).checked_mul(4)?)?;
+    }
+
+    let wu = w as usize;
+    let hu = h_abs as usize;
+    let src_stride = (wu.checked_mul(bpp as usize)?.checked_add(31)? / 32).checked_mul(4)?;
+    let total_needed = offset.checked_add(src_stride.checked_mul(hu)?)?;
+    if total_needed > dib.len() {
+        return None;
+    }
+
+    let mut bgra = vec![0u8; wu.checked_mul(hu)?.checked_mul(4)?];
+    for row in 0..hu {
+        let src_row = if top_down { row } else { hu - 1 - row };
+        let src = &dib[offset + src_row * src_stride..offset + src_row * src_stride + src_stride];
+        let dst = &mut bgra[row * wu * 4..(row + 1) * wu * 4];
+        if bpp == 32 {
+            dst.copy_from_slice(&src[..wu * 4]);
+        } else {
+            for x in 0..wu {
+                dst[x * 4] = src[x * 3];
+                dst[x * 4 + 1] = src[x * 3 + 1];
+                dst[x * 4 + 2] = src[x * 3 + 2];
+                dst[x * 4 + 3] = 255;
+            }
+        }
+    }
+    Some((w as u32, h_abs as u32, bgra))
+}
+
+/// Converts raw `CF_DIB` or `CF_DIBV5` bytes (e.g. from Ditto's `Data` table) into PNG bytes.
+/// Handles 24/32bpp directly and falls back to WIC (via a 14-byte BMP header) for indexed,
+/// 16bpp, RLE-compressed, or custom `BI_BITFIELDS` DIBs. Safe to call from worker threads.
+pub fn dib_bytes_to_png(dib: &[u8]) -> Option<Vec<u8>> {
+    if dib.len() < size_of::<BITMAPINFOHEADER>() {
+        return None;
+    }
+    let _com = ComThreadGuard::enter();
+
+    let (w, h, mut bgra) = if let Some(fast) = parse_dib_24_32_to_bgra(dib) {
+        fast
+    } else {
+        let bih = unsafe { ptr::read_unaligned(dib.as_ptr() as *const BITMAPINFOHEADER) };
+        let hdr_sz = bih.biSize as usize;
+        if hdr_sz < size_of::<BITMAPINFOHEADER>() || hdr_sz > dib.len() {
+            return None;
+        }
+        let palette_bytes = if bih.biCompression == BI_BITFIELDS.0
+            && hdr_sz == size_of::<BITMAPINFOHEADER>()
+        {
+            12usize
+        } else if bih.biClrUsed > 0 {
+            (bih.biClrUsed as usize).checked_mul(4)?
+        } else if bih.biBitCount <= 8 {
+            (1usize << bih.biBitCount) * 4
+        } else {
+            0
+        };
+        let bf_off_bits = 14usize.checked_add(hdr_sz)?.checked_add(palette_bytes)?;
+        let bf_size = 14usize.checked_add(dib.len())?;
+        if bf_size > u32::MAX as usize || bf_off_bits > bf_size {
+            return None;
+        }
+        let mut bmp = Vec::with_capacity(bf_size);
+        bmp.extend_from_slice(b"BM");
+        bmp.extend_from_slice(&(bf_size as u32).to_le_bytes());
+        bmp.extend_from_slice(&0u32.to_le_bytes());
+        bmp.extend_from_slice(&(bf_off_bits as u32).to_le_bytes());
+        bmp.extend_from_slice(dib);
+
+        let tmp = unique_temp_file("cb_dib", "bmp");
+        fs::write(&tmp, &bmp).ok()?;
+        let decoded = decode_image_file_bgra(&tmp);
+        let _ = fs::remove_file(&tmp);
+        let (wi, hi, buf) = decoded?;
+        if wi <= 0 || hi <= 0 {
+            return None;
+        }
+        (wi as u32, hi as u32, buf)
+    };
+
+    fix_dib_zero_alpha(&mut bgra);
+    encode_bgra_to_png(w, h, &bgra)
+}
+
 pub fn encode_bgra_to_png(w: u32, h: u32, bgra: &[u8]) -> Option<Vec<u8>> {
+    if w == 0 || h == 0 || w > 16384 || h > 16384 {
+        return None;
+    }
+    let stride = w.checked_mul(4)?;
+    let expected = (stride as usize).checked_mul(h as usize)?;
+    if bgra.len() < expected {
+        return None;
+    }
+    let _com = ComThreadGuard::enter();
     unsafe {
         let wic: IWICImagingFactory =
             CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_ALL).ok()?;
-        let tmp = std::env::temp_dir().join(format!(
-            "cb_enc_{}.png",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
-        let stream = wic.CreateStream().ok()?;
-        let wide: Vec<u16> = tmp.to_string_lossy().encode_utf16().chain(Some(0)).collect();
-        stream.InitializeFromFilename(PCWSTR(wide.as_ptr()), 0x4000_0000).ok()?;
+        let mem_stream = CreateStreamOnHGlobal(HGLOBAL::default(), true).ok()?;
+        let wic_stream = wic.CreateStream().ok()?;
+        wic_stream.InitializeFromIStream(&mem_stream).ok()?;
 
         let encoder = wic.CreateEncoder(&GUID_ContainerFormatPng, ptr::null()).ok()?;
-        encoder.Initialize(&stream, WICBitmapEncoderNoCache).ok()?;
+        encoder.Initialize(&wic_stream, WICBitmapEncoderNoCache).ok()?;
         let mut frame = None;
         let mut props = None;
         encoder.CreateNewFrame(&mut frame, &mut props).ok()?;
@@ -795,16 +1000,28 @@ pub fn encode_bgra_to_png(w: u32, h: u32, bgra: &[u8]) -> Option<Vec<u8>> {
         frame.SetSize(w, h).ok()?;
         let mut fmt = GUID_WICPixelFormat32bppBGRA;
         frame.SetPixelFormat(&mut fmt).ok()?;
-        frame.WritePixels(h, w * 4, bgra).ok()?;
+        frame.WritePixels(h, stride, &bgra[..expected]).ok()?;
         frame.Commit().ok()?;
         encoder.Commit().ok()?;
         drop(frame);
         drop(encoder);
-        drop(stream);
+        drop(wic_stream);
 
-        let bytes = fs::read(&tmp).ok();
-        let _ = fs::remove_file(&tmp);
-        bytes
+        let mut stat = Default::default();
+        mem_stream
+            .Stat(&mut stat, windows::Win32::System::Com::STATFLAG_NONAME)
+            .ok()?;
+        let exact_len = stat.cbSize as usize;
+        let hmem = GetHGlobalFromStream(&mem_stream).ok()?;
+        let raw_ptr = GlobalLock(hmem) as *const u8;
+        if raw_ptr.is_null() {
+            return None;
+        }
+        let _unlock = GlobalLockGuard(hmem);
+        let avail = GlobalSize(hmem);
+        let copy_len = exact_len.min(avail);
+        let bytes = std::slice::from_raw_parts(raw_ptr, copy_len).to_vec();
+        Some(bytes)
     }
 }
 
@@ -812,6 +1029,7 @@ pub fn decode_image_file_bgra(path: &Path) -> Option<(i32, i32, Vec<u8>)> {
     if !path.exists() {
         return None;
     }
+    let _com = ComThreadGuard::enter();
     unsafe {
         let wic: IWICImagingFactory =
             CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_ALL).ok()?;
@@ -827,9 +1045,11 @@ pub fn decode_image_file_bgra(path: &Path) -> Option<(i32, i32, Vec<u8>)> {
         let frame = decoder.GetFrame(0).ok()?;
         let (mut w, mut h) = (0u32, 0u32);
         frame.GetSize(&mut w, &mut h).ok()?;
-        if w == 0 || h == 0 {
+        if w == 0 || h == 0 || w > 16384 || h > 16384 {
             return None;
         }
+        let stride = w.checked_mul(4)?;
+        let total = (stride as usize).checked_mul(h as usize)?;
         let conv = wic.CreateFormatConverter().ok()?;
         conv.Initialize(
             &frame,
@@ -840,10 +1060,113 @@ pub fn decode_image_file_bgra(path: &Path) -> Option<(i32, i32, Vec<u8>)> {
             windows::Win32::Graphics::Imaging::WICBitmapPaletteTypeCustom,
         )
         .ok()?;
-        let bmp = wic.CreateBitmapFromSource(&conv, WICBitmapCacheOnLoad).ok()?;
-        let stride = w * 4;
-        let mut buf = vec![0u8; (stride * h) as usize];
-        bmp.CopyPixels(ptr::null(), stride, &mut buf).ok()?;
+        let mut buf = vec![0u8; total];
+        conv.CopyPixels(ptr::null(), stride, &mut buf).ok()?;
         Some((w as i32, h as i32, buf))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_png_2x2(png: &[u8]) {
+        assert!(png.len() >= 24);
+        assert_eq!(&png[0..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(&png[12..16], b"IHDR");
+        assert_eq!(u32::from_be_bytes([png[16], png[17], png[18], png[19]]), 2);
+        assert_eq!(u32::from_be_bytes([png[20], png[21], png[22], png[23]]), 2);
+    }
+
+    #[test]
+    fn test_dib_bytes_to_png_32bpp_24bpp_and_invalid() {
+        assert!(dib_bytes_to_png(&[]).is_none());
+        assert!(dib_bytes_to_png(&[0u8; 16]).is_none());
+
+        // 2x2 32bpp bottom-up DIB with all-zero alpha (fixed to opaque 255)
+        let hdr_sz = size_of::<BITMAPINFOHEADER>();
+        let mut dib32 = vec![0u8; hdr_sz + 16];
+        let bih32 = BITMAPINFOHEADER {
+            biSize: hdr_sz as u32,
+            biWidth: 2,
+            biHeight: 2,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            biSizeImage: 16,
+            ..Default::default()
+        };
+        unsafe {
+            ptr::write(dib32.as_mut_ptr() as *mut BITMAPINFOHEADER, bih32);
+        }
+        for px in dib32[hdr_sz..].chunks_exact_mut(4) {
+            px.copy_from_slice(&[0x10, 0x80, 0xFF, 0x00]);
+        }
+        let png32 = dib_bytes_to_png(&dib32).expect("32bpp DIB should encode to PNG");
+        assert_png_2x2(&png32);
+
+        // 2x2 24bpp bottom-up DIB (stride = 8 bytes per row including 2 padding bytes)
+        let mut dib24 = vec![0u8; hdr_sz + 16];
+        let bih24 = BITMAPINFOHEADER {
+            biSize: hdr_sz as u32,
+            biWidth: 2,
+            biHeight: 2,
+            biPlanes: 1,
+            biBitCount: 24,
+            biCompression: BI_RGB.0,
+            biSizeImage: 16,
+            ..Default::default()
+        };
+        unsafe {
+            ptr::write(dib24.as_mut_ptr() as *mut BITMAPINFOHEADER, bih24);
+        }
+        let png24 = dib_bytes_to_png(&dib24).expect("24bpp DIB should encode to PNG");
+        assert_png_2x2(&png24);
+
+        // 2x2 8bpp paletted DIB (exercises WIC BMP fallback path)
+        let mut dib8 = vec![0u8; hdr_sz + 256 * 4 + 8];
+        let bih8 = BITMAPINFOHEADER {
+            biSize: hdr_sz as u32,
+            biWidth: 2,
+            biHeight: 2,
+            biPlanes: 1,
+            biBitCount: 8,
+            biCompression: BI_RGB.0,
+            biSizeImage: 8,
+            ..Default::default()
+        };
+        unsafe {
+            ptr::write(dib8.as_mut_ptr() as *mut BITMAPINFOHEADER, bih8);
+        }
+        dib8[hdr_sz..hdr_sz + 4].copy_from_slice(&[0x22, 0x66, 0xCC, 0x00]);
+        let png8 = dib_bytes_to_png(&dib8).expect("8bpp DIB should encode to PNG via WIC");
+        assert_png_2x2(&png8);
+    }
+
+    #[test]
+    fn test_worker_thread_wic_png_encode_and_decode_without_prior_com() {
+        // Fresh OS worker thread has NO prior CoInitializeEx — encode_bgra_to_png and
+        // decode_image_file_bgra MUST succeed via ComThreadGuard + in-memory IStream (zero temp leaks).
+        let handle = std::thread::spawn(|| {
+            let bgra = vec![
+                0x11, 0x22, 0x33, 0xFF, 0x44, 0x55, 0x66, 0xFF, 0x77, 0x88, 0x99, 0xFF, 0xAA,
+                0xBB, 0xCC, 0xFF,
+            ];
+            let png = encode_bgra_to_png(2, 2, &bgra)
+                .expect("in-memory WIC PNG encode must work on uninitialized worker thread");
+            assert_png_2x2(&png);
+
+            let out = unique_temp_file("cb_wic_rt", "png");
+            fs::write(&out, &png).unwrap();
+            let (w, h, decoded) = decode_image_file_bgra(&out)
+                .expect("WIC PNG decode must work on uninitialized worker thread");
+            let _ = fs::remove_file(&out);
+            assert_eq!((w, h), (2, 2));
+            assert_eq!(decoded, bgra);
+
+            // Guard short slice never causes WIC out-of-bounds read
+            assert!(encode_bgra_to_png(4, 4, &bgra).is_none());
+        });
+        handle.join().expect("worker thread must not panic");
     }
 }

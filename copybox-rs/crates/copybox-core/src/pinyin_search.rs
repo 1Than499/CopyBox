@@ -136,13 +136,42 @@ pub fn matches_pinyin_initials(text: &str, query_lower_ascii: &str) -> bool {
     false
 }
 
+/// Zero-allocation case-insensitive ASCII substring search (avoids cloning 1MB+ clipboard bodies).
+fn contains_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let nb = needle_lower.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    if nb.len() > hb.len() {
+        return false;
+    }
+    let first = nb[0];
+    let first_upper = first.to_ascii_uppercase();
+    let last_start = hb.len() - nb.len();
+    let mut i = 0;
+    while i <= last_start {
+        let b = hb[i];
+        if (b == first || b == first_upper) && hb[i..i + nb.len()].eq_ignore_ascii_case(nb) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Matches `field` against `needle_lower` via direct case-insensitive substring FIRST,
 /// then falling back to Pinyin initials when `needle_lower` is pure ASCII alphanumeric.
 pub fn field_matches_term(field: &str, needle_lower: &str, allow_pinyin: bool) -> bool {
     if field.is_empty() || needle_lower.is_empty() {
         return false;
     }
-    if field.to_lowercase().contains(needle_lower) {
+    let direct_hit = if needle_lower.is_ascii() {
+        contains_ascii_case_insensitive(field, needle_lower)
+    } else {
+        field.to_lowercase().contains(needle_lower)
+    };
+    if direct_hit {
         return true;
     }
     if allow_pinyin {
@@ -318,13 +347,14 @@ impl ParsedSearchQuery {
         for term in &self.text_terms {
             let allow_py =
                 term.len() >= 2 && term.is_ascii() && term.bytes().all(|b| b.is_ascii_alphanumeric());
-            let hit_ocr = !item.ocr_text.trim().is_empty()
-                && field_matches_term(&item.ocr_text, term, allow_py);
-            let hit_main = field_matches_term(&item.content, term, allow_py)
-                || field_matches_term(&item.summary, term, allow_py)
+            // Check cheap metadata fields BEFORE scanning potentially huge `content` / `ocr_text`.
+            let hit_main = field_matches_term(&item.summary, term, allow_py)
+                || field_matches_term(&item.custom_tag, term, allow_py)
                 || field_matches_term(&item.source_app, term, allow_py)
                 || field_matches_term(&item.source_process, term, allow_py)
-                || field_matches_term(&item.custom_tag, term, allow_py);
+                || field_matches_term(&item.content, term, allow_py);
+            let hit_ocr = !item.ocr_text.trim().is_empty()
+                && field_matches_term(&item.ocr_text, term, allow_py);
             if !hit_main && !hit_ocr {
                 return (false, false);
             }
@@ -400,8 +430,35 @@ fn split_search_tokens(raw: &str) -> Vec<&str> {
     out
 }
 
-/// Extracts the clean display highlight keyword from a raw search box query.
+/// Extracts the clean display highlight keyword from a raw search box query
+/// WITHOUT compiling any `/regex/` patterns (safe to call in 60 FPS card rendering).
 pub fn extract_highlight_keyword(raw_query: &str) -> String {
-    let parsed = ParsedSearchQuery::parse(raw_query);
-    parsed.highlight_term()
+    let trimmed = raw_query.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut terms: Vec<String> = Vec::new();
+    for tok in split_search_tokens(trimmed) {
+        if tok.is_empty() {
+            continue;
+        }
+        let lower = tok.to_lowercase();
+        if parse_date_token(&lower).is_some() {
+            continue;
+        }
+        if tok.strip_prefix('@').is_some_and(|r| !r.trim().is_empty()) {
+            continue;
+        }
+        if tok.strip_prefix('#').is_some_and(|r| !r.trim().is_empty()) {
+            continue;
+        }
+        if tok.len() >= 3 && tok.starts_with('/') && tok.ends_with('/') {
+            let pat = &tok[1..tok.len() - 1];
+            if !pat.is_empty() {
+                continue;
+            }
+        }
+        terms.push(lower);
+    }
+    terms.join(" ")
 }

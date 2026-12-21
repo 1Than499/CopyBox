@@ -146,9 +146,15 @@ impl QueueHudWindow {
             let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, px_w, px_h, SWP_NOACTIVATE);
         }
 
-        let _ = surf.render_and_present(hwnd, gfx, &mut self.thumbs, dpi_scale, |canvas| {
-            render_hud_pill(canvas, &th, tone, badge, title, subtitle, dip_w, dip_h);
-        });
+        if surf
+            .render_and_present(hwnd, gfx, &mut self.thumbs, dpi_scale, |canvas| {
+                render_hud_pill(canvas, &th, tone, badge, title, subtitle, dip_w, dip_h);
+            })
+            .is_err()
+        {
+            self.surface = None;
+            return;
+        }
 
         unsafe {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -203,9 +209,15 @@ impl QueueHudWindow {
             let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, px_w, px_h, SWP_NOACTIVATE);
         }
 
-        let _ = surf.render_and_present(hwnd, gfx, &mut self.thumbs, dpi_scale, |canvas| {
-            render_mini_hud_pill(canvas, &th, tone, badge, preview, dip_w, dip_h);
-        });
+        if surf
+            .render_and_present(hwnd, gfx, &mut self.thumbs, dpi_scale, |canvas| {
+                render_mini_hud_pill(canvas, &th, tone, badge, preview, dip_w, dip_h);
+            })
+            .is_err()
+        {
+            self.surface = None;
+            return;
+        }
 
         unsafe {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -254,6 +266,7 @@ pub fn render_hud_pill(
     dip_w: f32,
     dip_h: f32,
 ) {
+    c.clear(Rgba::new(0, 0, 0, 0));
     let pad = 4.0;
     let body = RectF::new(pad, pad, dip_w - pad * 2.0, dip_h - pad * 2.0);
     let r = 12.0;
@@ -340,6 +353,7 @@ pub fn render_mini_hud_pill(
     dip_w: f32,
     dip_h: f32,
 ) {
+    c.clear(Rgba::new(0, 0, 0, 0));
     let pad = 3.0;
     let body = RectF::new(pad, pad, dip_w - pad * 2.0, dip_h - pad * 2.0);
     let r = body.h * 0.5;

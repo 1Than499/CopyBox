@@ -1,8 +1,10 @@
+use std::sync::mpsc;
+use std::time::Duration;
+
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSessionManager,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus,
 };
-use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MediaInfo {
@@ -20,31 +22,23 @@ pub enum MediaAction {
     Previous,
 }
 
-/// Queries active system media via WinRT GSMTC on an isolated MTA thread (zero leaked COM state).
+/// Queries active system media via WinRT GSMTC with an 800ms timeout guard so a stalled
+/// browser/media session can never permanently wedge CopyBox's hardware sync worker.
 pub fn query_current_media() -> MediaInfo {
-    std::thread::spawn(|| -> MediaInfo {
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        }
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _com = crate::clipboard::ComThreadGuard::enter();
         let info = query_gsmtc_in_mta().unwrap_or_default();
-        unsafe {
-            CoUninitialize();
-        }
-        info
-    })
-    .join()
-    .unwrap_or_default()
+        let _ = tx.send(info);
+    });
+    rx.recv_timeout(Duration::from_millis(800))
+        .unwrap_or_default()
 }
 
 pub fn control_media(action: MediaAction) {
     std::thread::spawn(move || {
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        }
+        let _com = crate::clipboard::ComThreadGuard::enter();
         let _ = control_gsmtc_in_mta(action);
-        unsafe {
-            CoUninitialize();
-        }
     });
 }
 

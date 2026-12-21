@@ -196,15 +196,25 @@ impl PreviewPopup {
             );
         }
 
-        let _ = surf.render_and_present(hwnd, gfx, &mut self.thumbs, dpi_scale, |canvas| {
-            render_preview_card(canvas, &th, lang, item, is_masked, dip_w, dip_h);
-        });
+        if surf
+            .render_and_present(hwnd, gfx, &mut self.thumbs, dpi_scale, |canvas| {
+                render_preview_card(canvas, &th, lang, item, is_masked, dip_w, dip_h);
+            })
+            .is_err()
+        {
+            self.surface = None;
+            return;
+        }
 
         unsafe {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
         self.visible = true;
         self.shown_card_id = Some(item.id);
+    }
+
+    pub fn clear_cache(&mut self) {
+        self.thumbs.clear();
     }
 
     pub fn hide(&mut self) {

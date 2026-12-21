@@ -34,6 +34,8 @@ fn main() {
     let generated_rc = out_dir.join("copybox_app_versioned.rc");
     let res_obj = out_dir.join("copybox_res.o");
 
+    // Note: rustc automatically embeds a clean `asInvoker` + `longPathAware` Win32 manifest;
+    // adding a second `RT_MANIFEST` resource here triggers MinGW ld `.rsrc merge failure`.
     let rc_content = format!(
         "#include <winver.h>\n\
 \n\

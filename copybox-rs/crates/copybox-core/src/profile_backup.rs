@@ -1,52 +1,217 @@
 use std::collections::HashSet;
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 
+use aes_gcm::aead::Aead;
+use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
 
+use crate::auto_rules::AutoRuleItem;
 use crate::database::DatabaseService;
-use crate::models::{now_iso_string, ClipboardItem, CustomActionItem, CustomTagItem};
+use crate::models::{now_iso_string, ClipboardItem, CustomActionItem, CustomTagItem, SnippetItem};
 use crate::settings::SettingsManager;
 use crate::APP_VERSION;
 
+const ENCRYPTED_FORMAT_TAG: &str = "CopyBoxEncryptedBackupV1";
+const ENCRYPTED_FORMAT_PREFIX: &str = "CopyBoxEncryptedBackup";
+const KDF_ROUNDS: u32 = 100_000;
+const MAX_ACCEPTED_KDF_ROUNDS: u32 = 2_000_000;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct EncryptedBackupEnvelope {
+    format: String,
+    kdf_rounds: u32,
+    salt_hex: String,
+    nonce_hex: String,
+    ciphertext_hex: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct ProfileBackupPackage {
     pub version: String,
     pub exported_at: String,
     pub custom_tags: Vec<CustomTagItem>,
     pub pinned_and_tagged_snippets: Vec<ClipboardItem>,
+    pub reusable_snippets: Vec<SnippetItem>,
     pub custom_actions: Vec<CustomActionItem>,
-    pub deduplicate_on_copy: bool,
-    pub max_history_count: i32,
-    pub custom_privacy_blacklist: String,
-    pub theme_mode: String,
-    pub backdrop_material: String,
-    pub enable_sound_effects: bool,
-    pub auto_mask_sensitive_data: bool,
-    pub show_actions_module: bool,
-    pub default_file_output_mode: String,
+    pub custom_auto_rules: Vec<AutoRuleItem>,
+    pub deduplicate_on_copy: Option<bool>,
+    pub max_history_count: Option<i32>,
+    pub custom_privacy_blacklist: Option<String>,
+    pub theme_mode: Option<String>,
+    pub backdrop_material: Option<String>,
+    pub enable_sound_effects: Option<bool>,
+    pub auto_mask_sensitive_data: Option<bool>,
+    pub show_actions_module: Option<bool>,
+    pub enable_legacy_system_actions: Option<bool>,
+    pub hide_pinned_in_clipboard_list: Option<bool>,
+    pub enable_text_expander: Option<bool>,
+    pub text_expander_prefix: Option<String>,
+    pub auto_clean_url_tracking: Option<bool>,
+    pub auto_merge_pdf_lines: Option<bool>,
+    pub auto_tag_by_source_app: Option<bool>,
+    pub sensitive_burn_after_mins: Option<i32>,
+    pub default_file_output_mode: Option<String>,
+    pub detect_text_file_paths: Option<bool>,
+    pub show_tray_icon: Option<bool>,
+    pub cursor_anchor: Option<String>,
+    pub lan_fixed_token: Option<String>,
+    pub card_density: Option<String>,
 }
 
-impl Default for ProfileBackupPackage {
-    fn default() -> Self {
-        Self {
-            version: APP_VERSION.to_string(),
-            exported_at: now_iso_string(),
-            custom_tags: Vec::new(),
-            pinned_and_tagged_snippets: Vec::new(),
-            custom_actions: Vec::new(),
-            deduplicate_on_copy: true,
-            max_history_count: 1000,
-            custom_privacy_blacklist: String::new(),
-            theme_mode: "Dark".to_string(),
-            backdrop_material: "Default".to_string(),
-            enable_sound_effects: false,
-            auto_mask_sensitive_data: true,
-            show_actions_module: true,
-            default_file_output_mode: "File".to_string(),
+fn derive_backup_key(password: &str, salt: &[u8], rounds: u32) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(salt);
+    h.update(password.as_bytes());
+    let mut key: [u8; 32] = h.finalize().into();
+    for i in 1..rounds.max(1) {
+        let mut step = Sha256::new();
+        step.update(key);
+        step.update(salt);
+        step.update(i.to_le_bytes());
+        key = step.finalize().into();
+    }
+    key
+}
+
+fn encrypt_json_payload(plaintext: &str, password: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let mut salt = [0u8; 16];
+    let mut nonce_bytes = [0u8; 12];
+    rand::thread_rng().fill_bytes(&mut salt);
+    rand::thread_rng().fill_bytes(&mut nonce_bytes);
+
+    let key = derive_backup_key(password, &salt, KDF_ROUNDS);
+    let cipher = Aes256Gcm::new_from_slice(&key)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "AES key init failed"))?;
+    let nonce = Nonce::from_slice(&nonce_bytes);
+    let ct = cipher
+        .encrypt(nonce, plaintext.as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::Other, "AES-GCM encryption failed"))?;
+
+    let env = EncryptedBackupEnvelope {
+        format: ENCRYPTED_FORMAT_TAG.to_string(),
+        kdf_rounds: KDF_ROUNDS,
+        salt_hex: hex::encode(salt),
+        nonce_hex: hex::encode(nonce_bytes),
+        ciphertext_hex: hex::encode(ct),
+    };
+    Ok(serde_json::to_string_pretty(&env)?)
+}
+
+fn try_parse_encrypted_envelope(raw: &str) -> Option<EncryptedBackupEnvelope> {
+    let env: EncryptedBackupEnvelope = serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()?;
+    if env.format == ENCRYPTED_FORMAT_TAG {
+        Some(env)
+    } else {
+        None
+    }
+}
+
+/// Fast header sniff (reads at most 512 bytes) to detect CopyBox AES-256-GCM encrypted backups
+/// without loading multi-megabyte archives on the UI thread.
+pub fn is_encrypted_backup_file(file_path: &Path) -> bool {
+    let Ok(mut f) = fs::File::open(file_path) else {
+        return false;
+    };
+    let mut buf = [0u8; 512];
+    let Ok(n) = f.read(&mut buf) else {
+        return false;
+    };
+    let head = String::from_utf8_lossy(&buf[..n]);
+    head.contains("\"Format\"") && head.contains(ENCRYPTED_FORMAT_PREFIX)
+}
+
+fn write_file_atomic(file_path: &Path, content: &str) -> std::io::Result<()> {
+    if let Some(parent) = file_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let tmp = file_path.with_extension("cbak.tmp");
+    fs::write(&tmp, content)?;
+    match fs::rename(&tmp, file_path) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            // Fallback for cross-volume / locked rename edge cases
+            let res = fs::write(file_path, content);
+            let _ = fs::remove_file(&tmp);
+            res
         }
     }
+}
+
+/// Pure JSON payload builder + optional AES-256-GCM encryption + atomic disk write.
+/// Safe to execute on a background worker thread without holding `SettingsManager` or DB locks!
+pub fn write_backup_package_to_file(
+    file_path: &Path,
+    pkg: &ProfileBackupPackage,
+    password: Option<&str>,
+) -> Result<(usize, usize, usize), Box<dyn std::error::Error + Send + Sync>> {
+    let counts = (
+        pkg.custom_tags.len(),
+        pkg.pinned_and_tagged_snippets.len() + pkg.reusable_snippets.len(),
+        pkg.custom_actions.len() + pkg.custom_auto_rules.len(),
+    );
+    let json = serde_json::to_string_pretty(pkg)?;
+    let output = match password.map(str::trim).filter(|p| !p.is_empty()) {
+        Some(pwd) => encrypt_json_payload(&json, pwd)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?,
+        None => json,
+    };
+    write_file_atomic(file_path, &output)?;
+    Ok(counts)
+}
+
+/// Captures a snapshot `ProfileBackupPackage` from current settings + DB (instant on UI thread).
+pub fn build_backup_package(
+    settings_mgr: &SettingsManager,
+    db: &DatabaseService,
+) -> Result<ProfileBackupPackage, Box<dyn std::error::Error>> {
+    let s = &settings_mgr.settings;
+    let tags = db.get_custom_tags()?;
+    let snippets = db.get_pinned_and_tagged_text_items()?;
+    // Exclude local-disk-only Image snippets (whose relative paths cannot transfer cross-machine)
+    let reusable: Vec<SnippetItem> = db
+        .get_all_snippets()?
+        .into_iter()
+        .filter(|sn| !sn.is_image())
+        .collect();
+
+    Ok(ProfileBackupPackage {
+        version: APP_VERSION.to_string(),
+        exported_at: now_iso_string(),
+        custom_tags: tags,
+        pinned_and_tagged_snippets: snippets,
+        reusable_snippets: reusable,
+        custom_actions: s.custom_actions.clone(),
+        custom_auto_rules: s.custom_auto_rules.clone(),
+        deduplicate_on_copy: Some(s.deduplicate_on_copy),
+        max_history_count: Some(s.max_history_count),
+        custom_privacy_blacklist: Some(s.custom_privacy_blacklist.clone()),
+        theme_mode: Some(s.theme_mode.clone()),
+        backdrop_material: Some(s.backdrop_material.clone()),
+        enable_sound_effects: Some(s.enable_sound_effects),
+        auto_mask_sensitive_data: Some(s.auto_mask_sensitive_data),
+        show_actions_module: Some(s.show_actions_module),
+        enable_legacy_system_actions: Some(s.enable_legacy_system_actions),
+        hide_pinned_in_clipboard_list: Some(s.hide_pinned_in_clipboard_list),
+        enable_text_expander: Some(s.enable_text_expander),
+        text_expander_prefix: Some(s.text_expander_prefix.clone()),
+        auto_clean_url_tracking: Some(s.auto_clean_url_tracking),
+        auto_merge_pdf_lines: Some(s.auto_merge_pdf_lines),
+        auto_tag_by_source_app: Some(s.auto_tag_by_source_app),
+        sensitive_burn_after_mins: Some(s.sensitive_burn_after_mins),
+        default_file_output_mode: Some(s.default_file_output_mode.clone()),
+        detect_text_file_paths: Some(s.detect_text_file_paths),
+        show_tray_icon: Some(s.show_tray_icon),
+        cursor_anchor: Some(s.cursor_anchor.clone()),
+        lan_fixed_token: Some(s.lan_fixed_token.clone()),
+        card_density: Some(s.effective_card_density().to_string()),
+    })
 }
 
 pub fn export_package(
@@ -54,47 +219,146 @@ pub fn export_package(
     settings_mgr: &SettingsManager,
     db: &DatabaseService,
 ) -> Result<(usize, usize, usize), Box<dyn std::error::Error>> {
-    let s = &settings_mgr.settings;
-    let tags = db.get_custom_tags()?;
-    let snippets = db.get_pinned_and_tagged_text_items()?;
-
-    let pkg = ProfileBackupPackage {
-        version: APP_VERSION.to_string(),
-        exported_at: now_iso_string(),
-        custom_tags: tags,
-        pinned_and_tagged_snippets: snippets,
-        custom_actions: s.custom_actions.clone(),
-        deduplicate_on_copy: s.deduplicate_on_copy,
-        max_history_count: s.max_history_count,
-        custom_privacy_blacklist: s.custom_privacy_blacklist.clone(),
-        theme_mode: s.theme_mode.clone(),
-        backdrop_material: s.backdrop_material.clone(),
-        enable_sound_effects: s.enable_sound_effects,
-        auto_mask_sensitive_data: s.auto_mask_sensitive_data,
-        show_actions_module: s.show_actions_module,
-        default_file_output_mode: s.default_file_output_mode.clone(),
-    };
-
-    let counts = (
-        pkg.custom_tags.len(),
-        pkg.pinned_and_tagged_snippets.len(),
-        pkg.custom_actions.len(),
-    );
-    let json = serde_json::to_string_pretty(&pkg)?;
-    fs::write(file_path, json)?;
-    Ok(counts)
+    export_package_with_password(file_path, settings_mgr, db, None)
 }
 
-pub fn import_package(
+pub fn export_package_with_password(
     file_path: &Path,
+    settings_mgr: &SettingsManager,
+    db: &DatabaseService,
+    password: Option<&str>,
+) -> Result<(usize, usize, usize), Box<dyn std::error::Error>> {
+    let pkg = build_backup_package(settings_mgr, db)?;
+    write_backup_package_to_file(file_path, &pkg, password).map_err(|e| e as Box<dyn std::error::Error>)
+}
+
+/// Reads, decrypts (if AES-256-GCM encrypted), validates, and parses a `ProfileBackupPackage`.
+/// Safe to run on a background worker thread so KDF (100k+ SHA-256 rounds) never blocks UI / hooks!
+pub fn read_and_decrypt_backup_package(
+    file_path: &Path,
+    password: Option<&str>,
+) -> Result<ProfileBackupPackage, std::io::Error> {
+    let raw = fs::read_to_string(file_path)?;
+    let trimmed = raw.trim_start_matches('\u{feff}');
+
+    // Pre-check JSON envelope format so unknown future `CopyBoxEncryptedBackupV2` or arbitrary JSON
+    // files (like `package.json`) NEVER silently deserialize into all-default settings!
+    let top_val: serde_json::Value = serde_json::from_str(trimmed)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+    let Some(top_obj) = top_val.as_object() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Backup file must be a JSON object",
+        ));
+    };
+
+    let plain_json = if let Some(fmt) = top_obj.get("Format").and_then(|v| v.as_str()) {
+        if fmt != ENCRYPTED_FORMAT_TAG {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("Unsupported encrypted backup format: {fmt}"),
+            ));
+        }
+        let env = try_parse_encrypted_envelope(trimmed).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Malformed encrypted backup envelope",
+            )
+        })?;
+        let pwd = password
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "Backup file is password-encrypted",
+                )
+            })?;
+        if env.kdf_rounds == 0 || env.kdf_rounds > MAX_ACCEPTED_KDF_ROUNDS {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Unsupported KDF round count",
+            ));
+        }
+        let salt = hex::decode(&env.salt_hex)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+        let nonce_bytes = hex::decode(&env.nonce_hex)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+        let ct = hex::decode(&env.ciphertext_hex)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+        if salt.len() < 16 || nonce_bytes.len() != 12 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Invalid AES-GCM salt or nonce length",
+            ));
+        }
+        let key = derive_backup_key(pwd, &salt, env.kdf_rounds);
+        let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "AES key init failed")
+        })?;
+        let decrypted = cipher
+            .decrypt(Nonce::from_slice(&nonce_bytes), ct.as_slice())
+            .map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "Wrong backup password or corrupted archive",
+                )
+            })?;
+        String::from_utf8(decrypted)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?
+    } else {
+        // Verify this plaintext JSON is genuinely a CopyBox profile backup!
+        const KNOWN_KEYS: &[&str] = &[
+            "Version",
+            "ExportedAt",
+            "CustomTags",
+            "PinnedAndTaggedSnippets",
+            "ReusableSnippets",
+            "CustomActions",
+            "CustomAutoRules",
+        ];
+        if !KNOWN_KEYS.iter().any(|k| top_obj.contains_key(*k)) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Not a valid CopyBox backup file",
+            ));
+        }
+        trimmed.to_string()
+    };
+
+    serde_json::from_str::<ProfileBackupPackage>(plain_json.trim_start_matches('\u{feff}'))
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))
+}
+
+fn auto_rule_dedup_key(r: &AutoRuleItem) -> String {
+    format!(
+        "{}|{}|{}|{}|{}|{}|{}",
+        r.match_process.trim().to_lowercase(),
+        r.match_keyword.trim().to_lowercase(),
+        r.is_regex,
+        r.action_tag.trim().to_lowercase(),
+        r.action_clean_url,
+        r.action_pin,
+        r.action_burn_mins
+    )
+}
+
+/// Applies a validated `ProfileBackupPackage` atomically into SQLite + `SettingsManager`.
+pub fn apply_backup_package(
+    pkg: ProfileBackupPackage,
     settings_mgr: &mut SettingsManager,
     db: &DatabaseService,
 ) -> Result<(usize, usize, usize), Box<dyn std::error::Error>> {
-    let raw = fs::read_to_string(file_path)?;
-    let pkg: ProfileBackupPackage = serde_json::from_str(raw.trim_start_matches('\u{feff}'))?;
-
-    let added_snippets =
-        db.merge_backup_tags_and_items(&pkg.custom_tags, &pkg.pinned_and_tagged_snippets)?;
+    let safe_reusable: Vec<SnippetItem> = pkg
+        .reusable_snippets
+        .into_iter()
+        .filter(|sn| !sn.is_image())
+        .collect();
+    let added_snippets = db.merge_backup_all_tx(
+        &pkg.custom_tags,
+        &pkg.pinned_and_tagged_snippets,
+        &safe_reusable,
+    )?;
 
     let mut existing_keys: HashSet<String> = settings_mgr
         .settings
@@ -115,24 +379,192 @@ pub fn import_package(
         }
     }
 
-    settings_mgr.settings.deduplicate_on_copy = pkg.deduplicate_on_copy;
-    settings_mgr.settings.max_history_count = pkg.max_history_count;
-    if !pkg.custom_privacy_blacklist.trim().is_empty() {
-        settings_mgr.settings.custom_privacy_blacklist = pkg.custom_privacy_blacklist;
+    let mut existing_rules: HashSet<String> = settings_mgr
+        .settings
+        .custom_auto_rules
+        .iter()
+        .map(auto_rule_dedup_key)
+        .collect();
+    let mut existing_rule_ids: HashSet<String> = settings_mgr
+        .settings
+        .custom_auto_rules
+        .iter()
+        .map(|r| r.id.clone())
+        .collect();
+    for mut rule in pkg.custom_auto_rules {
+        if rule.match_process.trim().is_empty() && rule.match_keyword.trim().is_empty() {
+            continue;
+        }
+        let key = auto_rule_dedup_key(&rule);
+        if existing_rules.insert(key) {
+            if rule.id.trim().is_empty() || !existing_rule_ids.insert(rule.id.clone()) {
+                rule.id = Uuid::new_v4().simple().to_string();
+                existing_rule_ids.insert(rule.id.clone());
+            }
+            settings_mgr.settings.custom_auto_rules.push(rule);
+            merged_actions += 1;
+        }
     }
-    if !pkg.theme_mode.trim().is_empty() {
-        settings_mgr.settings.theme_mode = pkg.theme_mode;
+
+    // Only overwrite scalar settings that were explicitly present in the backup file
+    // (importing a v4.x backup preserves the user's v5.0.0 settings!).
+    if let Some(v) = pkg.deduplicate_on_copy {
+        settings_mgr.settings.deduplicate_on_copy = v;
     }
-    if !pkg.backdrop_material.trim().is_empty() {
-        settings_mgr.settings.backdrop_material = pkg.backdrop_material;
+    if let Some(v) = pkg.max_history_count {
+        settings_mgr.settings.max_history_count = v;
     }
-    settings_mgr.settings.enable_sound_effects = pkg.enable_sound_effects;
-    settings_mgr.settings.auto_mask_sensitive_data = pkg.auto_mask_sensitive_data;
-    settings_mgr.settings.show_actions_module = pkg.show_actions_module;
-    if !pkg.default_file_output_mode.trim().is_empty() {
-        settings_mgr.settings.default_file_output_mode = pkg.default_file_output_mode;
+    if let Some(v) = pkg.custom_privacy_blacklist {
+        if !v.trim().is_empty() {
+            settings_mgr.settings.custom_privacy_blacklist = v;
+        }
     }
-    let _ = settings_mgr.save();
+    if let Some(v) = pkg.theme_mode {
+        if !v.trim().is_empty() {
+            settings_mgr.settings.theme_mode = v;
+        }
+    }
+    if let Some(v) = pkg.backdrop_material {
+        if !v.trim().is_empty() {
+            settings_mgr.settings.backdrop_material = v;
+        }
+    }
+    if let Some(v) = pkg.enable_sound_effects {
+        settings_mgr.settings.enable_sound_effects = v;
+    }
+    if let Some(v) = pkg.auto_mask_sensitive_data {
+        settings_mgr.settings.auto_mask_sensitive_data = v;
+    }
+    if let Some(v) = pkg.show_actions_module {
+        settings_mgr.settings.show_actions_module = v;
+    }
+    if let Some(v) = pkg.enable_legacy_system_actions {
+        settings_mgr.settings.enable_legacy_system_actions = v;
+    }
+    if let Some(v) = pkg.hide_pinned_in_clipboard_list {
+        settings_mgr.settings.hide_pinned_in_clipboard_list = v;
+    }
+    if let Some(v) = pkg.enable_text_expander {
+        settings_mgr.settings.enable_text_expander = v;
+    }
+    if let Some(v) = pkg.text_expander_prefix {
+        if !v.trim().is_empty() {
+            settings_mgr.settings.text_expander_prefix = v;
+        }
+    }
+    if let Some(v) = pkg.auto_clean_url_tracking {
+        settings_mgr.settings.auto_clean_url_tracking = v;
+    }
+    if let Some(v) = pkg.auto_merge_pdf_lines {
+        settings_mgr.settings.auto_merge_pdf_lines = v;
+    }
+    if let Some(v) = pkg.auto_tag_by_source_app {
+        settings_mgr.settings.auto_tag_by_source_app = v;
+    }
+    if let Some(v) = pkg.sensitive_burn_after_mins {
+        settings_mgr.settings.sensitive_burn_after_mins = v;
+    }
+    if let Some(v) = pkg.default_file_output_mode {
+        if !v.trim().is_empty() {
+            settings_mgr.settings.default_file_output_mode = v;
+        }
+    }
+    if let Some(v) = pkg.detect_text_file_paths {
+        settings_mgr.settings.detect_text_file_paths = v;
+    }
+    if let Some(v) = pkg.show_tray_icon {
+        settings_mgr.settings.show_tray_icon = v;
+    }
+    if let Some(v) = pkg.cursor_anchor {
+        if !v.trim().is_empty() {
+            settings_mgr.settings.cursor_anchor = v;
+        }
+    }
+    if let Some(v) = pkg.lan_fixed_token {
+        settings_mgr.settings.lan_fixed_token = v;
+    }
+    if let Some(v) = pkg.card_density {
+        if !v.trim().is_empty() {
+            settings_mgr.settings.set_card_density(&v);
+        }
+    }
+    settings_mgr.settings.sanitize();
+    settings_mgr.save()?;
 
     Ok((pkg.custom_tags.len(), added_snippets, merged_actions))
+}
+
+pub fn import_package(
+    file_path: &Path,
+    settings_mgr: &mut SettingsManager,
+    db: &DatabaseService,
+) -> Result<(usize, usize, usize), Box<dyn std::error::Error>> {
+    import_package_with_password(file_path, settings_mgr, db, None)
+}
+
+pub fn import_package_with_password(
+    file_path: &Path,
+    settings_mgr: &mut SettingsManager,
+    db: &DatabaseService,
+    password: Option<&str>,
+) -> Result<(usize, usize, usize), Box<dyn std::error::Error>> {
+    let pkg = read_and_decrypt_backup_package(file_path, password)?;
+    apply_backup_package(pkg, settings_mgr, db)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_backup_roundtrip_includes_v5_tray_cursor_and_file_path_prefs() {
+        let dir = std::env::temp_dir().join(format!(
+            "copybox_backup_v5_prefs_{}",
+            Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let src_dir = dir.join("src");
+        let dst_dir = dir.join("dst");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+
+        let mut src_mgr = SettingsManager::load_with_root(src_dir.clone());
+        src_mgr.settings.show_tray_icon = false;
+        src_mgr.settings.cursor_anchor = "RightCenter".to_string();
+        src_mgr.settings.detect_text_file_paths = false;
+        src_mgr.settings.lan_fixed_token = "Studio_Key-2026".to_string();
+        src_mgr.settings.set_card_density("Compact");
+        let src_db = DatabaseService::open(&src_dir).unwrap();
+
+        let backup_file = dir.join("prefs.copybox.json");
+        export_package(&backup_file, &src_mgr, &src_db).unwrap();
+
+        let mut dst_mgr = SettingsManager::load_with_root(dst_dir.clone());
+        assert!(dst_mgr.settings.show_tray_icon);
+        assert!(dst_mgr.settings.detect_text_file_paths);
+        assert!(dst_mgr.settings.lan_fixed_token.is_empty());
+        let dst_db = DatabaseService::open(&dst_dir).unwrap();
+
+        import_package(&backup_file, &mut dst_mgr, &dst_db).unwrap();
+        assert!(!dst_mgr.settings.show_tray_icon);
+        assert_eq!(dst_mgr.settings.cursor_anchor, "RightCenter");
+        assert!(!dst_mgr.settings.detect_text_file_paths);
+        assert_eq!(dst_mgr.settings.lan_fixed_token, "Studio_Key-2026");
+        assert_eq!(dst_mgr.settings.effective_card_density(), "Compact");
+
+        // Legacy backup missing those fields must NOT clobber current user preferences
+        let legacy_file = dir.join("legacy.json");
+        fs::write(
+            &legacy_file,
+            r#"{"Version":"4.9.5","ExportedAt":"2026-01-01T00:00:00+08:00","CustomTags":[]}"#,
+        )
+        .unwrap();
+        import_package(&legacy_file, &mut dst_mgr, &dst_db).unwrap();
+        assert!(!dst_mgr.settings.show_tray_icon);
+        assert_eq!(dst_mgr.settings.cursor_anchor, "RightCenter");
+        assert!(!dst_mgr.settings.detect_text_file_paths);
+        assert_eq!(dst_mgr.settings.lan_fixed_token, "Studio_Key-2026");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

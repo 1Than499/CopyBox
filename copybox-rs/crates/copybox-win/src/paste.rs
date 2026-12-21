@@ -1,20 +1,22 @@
 use std::collections::HashMap;
 use std::mem::size_of;
 use std::path::Path;
-use std::sync::{mpsc, Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use copybox_core::card_meta::normalize_plain_text;
-use copybox_core::macros::{contains_macro, expand_macros};
+use copybox_core::macros::{contains_macro, expand_macros, expand_macros_with_cursor};
 use copybox_core::models::{AppSettings, ClipboardItem, FileOutputMode};
 use copybox_core::queue::clean_queue_item_text;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
-    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEINPUT,
-    VIRTUAL_KEY, VK_CONTROL, VK_ESCAPE, VK_LBUTTON, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN,
-    VK_RCONTROL, VK_RETURN, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_TAB, VK_V,
+    GetAsyncKeyState, MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE,
+    KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, MOUSEEVENTF_LEFTDOWN,
+    MOUSEEVENTF_LEFTUP, MOUSEINPUT, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_ESCAPE, VK_LBUTTON,
+    VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_RCONTROL, VK_RETURN, VK_RMENU,
+    VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_TAB, VK_V,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetWindow, GetWindowThreadProcessId, IsWindow, IsWindowVisible,
@@ -107,42 +109,74 @@ pub fn send_win_menu_mask_key() {
     }
 }
 
+static PASTE_SERIAL_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static BATCH_PASTE_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+fn lock_paste_serial() -> MutexGuard<'static, ()> {
+    PASTE_SERIAL_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+struct BatchActiveGuard;
+impl Drop for BatchActiveGuard {
+    fn drop(&mut self) {
+        BATCH_PASTE_ACTIVE.store(false, Ordering::SeqCst);
+    }
+}
+
+fn vk_scan_code(vk: VIRTUAL_KEY) -> u16 {
+    unsafe { MapVirtualKeyW(vk.0 as u32, MAPVK_VK_TO_VSC) as u16 }
+}
+
 pub fn simulate_ctrl_v() {
-    let send_one = |vk: VIRTUAL_KEY, up: bool| unsafe {
-        let input = [INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: vk,
-                    dwFlags: if up {
-                        KEYEVENTF_KEYUP
-                    } else {
-                        Default::default()
+    let send_one = |vk: VIRTUAL_KEY, up: bool| -> u32 {
+        unsafe {
+            let input = [INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: vk,
+                        wScan: vk_scan_code(vk),
+                        dwFlags: if up {
+                            KEYEVENTF_KEYUP
+                        } else {
+                            Default::default()
+                        },
+                        ..Default::default()
                     },
-                    ..Default::default()
                 },
-            },
-        }];
-        SendInput(&input, size_of::<INPUT>() as i32);
+            }];
+            SendInput(&input, size_of::<INPUT>() as i32)
+        }
     };
     // Crisp staged keystroke cadence so WPS Office, MS Office, Electron & Win32 apps
     // reliably register Ctrl+V even right after releasing Ctrl+Shift+V or Alt+V!
-    send_one(VK_CONTROL, false);
+    // Check SendInput return value on Ctrl DOWN: if blocked by UIPI, skip V completely;
+    // otherwise always emit balanced UP strokes so Ctrl can never stick down.
+    if send_one(VK_CONTROL, false) == 0 {
+        return;
+    }
     std::thread::sleep(Duration::from_millis(8));
-    send_one(VK_V, false);
+    let v_sent = send_one(VK_V, false);
     std::thread::sleep(Duration::from_millis(12));
-    send_one(VK_V, true);
-    std::thread::sleep(Duration::from_millis(8));
-    send_one(VK_CONTROL, true);
+    if v_sent > 0 {
+        let _ = send_one(VK_V, true);
+        std::thread::sleep(Duration::from_millis(8));
+    }
+    let _ = send_one(VK_CONTROL, true);
 }
 
 pub fn simulate_key_tap(vk: VIRTUAL_KEY) {
+    let scan = vk_scan_code(vk);
     unsafe {
         let down = [INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
                 ki: KEYBDINPUT {
                     wVk: vk,
+                    wScan: scan,
                     ..Default::default()
                 },
             },
@@ -152,6 +186,7 @@ pub fn simulate_key_tap(vk: VIRTUAL_KEY) {
             Anonymous: INPUT_0 {
                 ki: KEYBDINPUT {
                     wVk: vk,
+                    wScan: scan,
                     dwFlags: KEYEVENTF_KEYUP,
                     ..Default::default()
                 },
@@ -161,6 +196,139 @@ pub fn simulate_key_tap(vk: VIRTUAL_KEY) {
         std::thread::sleep(Duration::from_millis(10));
         SendInput(&up, size_of::<INPUT>() as i32);
     }
+}
+
+/// Sends `count` rapid, reliable taps of `vk` in batched `SendInput` bursts so large
+/// `{{cursor}}` repositions finish in tens of milliseconds instead of stalling on Windows'
+/// 15.6ms timer granularity!
+pub fn simulate_key_taps_fast(vk: VIRTUAL_KEY, count: usize, extended: bool) {
+    let n = count.min(512);
+    if n == 0 {
+        return;
+    }
+    let ext_flag = if extended {
+        KEYEVENTF_EXTENDEDKEY
+    } else {
+        Default::default()
+    };
+    const CHUNK_TAPS: usize = 16;
+    let mut remaining = n;
+    let mut batch: Vec<INPUT> = Vec::with_capacity(CHUNK_TAPS * 2);
+    while remaining > 0 {
+        let take = remaining.min(CHUNK_TAPS);
+        batch.clear();
+        for _ in 0..take {
+            batch.push(INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: vk,
+                        dwFlags: ext_flag,
+                        ..Default::default()
+                    },
+                },
+            });
+            batch.push(INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: vk,
+                        dwFlags: ext_flag | KEYEVENTF_KEYUP,
+                        ..Default::default()
+                    },
+                },
+            });
+        }
+        unsafe {
+            SendInput(&batch, size_of::<INPUT>() as i32);
+        }
+        remaining -= take;
+        if remaining > 0 {
+            std::thread::sleep(Duration::from_millis(8));
+        }
+    }
+}
+
+/// Erases `backspaces` trigger characters directly at the active caret (used when a Global Text
+/// Expander trigger loads a `QueueGroup` preset instead of pasting text).
+pub fn erase_trigger_text_at_caret(backspaces: usize, target_hwnd: Option<HWND>) {
+    if backspaces == 0 {
+        return;
+    }
+    let raw_hwnd = target_hwnd.map(|h| h.0 as isize).unwrap_or(0);
+    std::thread::spawn(move || {
+        let _serial = lock_paste_serial();
+        if raw_hwnd != 0 {
+            let hwnd = HWND(raw_hwnd as *mut _);
+            let _ = ensure_external_foreground_for_paste(hwnd);
+        }
+        std::thread::sleep(Duration::from_millis(16));
+        release_held_modifiers_for_paste();
+        simulate_key_taps_fast(VK_BACK, backspaces, false);
+    });
+}
+
+/// Performs inline Global Text Expansion (`;;alias ` -> expanded snippet) directly in the active
+/// external input without popping CopyBox's window, restoring `restore_fg` if a template input
+/// dialog temporarily took focus, and preserving the user's prior text clipboard when applicable.
+pub fn expand_text_inline_at_caret(
+    backspaces: usize,
+    expanded_text: String,
+    cursor_back_steps: usize,
+    settings: AppSettings,
+    guard: Arc<ClipboardGuard>,
+) {
+    expand_text_inline_at_caret_for_hwnd(
+        backspaces,
+        expanded_text,
+        cursor_back_steps,
+        settings,
+        guard,
+        None,
+    );
+}
+
+pub fn expand_text_inline_at_caret_for_hwnd(
+    backspaces: usize,
+    expanded_text: String,
+    cursor_back_steps: usize,
+    settings: AppSettings,
+    guard: Arc<ClipboardGuard>,
+    restore_fg: Option<HWND>,
+) {
+    if expanded_text.is_empty() {
+        return;
+    }
+    let raw_hwnd = restore_fg.map(|h| h.0 as isize).unwrap_or(0);
+    std::thread::spawn(move || {
+        let _serial = lock_paste_serial();
+        if raw_hwnd != 0 {
+            let hwnd = HWND(raw_hwnd as *mut _);
+            let _ = ensure_external_foreground_for_paste(hwnd);
+            std::thread::sleep(Duration::from_millis(24));
+        }
+        let prior_clip = get_clipboard_text();
+        let est_ms = 2400u64 + (cursor_back_steps as u64 / 16) * 24;
+        guard.suppress_internal(est_ms);
+        std::thread::sleep(Duration::from_millis(18));
+        release_held_modifiers_for_paste();
+        simulate_key_taps_fast(VK_BACK, backspaces, false);
+        std::thread::sleep(Duration::from_millis(22));
+        if set_clipboard_text(&expanded_text) {
+            std::thread::sleep(Duration::from_millis(18));
+            play_paste_cue(&settings);
+            simulate_ctrl_v();
+            if cursor_back_steps > 0 {
+                std::thread::sleep(Duration::from_millis(55));
+                simulate_key_taps_fast(VK_LEFT, cursor_back_steps, true);
+            }
+            if let Some(prev) = prior_clip {
+                std::thread::sleep(Duration::from_millis(220));
+                guard.suppress_internal(1200);
+                let _ = set_clipboard_text(&prev);
+            }
+        }
+    });
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -278,7 +446,11 @@ fn serial_queue_paste_sender() -> &'static mpsc::Sender<SerialQueuePasteJob> {
         let (tx, rx) = mpsc::channel::<SerialQueuePasteJob>();
         std::thread::spawn(move || {
             while let Ok(job) = rx.recv() {
+                let _serial = lock_paste_serial();
                 let target = HWND(job.target_raw as *mut _);
+                if !target.0.is_null() && unsafe { !IsWindow(target).as_bool() } {
+                    continue;
+                }
                 let mut sequential_followup: Option<String> = None;
                 let prepared = if job.item.is_file() {
                     let (files, valid) = extract_item_files_and_valid(&job.item);
@@ -408,6 +580,7 @@ fn release_held_modifiers_for_paste() {
                 Anonymous: INPUT_0 {
                     ki: KEYBDINPUT {
                         wVk: vk,
+                        wScan: vk_scan_code(vk),
                         dwFlags: flags,
                         ..Default::default()
                     },
@@ -426,9 +599,11 @@ fn release_held_modifiers_for_paste() {
                 push_key(&mut inputs, VK_RWIN, true, true);
             }
         }
+        let mut synthetic_ctrl_down = false;
         if alt_l || alt_r {
             if !ctrl_l && !ctrl_r {
                 push_key(&mut inputs, VK_CONTROL, false, false);
+                synthetic_ctrl_down = true;
             }
             if alt_l {
                 push_key(&mut inputs, VK_LMENU, true, false);
@@ -436,16 +611,21 @@ fn release_held_modifiers_for_paste() {
             if alt_r {
                 push_key(&mut inputs, VK_RMENU, true, true);
             }
-            push_key(&mut inputs, VK_CONTROL, true, false);
+            if synthetic_ctrl_down {
+                push_key(&mut inputs, VK_CONTROL, true, false);
+            }
         }
         if shift_any {
             if shift_l {
                 push_key(&mut inputs, VK_LSHIFT, true, false);
             }
             if shift_r {
-                push_key(&mut inputs, VK_RSHIFT, true, true);
+                // VK_RSHIFT (scan 0x36) is NOT an extended key in Win32 SendInput!
+                push_key(&mut inputs, VK_RSHIFT, true, false);
             }
-            push_key(&mut inputs, VK_SHIFT, true, false);
+            if !shift_l && !shift_r {
+                push_key(&mut inputs, VK_SHIFT, true, false);
+            }
         }
         if ctrl_l {
             push_key(&mut inputs, VK_LCONTROL, true, false);
@@ -497,15 +677,30 @@ pub fn drop_paste_at_cursor_with_followup(
     settings: &AppSettings,
     followup_text: Option<String>,
 ) {
+    drop_paste_at_cursor_with_followup_guarded(target_hwnd, settings, followup_text, None);
+}
+
+/// Same as `drop_paste_at_cursor_with_followup`, suppressing CopyBox self-capture via `guard`
+/// before writing the optional Scheme-B follow-up path text to the system clipboard.
+pub fn drop_paste_at_cursor_with_followup_guarded(
+    target_hwnd: HWND,
+    settings: &AppSettings,
+    followup_text: Option<String>,
+    guard: Option<Arc<ClipboardGuard>>,
+) {
     let already_fg = unsafe { !target_hwnd.0.is_null() && GetForegroundWindow() == target_hwnd };
     let target_raw = target_hwnd.0 as isize;
     let settings_clone = settings.clone();
     std::thread::spawn(move || {
+        let _serial = lock_paste_serial();
         std::thread::sleep(Duration::from_millis(18));
         release_held_modifiers_for_paste();
         let target = HWND(target_raw as *mut _);
         if !target.0.is_null() {
             unsafe {
+                if !IsWindow(target).as_bool() {
+                    return;
+                }
                 if GetForegroundWindow() != target {
                     let _ = SetForegroundWindow(target);
                 }
@@ -541,6 +736,9 @@ pub fn drop_paste_at_cursor_with_followup(
         simulate_ctrl_v();
         if let Some(txt) = followup_text {
             std::thread::sleep(Duration::from_millis(180));
+            if let Some(ref g) = guard {
+                g.suppress_internal(1200);
+            }
             if set_clipboard_text(&txt) {
                 std::thread::sleep(Duration::from_millis(25));
                 simulate_ctrl_v();
@@ -718,6 +916,7 @@ pub fn paste_item_to_target_with_mode(
     on_hide: impl FnOnce(),
 ) -> bool {
     let mut sequential_followup: Option<String> = None;
+    let mut cursor_back_steps = 0usize;
     let prepared = if item.is_file() {
         let (files, valid) = extract_item_files_and_valid(item);
         match plan_file_paste_steps(&files, &valid, file_mode, plain_text_only) {
@@ -740,6 +939,37 @@ pub fn paste_item_to_target_with_mode(
                 file_mode,
             ),
         }
+    } else if !item.is_image() && contains_macro(&item.content) {
+        guard.suppress_internal(1400);
+        let prior = get_clipboard_text();
+        let exp = expand_macros_with_cursor(
+            &item.content,
+            prior.as_deref(),
+            input_values,
+            &settings.language,
+        );
+        let final_text = if plain_text_only {
+            if let Some(pos) = exp.cursor_byte_pos {
+                // Recompute exact post-normalization tail length so Shift+Enter plain-text paste
+                // never overshoots `{{cursor}}` after trimming trailing spaces or collapsing blank lines!
+                let norm_before = normalize_plain_text(&exp.text[..pos]);
+                let norm_full = normalize_plain_text(&exp.text);
+                let tail = if norm_full.starts_with(&norm_before) {
+                    &norm_full[norm_before.len()..]
+                } else {
+                    ""
+                };
+                cursor_back_steps = copybox_core::macros::count_cursor_steps(tail);
+                norm_full
+            } else {
+                cursor_back_steps = 0;
+                normalize_plain_text(&exp.text)
+            }
+        } else {
+            cursor_back_steps = exp.cursor_back_steps;
+            exp.text
+        };
+        set_clipboard_text(&final_text)
     } else {
         copy_item_to_clipboard_with_mode(
             item,
@@ -761,10 +991,15 @@ pub fn paste_item_to_target_with_mode(
     let delay_ms = if already_fg { 20 } else { 60 };
     let settings_clone = settings.clone();
     std::thread::spawn(move || {
+        let _serial = lock_paste_serial();
         std::thread::sleep(Duration::from_millis(delay_ms));
         wait_and_release_modifiers_for_paste();
         play_paste_cue(&settings_clone);
         simulate_ctrl_v();
+        if cursor_back_steps > 0 {
+            std::thread::sleep(Duration::from_millis(60));
+            simulate_key_taps_fast(VK_LEFT, cursor_back_steps, true);
+        }
         if let Some(txt) = sequential_followup {
             // Let target app (WeChat / Word / QQ / Explorer) consume CF_HDROP cleanly, then paste path text
             std::thread::sleep(Duration::from_millis(180));
@@ -799,6 +1034,7 @@ pub fn paste_plain_text_direct_to_target(
     let delay_ms = if already_fg { 20 } else { 60 };
     let settings_clone = settings.clone();
     std::thread::spawn(move || {
+        let _serial = lock_paste_serial();
         std::thread::sleep(Duration::from_millis(delay_ms));
         wait_and_release_modifiers_for_paste();
         play_paste_cue(&settings_clone);
@@ -985,6 +1221,7 @@ pub fn paste_multiple_items_to_target_with_mode(
     let delay_ms = if already_fg { 20 } else { 60 };
     let settings_clone = settings.clone();
     std::thread::spawn(move || {
+        let _serial = lock_paste_serial();
         std::thread::sleep(Duration::from_millis(delay_ms));
         wait_and_release_modifiers_for_paste();
         play_paste_cue(&settings_clone);
@@ -1017,15 +1254,56 @@ pub fn paste_queue_all_sequentially(
     if items.is_empty() {
         return false;
     }
+    if BATCH_PASTE_ACTIVE
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return false;
+    }
     on_hide();
     let already_fg = ensure_external_foreground_for_paste(target_hwnd);
     let initial_delay_ms = if already_fg { 25 } else { 70 };
+    let target_raw = target_hwnd.0 as isize;
     let settings_clone = settings.clone();
     std::thread::spawn(move || {
+        let _active_guard = BatchActiveGuard;
+        let _serial = lock_paste_serial();
         std::thread::sleep(Duration::from_millis(initial_delay_ms));
         wait_and_release_modifiers_for_paste();
 
-        let initial_pid = current_foreground_pid();
+        let self_pid = unsafe { GetCurrentProcessId() };
+        let mut initial_pid = current_foreground_pid();
+        let target = HWND(target_raw as *mut _);
+        if (initial_pid == 0 || initial_pid == self_pid)
+            && !target.0.is_null()
+            && unsafe { IsWindow(target).as_bool() }
+        {
+            let _ = ensure_external_foreground_for_paste(target);
+            std::thread::sleep(Duration::from_millis(45));
+            initial_pid = current_foreground_pid();
+        }
+        if initial_pid == 0 || initial_pid == self_pid {
+            on_done(0, BatchAbortReason::FocusChanged, items);
+            return;
+        }
+
+        let sleep_with_abort = |total_ms: u64, expected_pid: u32| -> BatchAbortReason {
+            let mut left = total_ms;
+            while left > 0 {
+                let slice = left.min(25);
+                std::thread::sleep(Duration::from_millis(slice));
+                left -= slice;
+                let esc = unsafe { (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000) != 0 };
+                if esc {
+                    return BatchAbortReason::EscPressed;
+                }
+                if !is_batch_target_still_foreground(expected_pid, current_foreground_pid()) {
+                    return BatchAbortReason::FocusChanged;
+                }
+            }
+            BatchAbortReason::None
+        };
+
         let total = items.len();
         let file_mode = settings_clone.effective_default_file_output_mode();
         let trim_nl = settings_clone.queue_trim_trailing_newline;
@@ -1074,22 +1352,23 @@ pub fn paste_queue_all_sequentially(
                 pasted += 1;
                 if idx + 1 < total {
                     let wait_ms = if is_heavy { step_ms + 140 } else { step_ms };
-                    std::thread::sleep(Duration::from_millis(wait_ms));
-                    let esc_mid =
-                        unsafe { (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000) != 0 };
-                    if esc_mid {
-                        abort_reason = BatchAbortReason::EscPressed;
-                        remaining.extend(iter.map(|(_, it)| it));
-                        break;
-                    }
-                    if !is_batch_target_still_foreground(initial_pid, current_foreground_pid()) {
-                        abort_reason = BatchAbortReason::FocusChanged;
+                    let mid_abort = sleep_with_abort(wait_ms, initial_pid);
+                    if mid_abort != BatchAbortReason::None {
+                        abort_reason = mid_abort;
                         remaining.extend(iter.map(|(_, it)| it));
                         break;
                     }
                     simulate_key_tap(separator.vk());
-                    std::thread::sleep(Duration::from_millis(after_sep_ms));
+                    let sep_abort = sleep_with_abort(after_sep_ms, initial_pid);
+                    if sep_abort != BatchAbortReason::None {
+                        abort_reason = sep_abort;
+                        remaining.extend(iter.map(|(_, it)| it));
+                        break;
+                    }
                 }
+            } else {
+                // Preserve items whose clipboard write transiently failed so they aren't silently lost.
+                remaining.push(raw_item);
             }
         }
         if pasted > 0 {

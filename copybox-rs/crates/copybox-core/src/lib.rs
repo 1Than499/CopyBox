@@ -1,9 +1,12 @@
-pub const APP_VERSION: &str = "4.9.6";
+pub const APP_VERSION: &str = "5.0.0";
 pub const GITHUB_REPO_URL: &str = "https://github.com/1Than499/CopyBox";
 pub const GITHUB_RELEASES_URL: &str = "https://github.com/1Than499/CopyBox/releases";
 
+pub mod auto_rules;
 pub mod card_meta;
 pub mod database;
+pub mod ditto_import;
+pub mod expander;
 pub mod hotkeys;
 pub mod i18n;
 pub mod lan_crypto;
@@ -942,6 +945,333 @@ mod tests {
     }
 
     #[test]
+    fn test_snippets_crud_pinyin_search_order_macros_and_backup_v500() {
+        let dir = temp_dir("v500_snippets");
+        let db = DatabaseService::open(&dir).unwrap();
+
+        // 1. Default compatibility switch MUST be OFF — even when upgrading from v4.9.5 settings.json
+        // that had legacy `"ShowActionsModule": true`!
+        let legacy_json = r#"{ "ShowActionsModule": true, "ThemeMode": "Dark" }"#;
+        fs::write(dir.join("settings.json"), legacy_json).unwrap();
+        let mut sm = SettingsManager::load_with_root(dir.clone());
+        assert!(!sm.settings.enable_legacy_system_actions);
+
+        // 2. Idempotent 1-click starter templates
+        let added = db.insert_starter_snippets("zh-CN").unwrap();
+        assert_eq!(added, 3);
+        assert_eq!(db.insert_starter_snippets("zh-CN").unwrap(), 0);
+
+        let all = db.get_all_snippets().unwrap();
+        assert_eq!(all.len(), 3);
+        assert!(all[0].is_pinned);
+        assert!(all[0].has_macros());
+        assert!(all.iter().any(|s| s.has_input_prompts()));
+
+        // 3. Pinyin initials + alias + folder filtering
+        let py_hits = db.get_snippets("gzrb", "all").unwrap();
+        assert_eq!(py_hits.len(), 1);
+        assert!(py_hits[0].title.contains("工作日报"));
+
+        let alias_hits = db.get_snippets("/review", "all").unwrap();
+        assert_eq!(alias_hits.len(), 1);
+        assert_eq!(alias_hits[0].shortcut_alias, "review");
+
+        let folder_hits = db.get_snippets("", "folder:Prompt").unwrap();
+        assert_eq!(folder_hits.len(), 1);
+        assert_eq!(folder_hits[0].folder, "Prompt");
+
+        let folders = db.get_snippet_folders().unwrap();
+        assert!(folders.iter().any(|f| f == "Prompt"));
+        assert!(folders.iter().any(|f| f == "工作"));
+
+        // 4. CRUD: insert, update, pin, use count, reorder within pin group, delete
+        let mut custom = crate::models::SnippetItem {
+            title: "收货地址".to_string(),
+            content: "上海市浦东新区 {{date}}".to_string(),
+            folder: "个人".to_string(),
+            shortcut_alias: "addr".to_string(),
+            ..Default::default()
+        };
+        let cid = db.insert_snippet(&mut custom).unwrap();
+        assert!(cid > 0);
+        assert!(db
+            .update_snippet(cid, "公司收货地址", "北京市朝阳区 {{date}}", "个人", "addr")
+            .unwrap());
+        db.increment_snippet_use_count(cid).unwrap();
+        let updated = db
+            .get_snippets("shdz", "all")
+            .unwrap()
+            .into_iter()
+            .find(|s| s.id == cid)
+            .expect("Pinyin search 'shdz' must match '公司收货地址'");
+        assert_eq!(updated.use_count, 1);
+        assert!(updated.has_macros());
+
+        // Move order among unpinned items
+        let before_unpinned: Vec<i64> = db
+            .get_all_snippets()
+            .unwrap()
+            .into_iter()
+            .filter(|s| !s.is_pinned)
+            .map(|s| s.id)
+            .collect();
+        assert!(before_unpinned.len() >= 2);
+        assert!(db.move_snippet_order(before_unpinned[0], 1).unwrap());
+        let after_unpinned: Vec<i64> = db
+            .get_all_snippets()
+            .unwrap()
+            .into_iter()
+            .filter(|s| !s.is_pinned)
+            .map(|s| s.id)
+            .collect();
+        assert_eq!(after_unpinned[0], before_unpinned[1]);
+        assert_eq!(after_unpinned[1], before_unpinned[0]);
+
+        // Synthetic ClipboardItem bridge expands macros cleanly
+        let synth = updated.to_clipboard_item();
+        let expanded = macros::expand_macros(&synth.content, Some("prev"), None, "zh-CN");
+        assert!(expanded.starts_with("北京市朝阳区 20"));
+
+        // 5. Profile backup & restore round-trips reusable snippets and compat switch
+        sm.settings.enable_legacy_system_actions = true;
+        let bak_path = dir.join("v500_backup.json");
+        let (_, exported_snips, _) =
+            profile_backup::export_package(&bak_path, &sm, &db).unwrap();
+        assert!(exported_snips >= 4);
+
+        let dir2 = temp_dir("v500_snippets_restore");
+        let db2 = DatabaseService::open(&dir2).unwrap();
+        let mut sm2 = SettingsManager::load_with_root(dir2.clone());
+        assert!(!sm2.settings.enable_legacy_system_actions);
+        let (_, imported_snips, _) =
+            profile_backup::import_package(&bak_path, &mut sm2, &db2).unwrap();
+        assert!(imported_snips >= 4);
+        assert!(sm2.settings.enable_legacy_system_actions);
+        assert_eq!(db2.get_all_snippets().unwrap().len(), 4);
+
+        // Delete snippet
+        assert!(db.delete_snippet(cid).unwrap());
+        assert_eq!(db.get_all_snippets().unwrap().len(), 3);
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn test_v500_cursor_macro_expander_auto_rules_burn_vacuum_and_aes_backup() {
+        use crate::auto_rules::{evaluate_auto_rules, AutoRuleItem};
+        use crate::expander::{vk_to_expander_char, TextExpanderBuffer};
+        use crate::models::{AppSettings, SnippetItem};
+
+        // 1. {{cursor}} caret repositioning + relative date macros
+        let exp = macros::expand_macros_with_cursor(
+            "[标题]({{cursor}}) - {{date+1d}}",
+            None,
+            None,
+            "zh-CN",
+        );
+        assert!(exp.text.starts_with("[标题]() - 20"));
+        assert!(!exp.text.contains("{{cursor}}"));
+        // Suffix after {{cursor}} is ") - YYYY-MM-DD" => 1 + 3 + 10 = 14 chars
+        assert_eq!(exp.cursor_back_steps, 14);
+
+        // 2. Global Text Expander buffer: exact match, backspace fix, boundary guard, window switch
+        let aliases = vec![(10_i64, "daily".to_string()), (20_i64, "email".to_string())];
+        let mut buf = TextExpanderBuffer::new();
+        buf.sync_foreground(100);
+        for ch in ";;dax".chars() {
+            assert!(buf.feed_char(ch, ";;", &aliases).is_none());
+        }
+        buf.push_backspace();
+        for ch in "ily".chars() {
+            assert!(buf.feed_char(ch, ";;", &aliases).is_none());
+        }
+        let trig = buf
+            .feed_char(' ', ";;", &aliases)
+            .expect(";;daily<space> must trigger");
+        assert_eq!(trig.snippet_id, 10);
+        assert_eq!(trig.backspace_count, 8);
+
+        // Boundary guard: glued to alphanumeric word must NOT fire
+        for ch in "foo;;daily".chars() {
+            assert!(buf.feed_char(ch, ";;", &aliases).is_none());
+        }
+        assert!(buf.feed_char(' ', ";;", &aliases).is_none());
+
+        // Window change resets buffer cleanly
+        for ch in ";;ema".chars() {
+            buf.feed_char(ch, ";;", &aliases);
+        }
+        buf.sync_foreground(200);
+        for ch in "il ".chars() {
+            assert!(buf.feed_char(ch, ";;", &aliases).is_none());
+        }
+        assert_eq!(vk_to_expander_char(0xBA, false), Some(';'));
+        assert_eq!(vk_to_expander_char(0xBA, true), Some(':'));
+        assert_eq!(vk_to_expander_char(0xBF, false), Some('/'));
+        assert_eq!(vk_to_expander_char(0x20, false), Some(' '));
+
+        // 3. Smart Auto-Rules (URL clean, PDF merge, App auto-tag, OTP burn, custom regex rule)
+        let mut settings = AppSettings::default();
+        settings.auto_clean_url_tracking = true;
+        settings.auto_merge_pdf_lines = true;
+        settings.auto_tag_by_source_app = true;
+        settings.sensitive_burn_after_mins = 5;
+        settings.custom_auto_rules.push(AutoRuleItem {
+            name: "订单号置顶".to_string(),
+            enabled: true,
+            match_process: String::new(),
+            match_keyword: r"^ORD-\d{6}$".to_string(),
+            is_regex: true,
+            action_tag: "订单".to_string(),
+            action_clean_url: false,
+            action_pin: true,
+            action_burn_mins: 0,
+            ..Default::default()
+        });
+
+        let url_item = ClipboardItem {
+            content: "https://example.com/item?id=99&utm_source=wechat&spm=abc".to_string(),
+            source_process: "msedge.exe".to_string(),
+            ..Default::default()
+        };
+        let url_out = evaluate_auto_rules(&settings, &url_item);
+        assert_eq!(
+            url_out.cleaned_content.as_deref(),
+            Some("https://example.com/item?id=99")
+        );
+        assert_eq!(url_out.auto_tag.as_deref(), Some("网页"));
+
+        let pdf_item = ClipboardItem {
+            content: "第一行被PDF强行\n截断的中文段落".to_string(),
+            source_process: "Acrobat.exe".to_string(),
+            ..Default::default()
+        };
+        let pdf_out = evaluate_auto_rules(&settings, &pdf_item);
+        assert_eq!(
+            pdf_out.cleaned_content.as_deref(),
+            Some("第一行被PDF强行截断的中文段落")
+        );
+
+        let otp_item = ClipboardItem {
+            content: "【CopyBox】您的登录验证码是 482910，5分钟内有效".to_string(),
+            ..Default::default()
+        };
+        let otp_out = evaluate_auto_rules(&settings, &otp_item);
+        assert_eq!(otp_out.burn_after_mins, 5);
+
+        let ord_item = ClipboardItem {
+            content: "ORD-202699".to_string(),
+            ..Default::default()
+        };
+        let ord_out = evaluate_auto_rules(&settings, &ord_item);
+        assert!(ord_out.should_pin);
+        assert_eq!(ord_out.auto_tag.as_deref(), Some("订单"));
+
+        // 4. Full-type snippets (QueueGroup + Image orphan protection) + Hide pinned + Burn + VACUUM
+        let dir = temp_dir("v500_all_pillars");
+        let db = DatabaseService::open(&dir).unwrap();
+
+        let steps = vec!["张三".to_string(), "13800138000".to_string(), "hi@copybox.dev".to_string()];
+        let mut qgrp = SnippetItem {
+            snippet_type: "QueueGroup".to_string(),
+            title: "填表三件套".to_string(),
+            content: SnippetItem::encode_queue_steps(&steps),
+            folder: "连贴组".to_string(),
+            ..Default::default()
+        };
+        db.insert_snippet(&mut qgrp).unwrap();
+        let fetched_q = db
+            .get_all_snippets()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.id == qgrp.id)
+            .unwrap();
+        assert!(fetched_q.is_queue_group());
+        assert_eq!(fetched_q.queue_steps(), steps);
+
+        // Hide pinned in main Clipboard timeline vs pinned tab
+        let mut pin_it = ClipboardItem {
+            content: "pinned item".to_string(),
+            summary: "pinned item".to_string(),
+            is_pinned: true,
+            ..Default::default()
+        };
+        let mut reg_it = ClipboardItem {
+            content: "regular item".to_string(),
+            summary: "regular item".to_string(),
+            is_pinned: false,
+            ..Default::default()
+        };
+        db.insert_item(&mut pin_it).unwrap();
+        db.insert_item(&mut reg_it).unwrap();
+        let hidden_list = db.get_recent_items_ex("", "all", 50, true).unwrap();
+        assert!(!hidden_list.iter().any(|c| c.id == pin_it.id));
+        assert!(hidden_list.iter().any(|c| c.id == reg_it.id));
+        let pinned_only = db.get_recent_items_ex("", "pinned", 50, true).unwrap();
+        assert!(pinned_only.iter().any(|c| c.id == pin_it.id));
+
+        // Burn-after-reading purges expired secret & keeps non-expired rows
+        let past_iso = (chrono::Local::now() - chrono::Duration::minutes(2))
+            .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, false);
+        db.set_item_expires_at(reg_it.id, &past_iso).unwrap();
+        let burned = db.purge_expired_items().unwrap();
+        assert_eq!(burned, vec!["regular item".to_string()]);
+        assert!(db.get_item_by_id(reg_it.id).unwrap().is_none());
+
+        // VACUUM runs cleanly
+        let (before_b, after_b) = db.vacuum_database().unwrap();
+        assert!(before_b > 0 && after_b > 0);
+
+        // 5. AES-256-GCM Encrypted Backup & Restore round-trip
+        let mut sm = SettingsManager::load_with_root(dir.clone());
+        sm.settings.enable_text_expander = true;
+        sm.settings.text_expander_prefix = "//".to_string();
+        sm.settings.sensitive_burn_after_mins = 5;
+        sm.settings.custom_auto_rules = settings.custom_auto_rules.clone();
+
+        let enc_path = dir.join("secret_backup.copybox.json");
+        profile_backup::export_package_with_password(&enc_path, &sm, &db, Some("MyStrongPass!500"))
+            .unwrap();
+        assert!(profile_backup::is_encrypted_backup_file(&enc_path));
+        let raw_disk = fs::read_to_string(&enc_path).unwrap();
+        assert!(!raw_disk.contains("13800138000"));
+        assert!(!raw_disk.contains("ORD-"));
+
+        let dir2 = temp_dir("v500_aes_restore");
+        let db2 = DatabaseService::open(&dir2).unwrap();
+        let mut sm2 = SettingsManager::load_with_root(dir2.clone());
+        // Missing or wrong password MUST fail!
+        assert!(profile_backup::import_package_with_password(&enc_path, &mut sm2, &db2, None).is_err());
+        assert!(
+            profile_backup::import_package_with_password(&enc_path, &mut sm2, &db2, Some("wrong"))
+                .is_err()
+        );
+        // Correct password restores everything cleanly!
+        let (_, restored_snips, restored_rules) = profile_backup::import_package_with_password(
+            &enc_path,
+            &mut sm2,
+            &db2,
+            Some("MyStrongPass!500"),
+        )
+        .unwrap();
+        assert!(restored_snips >= 1);
+        assert!(restored_rules >= 1);
+        assert!(sm2.settings.enable_text_expander);
+        assert_eq!(sm2.settings.text_expander_prefix, "//");
+        assert_eq!(sm2.settings.sensitive_burn_after_mins, 5);
+        assert_eq!(sm2.settings.custom_auto_rules.len(), 1);
+        assert!(db2
+            .get_all_snippets()
+            .unwrap()
+            .iter()
+            .any(|s| s.is_queue_group() && s.title == "填表三件套"));
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
     fn test_local_file_path_parser_utf8_cjk_emoji_never_panics() {
         use crate::card_meta::{extract_existing_local_file_paths, parse_local_file_path_candidates};
 
@@ -992,5 +1322,226 @@ mod tests {
         assert!(db.get_recent_items("", "中文分类", 20).is_ok());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_v500_audit_fixes_auto_rules_macros_expander_burn_images_and_backup() {
+        use auto_rules::{evaluate_auto_rules, validate_rule_regex};
+        use expander::{vk_to_expander_key, ExpanderKey, TextExpanderBuffer};
+        use macros::expand_macros_with_cursor;
+        use models::{AppSettings, ClipboardItem, SnippetItem};
+        use settings::SettingsManager;
+        use text_transform::clean_url_tracking_params;
+
+        // 1. Auto-Rules: real runtime process stems WITHOUT `.exe` must match IDE/Terminal/Browser,
+        //    and webpage window title "PowerShell" in Chrome must NEVER false-match Terminal or PDF!
+        let mut s = AppSettings::default();
+        s.auto_tag_by_source_app = true;
+        s.auto_merge_pdf_lines = true;
+        s.auto_clean_url_tracking = true;
+        s.sensitive_burn_after_mins = 5;
+
+        let ide_item = ClipboardItem {
+            item_type: "Text".to_string(),
+            content: "let x = 42;".to_string(),
+            source_process: "Code".to_string(),
+            source_app: "main.rs - Visual Studio Code".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(evaluate_auto_rules(&s, &ide_item).auto_tag.as_deref(), Some("代码"));
+
+        let web_ps_item = ClipboardItem {
+            item_type: "Text".to_string(),
+            content: "Line one\nLine two".to_string(),
+            source_process: "msedge".to_string(),
+            source_app: "PowerShell Acrobat Zotero Docs - Edge".to_string(),
+            ..Default::default()
+        };
+        let web_out = evaluate_auto_rules(&s, &web_ps_item);
+        assert_eq!(web_out.auto_tag, None);
+        assert_eq!(web_out.cleaned_content, None);
+
+        // 2. URL cleaning preserves Xiaohongshu xsec_token & signed ts while stripping utm_source/spm,
+        //    and auto-rules skips modifying Code cards!
+        let xhs = "https://www.xiaohongshu.com/explore/abc?xsec_token=SECRET123&xsec_source=pc_feed&ts=1710000&utm_source=share";
+        let cleaned = clean_url_tracking_params(xhs).expect("should clean utm_source");
+        assert!(cleaned.contains("xsec_token=SECRET123"));
+        assert!(cleaned.contains("xsec_source=pc_feed"));
+        assert!(cleaned.contains("ts=1710000"));
+        assert!(!cleaned.contains("utm_source"));
+        let code_url = ClipboardItem {
+            item_type: "Code".to_string(),
+            content: "curl \"https://example.com/?utm_source=x\"".to_string(),
+            ..Default::default()
+        };
+        assert!(evaluate_auto_rules(&s, &code_url).cleaned_content.is_none());
+
+        // 3. OTP detection uses char count (>200 UTF-8 bytes Chinese SMS still detected!) & word boundary on `otp`
+        let cn_sms = ClipboardItem {
+            item_type: "Text".to_string(),
+            content: "【招商银行】尊敬的客户，您正在登录网上银行办理转账业务，本次登录动态验证码为 839201，有效期5分钟，请勿向任何人泄露此验证码，感谢您的信任与支持！".to_string(),
+            ..Default::default()
+        };
+        assert!(cn_sms.content.len() > 200);
+        assert_eq!(evaluate_auto_rules(&s, &cn_sms).burn_after_mins, 5);
+        let non_otp = ClipboardItem {
+            item_type: "Text".to_string(),
+            content: "rootpath=/var/data/2026".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(evaluate_auto_rules(&s, &non_otp).burn_after_mins, 0);
+        assert!(validate_rule_regex(r"ORD-\d+").is_ok());
+        assert!(validate_rule_regex(r"[unclosed").is_err());
+
+        // 4. Macros: sentinel-free (preserves Nerd Font \u{E000}), supports {{clip}}, shared defaults, grapheme cursor
+        let exp = expand_macros_with_cursor(
+            "\u{E000} Hi {{input:Name=Alice}}, again {{input:Name}} [{{clip}}] {{cursor}}👨‍👩‍👧‍👦!",
+            Some("CLIP"),
+            None,
+            "en-US",
+        );
+        assert!(exp.text.starts_with('\u{E000}'));
+        assert!(exp.text.contains("Hi Alice, again Alice [CLIP]"));
+        assert_eq!(exp.cursor_back_steps, 2); // 1 grapheme (family emoji) + 1 ('!')
+
+        // 5. Text Expander: handles punctuation, prefix stripping on alias, and IME VK_PROCESSKEY reset
+        let mut buf = TextExpanderBuffer::new();
+        let aliases = vec![(7i64, ";;daily".to_string())];
+        for ch in "hello,;;daily".chars() {
+            assert!(buf.feed_char(ch, ";;", &aliases).is_none());
+        }
+        let trig = buf.feed_char(' ', ";;", &aliases).expect("punctuation boundary triggers");
+        assert_eq!(trig.snippet_id, 7);
+        assert_eq!(trig.backspace_count, 8);
+        // Comma inside alias must NOT silently disappear and falsely trigger!
+        for ch in ";;da,ily".chars() {
+            assert!(buf.feed_char(ch, ";;", &aliases).is_none());
+        }
+        assert!(buf.feed_char(' ', ";;", &aliases).is_none());
+        assert_eq!(vk_to_expander_key(0xE5, false), ExpanderKey::Reset); // VK_PROCESSKEY
+        assert_eq!(vk_to_expander_key(0x25, false), ExpanderKey::Reset); // VK_LEFT
+
+        // 6. Database: old-image cleanup protects Snippets images; toggle_pin cancels burn; scoped snippet move
+        let dir = temp_dir("v500_audit_db");
+        let db = DatabaseService::open(&dir).unwrap();
+        let img_dir = dir.join("images");
+        fs::create_dir_all(&img_dir).unwrap();
+        let managed_name = format!("{}.png", "b".repeat(64));
+        let rel_path = format!("images/{managed_name}");
+        let abs_path = img_dir.join(&managed_name);
+        fs::write(&abs_path, b"PNGDATA").unwrap();
+        let mut old_card = ClipboardItem {
+            item_type: "Image".to_string(),
+            content: rel_path.clone(),
+            created_at: "2020-01-01T00:00:00+08:00".to_string(),
+            sha256: "b".repeat(64),
+            ..Default::default()
+        };
+        let _ = db.insert_item(&mut old_card).unwrap();
+        let mut img_snip = SnippetItem {
+            snippet_type: "Image".to_string(),
+            title: "Protected Img".to_string(),
+            content: rel_path.clone(),
+            ..Default::default()
+        };
+        let _ = db.insert_snippet(&mut img_snip).unwrap();
+        let (deleted_rows, _) = db.clean_old_unpinned_images(14).unwrap();
+        assert_eq!(deleted_rows, 1);
+        assert!(abs_path.exists(), "Snippets-referenced image MUST survive clean_old_unpinned_images!");
+
+        // Pinning a burning card MUST clear ExpiresAt so purge never deletes pinned cards
+        let mut burn_card = ClipboardItem {
+            item_type: "Text".to_string(),
+            content: "secret_pin_me".to_string(),
+            sha256: "burn_pin".to_string(),
+            ..Default::default()
+        };
+        let bid = db.insert_item(&mut burn_card).unwrap();
+        db.set_item_expires_at(bid, "2020-01-01T00:00:00+08:00").unwrap();
+        assert!(db.has_pending_burn_items());
+        db.toggle_pin(bid).unwrap();
+        assert!(!db.has_pending_burn_items());
+        assert!(db.purge_expired_items_detailed().unwrap().is_empty());
+        assert!(db.get_item_by_id(bid).unwrap().is_some());
+
+        // 7. Backup & settings null safety: reject package.json; preserve v5 settings on v4 import; tolerate null JSON fields
+        let bad_json = dir.join("package.json");
+        fs::write(&bad_json, r#"{"name":"demo","version":"1.0.0"}"#).unwrap();
+        let mut sm = SettingsManager::load_with_root(dir.clone());
+        sm.settings.enable_text_expander = true;
+        sm.settings.sensitive_burn_after_mins = 5;
+        sm.save().unwrap();
+        assert!(profile_backup::import_package(&bad_json, &mut sm, &db).is_err());
+        assert!(sm.settings.enable_text_expander);
+
+        let v4_bak = dir.join("v4_backup.json");
+        fs::write(
+            &v4_bak,
+            r#"{"Version":"4.9.5","ExportedAt":"2026-01-01T00:00:00+08:00","CustomTags":[],"PinnedAndTaggedSnippets":[],"ThemeMode":"Dark"}"#,
+        )
+        .unwrap();
+        profile_backup::import_package(&v4_bak, &mut sm, &db).unwrap();
+        assert!(sm.settings.enable_text_expander, "v4 backup MUST NOT wipe v5 enable_text_expander");
+        assert_eq!(sm.settings.sensitive_burn_after_mins, 5, "v4 backup MUST NOT wipe v5 burn timer");
+
+        let null_dir = temp_dir("v500_null_settings");
+        fs::write(
+            null_dir.join("settings.json"),
+            r#"{"ThemeMode":"Light","StorageDirectory":null,"EnableTextExpander":true}"#,
+        )
+        .unwrap();
+        let sm_null = SettingsManager::load_with_root(null_dir.clone());
+        assert_eq!(sm_null.settings.theme_mode, "Light");
+        assert!(sm_null.settings.enable_text_expander);
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&null_dir);
+    }
+
+    #[test]
+    fn test_v500_wal_checkpoint_migration_and_user_images_path_preserved() {
+        let old_dir = temp_dir("v500_wal_mig_old");
+        let new_dir = temp_dir("v500_wal_mig_new");
+
+        let db = DatabaseService::open(&old_dir).unwrap();
+        let mut user_path_item = ClipboardItem {
+            item_type: "Text".to_string(),
+            content: "images/logo.png".to_string(),
+            summary: "images/logo.png".to_string(),
+            source_app: "VS Code".to_string(),
+            sha256: "user_logo_path_hash".to_string(),
+            ..Default::default()
+        };
+        db.insert_item(&mut user_path_item).unwrap();
+
+        let mut latest_item = ClipboardItem {
+            item_type: "Text".to_string(),
+            content: "WAL fresh item must survive directory migration".to_string(),
+            summary: "WAL fresh item".to_string(),
+            source_app: "Notepad".to_string(),
+            sha256: "wal_fresh_hash".to_string(),
+            ..Default::default()
+        };
+        db.insert_item(&mut latest_item).unwrap();
+
+        // Checkpoint WAL and migrate while DB is open -> new directory MUST contain all latest rows!
+        db.checkpoint_wal();
+        settings::try_migrate_directory_contents(&old_dir, &new_dir);
+
+        let migrated_db = DatabaseService::open(&new_dir).unwrap();
+        let items = migrated_db.get_recent_items("", "all", 50).unwrap();
+        assert!(
+            items.iter().any(|i| i.content == "WAL fresh item must survive directory migration"),
+            "Fresh WAL-committed row must survive storage directory migration"
+        );
+        assert!(
+            items.iter().any(|i| i.content == "images/logo.png"),
+            "User-copied text path `images/logo.png` must NEVER be deleted on DB reopen"
+        );
+
+        drop(migrated_db);
+        drop(db);
+        let _ = fs::remove_dir_all(&old_dir);
+        let _ = fs::remove_dir_all(&new_dir);
     }
 }

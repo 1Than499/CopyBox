@@ -5,6 +5,7 @@ pub mod hud_window;
 pub mod icons;
 pub mod multiline_input;
 pub mod pin_window;
+pub mod popup_menu;
 pub mod preview_window;
 pub mod sidebar_view;
 pub mod state;
@@ -1182,8 +1183,8 @@ mod tests {
             std::fs::create_dir_all(&tmp_dir).unwrap();
 
             let mut settings_mgr = SettingsManager::load_with_root(tmp_dir.clone());
-            assert!(settings_mgr.settings.show_actions_module);
-            settings_mgr.settings.show_actions_module = false;
+            // v5.0.0: legacy System Actions compatibility tab is OFF by default!
+            assert!(!settings_mgr.settings.enable_legacy_system_actions);
             settings_mgr.settings.window_mode = "Cursor".to_string();
             settings_mgr.settings.cursor_panel_style = "Compact".to_string();
             settings_mgr.settings.theme_mode = "Dark".to_string();
@@ -1194,7 +1195,7 @@ mod tests {
             let mut st = AppState::new(settings_mgr, db, guard);
             st.memory_text = "4.6 MB".to_string();
             // Even if sidebar_view were Actions, rendering must cleanly fall back to Clipboard
-            // and never emit SwitchTab(Actions) hit zones!
+            // and never emit SwitchTab(Actions) hit zones while legacy compat is OFF!
             st.sidebar_view = SidebarView::Actions;
 
             let gfx = GfxContext::new().expect("GfxContext::new");
@@ -1212,14 +1213,24 @@ mod tests {
             )
             .unwrap();
             assert!(
+                st.hit_zones
+                    .iter()
+                    .any(|z| z.action == UiAction::SwitchTab(SidebarView::Clipboard))
+                    && st
+                        .hit_zones
+                        .iter()
+                        .any(|z| z.action == UiAction::SwitchTab(SidebarView::Snippets)),
+                "v5.0.0 unified header must expose [Clipboard | Snippets] tabs by default"
+            );
+            assert!(
                 !st.hit_zones
                     .iter()
-                    .any(|z| matches!(z.action, UiAction::SwitchTab(_))),
-                "SwitchTab hit zones must be omitted when show_actions_module is false"
+                    .any(|z| z.action == UiAction::SwitchTab(SidebarView::Actions)),
+                "SwitchTab(Actions) must be omitted when enable_legacy_system_actions is false"
             );
-            // DragWindowHeader must remain draggable on the left/middle brand area!
+            // Blank space between tab capsule and right tools remains draggable!
             assert_eq!(
-                st.hit_test(110.0, 22.0).map(|(_, z)| z.action.clone()),
+                st.hit_test(208.0, 22.0).map(|(_, z)| z.action.clone()),
                 Some(UiAction::DragWindowHeader)
             );
 
@@ -2164,7 +2175,7 @@ mod tests {
                 .iter()
                 .any(|z| z.action == UiAction::OverlayCancel));
 
-            // 5. Settings search for "紧凑" isolates ToggleCompactListMode setting row
+            // 5. Settings search for "紧凑" isolates 3-tier Card Density segmented selector
             st.overlay = ActiveOverlay::None;
             st.sidebar_view = SidebarView::Settings;
             st.settings_search_input.set_text("紧凑");
@@ -2176,8 +2187,16 @@ mod tests {
             assert!(
                 st.hit_zones
                     .iter()
-                    .any(|z| z.action == UiAction::ToggleCompactListMode),
-                "Settings search '紧凑' must show Compact List Mode toggle"
+                    .any(|z| z.action == UiAction::SetCardDensity("Comfortable"))
+                    && st
+                        .hit_zones
+                        .iter()
+                        .any(|z| z.action == UiAction::SetCardDensity("Compact"))
+                    && st
+                        .hit_zones
+                        .iter()
+                        .any(|z| z.action == UiAction::SetCardDensity("SingleLine")),
+                "Settings search '紧凑' must show 3-tier Card Density selector"
             );
 
             // 6. Localized tooltips in zh-CN & en-US
@@ -2337,6 +2356,679 @@ mod tests {
     }
 
     #[test]
+    fn test_v500_snippets_workbench_unified_tabs_and_legacy_compat() {
+        use crate::state::{ActiveOverlay, FocusedField, UiAction};
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        {
+            let tmp_dir = std::env::temp_dir().join("copybox_v500_snippets_ui_test");
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            std::fs::create_dir_all(&tmp_dir).unwrap();
+
+            let mut settings_mgr = SettingsManager::load_with_root(tmp_dir.clone());
+            assert!(!settings_mgr.settings.enable_legacy_system_actions);
+            settings_mgr.settings.theme_mode = "Dark".to_string();
+            settings_mgr.settings.window_opacity = 1.0;
+
+            let db = Arc::new(DatabaseService::open(&tmp_dir).unwrap());
+            let guard = Arc::new(ClipboardGuard::new());
+            let mut st = AppState::new(settings_mgr, db.clone(), guard);
+            st.memory_text = "1.8 MB".to_string();
+            st.sidebar_view = SidebarView::Snippets;
+
+            let gfx = GfxContext::new().expect("GfxContext::new");
+            let preview_dir = PathBuf::from(
+                r"C:\Users\47389\.gemini\antigravity\brain\fdaf0f82-362f-4ae4-960d-adbc6b2562f5\scratch\v500_previews",
+            );
+            std::fs::create_dir_all(&preview_dir).unwrap();
+
+            // 1. Empty Snippets state in Sidebar Dark mode
+            gfx.render_offscreen_png(
+                360,
+                640,
+                1.5,
+                &preview_dir.join("sidebar_snippets_empty_dark.png"),
+                |c| {
+                    render_sidebar(c, &mut st, 360.0, 640.0, None);
+                },
+            )
+            .unwrap();
+            assert!(st
+                .hit_zones
+                .iter()
+                .any(|z| z.action == UiAction::OpenNewSnippetOverlay));
+            assert!(st
+                .hit_zones
+                .iter()
+                .any(|z| z.action == UiAction::SeedStarterSnippets));
+            assert!(st
+                .hit_zones
+                .iter()
+                .any(|z| z.action == UiAction::SysClearClipboard));
+            assert!(!st
+                .hit_zones
+                .iter()
+                .any(|z| z.action == UiAction::SwitchTab(SidebarView::Actions)));
+
+            // 2. Seed starter snippets + pin a clipboard item, render populated Sidebar Dark
+            assert_eq!(db.insert_starter_snippets("zh-CN").unwrap(), 3);
+            let mut pinned_card = ClipboardItem {
+                item_type: "Text".to_string(),
+                content: "https://github.com/1Than499/CopyBox/releases".to_string(),
+                summary: "CopyBox 官方下载页".to_string(),
+                source_app: "Edge".to_string(),
+                is_pinned: true,
+                custom_tag: "工具".to_string(),
+                ..Default::default()
+            };
+            db.insert_item(&mut pinned_card).unwrap();
+            st.reload_all();
+
+            gfx.render_offscreen_png(
+                360,
+                640,
+                1.5,
+                &preview_dir.join("sidebar_snippets_populated_dark.png"),
+                |c| {
+                    render_sidebar(c, &mut st, 360.0, 640.0, Some((200.0, 185.0)));
+                },
+            )
+            .unwrap();
+            assert!(st
+                .hit_zones
+                .iter()
+                .any(|z| matches!(z.action, UiAction::SnippetActivate(_))));
+            assert!(st
+                .hit_zones
+                .iter()
+                .any(|z| matches!(z.action, UiAction::PinnedFavActivate(_))));
+
+            // 3. Centered Wide Light mode with unified [Clipboard | Snippets] tabs
+            st.settings_mgr.settings.window_mode = "Centered".to_string();
+            st.settings_mgr.settings.theme_mode = "Light".to_string();
+            gfx.render_offscreen_png(
+                860,
+                580,
+                1.5,
+                &preview_dir.join("centered_snippets_wide_light.png"),
+                |c| {
+                    render_centered(c, &mut st, 860.0, 580.0, None);
+                },
+            )
+            .unwrap();
+            assert!(st
+                .hit_zones
+                .iter()
+                .any(|z| z.action == UiAction::SwitchTab(SidebarView::Clipboard)));
+            assert!(st
+                .hit_zones
+                .iter()
+                .any(|z| z.action == UiAction::SwitchTab(SidebarView::Snippets)));
+            assert!(!st
+                .hit_zones
+                .iter()
+                .any(|z| z.action == UiAction::SwitchTab(SidebarView::Actions)));
+
+            // 4. EditSnippet modal with Dynamic Macro Variable chips in Dark mode
+            st.settings_mgr.settings.theme_mode = "Dark".to_string();
+            st.edit_snippet_title.set_text("AI 代码审查 Prompt");
+            st.edit_snippet_folder.set_text("Prompt");
+            st.edit_snippet_alias.set_text("review");
+            st.edit_body_input.set_text("请审查以下代码（{{date}}）：\n```\n{{clipboard}}\n```");
+            st.overlay = ActiveOverlay::EditSnippet;
+            st.focused = FocusedField::EditCardBody;
+            gfx.render_offscreen_png(
+                860,
+                580,
+                1.5,
+                &preview_dir.join("centered_snippets_edit_modal_dark.png"),
+                |c| {
+                    render_centered(c, &mut st, 860.0, 580.0, None);
+                },
+            )
+            .unwrap();
+            assert!(st
+                .hit_zones
+                .iter()
+                .any(|z| z.action == UiAction::SnippetInsertMacro("{{date}}")));
+            assert!(st
+                .hit_zones
+                .iter()
+                .any(|z| z.action == UiAction::SnippetInsertMacro("{{clipboard}}")));
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::SnippetSave));
+            assert!(st
+                .hit_zones
+                .iter()
+                .any(|z| z.action == UiAction::SnippetSaveAndPaste));
+
+            // 5. Legacy compat switch ON -> exposes 3rd [Actions] tab cleanly in BOTH Sidebar & Centered
+            st.overlay = ActiveOverlay::None;
+            st.settings_mgr.settings.enable_legacy_system_actions = true;
+            st.settings_mgr.settings.window_mode = "Sidebar".to_string();
+            st.sidebar_view = SidebarView::Snippets;
+            gfx.render_offscreen_png(
+                360,
+                640,
+                1.5,
+                &preview_dir.join("sidebar_legacy_compat_3tabs_dark.png"),
+                |c| {
+                    render_sidebar(c, &mut st, 360.0, 640.0, None);
+                },
+            )
+            .unwrap();
+            assert!(st
+                .hit_zones
+                .iter()
+                .any(|z| z.action == UiAction::SwitchTab(SidebarView::Actions)));
+
+            // Settings search finds the legacy compat toggle cleanly
+            st.sidebar_view = SidebarView::Settings;
+            st.settings_search_input.set_text("兼容");
+            gfx.render_offscreen_png(
+                360,
+                640,
+                1.5,
+                &preview_dir.join("sidebar_settings_legacy_compat_dark.png"),
+                |c| {
+                    render_sidebar(c, &mut st, 360.0, 640.0, None);
+                },
+            )
+            .unwrap();
+            assert!(st
+                .hit_zones
+                .iter()
+                .any(|z| z.action == UiAction::ToggleShowActionsModule));
+
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
+        unsafe {
+            CoUninitialize();
+        }
+    }
+
+    #[test]
+    fn test_v500_all_new_modals_rules_settings_and_queue_group_ui() {
+        use crate::state::{ActiveOverlay, FocusedField, UiAction};
+        use copybox_core::auto_rules::AutoRuleItem;
+        use copybox_core::models::SnippetItem;
+        use copybox_core::qrcode::encode_to_matrix;
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        {
+            let tmp_dir = std::env::temp_dir().join("copybox_v500_modals_ui_test");
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            std::fs::create_dir_all(&tmp_dir).unwrap();
+
+            let mut settings_mgr = SettingsManager::load_with_root(tmp_dir.clone());
+            settings_mgr.settings.theme_mode = "Dark".to_string();
+            settings_mgr.settings.window_opacity = 1.0;
+            settings_mgr.settings.enable_text_expander = true;
+            settings_mgr.settings.auto_clean_url_tracking = true;
+            settings_mgr.settings.sensitive_burn_after_mins = 5;
+            settings_mgr.settings.custom_auto_rules.push(AutoRuleItem {
+                name: "订单号自动置顶".to_string(),
+                enabled: true,
+                match_keyword: r"^ORD-\d+$".to_string(),
+                is_regex: true,
+                action_tag: "订单".to_string(),
+                action_pin: true,
+                ..Default::default()
+            });
+
+            let db = Arc::new(DatabaseService::open(&tmp_dir).unwrap());
+            let mut qgrp = SnippetItem {
+                snippet_type: "QueueGroup".to_string(),
+                title: "连贴组：入职信息表（3 步）".to_string(),
+                content: SnippetItem::encode_queue_steps(&[
+                    "张小明".to_string(),
+                    "13800138000".to_string(),
+                    "xiaoming@copybox.dev".to_string(),
+                ]),
+                folder: "连贴组".to_string(),
+                shortcut_alias: "form1".to_string(),
+                is_pinned: true,
+                ..Default::default()
+            };
+            db.insert_snippet(&mut qgrp).unwrap();
+
+            let guard = Arc::new(ClipboardGuard::new());
+            let mut st = AppState::new(settings_mgr, db.clone(), guard);
+            st.memory_text = "1.9 MB".to_string();
+
+            let gfx = GfxContext::new().expect("GfxContext::new");
+            let preview_dir = PathBuf::from(
+                r"C:\Users\47389\.gemini\antigravity\brain\fdaf0f82-362f-4ae4-960d-adbc6b2562f5\scratch\v500_previews",
+            );
+            std::fs::create_dir_all(&preview_dir).unwrap();
+
+            // 1. Offline Card QR modal
+            st.qr_text = "https://github.com/1Than499/CopyBox/releases".to_string();
+            st.qr_matrix = Some(encode_to_matrix(&st.qr_text));
+            st.qr_truncated = false;
+            st.overlay = ActiveOverlay::CardQrCode;
+            gfx.render_offscreen_png(
+                360,
+                640,
+                1.5,
+                &preview_dir.join("v500_card_qr_modal_dark.png"),
+                |c| {
+                    render_sidebar(c, &mut st, 360.0, 640.0, None);
+                },
+            )
+            .unwrap();
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::QrCopyContent));
+
+            // 2. AES-256 Encrypted Backup Export modal
+            st.backup_pwd_mode_export = true;
+            st.backup_pwd_input.set_text("secret123");
+            st.overlay = ActiveOverlay::BackupPassword;
+            st.focused = FocusedField::BackupPassword;
+            gfx.render_offscreen_png(
+                420,
+                580,
+                1.5,
+                &preview_dir.join("v500_backup_password_modal_dark.png"),
+                |c| {
+                    render_sidebar(c, &mut st, 420.0, 580.0, None);
+                },
+            )
+            .unwrap();
+            assert!(st
+                .hit_zones
+                .iter()
+                .any(|z| z.action == UiAction::BackupPasswordSubmitPlain));
+            assert!(st
+                .hit_zones
+                .iter()
+                .any(|z| z.action == UiAction::BackupPasswordSubmitEncrypted));
+
+            // 3. Settings Smart Auto-Rules + Text Expander + Burn-after-reading + Custom Rules
+            st.overlay = ActiveOverlay::None;
+            st.focused = FocusedField::None;
+            st.sidebar_view = SidebarView::Settings;
+            st.settings_search_input.set_text("自动");
+            gfx.render_offscreen_png(
+                380,
+                680,
+                1.5,
+                &preview_dir.join("v500_settings_auto_rules_dark.png"),
+                |c| {
+                    render_sidebar(c, &mut st, 380.0, 680.0, None);
+                },
+            )
+            .unwrap();
+            assert!(st
+                .hit_zones
+                .iter()
+                .any(|z| z.action == UiAction::ToggleTextExpander));
+            assert!(st
+                .hit_zones
+                .iter()
+                .any(|z| z.action == UiAction::SetTextExpanderPrefix(";;")));
+            assert!(st
+                .hit_zones
+                .iter()
+                .any(|z| z.action == UiAction::ToggleAutoCleanUrl));
+            assert!(st
+                .hit_zones
+                .iter()
+                .any(|z| z.action == UiAction::SetSensitiveBurnMins(5)));
+            assert!(st
+                .hit_zones
+                .iter()
+                .any(|z| z.action == UiAction::OpenAddAutoRuleOverlay));
+
+            // Storage panel exposes VacuumDatabaseNow + General exposes ToggleHidePinnedInList
+            st.settings_search_input.set_text("压缩");
+            gfx.render_offscreen_png(
+                360,
+                520,
+                1.5,
+                &preview_dir.join("v500_settings_vacuum_dark.png"),
+                |c| {
+                    render_sidebar(c, &mut st, 360.0, 520.0, None);
+                },
+            )
+            .unwrap();
+            assert!(st
+                .hit_zones
+                .iter()
+                .any(|z| z.action == UiAction::VacuumDatabaseNow));
+
+            st.settings_search_input.set_text("霸屏");
+            gfx.render_offscreen_png(
+                360,
+                520,
+                1.5,
+                &preview_dir.join("v500_settings_hide_pinned_dark.png"),
+                |c| {
+                    render_sidebar(c, &mut st, 360.0, 520.0, None);
+                },
+            )
+            .unwrap();
+            assert!(st
+                .hit_zones
+                .iter()
+                .any(|z| z.action == UiAction::ToggleHidePinnedInList));
+
+            // 4. Add Auto-Rule modal
+            st.overlay = ActiveOverlay::AddAutoRule;
+            st.focused = FocusedField::RuleName;
+            gfx.render_offscreen_png(
+                420,
+                580,
+                1.5,
+                &preview_dir.join("v500_add_rule_modal_dark.png"),
+                |c| {
+                    render_sidebar(c, &mut st, 420.0, 580.0, None);
+                },
+            )
+            .unwrap();
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::RuleSave));
+
+            // 5. Snippets QueueGroup card + {{cursor}} chip + Paste Queue SaveGroup button
+            st.overlay = ActiveOverlay::None;
+            st.sidebar_view = SidebarView::Snippets;
+            gfx.render_offscreen_png(
+                360,
+                640,
+                1.5,
+                &preview_dir.join("v500_snippets_queue_group_dark.png"),
+                |c| {
+                    render_sidebar(c, &mut st, 360.0, 640.0, None);
+                },
+            )
+            .unwrap();
+            assert!(st
+                .hit_zones
+                .iter()
+                .any(|z| matches!(z.action, UiAction::SnippetActivate(_))));
+
+            st.overlay = ActiveOverlay::EditSnippet;
+            gfx.render_offscreen_png(
+                620,
+                520,
+                1.5,
+                &preview_dir.join("v500_edit_snippet_cursor_chip.png"),
+                |c| {
+                    render_centered(c, &mut st, 620.0, 520.0, None);
+                },
+            )
+            .unwrap();
+            assert!(st
+                .hit_zones
+                .iter()
+                .any(|z| z.action == UiAction::SnippetInsertMacro("{{cursor}}")));
+
+            // Paste Queue bar exposes SaveQueueAsSnippetGroup when >= 2 items
+            st.overlay = ActiveOverlay::None;
+            st.sidebar_view = SidebarView::Clipboard;
+            st.paste_queue.push_back(ClipboardItem {
+                id: 101,
+                content: "Step 1".to_string(),
+                summary: "Step 1".to_string(),
+                ..Default::default()
+            });
+            st.paste_queue.push_back(ClipboardItem {
+                id: 102,
+                content: "Step 2".to_string(),
+                summary: "Step 2".to_string(),
+                ..Default::default()
+            });
+            gfx.render_offscreen_png(
+                360,
+                560,
+                1.5,
+                &preview_dir.join("v500_queue_save_group_bar.png"),
+                |c| {
+                    render_sidebar(c, &mut st, 360.0, 560.0, None);
+                },
+            )
+            .unwrap();
+            assert!(st
+                .hit_zones
+                .iter()
+                .any(|z| z.action == UiAction::SaveQueueAsSnippetGroup));
+
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
+        unsafe {
+            CoUninitialize();
+        }
+    }
+
+    #[test]
+    fn render_cursor_wide_snippets_and_themed_menus_png() {
+        let _mem_guard = TEST_MEM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        {
+            use crate::context_menu::{build_card_context_menu, build_tray_context_menu};
+            use crate::popup_menu::{
+                measure_popup_menu, render_popup_menu_surface, PopupMenuEntry,
+            };
+            use crate::state::UiAction;
+            use crate::widgets::ThemeRuntime;
+
+            let tmp_dir = std::env::temp_dir().join("copybox_v500_cursor_wide_and_menus_test");
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            std::fs::create_dir_all(&tmp_dir).unwrap();
+
+            let mut settings_mgr = SettingsManager::load_with_root(tmp_dir.clone());
+            settings_mgr.settings.window_mode = "Cursor".to_string();
+            settings_mgr.settings.cursor_panel_style = "Wide".to_string();
+            settings_mgr.settings.cursor_wide_width_dip = 420;
+            settings_mgr.settings.cursor_wide_height_dip = 502;
+            settings_mgr.settings.theme_mode = "Light".to_string();
+            settings_mgr.settings.language = "zh-CN".to_string();
+
+            let db = Arc::new(DatabaseService::open(&tmp_dir).unwrap());
+            let _ = db.insert_starter_snippets("zh-CN");
+            let _ = db.add_custom_tag("开发", "💻");
+            let _ = db.add_custom_tag("工作", "💼");
+
+            let mut sample = ClipboardItem::default();
+            sample.item_type = "Text".to_string();
+            sample.content = "https://github.com/1Than499/CopyBox?utm_source=test\nline2".to_string();
+            sample.source_app = "Edge".to_string();
+            sample.custom_tag = "开发".to_string();
+            sample.is_pinned = true;
+            sample.sha256 = "menu_sample_1".to_string();
+            let _ = db.insert_item(&mut sample);
+
+            let clip_guard = Arc::new(ClipboardGuard::new());
+            let mut st = AppState::new(settings_mgr, db, clip_guard);
+            st.reload_all();
+
+            let gfx = GfxContext::new().expect("GfxContext init");
+            let preview_dir = PathBuf::from(r"D:\bank\copybox-rs\target\ui_previews");
+            let _ = std::fs::create_dir_all(&preview_dir);
+
+            // 1. Cursor Wide at minimum legal width 420x502 (Clipboard & Snippets tabs MUST exist & NEVER collide!)
+            st.sidebar_view = SidebarView::Clipboard;
+            gfx.render_offscreen_png(
+                420,
+                502,
+                1.5,
+                &preview_dir.join("v500_cursor_wide_420_clipboard_light.png"),
+                |c| {
+                    render_centered(c, &mut st, 420.0, 502.0, None);
+                },
+            )
+            .unwrap();
+            let clip_tab = st
+                .hit_zones
+                .iter()
+                .find(|z| z.action == UiAction::SwitchTab(SidebarView::Clipboard))
+                .expect("Clipboard tab must be visible at Cursor Wide 420 DIP")
+                .rect;
+            let snip_tab = st
+                .hit_zones
+                .iter()
+                .find(|z| z.action == UiAction::SwitchTab(SidebarView::Snippets))
+                .expect("Snippets tab must be visible at Cursor Wide 420 DIP")
+                .rect;
+            let lay_btn = st
+                .hit_zones
+                .iter()
+                .find(|z| z.action == UiAction::ToggleCursorPanelStyle)
+                .expect("Layout switch button must exist in Cursor Wide")
+                .rect;
+            assert!(
+                snip_tab.x + snip_tab.w <= lay_btn.x - 4.0,
+                "Snippets tab right ({}) must not overlap LayoutSwitch button ({})",
+                snip_tab.x + snip_tab.w,
+                lay_btn.x
+            );
+            assert!(clip_tab.w >= 54.0 && snip_tab.w >= 54.0);
+
+            // 2. Cursor Wide at 420x502 switched to Snippets tab!
+            st.sidebar_view = SidebarView::Snippets;
+            gfx.render_offscreen_png(
+                420,
+                502,
+                1.5,
+                &preview_dir.join("v500_cursor_wide_420_snippets_light.png"),
+                |c| {
+                    render_centered(c, &mut st, 420.0, 502.0, None);
+                },
+            )
+            .unwrap();
+            assert!(st
+                .hit_zones
+                .iter()
+                .any(|z| matches!(z.action, UiAction::SnippetActivate(_))));
+
+            // 3. Cursor Wide at 780x500 Dark mode with Snippets active
+            st.settings_mgr.settings.theme_mode = "Dark".to_string();
+            gfx.render_offscreen_png(
+                780,
+                500,
+                1.5,
+                &preview_dir.join("v500_cursor_wide_780_snippets_dark.png"),
+                |c| {
+                    render_centered(c, &mut st, 780.0, 500.0, None);
+                },
+            )
+            .unwrap();
+            assert!(st
+                .hit_zones
+                .iter()
+                .any(|z| z.action == UiAction::SwitchTab(SidebarView::Snippets)));
+
+            // 4. Unified Themed Tray Popup Menu (Dark + Light)
+            let (tray_hdr, tray_entries) =
+                build_tray_context_menu("zh-CN", false, false, true, false);
+            let tray_metrics = measure_popup_menu(&gfx, Some(&tray_hdr), &tray_entries, 700.0);
+            for (theme_name, file_name) in [
+                ("Dark", "v500_tray_menu_dark.png"),
+                ("Light", "v500_tray_menu_light.png"),
+            ] {
+                st.settings_mgr.settings.theme_mode = theme_name.to_string();
+                let th = ThemeRuntime::from_state(&st);
+                gfx.render_offscreen_png(
+                    tray_metrics.surface_w.ceil() as u32,
+                    tray_metrics.surface_h.ceil() as u32,
+                    1.5,
+                    &preview_dir.join(file_name),
+                    |c| {
+                        render_popup_menu_surface(
+                            c,
+                            &th,
+                            Some(&tray_hdr),
+                            &tray_entries,
+                            &tray_metrics,
+                            Some(2),
+                            None,
+                            0.0,
+                        );
+                    },
+                )
+                .unwrap();
+            }
+
+            // 5. Unified Themed Card Context Menu + Cascaded Submenu (Dark + Light)
+            let card_entries =
+                build_card_context_menu("zh-CN", &sample, &st.custom_tags, true, true, false);
+            let tf_idx = card_entries
+                .iter()
+                .position(|e| matches!(e, PopupMenuEntry::Item(it) if !it.submenu.is_empty()))
+                .expect("Card context menu must contain transform submenu");
+            let sub_entries = match &card_entries[tf_idx] {
+                PopupMenuEntry::Item(it) => it.submenu.clone(),
+                _ => unreachable!(),
+            };
+            let card_metrics = measure_popup_menu(&gfx, None, &card_entries, 700.0);
+            let sub_metrics = measure_popup_menu(&gfx, None, &sub_entries, 700.0);
+            for (theme_name, root_file, sub_file) in [
+                (
+                    "Dark",
+                    "v500_card_menu_dark.png",
+                    "v500_card_submenu_dark.png",
+                ),
+                (
+                    "Light",
+                    "v500_card_menu_light.png",
+                    "v500_card_submenu_light.png",
+                ),
+            ] {
+                st.settings_mgr.settings.theme_mode = theme_name.to_string();
+                let th = ThemeRuntime::from_state(&st);
+                gfx.render_offscreen_png(
+                    card_metrics.surface_w.ceil() as u32,
+                    card_metrics.surface_h.ceil() as u32,
+                    1.5,
+                    &preview_dir.join(root_file),
+                    |c| {
+                        render_popup_menu_surface(
+                            c,
+                            &th,
+                            None,
+                            &card_entries,
+                            &card_metrics,
+                            Some(tf_idx),
+                            Some(tf_idx),
+                            0.0,
+                        );
+                    },
+                )
+                .unwrap();
+                gfx.render_offscreen_png(
+                    sub_metrics.surface_w.ceil() as u32,
+                    sub_metrics.surface_h.ceil() as u32,
+                    1.5,
+                    &preview_dir.join(sub_file),
+                    |c| {
+                        render_popup_menu_surface(
+                            c,
+                            &th,
+                            None,
+                            &sub_entries,
+                            &sub_metrics,
+                            Some(0),
+                            None,
+                            0.0,
+                        );
+                    },
+                )
+                .unwrap();
+            }
+
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
+        unsafe {
+            CoUninitialize();
+        }
+    }
+
+    #[test]
     fn test_v496_cursor_right_center_and_hide_tray_settings_ui() {
         let _mem_guard = TEST_MEM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
@@ -2345,7 +3037,7 @@ mod tests {
         {
             use crate::state::UiAction;
 
-            let tmp_dir = std::env::temp_dir().join("copybox_v496_ui_test");
+            let tmp_dir = std::env::temp_dir().join("copybox_v500_v496_sync_ui_test");
             let _ = std::fs::remove_dir_all(&tmp_dir);
             std::fs::create_dir_all(&tmp_dir).unwrap();
 
@@ -2360,7 +3052,7 @@ mod tests {
             st.sidebar_view = SidebarView::Settings;
 
             let gfx = GfxContext::new().expect("GfxContext init");
-            let preview_dir = PathBuf::from(r"D:\bank\.worktrees\v4.9.5\copybox-rs\target\ui_previews");
+            let preview_dir = PathBuf::from(r"D:\bank\copybox-rs\target\ui_previews");
             let _ = std::fs::create_dir_all(&preview_dir);
 
             // 1. Settings search "居中靠右" -> exposes all 3 anchor buttons cleanly even at narrow 320 DIP
@@ -2369,7 +3061,7 @@ mod tests {
                 320,
                 420,
                 1.5,
-                &preview_dir.join("v496_settings_anchor_320_dark.png"),
+                &preview_dir.join("v500_settings_anchor_320_dark.png"),
                 |c| {
                     render_sidebar(c, &mut st, 320.0, 420.0, None);
                 },
@@ -2394,7 +3086,7 @@ mod tests {
                 320,
                 420,
                 1.5,
-                &preview_dir.join("v496_settings_tray_320_dark.png"),
+                &preview_dir.join("v500_settings_tray_320_dark.png"),
                 |c| {
                     render_sidebar(c, &mut st, 320.0, 420.0, None);
                 },
@@ -2413,6 +3105,1842 @@ mod tests {
                 false,
             );
             assert!(sb.is_some());
+
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
+        unsafe {
+            CoUninitialize();
+        }
+    }
+
+    #[test]
+    fn test_v500_audit_ui_settings_search_qr_burn_badge_and_narrow_modals() {
+        let _mem_guard = TEST_MEM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        {
+            use crate::context_menu::build_tray_context_menu_with_hotkey;
+            use crate::popup_menu::PopupMenuEntry;
+            use crate::state::{ActiveOverlay, UiAction};
+            use copybox_core::qrcode::encode_to_matrix_checked;
+
+            let tmp_dir = std::env::temp_dir().join("copybox_v500_audit_ui_test");
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            std::fs::create_dir_all(&tmp_dir).unwrap();
+
+            let mut settings_mgr = SettingsManager::load_with_root(tmp_dir.clone());
+            settings_mgr.settings.theme_mode = "Dark".to_string();
+            settings_mgr.settings.window_mode = "Sidebar".to_string();
+            settings_mgr.settings.window_opacity = 1.0;
+            let db = Arc::new(DatabaseService::open(&tmp_dir).unwrap());
+            let mut burning = ClipboardItem {
+                item_type: "Text".to_string(),
+                content: "【测试银行】登录验证码 654321".to_string(),
+                sha256: "burn_ui_1".to_string(),
+                ..Default::default()
+            };
+            let bid = db.insert_item(&mut burning).unwrap();
+            let future = (chrono::Local::now() + chrono::Duration::minutes(5))
+                .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, false);
+            db.set_item_expires_at(bid, &future).unwrap();
+
+            let clip_guard = Arc::new(ClipboardGuard::new());
+            let mut st = AppState::new(settings_mgr, db, clip_guard);
+            let gfx = GfxContext::new().expect("GfxContext init");
+            let preview_dir = PathBuf::from(r"D:\bank\copybox-rs\target\ui_previews");
+            let _ = std::fs::create_dir_all(&preview_dir);
+
+            // 1. Settings search "阅后即焚" must NOT show empty-search overlay or lock scroll!
+            st.sidebar_view = SidebarView::Settings;
+            st.settings_search_input.set_text("阅后即焚");
+            gfx.render_offscreen_png(
+                320,
+                420,
+                1.5,
+                &preview_dir.join("v500_audit_settings_burn_320.png"),
+                |c| {
+                    render_sidebar(c, &mut st, 320.0, 420.0, None);
+                },
+            )
+            .unwrap();
+            assert!(st
+                .hit_zones
+                .iter()
+                .any(|z| z.action == UiAction::SetSensitiveBurnMins(5)));
+
+            // 2. EditSnippet at 320 DIP must expose ALL 6 macro chips (no silent break truncation!)
+            st.sidebar_view = SidebarView::Snippets;
+            st.overlay = ActiveOverlay::EditSnippet;
+            gfx.render_offscreen_png(
+                320,
+                560,
+                1.5,
+                &preview_dir.join("v500_audit_edit_snippet_320.png"),
+                |c| {
+                    render_sidebar(c, &mut st, 320.0, 560.0, None);
+                },
+            )
+            .unwrap();
+            let macro_hits = st
+                .hit_zones
+                .iter()
+                .filter(|z| matches!(z.action, UiAction::SnippetInsertMacro(_)))
+                .count();
+            assert_eq!(macro_hits, 6, "All 6 macro chips must render cleanly via 2-row wrap at 320 DIP");
+
+            // 3. BackupPassword export modal at 320 DIP: all 3 buttons MUST NOT overlap horizontally!
+            st.overlay = ActiveOverlay::BackupPassword;
+            st.backup_pwd_mode_export = true;
+            st.backup_pwd_busy = false;
+            gfx.render_offscreen_png(
+                320,
+                420,
+                1.5,
+                &preview_dir.join("v500_audit_backup_pwd_320.png"),
+                |c| {
+                    render_sidebar(c, &mut st, 320.0, 420.0, None);
+                },
+            )
+            .unwrap();
+            let r_cancel = st
+                .hit_zones
+                .iter()
+                .rev()
+                .find(|z| z.action == UiAction::OverlayCancel)
+                .unwrap()
+                .rect;
+            let r_plain = st
+                .hit_zones
+                .iter()
+                .find(|z| z.action == UiAction::BackupPasswordSubmitPlain)
+                .unwrap()
+                .rect;
+            let r_enc = st
+                .hit_zones
+                .iter()
+                .find(|z| z.action == UiAction::BackupPasswordSubmitEncrypted)
+                .unwrap()
+                .rect;
+            assert!(
+                r_cancel.x + r_cancel.w <= r_plain.x + 0.5 && r_plain.x + r_plain.w <= r_enc.x + 0.5,
+                "BackupPassword buttons overlapped at 320 DIP: cancel={r_cancel:?} plain={r_plain:?} enc={r_enc:?}"
+            );
+
+            // 4. CardQrCode with 300-byte CJK payload renders non-truncated high-version QR cleanly
+            let cn_qr = "这是一段超过旧133字节限制的中文离线二维码测试文本。".repeat(4);
+            let res = encode_to_matrix_checked(&cn_qr);
+            assert!(!res.truncated);
+            st.qr_matrix = Some(res.matrix);
+            st.qr_text = res.encoded_text;
+            st.qr_truncated = res.truncated;
+            st.overlay = ActiveOverlay::CardQrCode;
+            gfx.render_offscreen_png(
+                340,
+                440,
+                1.5,
+                &preview_dir.join("v500_audit_qr_cjk_340.png"),
+                |c| {
+                    render_sidebar(c, &mut st, 340.0, 440.0, None);
+                },
+            )
+            .unwrap();
+
+            // 5. Burning card renders countdown badge cleanly on clipboard timeline
+            st.overlay = ActiveOverlay::None;
+            st.sidebar_view = SidebarView::Clipboard;
+            gfx.render_offscreen_png(
+                360,
+                420,
+                1.5,
+                &preview_dir.join("v500_audit_burn_card_360.png"),
+                |c| {
+                    render_sidebar(c, &mut st, 360.0, 420.0, None);
+                },
+            )
+            .unwrap();
+
+            // 6. Dynamic tray menu reflects custom ExternalBatch hotkey
+            let (_, entries) =
+                build_tray_context_menu_with_hotkey("zh-CN", false, false, false, false, Some("Ctrl+Shift+B"));
+            let has_dyn = entries.iter().any(|e| match e {
+                PopupMenuEntry::Item(it) => it.label.contains("Ctrl+Shift+B"),
+                _ => false,
+            });
+            assert!(has_dyn, "Tray menu must display dynamic ExternalBatch hotkey");
+
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
+        unsafe {
+            CoUninitialize();
+        }
+    }
+
+    #[test]
+    fn test_v500_pin_to_screen_all_non_file_cards_and_resizing() {
+        use crate::context_menu::build_card_context_menu;
+        use crate::pin_window::{
+            build_pin_spec_from_card, can_pin_card_to_screen, compute_initial_pin_dip_size,
+            render_pin_card_offscreen,
+        };
+        use crate::popup_menu::PopupMenuEntry;
+        use crate::state::UiAction;
+        use copybox_core::i18n::tr;
+        use copybox_core::models::ClipboardItem;
+        use copybox_core::theme::get_spec;
+
+        let _mem_guard = TEST_MEM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        {
+            let tmp_dir = std::env::temp_dir().join("copybox_v500_pin_ui_test");
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            std::fs::create_dir_all(&tmp_dir).unwrap();
+
+            let mut settings_mgr = SettingsManager::load_with_root(tmp_dir.clone());
+            settings_mgr.settings.language = "zh-CN".to_string();
+            settings_mgr.settings.theme_mode = "Dark".to_string();
+            settings_mgr.settings.window_mode = "Sidebar".to_string();
+            settings_mgr.settings.window_opacity = 1.0;
+            let db = Arc::new(DatabaseService::open(&tmp_dir).unwrap());
+            let clip_guard = Arc::new(ClipboardGuard::new());
+            let mut st = AppState::new(settings_mgr, db, clip_guard);
+
+            let mk_item = |content: &str, kind: &str, app: &str, proc_name: &str, hash: &str| {
+                let mut it = ClipboardItem {
+                    item_type: kind.to_string(),
+                    content: content.to_string(),
+                    source_app: app.to_string(),
+                    source_process: proc_name.to_string(),
+                    sha256: hash.to_string(),
+                    ..Default::default()
+                };
+                st.db.insert_item(&mut it).unwrap()
+            };
+
+            let text_id = mk_item(
+                "CopyBox v5.0.0 支持把文本、代码、链接、色值和图片卡片都钉在屏幕上，并且可以自由拖动四边和四角调节大小！\n支持 Ctrl+滚轮 调节透明度、Shift+滚轮 缩放字号、滚轮平滑滚动以及一键复制。",
+                "Text",
+                "Notepad",
+                "notepad.exe",
+                "pin_ui_text_1",
+            );
+            let code_id = mk_item(
+                "{\n  \"app\": \"CopyBox\",\n  \"version\": \"5.0.0\",\n  \"pinToScreen\": {\n    \"allNonFileCards\": true,\n    \"resizable\": \"8-direction\",\n    \"shortcuts\": [\"Ctrl+C\", \"Ctrl+0\", \"Esc\"]\n  }\n}\n// Line 9: extra scrollable line\n// Line 10: extra scrollable line\n// Line 11: extra scrollable line\n// Line 12: extra scrollable line",
+                "Code",
+                "VS Code",
+                "Code.exe",
+                "pin_ui_code_2",
+            );
+            let color_id = mk_item("#3B82F6", "Text", "Figma", "Figma.exe", "pin_ui_color_3");
+            let file_id = mk_item(
+                r"C:\Windows\notepad.exe",
+                "File",
+                "Explorer",
+                "explorer.exe",
+                "pin_ui_file_4",
+            );
+            st.reload_all();
+
+            // 1. Context menu eligibility: Text / Code / Color / Image HAVE PinScreen; File does NOT
+            let has_pin_menu = |it: &ClipboardItem| -> bool {
+                let entries = build_card_context_menu("zh-CN", it, &[], false, false, false);
+                let pin_lbl = tr("zh-CN", "MenuPinScreen");
+                entries.iter().any(|e| match e {
+                    PopupMenuEntry::Item(mi) => mi.label == pin_lbl,
+                    _ => false,
+                })
+            };
+            let text_item = st.cards.iter().find(|c| c.id == text_id).unwrap().clone();
+            let code_item = st.cards.iter().find(|c| c.id == code_id).unwrap().clone();
+            let color_item = st.cards.iter().find(|c| c.id == color_id).unwrap().clone();
+            let file_item = st.cards.iter().find(|c| c.id == file_id).unwrap().clone();
+            let img_item = ClipboardItem {
+                id: 9999,
+                item_type: "Image".to_string(),
+                ..Default::default()
+            };
+
+            assert!(can_pin_card_to_screen(&text_item) && has_pin_menu(&text_item));
+            assert!(can_pin_card_to_screen(&code_item) && has_pin_menu(&code_item));
+            assert!(can_pin_card_to_screen(&color_item) && has_pin_menu(&color_item));
+            assert!(can_pin_card_to_screen(&img_item) && has_pin_menu(&img_item));
+            assert!(!can_pin_card_to_screen(&file_item) && !has_pin_menu(&file_item));
+
+            let gfx = GfxContext::new().unwrap();
+            let preview_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("..")
+                .join("..")
+                .join("target")
+                .join("ui_previews");
+            std::fs::create_dir_all(&preview_dir).unwrap();
+
+            // 2. Card hover bar: Text card has CardPinScreen; File card does NOT
+            // First pass without hover to find card rects (use 700px height so all 4 cards are visible)
+            gfx.render_offscreen_png(
+                360,
+                700,
+                1.5,
+                &preview_dir.join("v500_pin_hover_card_360.png"),
+                |c| {
+                    render_sidebar(c, &mut st, 360.0, 700.0, None);
+                },
+            )
+            .unwrap();
+            let text_idx = st.cards.iter().position(|c| c.id == text_id).unwrap();
+            let file_idx = st.cards.iter().position(|c| c.id == file_id).unwrap();
+            let text_rect = st
+                .hit_zones
+                .iter()
+                .find(|h| h.action == UiAction::SelectCard(text_idx))
+                .unwrap()
+                .rect;
+            let file_rect = st
+                .hit_zones
+                .iter()
+                .find(|h| h.action == UiAction::SelectCard(file_idx))
+                .unwrap()
+                .rect;
+
+            // Hover Text card -> must expose CardPinScreen(text_id)
+            gfx.render_offscreen_png(
+                360,
+                700,
+                1.5,
+                &preview_dir.join("v500_pin_hover_card_360.png"),
+                |c| {
+                    render_sidebar(
+                        c,
+                        &mut st,
+                        360.0,
+                        700.0,
+                        Some((text_rect.x + 24.0, text_rect.y + 20.0)),
+                    );
+                },
+            )
+            .unwrap();
+            assert!(
+                st.hit_zones
+                    .iter()
+                    .any(|z| z.action == UiAction::CardPinScreen(text_id)),
+                "Text card hover bar must include CardPinScreen button"
+            );
+
+            // Hover File card -> must NOT expose CardPinScreen(file_id)
+            gfx.render_offscreen_png(
+                360,
+                700,
+                1.5,
+                &tmp_dir.join("hover_file.png"),
+                |c| {
+                    render_sidebar(
+                        c,
+                        &mut st,
+                        360.0,
+                        700.0,
+                        Some((file_rect.x + 24.0, file_rect.y + 20.0)),
+                    );
+                },
+            )
+            .unwrap();
+            assert!(
+                !st.hit_zones
+                    .iter()
+                    .any(|z| z.action == UiAction::CardPinScreen(file_id)),
+                "File card hover bar must NOT include CardPinScreen button"
+            );
+
+            // Compact single-row mode check as well
+            st.settings_mgr.settings.compact_list_mode = true;
+            gfx.render_offscreen_png(360, 460, 1.5, &tmp_dir.join("compact_probe.png"), |c| {
+                render_sidebar(c, &mut st, 360.0, 460.0, None);
+            })
+            .unwrap();
+            let c_text_r = st
+                .hit_zones
+                .iter()
+                .find(|h| h.action == UiAction::SelectCard(text_idx))
+                .unwrap()
+                .rect;
+            let c_file_r = st
+                .hit_zones
+                .iter()
+                .find(|h| h.action == UiAction::SelectCard(file_idx))
+                .unwrap()
+                .rect;
+            gfx.render_offscreen_png(360, 460, 1.5, &tmp_dir.join("compact_text.png"), |c| {
+                render_sidebar(
+                    c,
+                    &mut st,
+                    360.0,
+                    460.0,
+                    Some((c_text_r.x + 24.0, c_text_r.y + 14.0)),
+                );
+            })
+            .unwrap();
+            assert!(
+                st.hit_zones
+                    .iter()
+                    .any(|z| z.action == UiAction::CardPinScreen(text_id)),
+                "Compact text row must include CardPinScreen button"
+            );
+            gfx.render_offscreen_png(360, 460, 1.5, &tmp_dir.join("compact_file.png"), |c| {
+                render_sidebar(
+                    c,
+                    &mut st,
+                    360.0,
+                    460.0,
+                    Some((c_file_r.x + 24.0, c_file_r.y + 14.0)),
+                );
+            })
+            .unwrap();
+            assert!(
+                !st.hit_zones
+                    .iter()
+                    .any(|z| z.action == UiAction::CardPinScreen(file_id)),
+                "Compact file row must NOT include CardPinScreen button"
+            );
+
+            // 3. Render floating pinned cards at multiple resized dimensions & themes
+            let dark_spec = get_spec("Dark");
+            let light_spec = get_spec("Light");
+
+            let text_pin = build_pin_spec_from_card(&text_item, false, dark_spec, "zh-CN", 100)
+                .expect("text pin spec");
+            let (tw, th) = compute_initial_pin_dip_size(&gfx, &text_pin);
+            assert!(tw >= 240.0 && th >= 112.0);
+            gfx.render_offscreen_png(
+                360,
+                190,
+                1.5,
+                &preview_dir.join("v500_pin_text_dark_360x190.png"),
+                |c| {
+                    render_pin_card_offscreen(c, text_pin.clone(), 360.0, 190.0, true, 0.0, 1.0, false);
+                },
+            )
+            .unwrap();
+
+            // Resized narrow text pin -> reflows & shows scrollbar cleanly
+            gfx.render_offscreen_png(
+                210,
+                125,
+                1.5,
+                &preview_dir.join("v500_pin_text_narrow_210x125.png"),
+                |c| {
+                    render_pin_card_offscreen(c, text_pin, 210.0, 125.0, true, 24.0, 1.0, false);
+                },
+            )
+            .unwrap();
+
+            // Resized Light-theme Code pin with syntax highlighting & vertical scroll
+            let code_pin = build_pin_spec_from_card(&code_item, false, light_spec, "zh-CN", 100)
+                .expect("code pin spec");
+            gfx.render_offscreen_png(
+                420,
+                220,
+                1.5,
+                &preview_dir.join("v500_pin_code_light_420x220.png"),
+                |c| {
+                    render_pin_card_offscreen(c, code_pin, 420.0, 220.0, true, 18.0, 1.0, false);
+                },
+            )
+            .unwrap();
+
+            // Color swatch pin with copied flash badge
+            let color_pin = build_pin_spec_from_card(&color_item, false, dark_spec, "zh-CN", 100)
+                .expect("color pin spec");
+            gfx.render_offscreen_png(
+                300,
+                156,
+                1.5,
+                &preview_dir.join("v500_pin_color_dark_300x156.png"),
+                |c| {
+                    render_pin_card_offscreen(c, color_pin.clone(), 300.0, 156.0, true, 0.0, 1.0, true);
+                },
+            )
+            .unwrap();
+
+            // Verify TRUE per-pixel alpha rounded corners: all 4 outer corners MUST be alpha == 0 & center == 255!
+            let corners_color = gfx
+                .sample_offscreen_corner_alphas(300, 156, |c| {
+                    render_pin_card_offscreen(c, color_pin, 300.0, 156.0, false, 0.0, 1.0, false);
+                })
+                .unwrap();
+            assert_eq!(
+                corners_color,
+                [0, 0, 0, 0, 255],
+                "Pinned card outer corners must be fully transparent (true R-corners) and interior opaque, got {corners_color:?}"
+            );
+
+            // Verify Image pin card ALSO renders with true transparent R-corners!
+            let sample_img = preview_dir.join("v500_pin_color_dark_300x156.png");
+            let img_pin = crate::pin_window::PinCardSpec {
+                source_card_id: None,
+                title: "Image".to_string(),
+                badge_label: "图片".to_string(),
+                content: crate::pin_window::PinContent::Image {
+                    path: sample_img,
+                    orig_w: 300,
+                    orig_h: 156,
+                },
+                masked_text: None,
+                is_masked: false,
+                spec: dark_spec,
+                lang: "zh-CN".to_string(),
+                font_size_percent: 100,
+            };
+            gfx.render_offscreen_png(
+                308,
+                164,
+                1.5,
+                &preview_dir.join("v500_pin_image_rounded_308x164.png"),
+                |c| {
+                    render_pin_card_offscreen(c, img_pin.clone(), 308.0, 164.0, true, 0.0, 1.0, false);
+                },
+            )
+            .unwrap();
+            let corners_img = gfx
+                .sample_offscreen_corner_alphas(308, 164, |c| {
+                    render_pin_card_offscreen(c, img_pin, 308.0, 164.0, false, 0.0, 1.0, false);
+                })
+                .unwrap();
+            assert_eq!(
+                corners_img,
+                [0, 0, 0, 0, 255],
+                "Pinned image outer corners must be fully transparent (true R-corners) and interior opaque, got {corners_img:?}"
+            );
+
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
+        unsafe {
+            CoUninitialize();
+        }
+    }
+
+    #[test]
+    fn test_v500_direction_a_card_layout_density_and_row_adaptive_grid() {
+        use crate::centered_view::render_centered;
+        use crate::state::UiAction;
+
+        let _mem_guard = TEST_MEM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        {
+            let tmp_dir = std::env::temp_dir().join("copybox_v500_card_layout_test");
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            std::fs::create_dir_all(&tmp_dir).unwrap();
+
+            let mut settings_mgr = SettingsManager::load_with_root(tmp_dir.clone());
+            settings_mgr.settings.language = "zh-CN".to_string();
+            settings_mgr.settings.theme_mode = "Dark".to_string();
+            settings_mgr.settings.window_mode = "Sidebar".to_string();
+            settings_mgr.settings.window_opacity = 1.0;
+
+            // Verify legacy compact_list_mode migration, 3-tier API & toolbar 3-way cycle
+            settings_mgr.settings.compact_list_mode = true;
+            assert_eq!(settings_mgr.settings.effective_card_density(), "SingleLine");
+            assert_eq!(settings_mgr.settings.next_card_density(), "Comfortable");
+            settings_mgr.settings.set_card_density("Comfortable");
+            assert_eq!(settings_mgr.settings.next_card_density(), "Compact");
+            settings_mgr.settings.set_card_density("Compact");
+            assert!(!settings_mgr.settings.compact_list_mode);
+            assert_eq!(settings_mgr.settings.effective_card_density(), "Compact");
+            assert_eq!(settings_mgr.settings.next_card_density(), "SingleLine");
+            settings_mgr.settings.set_card_density("Comfortable");
+            assert_eq!(settings_mgr.settings.effective_card_density(), "Comfortable");
+
+            let db = Arc::new(DatabaseService::open(&tmp_dir).unwrap());
+            let clip_guard = Arc::new(ClipboardGuard::new());
+            let mut st = AppState::new(settings_mgr, db, clip_guard);
+
+            let mk = |content: &str,
+                      kind: &str,
+                      app: &str,
+                      pinned: bool,
+                      tag: &str,
+                      hash: &str| {
+                let mut it = ClipboardItem {
+                    item_type: kind.to_string(),
+                    content: content.to_string(),
+                    source_app: app.to_string(),
+                    is_pinned: false,
+                    custom_tag: tag.to_string(),
+                    sha256: hash.to_string(),
+                    ..Default::default()
+                };
+                let id = st.db.insert_item(&mut it).unwrap();
+                if pinned {
+                    let _ = st.db.toggle_pin(id);
+                }
+                if !tag.is_empty() {
+                    let _ = st.db.set_item_custom_tag(id, tag);
+                }
+                id
+            };
+            let _ = st.db.add_custom_tag("开发", "💻");
+
+            // Insert in reverse display order (newest non-pinned first; pinned cards at top)
+            let _id_file = mk(
+                r"C:\Windows\notepad.exe",
+                "File",
+                "Explorer",
+                false,
+                "",
+                "lay_file",
+            );
+            let _id_color = mk("#3B82F6", "Text", "Figma", false, "", "lay_color");
+            let _id_code = mk(
+                "{\n  \"layout\": \"Direction-A\",\n  \"adaptiveRows\": true,\n  \"density\": [\"Comfortable\", \"Compact\", \"SingleLine\"]\n}",
+                "Code",
+                "VS Code",
+                false,
+                "开发",
+                "lay_code",
+            );
+            let _id_url = mk(
+                "https://github.com/1Than499/CopyBox",
+                "Text",
+                "Edge",
+                false,
+                "",
+                "lay_url",
+            );
+            let id_short2 = mk("生产力工具", "Text", "WeChat", false, "", "lay_short2");
+            let id_short1 = mk("剪贴板效率天花板", "Text", "Notion", false, "", "lay_short1");
+            let id_pin_long = mk(
+                "CopyBox v5.0.0 采用正文置顶 + 轻底栏结构：扫读效率最高，悬停右上角浮出操作栏，底部元数据与 [1..9] 角标完全静止不闪烁！",
+                "Text",
+                "Notepad",
+                true,
+                "开发",
+                "lay_pin_long",
+            );
+            let _ = (id_short1, id_short2, id_pin_long);
+            st.reload_all();
+
+            let gfx = GfxContext::new().unwrap();
+            let preview_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("..")
+                .join("..")
+                .join("target")
+                .join("ui_previews");
+            std::fs::create_dir_all(&preview_dir).unwrap();
+
+            // 1. Sidebar Comfortable (360 DIP) with hover on card #1 (verifies floating hover toolbar + stable footer!)
+            gfx.render_offscreen_png(
+                360,
+                760,
+                1.5,
+                &preview_dir.join("v500_layout_sidebar_comfortable_360.png"),
+                |c| {
+                    render_sidebar(c, &mut st, 360.0, 760.0, None);
+                },
+            )
+            .unwrap();
+            let card1_r = st
+                .hit_zones
+                .iter()
+                .find(|z| z.action == UiAction::SelectCard(1))
+                .unwrap()
+                .rect;
+            gfx.render_offscreen_png(
+                360,
+                760,
+                1.5,
+                &preview_dir.join("v500_layout_sidebar_comfortable_360.png"),
+                |c| {
+                    render_sidebar(
+                        c,
+                        &mut st,
+                        360.0,
+                        760.0,
+                        Some((card1_r.x + 28.0, card1_r.y + 18.0)),
+                    );
+                },
+            )
+            .unwrap();
+            let sb_comf_total = st.sidebar_total_h;
+
+            // 2. Sidebar Compact (360 DIP) — must be noticeably tighter than Comfortable
+            st.settings_mgr.settings.set_card_density("Compact");
+            gfx.render_offscreen_png(
+                360,
+                760,
+                1.5,
+                &preview_dir.join("v500_layout_sidebar_compact_360.png"),
+                |c| {
+                    render_sidebar(c, &mut st, 360.0, 760.0, None);
+                },
+            )
+            .unwrap();
+            let sb_comp_total = st.sidebar_total_h;
+            assert!(
+                sb_comp_total + 40.0 < sb_comf_total,
+                "Compact density ({sb_comp_total}) must be significantly tighter than Comfortable ({sb_comf_total})"
+            );
+
+            // 3. Wide 2-Column Row-Adaptive Grid (780 DIP, Comfortable)
+            st.settings_mgr.settings.set_card_density("Comfortable");
+            st.settings_mgr.settings.window_mode = "Centered".to_string();
+            gfx.render_offscreen_png(
+                780,
+                560,
+                1.5,
+                &preview_dir.join("v500_layout_wide_2col_adaptive_780.png"),
+                |c| {
+                    render_centered(c, &mut st, 780.0, 560.0, None);
+                },
+            )
+            .unwrap();
+            assert_eq!(st.wide_cols, 2);
+            assert!(st.wide_row_heights.len() >= 3);
+            // Row heights must adapt to row content (NOT fixed 122px!)
+            let min_row_h = st
+                .wide_row_heights
+                .iter()
+                .copied()
+                .fold(f32::INFINITY, f32::min);
+            let max_row_h = st
+                .wide_row_heights
+                .iter()
+                .copied()
+                .fold(0.0f32, f32::max);
+            assert!(
+                min_row_h < 78.0 && max_row_h > min_row_h + 12.0,
+                "Wide grid rows must adapt to content: rows={:?}",
+                st.wide_row_heights
+            );
+            let wide_comf_total = st.wide_total_h;
+
+            // Compact wide grid must be even tighter
+            st.settings_mgr.settings.set_card_density("Compact");
+            gfx.render_offscreen_png(780, 560, 1.5, &tmp_dir.join("wide_compact.png"), |c| {
+                render_centered(c, &mut st, 780.0, 560.0, None);
+            })
+            .unwrap();
+            assert!(st.wide_total_h + 20.0 < wide_comf_total);
+
+            // 4. Cursor Wide 1-column Light Theme (420 DIP) — adaptive single-column height (zero 122px empty gap!)
+            st.settings_mgr.settings.set_card_density("Comfortable");
+            st.settings_mgr.settings.theme_mode = "Light".to_string();
+            gfx.render_offscreen_png(
+                420,
+                560,
+                1.5,
+                &preview_dir.join("v500_layout_wide_1col_420_light.png"),
+                |c| {
+                    render_centered(c, &mut st, 420.0, 560.0, None);
+                },
+            )
+            .unwrap();
+            assert_eq!(st.wide_cols, 1);
+            assert!(
+                st.wide_row_heights.iter().any(|&h| h <= 60.0),
+                "Short 1-line cards in 420 DIP wide mode must shrink cleanly (rows={:?})",
+                st.wide_row_heights
+            );
+
+            // 5. Settings 3-tier Card Density pill at 320 DIP
+            st.settings_mgr.settings.theme_mode = "Dark".to_string();
+            st.settings_mgr.settings.window_mode = "Sidebar".to_string();
+            st.sidebar_view = SidebarView::Settings;
+            st.settings_search_input.set_text("密度");
+            gfx.render_offscreen_png(
+                320,
+                320,
+                1.5,
+                &preview_dir.join("v500_layout_settings_density_320.png"),
+                |c| {
+                    render_sidebar(c, &mut st, 320.0, 320.0, None);
+                },
+            )
+            .unwrap();
+            assert!(st
+                .hit_zones
+                .iter()
+                .any(|z| z.action == UiAction::SetCardDensity("Comfortable")));
+            assert!(st
+                .hit_zones
+                .iter()
+                .any(|z| z.action == UiAction::SetCardDensity("Compact")));
+            assert!(st
+                .hit_zones
+                .iter()
+                .any(|z| z.action == UiAction::SetCardDensity("SingleLine")));
+
+            // 6. Settings Ditto import search & render at 320 DIP (Dark + Light)
+            st.settings_scroll_y = 0.0;
+            st.settings_search_input.set_text("ditto");
+            let ditto_out = std::env::var_os("COPYBOX_DITTO_PREVIEW_DIR")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| tmp_dir.clone());
+            let _ = std::fs::create_dir_all(&ditto_out);
+            gfx.render_offscreen_png(
+                320,
+                400,
+                1.5,
+                &ditto_out.join("v500_settings_ditto_dark_320.png"),
+                |c| {
+                    render_sidebar(c, &mut st, 320.0, 400.0, None);
+                },
+            )
+            .unwrap();
+            assert!(
+                st.hit_zones
+                    .iter()
+                    .any(|z| z.action == UiAction::ImportDitto),
+                "Searching 'ditto' in Settings must surface UiAction::ImportDitto"
+            );
+
+            st.settings_mgr.settings.theme_mode = "Light".to_string();
+            st.settings_mgr.settings.language = "en-US".to_string();
+            st.ditto_import_busy = true;
+            gfx.render_offscreen_png(
+                320,
+                400,
+                1.5,
+                &ditto_out.join("v500_settings_ditto_light_busy_320.png"),
+                |c| {
+                    render_sidebar(c, &mut st, 320.0, 400.0, None);
+                },
+            )
+            .unwrap();
+
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
+        unsafe {
+            CoUninitialize();
+        }
+    }
+
+    #[test]
+    fn test_v500_p1_settings_anchors_rule_edit_and_snippet_alias_conflict() {
+        use copybox_core::auto_rules::AutoRuleItem;
+        use copybox_core::models::SnippetItem;
+        use crate::state::{ActiveOverlay, UiAction};
+
+        let _mem_guard = TEST_MEM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        {
+            let tmp_dir = std::env::temp_dir().join("copybox_v500_p1_polish_test");
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            std::fs::create_dir_all(&tmp_dir).unwrap();
+
+            let mut settings_mgr = SettingsManager::load_with_root(tmp_dir.clone());
+            settings_mgr.settings.language = "zh-CN".to_string();
+            settings_mgr.settings.theme_mode = "Dark".to_string();
+            settings_mgr.settings.window_mode = "Sidebar".to_string();
+            settings_mgr.settings.window_opacity = 1.0;
+            settings_mgr.settings.text_expander_prefix = ";;".to_string();
+            settings_mgr.settings.custom_auto_rules.push(AutoRuleItem {
+                name: "工作链接清洗".to_string(),
+                enabled: true,
+                match_process: "chrome, msedge".to_string(),
+                match_keyword: "utm_".to_string(),
+                is_regex: false,
+                action_tag: "链接".to_string(),
+                action_clean_url: true,
+                action_pin: false,
+                action_burn_mins: 0,
+                ..Default::default()
+            });
+
+            let db = Arc::new(DatabaseService::open(&tmp_dir).unwrap());
+            let mut s1 = SnippetItem {
+                title: "公司邮箱".to_string(),
+                content: "dev@copybox.local".to_string(),
+                folder: "工作".to_string(),
+                shortcut_alias: "email".to_string(),
+                ..Default::default()
+            };
+            let s1_id = db.insert_snippet(&mut s1).unwrap();
+
+            let clip_guard = Arc::new(ClipboardGuard::new());
+            let mut st = AppState::new(settings_mgr, db, clip_guard);
+            let gfx = GfxContext::new().unwrap();
+            let out_dir = std::env::var_os("COPYBOX_P1_PREVIEW_DIR")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| tmp_dir.clone());
+            let _ = std::fs::create_dir_all(&out_dir);
+
+            // 1. Settings 6-section anchor strip (Dark zh-CN + Light en-US)
+            st.sidebar_view = SidebarView::Settings;
+            st.settings_scroll_y = 0.0;
+            gfx.render_offscreen_png(
+                320,
+                560,
+                1.5,
+                &out_dir.join("v500_p1_settings_anchors_dark_320.png"),
+                |c| {
+                    render_sidebar(c, &mut st, 320.0, 560.0, None);
+                },
+            )
+            .unwrap();
+            for idx in 0..6 {
+                assert!(
+                    st.hit_zones
+                        .iter()
+                        .any(|z| z.action == UiAction::JumpSettingsSection(idx)),
+                    "Missing JumpSettingsSection({idx}) hit zone"
+                );
+            }
+            for i in 1..6 {
+                assert!(
+                    st.settings_section_offsets[i] > st.settings_section_offsets[i - 1],
+                    "Section offsets must strictly increase: {:?}",
+                    st.settings_section_offsets
+                );
+            }
+
+            // Jump straight to Rules section (idx=3) and verify Edit + Delete hit zones
+            st.settings_scroll_y = st.settings_section_offsets[3].clamp(0.0, st.settings_max_scroll);
+            gfx.render_offscreen_png(
+                320,
+                560,
+                1.5,
+                &out_dir.join("v500_p1_settings_rules_section_320.png"),
+                |c| {
+                    render_sidebar(c, &mut st, 320.0, 560.0, None);
+                },
+            )
+            .unwrap();
+            assert!(
+                st.hit_zones
+                    .iter()
+                    .any(|z| z.action == UiAction::OpenEditAutoRuleOverlay(0)),
+                "Rule row must expose UiAction::OpenEditAutoRuleOverlay(0)"
+            );
+            assert!(
+                st.hit_zones
+                    .iter()
+                    .any(|z| z.action == UiAction::DeleteAutoRule(0)),
+                "Rule row must expose UiAction::DeleteAutoRule(0)"
+            );
+
+            // Light English anchor bar check
+            st.settings_mgr.settings.theme_mode = "Light".to_string();
+            st.settings_mgr.settings.language = "en-US".to_string();
+            st.settings_scroll_y = 0.0;
+            gfx.render_offscreen_png(
+                320,
+                420,
+                1.5,
+                &out_dir.join("v500_p1_settings_anchors_light_en_320.png"),
+                |c| {
+                    render_sidebar(c, &mut st, 320.0, 420.0, None);
+                },
+            )
+            .unwrap();
+
+            // 2. Auto-rule Edit modal render (Dark zh-CN)
+            st.settings_mgr.settings.theme_mode = "Dark".to_string();
+            st.settings_mgr.settings.language = "zh-CN".to_string();
+            st.edit_auto_rule_idx = Some(0);
+            st.add_rule_name.set_text("工作链接清洗");
+            st.add_rule_proc.set_text("chrome, msedge");
+            st.add_rule_keyword.set_text("utm_");
+            st.add_rule_tag.set_text("链接");
+            st.add_rule_clean_url = true;
+            st.overlay = ActiveOverlay::AddAutoRule;
+            gfx.render_offscreen_png(
+                340,
+                440,
+                1.5,
+                &out_dir.join("v500_p1_rule_edit_modal_320.png"),
+                |c| {
+                    render_sidebar(c, &mut st, 340.0, 440.0, None);
+                },
+            )
+            .unwrap();
+
+            // 3. Snippet alias normalization, cross-folder conflict detection & EditSnippet modal
+            assert_eq!(st.normalize_snippet_alias(";;email"), "email");
+            assert_eq!(st.normalize_snippet_alias("/Email"), "Email");
+            // Conflict for new snippet (ignore_id = None), case-insensitive & prefix-stripped
+            assert_eq!(
+                st.find_conflicting_snippet_alias(";;EMAIL", None),
+                Some("公司邮箱")
+            );
+            // Editing the same snippet itself is NOT a conflict
+            assert_eq!(
+                st.find_conflicting_snippet_alias("email", Some(s1_id)),
+                None
+            );
+            assert_eq!(st.find_conflicting_snippet_alias("unique_alias", None), None);
+
+            st.overlay = ActiveOverlay::EditSnippet;
+            st.edit_snippet_id = None;
+            st.edit_snippet_title.set_text("新邮件模板");
+            st.edit_snippet_folder.set_text("个人");
+            st.edit_snippet_alias.set_text(";;email");
+            st.edit_body_input.set_text("你好，{{cursor}}");
+            gfx.render_offscreen_png(
+                340,
+                480,
+                1.5,
+                &out_dir.join("v500_p1_snippet_conflict_modal_320.png"),
+                |c| {
+                    render_sidebar(c, &mut st, 340.0, 480.0, None);
+                },
+            )
+            .unwrap();
+
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
+        unsafe {
+            CoUninitialize();
+        }
+    }
+
+    #[test]
+    fn test_v500_p2_full_matrix_visual_audit() {
+        use copybox_core::models::{ClipboardItem, SnippetItem};
+        use copybox_core::theme::get_spec;
+        use crate::centered_view::render_centered;
+        use crate::pin_window::{build_pin_spec_from_card, render_pin_card_offscreen};
+        use crate::state::{ActiveOverlay, SidebarView, UiAction};
+
+        let _mem_guard = TEST_MEM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        {
+            let tmp_dir = std::env::temp_dir().join("copybox_v500_p2_full_matrix");
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            std::fs::create_dir_all(&tmp_dir).unwrap();
+
+            let sample_file = tmp_dir.join("Q4_产品发布会方案.pdf");
+            std::fs::write(&sample_file, b"%PDF-1.7 sample").unwrap();
+            // Pre-seed local settings.json so load_with_root never migrates host LocalAppData clips into test/showcase renders!
+            std::fs::write(tmp_dir.join("settings.json"), "{}").unwrap();
+
+            let mut settings_mgr = SettingsManager::load_with_root(tmp_dir.clone());
+            settings_mgr.settings.language = "zh-CN".to_string();
+            settings_mgr.settings.theme_mode = "Dark".to_string();
+            settings_mgr.settings.window_mode = "Sidebar".to_string();
+            settings_mgr.settings.window_opacity = 1.0;
+            settings_mgr.settings.auto_mask_sensitive_data = true;
+            settings_mgr.settings.set_card_density("Comfortable");
+
+            let db = Arc::new(DatabaseService::open(&tmp_dir).unwrap());
+            let _ = db.add_custom_tag("工作", "💼");
+            let _ = db.add_custom_tag("开发", "⚡");
+            let _ = db.add_custom_tag("设计", "🎨");
+
+            let burn_exp = (chrono::Local::now() + chrono::Duration::minutes(5))
+                .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, false);
+
+            let seed_cards = [
+                ClipboardItem {
+                    item_type: "Text".to_string(),
+                    content: "https://github.com/1Than499/CopyBox/releases".to_string(),
+                    summary: "CopyBox 官方发布页".to_string(),
+                    source_app: "Chrome".to_string(),
+                    is_pinned: true,
+                    custom_tag: "工作".to_string(),
+                    char_count: 44,
+                    ..Default::default()
+                },
+                ClipboardItem {
+                    item_type: "Code".to_string(),
+                    content: "{\n  \"app\": \"CopyBox\",\n  \"version\": \"5.0.0\",\n  \"offline\": true,\n  \"memory_mb\": 0.21\n}"
+                        .to_string(),
+                    summary: "v5.0.0 发布配置".to_string(),
+                    source_app: "VS Code".to_string(),
+                    custom_tag: "开发".to_string(),
+                    char_count: 82,
+                    ..Default::default()
+                },
+                ClipboardItem {
+                    item_type: "Text".to_string(),
+                    content: "sk-proj-9a8b7c6d5e4f3a2b1c0d9e8f7a6b".to_string(),
+                    summary: "sk-proj-9a8b7c6d5e4f3a2b1c0d9e8f7a6b".to_string(),
+                    source_app: "Terminal".to_string(),
+                    char_count: 36,
+                    ..Default::default()
+                },
+                ClipboardItem {
+                    item_type: "Text".to_string(),
+                    content: "#3B82F6".to_string(),
+                    summary: "#3B82F6".to_string(),
+                    source_app: "Figma".to_string(),
+                    custom_tag: "设计".to_string(),
+                    char_count: 7,
+                    ..Default::default()
+                },
+                ClipboardItem {
+                    item_type: "File".to_string(),
+                    content: sample_file.to_string_lossy().into_owned(),
+                    summary: "[文件] Q4_产品发布会方案.pdf".to_string(),
+                    source_app: "Explorer".to_string(),
+                    custom_tag: "工作".to_string(),
+                    char_count: 28,
+                    ..Default::default()
+                },
+                ClipboardItem {
+                    item_type: "Text".to_string(),
+                    content: "CopyBox v5.0.0 采用纯 Rust + Direct2D 1.1 渲染，支持常用短语工作台、全局缩写快输、真圆角钉屏与 Ditto 只读迁移。"
+                        .to_string(),
+                    summary: "CopyBox v5.0.0 核心简介".to_string(),
+                    source_app: "Notion".to_string(),
+                    char_count: 66,
+                    ..Default::default()
+                },
+                ClipboardItem {
+                    item_type: "Code".to_string(),
+                    content: "cargo build -p copybox-app --release\n# Single-file 3.91 MB · 0.21 MB idle RAM"
+                        .to_string(),
+                    summary: "Release 构建命令".to_string(),
+                    source_app: "Windows Terminal".to_string(),
+                    custom_tag: "开发".to_string(),
+                    char_count: 76,
+                    ..Default::default()
+                },
+                ClipboardItem {
+                    item_type: "Text".to_string(),
+                    content: "支持从 Ditto.db 100% 离线只读迁移历史剪贴板、图片与分组标签，自动去重且绝不改动原库。"
+                        .to_string(),
+                    summary: "Ditto 一键无缝迁移".to_string(),
+                    source_app: "CopyBox".to_string(),
+                    custom_tag: "工作".to_string(),
+                    char_count: 54,
+                    ..Default::default()
+                },
+            ];
+            let mut inserted_ids = Vec::new();
+            for mut item in seed_cards {
+                let id = db.insert_item(&mut item).unwrap();
+                inserted_ids.push(id);
+            }
+            // Attach a live burn-after-reading countdown to the API key card
+            let _ = db.set_item_expires_at(inserted_ids[2], &burn_exp);
+
+            // Seed realistic Snippets (normal + macro + queue group)
+            for mut sn in [
+                SnippetItem {
+                    title: "日报模板".to_string(),
+                    content: "【工作日报 {{date}}】\n1. 已完成：{{cursor}}\n2. 明日计划：".to_string(),
+                    folder: "工作".to_string(),
+                    shortcut_alias: "daily".to_string(),
+                    is_pinned: true,
+                    use_count: 18,
+                    ..Default::default()
+                },
+                SnippetItem {
+                    title: "常用邮箱签名".to_string(),
+                    content: "Best regards,\nCopyBox Team ({{year}})".to_string(),
+                    folder: "工作".to_string(),
+                    shortcut_alias: "sig".to_string(),
+                    use_count: 9,
+                    ..Default::default()
+                },
+                SnippetItem {
+                    snippet_type: "QueueGroup".to_string(),
+                    title: "报销单连续填表队列".to_string(),
+                    content: r#"["张明","研发中心","{{date}}","差旅补贴"]"#.to_string(),
+                    folder: "填表".to_string(),
+                    shortcut_alias: "".to_string(),
+                    use_count: 5,
+                    ..Default::default()
+                },
+            ] {
+                let _ = db.insert_snippet(&mut sn);
+            }
+
+            let clip_guard = Arc::new(ClipboardGuard::new());
+            let mut st = AppState::new(settings_mgr, db, clip_guard);
+            let gfx = GfxContext::new().unwrap();
+            let out_dir = std::env::var_os("COPYBOX_P2_AUDIT_DIR")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| tmp_dir.clone());
+            let _ = std::fs::create_dir_all(&out_dir);
+
+            // 1. Sidebar Dark Comfortable (360x680) with hover toolbar on card 0
+            st.sidebar_view = SidebarView::Clipboard;
+            st.settings_mgr.settings.window_mode = "Sidebar".to_string();
+            st.settings_mgr.settings.theme_mode = "Dark".to_string();
+            st.settings_mgr.settings.language = "zh-CN".to_string();
+            st.settings_mgr.settings.set_card_density("Comfortable");
+            gfx.render_offscreen_png(
+                360,
+                680,
+                1.5,
+                &out_dir.join("01_sidebar_dark_comfortable_360.png"),
+                |c| {
+                    render_sidebar(c, &mut st, 360.0, 680.0, Some((240.0, 178.0)));
+                },
+            )
+            .unwrap();
+            assert!(st
+                .hit_zones
+                .iter()
+                .any(|z| z.action == UiAction::ToggleCompactListMode));
+
+            // 2. Sidebar Light Compact (360x680)
+            st.settings_mgr.settings.theme_mode = "Light".to_string();
+            st.settings_mgr.settings.set_card_density("Compact");
+            gfx.render_offscreen_png(
+                360,
+                680,
+                1.5,
+                &out_dir.join("02_sidebar_light_compact_360.png"),
+                |c| {
+                    render_sidebar(c, &mut st, 360.0, 680.0, None);
+                },
+            )
+            .unwrap();
+
+            // 3. Sidebar Dark SingleLine (360x620)
+            st.settings_mgr.settings.theme_mode = "Dark".to_string();
+            st.settings_mgr.settings.set_card_density("SingleLine");
+            gfx.render_offscreen_png(
+                360,
+                620,
+                1.5,
+                &out_dir.join("03_sidebar_dark_singleline_360.png"),
+                |c| {
+                    render_sidebar(c, &mut st, 360.0, 620.0, None);
+                },
+            )
+            .unwrap();
+
+            // 4. Centered Wide Dark Comfortable (860x580)
+            st.settings_mgr.settings.window_mode = "Centered".to_string();
+            st.settings_mgr.settings.theme_mode = "Dark".to_string();
+            st.settings_mgr.settings.set_card_density("Comfortable");
+            gfx.render_offscreen_png(
+                860,
+                580,
+                1.5,
+                &out_dir.join("04_centered_wide_dark_860x580.png"),
+                |c| {
+                    render_centered(c, &mut st, 860.0, 580.0, None);
+                },
+            )
+            .unwrap();
+
+            // 5. Centered Wide Light English Compact (860x580)
+            st.settings_mgr.settings.theme_mode = "Light".to_string();
+            st.settings_mgr.settings.language = "en-US".to_string();
+            st.settings_mgr.settings.set_card_density("Compact");
+            gfx.render_offscreen_png(
+                860,
+                580,
+                1.5,
+                &out_dir.join("05_centered_wide_light_en_860x580.png"),
+                |c| {
+                    render_centered(c, &mut st, 860.0, 580.0, None);
+                },
+            )
+            .unwrap();
+
+            // 6. Cursor Wide minimum width boundary (420x480 Dark zh-CN)
+            st.settings_mgr.settings.window_mode = "Cursor".to_string();
+            st.settings_mgr.settings.cursor_panel_style = "Wide".to_string();
+            st.settings_mgr.settings.theme_mode = "Dark".to_string();
+            st.settings_mgr.settings.language = "zh-CN".to_string();
+            st.settings_mgr.settings.set_card_density("Comfortable");
+            gfx.render_offscreen_png(
+                420,
+                480,
+                1.5,
+                &out_dir.join("06_cursor_wide_420_narrow_edge.png"),
+                |c| {
+                    render_centered(c, &mut st, 420.0, 480.0, None);
+                },
+            )
+            .unwrap();
+
+            // 7. Snippets Workbench Dark Sidebar (360x640)
+            st.settings_mgr.settings.window_mode = "Sidebar".to_string();
+            st.sidebar_view = SidebarView::Snippets;
+            st.refresh_snippets();
+            gfx.render_offscreen_png(
+                360,
+                640,
+                1.5,
+                &out_dir.join("07_snippets_workbench_dark_360.png"),
+                |c| {
+                    render_sidebar(c, &mut st, 360.0, 640.0, None);
+                },
+            )
+            .unwrap();
+
+            // 8. Snippets Workbench Light Wide (760x540)
+            st.settings_mgr.settings.window_mode = "Centered".to_string();
+            st.settings_mgr.settings.theme_mode = "Light".to_string();
+            gfx.render_offscreen_png(
+                760,
+                540,
+                1.5,
+                &out_dir.join("08_snippets_workbench_light_wide_760.png"),
+                |c| {
+                    render_centered(c, &mut st, 760.0, 540.0, None);
+                },
+            )
+            .unwrap();
+
+            // 9. Centered Settings Drawer Overlay (860x580 Dark)
+            st.settings_mgr.settings.theme_mode = "Dark".to_string();
+            st.sidebar_view = SidebarView::Clipboard;
+            st.overlay = ActiveOverlay::CenteredSettings;
+            st.settings_scroll_y = 0.0;
+            gfx.render_offscreen_png(
+                860,
+                580,
+                1.5,
+                &out_dir.join("09_centered_settings_overlay_860x580.png"),
+                |c| {
+                    render_centered(c, &mut st, 860.0, 580.0, None);
+                },
+            )
+            .unwrap();
+            for idx in 0..6 {
+                assert!(
+                    st.hit_zones
+                        .iter()
+                        .any(|z| z.action == UiAction::JumpSettingsSection(idx)),
+                    "Centered Settings drawer must expose JumpSettingsSection({idx})"
+                );
+            }
+
+            // 10. Hotkeys Customizer Drawer (340x580 Dark)
+            st.overlay = ActiveOverlay::None;
+            st.settings_mgr.settings.window_mode = "Sidebar".to_string();
+            st.sidebar_view = SidebarView::Hotkeys;
+            st.hotkeys_scroll_y = 0.0;
+            gfx.render_offscreen_png(
+                340,
+                580,
+                1.5,
+                &out_dir.join("10_hotkeys_drawer_dark_340.png"),
+                |c| {
+                    render_sidebar(c, &mut st, 340.0, 580.0, None);
+                },
+            )
+            .unwrap();
+
+            // 11. Empty Search State at narrowest 320x480 Dark
+            st.sidebar_view = SidebarView::Clipboard;
+            st.search_input.set_text("zzz_no_such_item_999");
+            st.refresh_cards();
+            gfx.render_offscreen_png(
+                320,
+                480,
+                1.5,
+                &out_dir.join("11_empty_states_dark_320.png"),
+                |c| {
+                    render_sidebar(c, &mut st, 320.0, 480.0, None);
+                },
+            )
+            .unwrap();
+            assert!(
+                st.hit_zones
+                    .iter()
+                    .filter(|z| z.action == UiAction::ClearSearch)
+                    .count()
+                    >= 2,
+                "Empty search state must provide a centered ClearSearch action pill in addition to search-box X"
+            );
+
+            // 12. Pinned-to-Screen Code Card with true R-corners (360x230 Dark hovered)
+            let code_card = ClipboardItem {
+                item_type: "Code".to_string(),
+                content: "pub fn copybox_v5() -> &'static str {\n    \"100% Offline · 0.21 MB RAM · Pure Rust\"\n}"
+                    .to_string(),
+                summary: "v5.0.0 钉屏代码片段".to_string(),
+                source_app: "VS Code".to_string(),
+                ..Default::default()
+            };
+            let pin_spec = build_pin_spec_from_card(
+                &code_card,
+                false,
+                get_spec("Dark"),
+                "zh-CN",
+                100,
+            )
+            .unwrap();
+            gfx.render_offscreen_png(
+                360,
+                220,
+                1.5,
+                &out_dir.join("12_pin_code_card_dark_360.png"),
+                |c| {
+                    render_pin_card_offscreen(c, pin_spec, 360.0, 220.0, true, 0.0, 1.0, false);
+                },
+            )
+            .unwrap();
+
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
+        unsafe {
+            CoUninitialize();
+        }
+    }
+
+    #[test]
+    fn test_v500_search_box_mouse_hit_test_and_drag_selection() {
+        use crate::state::FocusedField;
+
+        let _mem_guard = TEST_MEM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        {
+            let tmp_dir = std::env::temp_dir().join("copybox_v500_search_drag_sel_test");
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            std::fs::create_dir_all(&tmp_dir).unwrap();
+            std::fs::write(tmp_dir.join("settings.json"), "{}").unwrap();
+
+            let mut settings_mgr = SettingsManager::load_with_root(tmp_dir.clone());
+            settings_mgr.settings.theme_mode = "Dark".to_string();
+            settings_mgr.settings.window_mode = "Sidebar".to_string();
+            let db = Arc::new(DatabaseService::open(&tmp_dir).unwrap());
+            let clip_guard = Arc::new(ClipboardGuard::new());
+            let mut st = AppState::new(settings_mgr, db, clip_guard);
+            let gfx = GfxContext::new().unwrap();
+
+            st.focused = FocusedField::Search;
+            st.search_input.set_text("你好CopyBox🚀搜索");
+            gfx.render_offscreen_png(
+                360,
+                400,
+                1.5,
+                &tmp_dir.join("search_sel_1.png"),
+                |c| {
+                    render_sidebar(c, &mut st, 360.0, 400.0, None);
+                },
+            )
+            .unwrap();
+
+            let layout = st
+                .text_field_layout(FocusedField::Search)
+                .expect("Search input must record TextFieldLayout during render");
+            assert!(!layout.multiline);
+            assert!(layout.text_rect.w > 80.0);
+
+            // Hit-test exact character boundaries across CJK, ASCII, and Emoji
+            let text = st.search_input.text.clone();
+            let c0 = gfx.hit_test_text_input(&text, layout.role, -4.0, 8.0, layout.text_rect.w, false);
+            assert_eq!(c0, 0);
+
+            let x_after_cjk = gfx.measure_text_width("你好", layout.role);
+            let x_after_ascii = gfx.measure_text_width("你好CopyBox", layout.role);
+            let ci_start = gfx.hit_test_text_input(
+                &text,
+                layout.role,
+                x_after_cjk + 0.5,
+                8.0,
+                layout.text_rect.w,
+                false,
+            );
+            let ci_end = gfx.hit_test_text_input(
+                &text,
+                layout.role,
+                x_after_ascii + 0.5,
+                8.0,
+                layout.text_rect.w,
+                false,
+            );
+            assert_eq!(ci_start, 2);
+            assert_eq!(ci_end, 9);
+
+            // Simulate mouse-down at ci_start and mouse-drag to ci_end -> selects "CopyBox"
+            st.search_input.set_cursor(ci_start, false);
+            st.search_input.set_cursor(ci_end, true);
+            assert_eq!(st.search_input.selected_text(), Some("CopyBox"));
+
+            // Simulate dragging past right edge -> selects through end including Emoji & CJK
+            let ci_far_right = gfx.hit_test_text_input(
+                &text,
+                layout.role,
+                layout.text_rect.w + 100.0,
+                8.0,
+                layout.text_rect.w,
+                false,
+            );
+            assert_eq!(ci_far_right, text.chars().count());
+            st.search_input.set_cursor(ci_far_right, true);
+            assert_eq!(st.search_input.selected_text(), Some("CopyBox🚀搜索"));
+
+            // Long text activates horizontal scroll cleanly without overflow
+            st.search_input.set_text(
+                "https://github.com/1Than499/CopyBox/releases/download/v5.0.0/CopyBox-v5.0.0-Windows-x64.zip",
+            );
+            gfx.render_offscreen_png(
+                320,
+                320,
+                1.5,
+                &tmp_dir.join("search_sel_long.png"),
+                |c| {
+                    render_sidebar(c, &mut st, 320.0, 320.0, None);
+                },
+            )
+            .unwrap();
+            let long_layout = st.text_field_layout(FocusedField::Search).unwrap();
+            assert!(
+                long_layout.scroll_x > 20.0,
+                "Long focused search query must scroll horizontally (scroll_x={})",
+                long_layout.scroll_x
+            );
+
+            // Ultra-long single-line text (> 4096 DIP) must never truncate hit-testing or width!
+            let ultra_long = "CopyBox_UltraLong_Token_1234567890_".repeat(25);
+            let ultra_w = gfx.measure_text_width(&ultra_long, long_layout.role);
+            assert!(
+                ultra_w > 4500.0,
+                "measure_text_width must measure beyond legacy 4096 DIP cap (got {ultra_w})"
+            );
+            let ultra_end = gfx.hit_test_text_input(
+                &ultra_long,
+                long_layout.role,
+                ultra_w - 1.0,
+                8.0,
+                long_layout.text_rect.w,
+                false,
+            );
+            assert_eq!(ultra_end, ultra_long.chars().count());
+
+            // Multiline Scratchpad soft-wrap: hit-testing, caret Y, and range selection must align on wrapped line 2+
+            let out_dir = PathBuf::from(
+                r"C:\Users\47389\.gemini\antigravity\brain\fdaf0f82-362f-4ae4-960d-adbc6b2562f5\scratch",
+            );
+            let _ = std::fs::create_dir_all(&out_dir);
+            st.scratchpad_expanded = true;
+            st.focused = FocusedField::Scratchpad;
+            let wrapped_note = "这是一段没有换行的超长便签测试内容CopyBox_v500_SoftWrapSelection_用于验证第二行拖拽选区和光标精准对齐";
+            st.scratchpad_input.set_text(wrapped_note);
+            st.scratchpad_input.set_cursor(26, false);
+            st.scratchpad_input.set_cursor(48, true);
+            gfx.render_offscreen_png(
+                320,
+                420,
+                1.5,
+                &out_dir.join("scratchpad_softwrap_sel_320.png"),
+                |c| {
+                    render_sidebar(c, &mut st, 320.0, 420.0, None);
+                },
+            )
+            .unwrap();
+            let sp_layout = st
+                .text_field_layout(FocusedField::Scratchpad)
+                .expect("Scratchpad must record TextFieldLayout");
+            assert!(sp_layout.multiline);
+            let ml = gfx
+                .create_text_input_multiline_layout(wrapped_note, sp_layout.role, sp_layout.text_rect.w)
+                .expect("multiline layout");
+            let (_, caret_y, _) = GfxContext::caret_pos_in_layout(&ml, wrapped_note, 48)
+                .expect("caret_pos_in_layout");
+            assert!(
+                caret_y > 12.0,
+                "Soft-wrapped caret at char 48 must advance onto wrapped line 2+ (caret_y={caret_y})"
+            );
+            let hit_line2 = gfx.hit_test_text_input(
+                wrapped_note,
+                sp_layout.role,
+                40.0,
+                caret_y + 4.0,
+                sp_layout.text_rect.w,
+                true,
+            );
+            assert!(
+                hit_line2 > 15 && hit_line2 < wrapped_note.chars().count(),
+                "Clicking wrapped line 2 must hit an interior char on line 2+ (got {hit_line2})"
+            );
+
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
+        unsafe {
+            CoUninitialize();
+        }
+    }
+
+    #[test]
+    fn test_v500_lan_fixed_token_overlay_render() {
+        use crate::state::{ActiveOverlay, FocusedField, UiAction};
+        use copybox_core::qrcode::encode_to_matrix;
+
+        let _mem_guard = TEST_MEM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        {
+            let tmp_dir = std::env::temp_dir().join("copybox_v500_lan_token_overlay_test");
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            std::fs::create_dir_all(&tmp_dir).unwrap();
+            std::fs::write(tmp_dir.join("settings.json"), "{}").unwrap();
+
+            let mut settings_mgr = SettingsManager::load_with_root(tmp_dir.clone());
+            settings_mgr.settings.theme_mode = "Dark".to_string();
+            settings_mgr.settings.language = "zh-CN".to_string();
+            settings_mgr.settings.window_mode = "Sidebar".to_string();
+            let db = Arc::new(DatabaseService::open(&tmp_dir).unwrap());
+            let clip_guard = Arc::new(ClipboardGuard::new());
+            let mut st = AppState::new(settings_mgr, db, clip_guard);
+            let gfx = GfxContext::new().unwrap();
+
+            let out_dir = PathBuf::from(
+                r"C:\Users\47389\.gemini\antigravity\brain\fdaf0f82-362f-4ae4-960d-adbc6b2562f5\scratch",
+            );
+            let _ = std::fs::create_dir_all(&out_dir);
+
+            // 1. Dark zh-CN random-token state (narrow 320x580 sidebar)
+            st.overlay = ActiveOverlay::LanSync;
+            st.lan_status = "http://192.168.1.42:28560/?t=9f3a8c1b".to_string();
+            st.lan_qr = Some(encode_to_matrix(&st.lan_status));
+            st.lan_token_input.set_text("9f3a8c1b");
+            st.focused = FocusedField::None;
+            gfx.render_offscreen_png(
+                320,
+                580,
+                1.5,
+                &out_dir.join("lan_token_dark_zh_random_320.png"),
+                |c| {
+                    render_sidebar(c, &mut st, 320.0, 580.0, None);
+                },
+            )
+            .unwrap();
+            assert!(st.text_field_layout(FocusedField::LanToken).is_some());
+            for expected in [
+                UiAction::LanSaveFixedToken,
+                UiAction::LanResetRandomToken,
+                UiAction::LanCopyUrl,
+                UiAction::LanHideOverlay,
+                UiAction::LanStopService,
+            ] {
+                let hz = st
+                    .hit_zones
+                    .iter()
+                    .find(|z| z.action == expected)
+                    .unwrap_or_else(|| panic!("Missing LAN overlay hit zone: {expected:?}"));
+                assert!(hz.rect.x >= 0.0 && hz.rect.x + hz.rect.w <= 320.0);
+                assert!(hz.rect.y >= 0.0 && hz.rect.y + hz.rect.h <= 580.0);
+            }
+
+            // 2. Light en-US fixed-token state (focused + partial drag selection)
+            st.settings_mgr.settings.theme_mode = "Light".to_string();
+            st.settings_mgr.settings.language = "en-US".to_string();
+            st.settings_mgr.settings.lan_fixed_token = "Office_Key-01".to_string();
+            st.lan_status = "http://192.168.1.42:28560/?t=Office_Key-01".to_string();
+            st.lan_qr = Some(encode_to_matrix(&st.lan_status));
+            st.lan_token_input.set_text("Office_Key-01");
+            st.lan_token_input.set_cursor(0, false);
+            st.lan_token_input.set_cursor(6, true);
+            st.focused = FocusedField::LanToken;
+            gfx.render_offscreen_png(
+                320,
+                580,
+                1.5,
+                &out_dir.join("lan_token_light_en_fixed_320.png"),
+                |c| {
+                    render_sidebar(c, &mut st, 320.0, 580.0, None);
+                },
+            )
+            .unwrap();
+
+            // 3. Compact short 340x430 cursor window must fit cleanly without clipping buttons
+            st.settings_mgr.settings.theme_mode = "Dark".to_string();
+            st.settings_mgr.settings.language = "zh-CN".to_string();
+            st.focused = FocusedField::None;
+            gfx.render_offscreen_png(
+                340,
+                430,
+                1.5,
+                &out_dir.join("lan_token_dark_zh_short_340x430.png"),
+                |c| {
+                    render_sidebar(c, &mut st, 340.0, 430.0, None);
+                },
+            )
+            .unwrap();
+            let stop_hz = st
+                .hit_zones
+                .iter()
+                .find(|z| z.action == UiAction::LanStopService)
+                .expect("Stop button present in short window");
+            assert!(
+                stop_hz.rect.y + stop_hz.rect.h <= 426.0,
+                "Stop button must not clip in 430 DIP window (bottom={})",
+                stop_hz.rect.y + stop_hz.rect.h
+            );
+
+            // 4. Max 140% font scale + narrow 320x580 + unsaved draft edit in random mode
+            let mut gfx_big = GfxContext::new().unwrap();
+            gfx_big.set_font_size_percent(140);
+            st.settings_mgr.settings.font_size_percent = 140;
+            st.settings_mgr.settings.lan_fixed_token.clear();
+            st.lan_status = "http://192.168.1.42:28560/?t=9f3a8c1b".to_string();
+            st.lan_qr = Some(encode_to_matrix(&st.lan_status));
+            st.lan_token_input.set_text("MyHome_2026");
+            st.focused = FocusedField::LanToken;
+            gfx_big
+                .render_offscreen_png(
+                    320,
+                    580,
+                    1.5,
+                    &out_dir.join("lan_token_140pct_dirty_320.png"),
+                    |c| {
+                        render_sidebar(c, &mut st, 320.0, 580.0, None);
+                    },
+                )
+                .unwrap();
+            let fix_hz = st
+                .hit_zones
+                .iter()
+                .find(|z| z.action == UiAction::LanSaveFixedToken)
+                .expect("Save button present at 140% scale");
+            let rand_hz = st
+                .hit_zones
+                .iter()
+                .find(|z| z.action == UiAction::LanResetRandomToken)
+                .expect("Random button present at 140% scale");
+            assert!(fix_hz.rect.x + fix_hz.rect.w <= rand_hz.rect.x + 0.5);
+            assert!(rand_hz.rect.x + rand_hz.rect.w <= 320.0);
+
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
+        unsafe {
+            CoUninitialize();
+        }
+    }
+
+    #[test]
+    fn test_v500_issue28_startup_diagnostics_settings_render() {
+        let _mem_guard = TEST_MEM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        {
+            use crate::state::UiAction;
+            use copybox_win::sys_ctrl::{StartupDiagnostics, StartupHealth};
+
+            let tmp_dir = std::env::temp_dir().join("copybox_v500_issue28_startup_ui_test");
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            std::fs::create_dir_all(&tmp_dir).unwrap();
+
+            let mut settings_mgr = SettingsManager::load_with_root(tmp_dir.clone());
+            settings_mgr.settings.start_with_windows = true;
+            settings_mgr.settings.language = "zh-CN".to_string();
+            let db = Arc::new(DatabaseService::open(&tmp_dir).unwrap());
+            let clip_guard = Arc::new(ClipboardGuard::new());
+            let mut st = AppState::new(settings_mgr, db, clip_guard);
+            st.sidebar_view = SidebarView::Settings;
+            st.settings_search_input.set_text("启动");
+
+            let gfx = GfxContext::new().expect("GfxContext init");
+            let out_dir = PathBuf::from(r"D:\bank\copybox-rs\target\ui_previews");
+            let _ = std::fs::create_dir_all(&out_dir);
+
+            // 1. Light theme + BlockedByRunAsAdmin (matches Issue #28 user screenshot theme!)
+            st.settings_mgr.settings.theme_mode = "Light".to_string();
+            st.startup_diag = StartupDiagnostics {
+                health: StartupHealth::BlockedByRunAsAdmin,
+                is_task_scheduler: false,
+                task_highest: false,
+                has_runasadmin_compat: true,
+                startup_approved_disabled: false,
+            };
+            gfx.render_offscreen_png(
+                360,
+                300,
+                1.5,
+                &out_dir.join("issue28_startup_blocked_admin_light.png"),
+                |c| {
+                    render_sidebar(c, &mut st, 360.0, 300.0, None);
+                },
+            )
+            .unwrap();
+            assert!(st
+                .hit_zones
+                .iter()
+                .any(|z| z.action == UiAction::ToggleStartWithWindows));
+            assert!(st
+                .hit_zones
+                .iter()
+                .any(|z| z.action == UiAction::SwitchStartupToTaskScheduler));
+
+            // 2. Dark theme + TaskSchedulerOk (Admin, no UAC prompt)
+            st.settings_mgr.settings.theme_mode = "Dark".to_string();
+            st.startup_diag = StartupDiagnostics {
+                health: StartupHealth::TaskSchedulerOk {
+                    highest_available: true,
+                },
+                is_task_scheduler: true,
+                task_highest: true,
+                has_runasadmin_compat: false,
+                startup_approved_disabled: false,
+            };
+            gfx.render_offscreen_png(
+                360,
+                300,
+                1.5,
+                &out_dir.join("issue28_startup_task_admin_dark.png"),
+                |c| {
+                    render_sidebar(c, &mut st, 360.0, 300.0, None);
+                },
+            )
+            .unwrap();
+            assert!(st
+                .hit_zones
+                .iter()
+                .any(|z| z.action == UiAction::SwitchStartupToRegistry));
+
+            // 3. BlockedByStartupApproved -> exposes one-click RepairStartupNow
+            st.startup_diag = StartupDiagnostics {
+                health: StartupHealth::BlockedByStartupApproved,
+                is_task_scheduler: false,
+                task_highest: false,
+                has_runasadmin_compat: false,
+                startup_approved_disabled: true,
+            };
+            gfx.render_offscreen_png(
+                360,
+                300,
+                1.5,
+                &out_dir.join("issue28_startup_approved_blocked_dark.png"),
+                |c| {
+                    render_sidebar(c, &mut st, 360.0, 300.0, None);
+                },
+            )
+            .unwrap();
+            assert!(st
+                .hit_zones
+                .iter()
+                .any(|z| z.action == UiAction::RepairStartupNow));
+
+            // 4. Narrow 320 DIP + 140% font scale + en-US BlockedByRunAsAdmin (no text clipping!)
+            let mut gfx_big = GfxContext::new().unwrap();
+            gfx_big.set_font_size_percent(140);
+            st.settings_mgr.settings.font_size_percent = 140;
+            st.settings_mgr.settings.language = "en-US".to_string();
+            st.settings_search_input.set_text("startup");
+            st.startup_diag = StartupDiagnostics {
+                health: StartupHealth::BlockedByRunAsAdmin,
+                is_task_scheduler: false,
+                task_highest: false,
+                has_runasadmin_compat: true,
+                startup_approved_disabled: false,
+            };
+            gfx_big
+                .render_offscreen_png(
+                    320,
+                    360,
+                    1.5,
+                    &out_dir.join("issue28_startup_en_320_140pct.png"),
+                    |c| {
+                        render_sidebar(c, &mut st, 320.0, 360.0, None);
+                    },
+                )
+                .unwrap();
+            let sw_btn = st
+                .hit_zones
+                .iter()
+                .find(|z| z.action == UiAction::SwitchStartupToTaskScheduler)
+                .expect("Switch button present in 320 DIP 140% en-US");
+            assert!(sw_btn.rect.x + sw_btn.rect.w <= 320.0);
 
             let _ = std::fs::remove_dir_all(&tmp_dir);
         }

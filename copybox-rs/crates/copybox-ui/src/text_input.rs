@@ -85,6 +85,25 @@ impl TextFieldState {
         self.anchor = None;
     }
 
+    /// Moves the caret to `char_idx` (clamped to text length). When `extend` is `true`
+    /// (mouse drag selection or `Shift + Click`), preserves or initializes `anchor`.
+    pub fn set_cursor(&mut self, char_idx: usize, extend: bool) {
+        let len = self.char_len();
+        let next = char_idx.min(len);
+        if extend {
+            if self.anchor.is_none() {
+                self.anchor = Some(self.cursor.min(len));
+            }
+            self.cursor = next;
+            if self.anchor == Some(self.cursor) {
+                self.anchor = None;
+            }
+        } else {
+            self.cursor = next;
+            self.anchor = None;
+        }
+    }
+
     pub fn delete_selection(&mut self) -> bool {
         let Some((lo, hi)) = self.selection_range() else {
             self.anchor = None;
@@ -135,6 +154,9 @@ impl TextFieldState {
         }
         let len = self.char_len();
         self.cursor = self.cursor.min(len);
+        if self.cursor == 0 {
+            return false;
+        }
         let start = self.byte_idx(self.cursor - 1);
         let end = self.byte_idx(self.cursor);
         self.text.replace_range(start..end, "");
@@ -318,5 +340,19 @@ mod tests {
         assert!(f.backspace());
         assert_eq!(f.text, "");
         assert_eq!(f.cursor, 0);
+
+        // Mouse click + drag selection (both left-to-right and right-to-left) & Shift+Click
+        f.set_text("你好CopyBox世界");
+        f.set_cursor(2, false);
+        assert_eq!(f.cursor, 2);
+        assert_eq!(f.selected_text(), None);
+        f.set_cursor(9, true);
+        assert_eq!(f.selected_text(), Some("CopyBox"));
+        // Dragging backward past anchor flips selection cleanly
+        f.set_cursor(0, true);
+        assert_eq!(f.selected_text(), Some("你好"));
+        // Dragging back onto anchor collapses selection
+        f.set_cursor(2, true);
+        assert_eq!(f.selected_text(), None);
     }
 }

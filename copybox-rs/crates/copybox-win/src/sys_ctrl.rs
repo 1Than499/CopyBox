@@ -2,14 +2,19 @@ use std::collections::HashSet;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::net::{IpAddr, Ipv4Addr, UdpSocket};
-use std::path::Path;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::ptr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 
 use copybox_core::models::CustomActionItem;
 use windows::core::{w, GUID, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    BOOL, CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS,
-    HANDLE, HWND, LPARAM, LocalFree, RECT, WPARAM,
+    BOOL, CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_BUFFER_OVERFLOW,
+    ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HANDLE, HWND, LPARAM, LocalFree, RECT, WAIT_OBJECT_0,
+    WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
@@ -23,26 +28,32 @@ use windows::Win32::NetworkManagement::IpHelper::{
 use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
 use windows::Win32::Security::{
-    GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TokenIntegrityLevel,
-    TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+    GetSidIdentifierAuthority, GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation,
+    TokenElevationType, TokenElevationTypeDefault, TokenIntegrityLevel, TokenUser,
+    TOKEN_ELEVATION_TYPE, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER,
 };
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
 use windows::Win32::System::Power::{
-    PowerGetActiveScheme, PowerReadACValueIndex, PowerSetActiveScheme, PowerWriteACValueIndex,
+    GetSystemPowerStatus, PowerGetActiveScheme, PowerReadACValueIndex, PowerReadDCValueIndex,
+    PowerSetActiveScheme, PowerWriteACValueIndex, PowerWriteDCValueIndex, SYSTEM_POWER_STATUS,
 };
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
-    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY, KEY_WRITE, REG_BINARY,
+    REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
 };
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentProcessId, OpenProcess, OpenProcessToken,
-    QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentProcess, GetCurrentProcessId, GetExitCodeProcess, OpenProcess, OpenProcessToken,
+    QueryFullProcessImageNameW, WaitForSingleObject, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION,
 };
-use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::Shell::{
+    ShellExecuteExW, ShellExecuteW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW,
     GetWindowThreadProcessId, IsIconic, IsWindowVisible, SendMessageTimeoutW, GW_OWNER,
-    GWL_EXSTYLE, HWND_BROADCAST, SMTO_ABORTIFHUNG, SW_SHOWNORMAL, WM_SETTINGCHANGE,
+    GWL_EXSTYLE, HWND_BROADCAST, SMTO_ABORTIFHUNG, SW_HIDE, SW_SHOWNORMAL, WM_SETTINGCHANGE,
     WS_EX_TOOLWINDOW,
 };
 
@@ -52,6 +63,7 @@ const GUID_SUB_VIDEO: GUID = GUID::from_u128(0x7516b95f_f776_4464_8c53_06167f40c
 const GUID_VIDEO_BRIGHTNESS: GUID = GUID::from_u128(0xaded5e82_b909_4619_9949_f5d71dac0bcb);
 
 pub fn get_master_volume() -> (i32, bool) {
+    let _com = crate::clipboard::ComThreadGuard::enter();
     unsafe {
         let Ok(enumerator) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else {
             return (50, false);
@@ -69,6 +81,7 @@ pub fn get_master_volume() -> (i32, bool) {
 }
 
 pub fn set_master_volume(percent: i32) {
+    let _com = crate::clipboard::ComThreadGuard::enter();
     let val = (percent.clamp(0, 100) as f32) / 100.0;
     unsafe {
         if let Ok(enumerator) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) {
@@ -85,6 +98,7 @@ pub fn set_master_volume(percent: i32) {
 }
 
 pub fn toggle_master_mute() -> bool {
+    let _com = crate::clipboard::ComThreadGuard::enter();
     unsafe {
         if let Ok(enumerator) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) {
             if let Ok(device) = enumerator.GetDefaultAudioEndpoint(eRender, eConsole) {
@@ -100,6 +114,7 @@ pub fn toggle_master_mute() -> bool {
 }
 
 pub fn toggle_mic_mute() -> Option<bool> {
+    let _com = crate::clipboard::ComThreadGuard::enter();
     unsafe {
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
@@ -111,22 +126,40 @@ pub fn toggle_mic_mute() -> Option<bool> {
     }
 }
 
+fn is_on_battery_power() -> bool {
+    unsafe {
+        let mut sps = SYSTEM_POWER_STATUS::default();
+        GetSystemPowerStatus(&mut sps).is_ok() && sps.ACLineStatus == 0
+    }
+}
+
 pub fn get_screen_brightness() -> i32 {
+    let on_dc = is_on_battery_power();
     unsafe {
         let mut p_scheme: *mut GUID = ptr::null_mut();
         if PowerGetActiveScheme(None, &mut p_scheme).is_ok() && !p_scheme.is_null() {
             let scheme = *p_scheme;
             let _ = LocalFree(windows::Win32::Foundation::HLOCAL(p_scheme as *mut c_void));
             let mut val = 0u32;
-            if PowerReadACValueIndex(
-                None,
-                Some(&scheme),
-                Some(&GUID_SUB_VIDEO),
-                Some(&GUID_VIDEO_BRIGHTNESS),
-                &mut val,
-            )
-            .is_ok()
-            {
+            let ok = if on_dc {
+                PowerReadDCValueIndex(
+                    None,
+                    Some(&scheme),
+                    Some(&GUID_SUB_VIDEO),
+                    Some(&GUID_VIDEO_BRIGHTNESS),
+                    &mut val,
+                ) == ERROR_SUCCESS.0
+            } else {
+                PowerReadACValueIndex(
+                    None,
+                    Some(&scheme),
+                    Some(&GUID_SUB_VIDEO),
+                    Some(&GUID_VIDEO_BRIGHTNESS),
+                    &mut val,
+                )
+                .is_ok()
+            };
+            if ok {
                 return (val as i32).clamp(0, 100);
             }
         }
@@ -136,18 +169,29 @@ pub fn get_screen_brightness() -> i32 {
 
 pub fn set_screen_brightness(percent: i32) {
     let val = percent.clamp(0, 100) as u32;
+    let on_dc = is_on_battery_power();
     unsafe {
         let mut p_scheme: *mut GUID = ptr::null_mut();
         if PowerGetActiveScheme(None, &mut p_scheme).is_ok() && !p_scheme.is_null() {
             let scheme = *p_scheme;
             let _ = LocalFree(windows::Win32::Foundation::HLOCAL(p_scheme as *mut c_void));
-            let _ = PowerWriteACValueIndex(
-                None,
-                &scheme,
-                Some(&GUID_SUB_VIDEO),
-                Some(&GUID_VIDEO_BRIGHTNESS),
-                val,
-            );
+            if on_dc {
+                let _ = PowerWriteDCValueIndex(
+                    None,
+                    &scheme,
+                    Some(&GUID_SUB_VIDEO),
+                    Some(&GUID_VIDEO_BRIGHTNESS),
+                    val,
+                );
+            } else {
+                let _ = PowerWriteACValueIndex(
+                    None,
+                    &scheme,
+                    Some(&GUID_SUB_VIDEO),
+                    Some(&GUID_VIDEO_BRIGHTNESS),
+                    val,
+                );
+            }
             let _ = PowerSetActiveScheme(None, Some(&scheme));
         }
     }
@@ -202,16 +246,19 @@ pub fn toggle_windows_theme() -> Option<bool> {
         let _ = RegSetValueExW(hkey, w!("SystemUsesLightTheme"), 0, REG_DWORD, Some(&bytes));
         let _ = RegCloseKey(hkey);
 
-        let param = w!("ImmersiveColorSet");
-        let _ = SendMessageTimeoutW(
-            HWND_BROADCAST,
-            WM_SETTINGCHANGE,
-            WPARAM(0),
-            LPARAM(param.as_ptr() as isize),
-            SMTO_ABORTIFHUNG,
-            200,
-            None,
-        );
+        // Broadcast asynchronously so hung top-level windows never stall the UI thread!
+        std::thread::spawn(|| {
+            let param = w!("ImmersiveColorSet");
+            let _ = SendMessageTimeoutW(
+                HWND_BROADCAST,
+                WM_SETTINGCHANGE,
+                WPARAM(0),
+                LPARAM(param.as_ptr() as isize),
+                SMTO_ABORTIFHUNG,
+                200,
+                None,
+            );
+        });
         Some(next_light == 0)
     }
 }
@@ -322,6 +369,644 @@ pub fn decide_startup_sync(
     }
 }
 
+pub const STARTUP_TASK_NAME: &str = "CopyBoxAutoStart";
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const STARTUP_APPROVED_ENABLED_BYTES: [u8; 12] = [0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+/// Windows 10/11 `Explorer\StartupApproved\Run` binary convention:
+/// Even leading byte (`0x02`, `0x06`, ...) = enabled; odd leading byte (`0x03`, `0x07`, ...) = disabled.
+pub fn is_startup_approved_disabled(bytes: &[u8]) -> bool {
+    !bytes.is_empty() && (bytes[0] & 1) == 1
+}
+
+/// Checks whether `HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run\CopyBox`
+/// currently marks CopyBox as disabled in Windows Task Manager / Startup Apps.
+pub fn is_run_startup_approved_disabled() -> bool {
+    unsafe {
+        let subkey =
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run");
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey, 0, KEY_READ, &mut hkey).is_err() {
+            return false;
+        }
+        let mut reg_type = 0u32;
+        let mut byte_len = 0u32;
+        let q1 = RegQueryValueExW(
+            hkey,
+            w!("CopyBox"),
+            None,
+            Some(&mut reg_type as *mut u32 as *mut _),
+            None,
+            Some(&mut byte_len),
+        );
+        if q1.is_err() || byte_len == 0 || byte_len > 256 || reg_type != REG_BINARY.0 {
+            let _ = RegCloseKey(hkey);
+            return false;
+        }
+        let mut buf = vec![0u8; byte_len as usize];
+        let q2 = RegQueryValueExW(
+            hkey,
+            w!("CopyBox"),
+            None,
+            None,
+            Some(buf.as_mut_ptr()),
+            Some(&mut byte_len),
+        );
+        let _ = RegCloseKey(hkey);
+        q2.is_ok() && is_startup_approved_disabled(&buf)
+    }
+}
+
+/// Clears any Task Manager / optimizer `StartupApproved\Run` disable entry for CopyBox.
+/// When `enable == true`, resets an existing disabled value to the canonical enabled bytes (`02 00..`);
+/// when `enable == false`, deletes the entry cleanly so no stale disabled bit remains.
+pub fn reset_run_startup_approved(enable: bool) {
+    unsafe {
+        let subkey =
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run");
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey, 0, KEY_READ | KEY_WRITE, &mut hkey).is_err() {
+            return;
+        }
+        if enable {
+            let mut reg_type = 0u32;
+            let mut byte_len = 0u32;
+            let exists = RegQueryValueExW(
+                hkey,
+                w!("CopyBox"),
+                None,
+                Some(&mut reg_type as *mut u32 as *mut _),
+                None,
+                Some(&mut byte_len),
+            )
+            .is_ok();
+            if exists {
+                let _ = RegSetValueExW(
+                    hkey,
+                    w!("CopyBox"),
+                    0,
+                    REG_BINARY,
+                    Some(&STARTUP_APPROVED_ENABLED_BYTES),
+                );
+            }
+        } else {
+            let _ = RegDeleteValueW(hkey, w!("CopyBox"));
+        }
+        let _ = RegCloseKey(hkey);
+    }
+}
+
+fn query_reg_sz_value(root: HKEY, subkey: PCWSTR, value_name: &str, wow64_64: bool) -> Option<String> {
+    unsafe {
+        let mut hkey = HKEY::default();
+        let access = if wow64_64 {
+            KEY_READ | KEY_WOW64_64KEY
+        } else {
+            KEY_READ
+        };
+        if RegOpenKeyExW(root, subkey, 0, access, &mut hkey).is_err() {
+            return None;
+        }
+        let w_name: Vec<u16> = value_name.encode_utf16().chain(Some(0)).collect();
+        let mut reg_type = 0u32;
+        let mut byte_len = 0u32;
+        let q1 = RegQueryValueExW(
+            hkey,
+            PCWSTR(w_name.as_ptr()),
+            None,
+            Some(&mut reg_type as *mut u32 as *mut _),
+            None,
+            Some(&mut byte_len),
+        );
+        if q1.is_err() || byte_len == 0 || byte_len > 8192 || (reg_type != REG_SZ.0 && reg_type != 2) {
+            let _ = RegCloseKey(hkey);
+            return None;
+        }
+        let mut buf = vec![0u8; byte_len as usize];
+        let q2 = RegQueryValueExW(
+            hkey,
+            PCWSTR(w_name.as_ptr()),
+            None,
+            None,
+            Some(buf.as_mut_ptr()),
+            Some(&mut byte_len),
+        );
+        let _ = RegCloseKey(hkey);
+        if q2.is_err() {
+            return None;
+        }
+        let wide_len = (byte_len as usize) / 2;
+        let wide: Vec<u16> = (0..wide_len)
+            .map(|i| u16::from_le_bytes([buf[i * 2], buf[i * 2 + 1]]))
+            .collect();
+        let trimmed = match wide.iter().position(|&c| c == 0) {
+            Some(pos) => &wide[..pos],
+            None => &wide[..],
+        };
+        let s = String::from_utf16_lossy(trimmed).trim().to_string();
+        if s.is_empty() { None } else { Some(s) }
+    }
+}
+
+/// Checks if a compatibility flags string contains `RUNASADMIN` (as set by File Properties ->
+/// Compatibility -> "Run this program as an administrator").
+pub fn compat_flags_contain_runasadmin(flags: &str) -> bool {
+    flags
+        .split_whitespace()
+        .any(|tok| tok.eq_ignore_ascii_case("RUNASADMIN"))
+}
+
+/// Checks both HKCU and HKLM `AppCompatFlags\Layers` to detect whether Windows forces `exe` to
+/// require UAC elevation (which causes Explorer to silently skip BOTH `Run` and `shell:startup`!).
+pub fn has_runasadmin_compat_flag(exe: &Path) -> bool {
+    let raw = strip_verbatim_prefix(&exe.to_string_lossy()).to_string();
+    let subkey = w!(r"Software\Microsoft\Windows\CurrentVersion\AppCompatFlags\Layers");
+    for (root, wow64) in [
+        (HKEY_CURRENT_USER, false),
+        (HKEY_LOCAL_MACHINE, true),
+        (HKEY_LOCAL_MACHINE, false),
+    ] {
+        if let Some(flags) = query_reg_sz_value(root, subkey, &raw, wow64) {
+            if compat_flags_contain_runasadmin(&flags) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Validates canonical Windows SID syntax (`S-1-<auth>-<sub1>-...`, ASCII digits and hyphens only)
+/// before interpolating into Task Scheduler XML or CLI arguments.
+pub fn is_valid_windows_sid(s: &str) -> bool {
+    let t = s.trim();
+    if t.len() < 7 || t.len() > 128 || !t.starts_with("S-1-") {
+        return false;
+    }
+    let parts: Vec<&str> = t.split('-').collect();
+    if parts.len() < 4 {
+        return false;
+    }
+    parts[2..]
+        .iter()
+        .all(|p| !p.is_empty() && p.len() <= 20 && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Returns `true` when Windows UAC Split-Token is active (`TokenElevationTypeFull` or
+/// `TokenElevationTypeLimited`). Returns `false` when UAC is disabled or running under the
+/// built-in Administrator account (`TokenElevationTypeDefault`), where Explorer itself runs
+/// elevated and does NOT skip `HKCU\...\Run` or `shell:startup`.
+pub fn is_uac_split_token_active() -> bool {
+    static CACHED: OnceLock<bool> = OnceLock::new();
+    *CACHED.get_or_init(|| unsafe {
+        let mut h_tok = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut h_tok).is_err() {
+            return true;
+        }
+        let mut elev_type = TOKEN_ELEVATION_TYPE(0);
+        let mut ret_len = 0u32;
+        let ok = GetTokenInformation(
+            h_tok,
+            TokenElevationType,
+            Some(&mut elev_type as *mut TOKEN_ELEVATION_TYPE as *mut c_void),
+            size_of::<TOKEN_ELEVATION_TYPE>() as u32,
+            &mut ret_len,
+        )
+        .is_ok();
+        let _ = CloseHandle(h_tok);
+        if !ok {
+            return true;
+        }
+        elev_type != TokenElevationTypeDefault
+    })
+}
+
+/// Returns the current interactive Windows user's canonical SID string (e.g. `S-1-5-21-...`)
+/// using pure Win32 token queries (zero subprocess overhead).
+pub fn get_current_user_sid() -> Option<String> {
+    unsafe {
+        let mut h_tok = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut h_tok).is_err() {
+            return None;
+        }
+        let mut len = 0u32;
+        let _ = GetTokenInformation(h_tok, TokenUser, None, 0, &mut len);
+        if (len as usize) < size_of::<TOKEN_USER>() {
+            let _ = CloseHandle(h_tok);
+            return None;
+        }
+        let words = ((len as usize) + 7) / 8;
+        let mut buf = vec![0u64; words];
+        let ok = GetTokenInformation(
+            h_tok,
+            TokenUser,
+            Some(buf.as_mut_ptr() as *mut c_void),
+            (words * 8) as u32,
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(h_tok);
+        if !ok {
+            return None;
+        }
+        let tu = &*(buf.as_ptr() as *const TOKEN_USER);
+        let sid = tu.User.Sid;
+        if sid.0.is_null() {
+            return None;
+        }
+        let auth_ptr = GetSidIdentifierAuthority(sid);
+        let count_ptr = GetSidSubAuthorityCount(sid);
+        if auth_ptr.is_null() || count_ptr.is_null() {
+            return None;
+        }
+        let v = (*auth_ptr).Value;
+        let auth: u64 = ((v[0] as u64) << 40)
+            | ((v[1] as u64) << 32)
+            | ((v[2] as u64) << 24)
+            | ((v[3] as u64) << 16)
+            | ((v[4] as u64) << 8)
+            | (v[5] as u64);
+        let count = *count_ptr as u32;
+        let mut out = format!("S-1-{auth}");
+        for i in 0..count {
+            let sub = GetSidSubAuthority(sid, i);
+            if sub.is_null() {
+                return None;
+            }
+            out.push('-');
+            out.push_str(&(*sub).to_string());
+        }
+        Some(out)
+    }
+}
+
+fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 16);
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn xml_unescape(s: &str) -> String {
+    s.replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+/// Builds a canonical Windows Task Scheduler 1.2 XML definition for `\CopyBoxAutoStart`:
+/// - `LogonTrigger` scoped to `user_sid` with 2-second delay (avoids logon I/O & Explorer tray storm)
+/// - `DisallowStartIfOnBatteries = false` & `StopIfGoingOnBatteries = false` (works on laptops on DC!)
+/// - `ExecutionTimeLimit = PT0S` (never killed after 72 hours!)
+/// - Properly XML-escaped & quoted `<Command>` + `<WorkingDirectory>` for spaces & CJK paths.
+pub fn build_startup_task_xml(user_sid: &str, exe: &Path, highest_available: bool) -> String {
+    let clean_exe = strip_verbatim_prefix(&exe.to_string_lossy()).to_string();
+    let work_dir = Path::new(&clean_exe)
+        .parent()
+        .map(|p| strip_verbatim_prefix(&p.to_string_lossy()).to_string())
+        .unwrap_or_default();
+    let quoted_cmd = format!("\"{clean_exe}\"");
+    let run_level = if highest_available {
+        "HighestAvailable"
+    } else {
+        "LeastPrivilege"
+    };
+    let sid_esc = xml_escape(user_sid.trim());
+    let cmd_esc = xml_escape(&quoted_cmd);
+    let dir_esc = xml_escape(&work_dir);
+
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n\
+<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n\
+  <RegistrationInfo>\r\n\
+    <Description>CopyBox Auto Start on Windows Logon</Description>\r\n\
+  </RegistrationInfo>\r\n\
+  <Triggers>\r\n\
+    <LogonTrigger>\r\n\
+      <Enabled>true</Enabled>\r\n\
+      <UserId>{sid_esc}</UserId>\r\n\
+      <Delay>PT2S</Delay>\r\n\
+    </LogonTrigger>\r\n\
+  </Triggers>\r\n\
+  <Principals>\r\n\
+    <Principal id=\"Author\">\r\n\
+      <UserId>{sid_esc}</UserId>\r\n\
+      <LogonType>InteractiveToken</LogonType>\r\n\
+      <RunLevel>{run_level}</RunLevel>\r\n\
+    </Principal>\r\n\
+  </Principals>\r\n\
+  <Settings>\r\n\
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n\
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n\
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n\
+    <AllowHardTerminate>false</AllowHardTerminate>\r\n\
+    <StartWhenAvailable>true</StartWhenAvailable>\r\n\
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\r\n\
+    <IdleSettings>\r\n\
+      <StopOnIdleEnd>false</StopOnIdleEnd>\r\n\
+      <RestartOnIdle>false</RestartOnIdle>\r\n\
+    </IdleSettings>\r\n\
+    <AllowStartOnDemand>true</AllowStartOnDemand>\r\n\
+    <Enabled>true</Enabled>\r\n\
+    <Hidden>false</Hidden>\r\n\
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>\r\n\
+    <WakeToRun>false</WakeToRun>\r\n\
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n\
+    <Priority>7</Priority>\r\n\
+  </Settings>\r\n\
+  <Actions Context=\"Author\">\r\n\
+    <Exec>\r\n\
+      <Command>{cmd_esc}</Command>\r\n\
+      <Arguments>--silent</Arguments>\r\n\
+      <WorkingDirectory>{dir_esc}</WorkingDirectory>\r\n\
+    </Exec>\r\n\
+  </Actions>\r\n\
+</Task>\r\n"
+    )
+}
+
+fn extract_xml_tag_value<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = xml.find(&open)? + open.len();
+    let end = xml[start..].find(&close)?;
+    Some(xml[start..start + end].trim())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartupTaskInfo {
+    pub exe_path: String,
+    pub highest_available: bool,
+    pub enabled: bool,
+}
+
+/// Parses `<Command>`, `<RunLevel>`, and `<Settings><Enabled>` from `schtasks /Query /XML` output.
+pub fn parse_startup_task_xml(xml: &str) -> Option<StartupTaskInfo> {
+    let raw_cmd = extract_xml_tag_value(xml, "Command")?;
+    let unescaped = xml_unescape(raw_cmd);
+    let exe_path = parse_startup_exe_path(&unescaped)?;
+    let highest_available = extract_xml_tag_value(xml, "RunLevel")
+        .map(|v| v.eq_ignore_ascii_case("HighestAvailable"))
+        .unwrap_or(false);
+    let enabled = xml
+        .find("<Settings>")
+        .and_then(|pos| extract_xml_tag_value(&xml[pos..], "Enabled"))
+        .map(|v| !v.eq_ignore_ascii_case("false"))
+        .unwrap_or(true);
+    Some(StartupTaskInfo {
+        exe_path,
+        highest_available,
+        enabled,
+    })
+}
+
+fn schtasks_exe_path() -> PathBuf {
+    let sys_root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    sys_root.join("System32").join("schtasks.exe")
+}
+
+/// Fast (<0.05ms, zero-process-spawn) check whether `\CopyBoxAutoStart` exists in Task Scheduler registry cache.
+/// Returns `Some(false)` when definitely absent, `Some(true)` when present, or `None` if inaccessible.
+fn startup_task_cache_exists() -> Option<bool> {
+    unsafe {
+        let subkey = w!(
+            r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\TaskCache\Tree\CopyBoxAutoStart"
+        );
+        let mut hkey = HKEY::default();
+        let err = RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            subkey,
+            0,
+            KEY_READ | KEY_WOW64_64KEY,
+            &mut hkey,
+        );
+        if err == ERROR_SUCCESS {
+            let _ = RegCloseKey(hkey);
+            Some(true)
+        } else if err == ERROR_FILE_NOT_FOUND {
+            Some(false)
+        } else {
+            None
+        }
+    }
+}
+
+fn decode_schtasks_output(bytes: &[u8]) -> String {
+    if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StartupTaskProbe {
+    Absent,
+    Present(StartupTaskInfo),
+    /// Task exists in `TaskCache\Tree\CopyBoxAutoStart`, but current non-elevated token could not
+    /// read its XML (never treat as Absent or overwrite `HKCU\...\Run`!).
+    PresentUnreadable,
+}
+
+fn startup_task_xml_file_path() -> PathBuf {
+    let sys_root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    sys_root.join("System32").join("Tasks").join(STARTUP_TASK_NAME)
+}
+
+/// Probes `\CopyBoxAutoStart` with 0.1ms direct XML read first (zero subprocess!), falling back
+/// to `schtasks.exe /Query /XML`, and preserving `PresentUnreadable` if ACL blocks non-admin reads.
+pub fn probe_startup_task() -> StartupTaskProbe {
+    let cache = startup_task_cache_exists();
+    if cache == Some(false) {
+        return StartupTaskProbe::Absent;
+    }
+    // 1. Fast path (~0.1ms, zero subprocess): Task Scheduler grants the `<Principal><UserId>` SID
+    //    `(R)` permission on `%SystemRoot%\System32\Tasks\CopyBoxAutoStart` directly.
+    if let Ok(bytes) = std::fs::read(startup_task_xml_file_path()) {
+        let xml = decode_schtasks_output(&bytes);
+        if let Some(info) = parse_startup_task_xml(&xml) {
+            return StartupTaskProbe::Present(info);
+        }
+    }
+    // 2. Fallback to `schtasks.exe /Query /TN CopyBoxAutoStart /XML`
+    if let Ok(out) = Command::new(schtasks_exe_path())
+        .args(["/Query", "/TN", STARTUP_TASK_NAME, "/XML"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    {
+        if out.status.success() {
+            let xml = decode_schtasks_output(&out.stdout);
+            if let Some(info) = parse_startup_task_xml(&xml) {
+                return StartupTaskProbe::Present(info);
+            }
+        }
+    }
+    if cache == Some(true) {
+        StartupTaskProbe::PresentUnreadable
+    } else {
+        StartupTaskProbe::Absent
+    }
+}
+
+/// Queries the `\CopyBoxAutoStart` Windows Scheduled Task if registered and readable.
+pub fn get_startup_task_info() -> Option<StartupTaskInfo> {
+    match probe_startup_task() {
+        StartupTaskProbe::Present(info) => Some(info),
+        _ => None,
+    }
+}
+
+/// Directly registers `\CopyBoxAutoStart` using `schtasks.exe /Create /XML /F` (zero console flash).
+/// Succeeds immediately when running with Administrator privileges (or permitted accounts).
+pub fn install_startup_task_direct(
+    user_sid: &str,
+    exe: &Path,
+    highest_available: bool,
+) -> bool {
+    let sid = user_sid.trim();
+    if !is_valid_windows_sid(sid) {
+        return false;
+    }
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let xml = build_startup_task_xml(sid, exe, highest_available);
+    let tmp = std::env::temp_dir().join(format!(
+        "copybox_task_{}_{}.xml",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut utf16_bytes = Vec::with_capacity(2 + xml.len() * 2);
+    utf16_bytes.extend_from_slice(&[0xFF, 0xFE]); // UTF-16LE BOM required by Task Scheduler XML
+    for u in xml.encode_utf16() {
+        utf16_bytes.extend_from_slice(&u.to_le_bytes());
+    }
+    if std::fs::write(&tmp, &utf16_bytes).is_err() {
+        return false;
+    }
+    let ok = Command::new(schtasks_exe_path())
+        .args(["/Create", "/TN", STARTUP_TASK_NAME, "/XML"])
+        .arg(&tmp)
+        .arg("/F")
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    let _ = std::fs::remove_file(&tmp);
+    ok
+}
+
+/// Directly deletes `\CopyBoxAutoStart` from Task Scheduler. Returns `true` if deleted or already absent.
+pub fn remove_startup_task_direct() -> bool {
+    if startup_task_cache_exists() == Some(false) {
+        return true;
+    }
+    let out = Command::new(schtasks_exe_path())
+        .args(["/Delete", "/TN", STARTUP_TASK_NAME, "/F"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+    match out {
+        Ok(o) if o.status.success() => true,
+        _ => startup_task_cache_exists() == Some(false),
+    }
+}
+
+fn run_self_elevated_and_wait(parent_hwnd: HWND, args: &str) -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let clean = strip_verbatim_prefix(&exe.to_string_lossy()).to_string();
+    let w_exe: Vec<u16> = clean.encode_utf16().chain(Some(0)).collect();
+    let w_args: Vec<u16> = args.encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        let mut sei = SHELLEXECUTEINFOW {
+            cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOCLOSEPROCESS,
+            hwnd: parent_hwnd,
+            lpVerb: w!("runas"),
+            lpFile: PCWSTR(w_exe.as_ptr()),
+            lpParameters: PCWSTR(w_args.as_ptr()),
+            lpDirectory: PCWSTR::null(),
+            nShow: SW_HIDE.0,
+            ..Default::default()
+        };
+        if ShellExecuteExW(&mut sei).is_err() {
+            return false;
+        }
+        if sei.hProcess.0.is_null() {
+            return false;
+        }
+        let wait = WaitForSingleObject(sei.hProcess, 15_000);
+        let mut code = 1u32;
+        let ok = wait == WAIT_OBJECT_0
+            && GetExitCodeProcess(sei.hProcess, &mut code).is_ok()
+            && code == 0;
+        let _ = CloseHandle(sei.hProcess);
+        ok
+    }
+}
+
+/// Installs `\CopyBoxAutoStart` (for current user SID and current exe).
+/// Runs directly if already elevated; otherwise triggers a single one-shot UAC helper invocation of
+/// `CopyBox.exe --install-startup-task` (passing the original user's SID!) and cleans up `Run\CopyBox`.
+pub fn enable_task_scheduler_startup_for(parent_hwnd: HWND, highest_available: bool) -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let Some(sid) = get_current_user_sid() else {
+        return false;
+    };
+    let ok = if install_startup_task_direct(&sid, &exe, highest_available) {
+        true
+    } else if !is_current_process_elevated() {
+        let mut args = format!("--install-startup-task --user-sid {sid}");
+        if highest_available {
+            args.push_str(" --elevated");
+        }
+        run_self_elevated_and_wait(parent_hwnd, &args)
+    } else {
+        false
+    };
+    if ok {
+        // Remove Registry Run entry to prevent duplicate startup launches
+        let _ = set_registry_run_startup(false);
+        reset_run_startup_approved(false);
+    }
+    ok
+}
+
+pub fn enable_task_scheduler_startup(highest_available: bool) -> bool {
+    enable_task_scheduler_startup_for(HWND::default(), highest_available)
+}
+
+/// Removes `\CopyBoxAutoStart` if present, falling back to a one-shot UAC helper if access is denied.
+pub fn disable_task_scheduler_startup_for(parent_hwnd: HWND, allow_uac_prompt: bool) -> bool {
+    if remove_startup_task_direct() {
+        return true;
+    }
+    if allow_uac_prompt && !is_current_process_elevated() {
+        return run_self_elevated_and_wait(parent_hwnd, "--remove-startup-task");
+    }
+    false
+}
+
+pub fn disable_task_scheduler_startup(allow_uac_prompt: bool) -> bool {
+    disable_task_scheduler_startup_for(HWND::default(), allow_uac_prompt)
+}
+
 pub fn get_start_with_windows_command() -> Option<String> {
     unsafe {
         let subkey = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
@@ -369,7 +1054,7 @@ pub fn get_start_with_windows_command() -> Option<String> {
     }
 }
 
-pub fn set_start_with_windows(enable: bool) -> bool {
+pub fn set_registry_run_startup(enable: bool) -> bool {
     unsafe {
         let subkey = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
         let mut hkey = HKEY::default();
@@ -402,16 +1087,328 @@ pub fn set_start_with_windows(enable: bool) -> bool {
             true
         };
         let _ = RegCloseKey(hkey);
+        if ok {
+            reset_run_startup_approved(enable);
+        }
         ok
     }
 }
 
-/// Automatically repairs the Windows `Run\CopyBox` startup path when the portable app was moved
-/// from Folder A to Folder B. Returns the reconciled `start_with_windows` boolean for settings.
+/// Switches autostart back to standard `HKCU\...\Run` registry mode and cleans up any Scheduled Task.
+/// Short-circuits without touching `Run` if task removal fails or UAC is cancelled (prevents dual launch!).
+pub fn switch_startup_to_registry_for(parent_hwnd: HWND) -> bool {
+    if !disable_task_scheduler_startup_for(parent_hwnd, true) {
+        return false;
+    }
+    set_registry_run_startup(true)
+}
+
+pub fn switch_startup_to_registry() -> bool {
+    switch_startup_to_registry_for(HWND::default())
+}
+
+/// Enables or disables Windows autostart across both Registry (`Run` + `StartupApproved`) and
+/// Windows Task Scheduler (`\CopyBoxAutoStart`):
+/// - Only automatically chooses `HighestAvailable` Task Scheduler when `RUNASADMIN` compat flag is
+///   set under UAC Split-Token (or when a Scheduled Task is already active), so temporarily clicking
+///   "Restart as Admin" never hijacks normal Medium-integrity autostart and breaks Drag & Drop!
+/// - When enabling in standard mode, writes `Run\CopyBox`, clears any `StartupApproved\Run` disabled
+///   bit, and verifies read-back so antivirus blocks are detected immediately.
+/// - When disabling, removes `\CopyBoxAutoStart` FIRST (aborting cleanly if UAC is cancelled) before
+///   deleting `Run\CopyBox` and `StartupApproved\Run\CopyBox`.
+pub fn set_start_with_windows_for(parent_hwnd: HWND, enable: bool) -> bool {
+    if enable {
+        let cur_exe = std::env::current_exe().ok();
+        let has_compat_admin = cur_exe
+            .as_deref()
+            .map(has_runasadmin_compat_flag)
+            .unwrap_or(false);
+        let uac_split = is_uac_split_token_active();
+        let task_probe = probe_startup_task();
+
+        if uac_split && has_compat_admin {
+            if enable_task_scheduler_startup_for(parent_hwnd, true) {
+                return true;
+            }
+        } else {
+            match task_probe {
+                StartupTaskProbe::Present(task) => {
+                    if enable_task_scheduler_startup_for(
+                        parent_hwnd,
+                        task.highest_available || (uac_split && has_compat_admin),
+                    ) {
+                        return true;
+                    }
+                    return false;
+                }
+                StartupTaskProbe::PresentUnreadable => {
+                    if enable_task_scheduler_startup_for(parent_hwnd, uac_split && has_compat_admin)
+                    {
+                        return true;
+                    }
+                    return false;
+                }
+                StartupTaskProbe::Absent => {}
+            }
+        }
+
+        // Standard HKCU\...\Run path + clear any StartupApproved disable bit + read-back verification
+        if !set_registry_run_startup(true) {
+            return false;
+        }
+        if let Some(exe) = cur_exe {
+            let cur_key = normalize_win_path_key(&exe.to_string_lossy());
+            let verified = get_start_with_windows_command()
+                .and_then(|c| parse_startup_exe_path(&c))
+                .map(|p| normalize_win_path_key(&p) == cur_key)
+                .unwrap_or(false);
+            if !verified {
+                return false;
+            }
+        }
+        true
+    } else {
+        // Delete Scheduled Task first so cancelling UAC does not leave half-deleted state!
+        if !disable_task_scheduler_startup_for(parent_hwnd, true) {
+            return false;
+        }
+        set_registry_run_startup(false)
+    }
+}
+
+pub fn set_start_with_windows(enable: bool) -> bool {
+    set_start_with_windows_for(HWND::default(), enable)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartupHealth {
+    /// Autostart is off in settings and nothing active targets this executable.
+    Disabled,
+    /// Healthy Task Scheduler logon trigger (`highest_available = true` supports Admin without UAC).
+    TaskSchedulerOk { highest_available: bool },
+    /// Healthy `HKCU\...\Run` entry and not disabled in `StartupApproved\Run`.
+    RegistryRunOk,
+    /// `Run` entry exists, but Windows Task Manager / optimizer marked `StartupApproved\Run` disabled!
+    BlockedByStartupApproved,
+    /// Executable has `RUNASADMIN` compat flag under UAC Split-Token while using Registry `Run`
+    /// (or a `LeastPrivilege` task) — Windows Explorer silently skips it at logon!
+    BlockedByRunAsAdmin,
+    /// Registered path points to a different location or Scheduled Task is disabled.
+    PathMismatchOrTaskDisabled,
+    /// Settings expects autostart ON, but neither Registry nor Task Scheduler has an active entry
+    /// (e.g. blocked by security software).
+    NotRegistered,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartupDiagnostics {
+    pub health: StartupHealth,
+    pub is_task_scheduler: bool,
+    pub task_highest: bool,
+    pub has_runasadmin_compat: bool,
+    pub startup_approved_disabled: bool,
+}
+
+impl Default for StartupDiagnostics {
+    fn default() -> Self {
+        Self {
+            health: StartupHealth::Disabled,
+            is_task_scheduler: false,
+            task_highest: false,
+            has_runasadmin_compat: false,
+            startup_approved_disabled: false,
+        }
+    }
+}
+
+/// Pure classifier for startup diagnostics (fully unit-testable without mutating Windows state).
+/// Respects UAC Split-Token (`uac_split_token`), `PresentUnreadable` ACL edge cases, and multi-copy
+/// isolation (never warns about another intact copy's path when `setting_enabled == false`).
+pub fn evaluate_startup_diagnostics(
+    setting_enabled: bool,
+    current_exe: &Path,
+    task_probe: &StartupTaskProbe,
+    reg_raw: Option<&str>,
+    startup_approved_disabled: bool,
+    has_runasadmin_compat: bool,
+    uac_split_token: bool,
+) -> StartupDiagnostics {
+    let cur_key = normalize_win_path_key(&current_exe.to_string_lossy());
+    let runas_blocks_explorer = uac_split_token && has_runasadmin_compat;
+
+    match task_probe {
+        StartupTaskProbe::Present(t) => {
+            let matches = normalize_win_path_key(&t.exe_path) == cur_key;
+            if !setting_enabled && !matches {
+                // Another installation owns the scheduled task; this copy has autostart OFF.
+                return StartupDiagnostics {
+                    health: StartupHealth::Disabled,
+                    is_task_scheduler: false,
+                    task_highest: false,
+                    has_runasadmin_compat,
+                    startup_approved_disabled,
+                };
+            }
+            let health = if !t.enabled || !matches {
+                StartupHealth::PathMismatchOrTaskDisabled
+            } else if runas_blocks_explorer && !t.highest_available {
+                StartupHealth::BlockedByRunAsAdmin
+            } else {
+                StartupHealth::TaskSchedulerOk {
+                    highest_available: t.highest_available,
+                }
+            };
+            return StartupDiagnostics {
+                health,
+                is_task_scheduler: true,
+                task_highest: t.highest_available,
+                has_runasadmin_compat,
+                startup_approved_disabled,
+            };
+        }
+        StartupTaskProbe::PresentUnreadable => {
+            if !setting_enabled {
+                return StartupDiagnostics {
+                    health: StartupHealth::Disabled,
+                    is_task_scheduler: false,
+                    task_highest: false,
+                    has_runasadmin_compat,
+                    startup_approved_disabled,
+                };
+            }
+            return StartupDiagnostics {
+                health: StartupHealth::TaskSchedulerOk {
+                    highest_available: has_runasadmin_compat,
+                },
+                is_task_scheduler: true,
+                task_highest: has_runasadmin_compat,
+                has_runasadmin_compat,
+                startup_approved_disabled,
+            };
+        }
+        StartupTaskProbe::Absent => {}
+    }
+
+    let reg_exe = reg_raw.and_then(parse_startup_exe_path);
+    let reg_matches = reg_exe
+        .as_deref()
+        .map(|p| normalize_win_path_key(p) == cur_key)
+        .unwrap_or(false);
+
+    if !setting_enabled && !reg_matches {
+        // Autostart is OFF for this copy (either unregistered or owned by another intact copy).
+        return StartupDiagnostics {
+            health: StartupHealth::Disabled,
+            is_task_scheduler: false,
+            task_highest: false,
+            has_runasadmin_compat,
+            startup_approved_disabled,
+        };
+    }
+
+    let health = if reg_exe.is_none() {
+        StartupHealth::NotRegistered
+    } else if !reg_matches {
+        StartupHealth::PathMismatchOrTaskDisabled
+    } else if startup_approved_disabled {
+        StartupHealth::BlockedByStartupApproved
+    } else if runas_blocks_explorer {
+        StartupHealth::BlockedByRunAsAdmin
+    } else {
+        StartupHealth::RegistryRunOk
+    };
+
+    StartupDiagnostics {
+        health,
+        is_task_scheduler: false,
+        task_highest: false,
+        has_runasadmin_compat,
+        startup_approved_disabled,
+    }
+}
+
+/// Inspects live Windows Registry, `StartupApproved\Run`, `AppCompatFlags\Layers`, and Task Scheduler
+/// to report the true effective autostart state for the Settings UI.
+pub fn diagnose_startup_status(setting_enabled: bool) -> StartupDiagnostics {
+    let Ok(cur_exe) = std::env::current_exe() else {
+        return StartupDiagnostics::default();
+    };
+    let task_probe = probe_startup_task();
+    let reg_raw = get_start_with_windows_command();
+    let approved_disabled = is_run_startup_approved_disabled();
+    let compat_admin = has_runasadmin_compat_flag(&cur_exe);
+    let uac_split = is_uac_split_token_active();
+    evaluate_startup_diagnostics(
+        setting_enabled,
+        &cur_exe,
+        &task_probe,
+        reg_raw.as_deref(),
+        approved_disabled,
+        compat_admin,
+        uac_split,
+    )
+}
+
+/// Automatically repairs Windows autostart (both `Run\CopyBox` + `StartupApproved\Run` and
+/// `\CopyBoxAutoStart` Task Scheduler) when the portable app was moved from Folder A to Folder B,
+/// or when Task Manager / optimizer silently disabled `StartupApproved\Run`, or when `RUNASADMIN`
+/// compat flag is set under UAC Split-Token while elevated.
+/// Never hijacks normal Medium-integrity autostart during a temporary "Restart as Admin" session!
 pub fn reconcile_start_with_windows_on_startup(setting_enabled: bool) -> bool {
     let Ok(cur_exe) = std::env::current_exe() else {
         return setting_enabled;
     };
+    let cur_key = normalize_win_path_key(&cur_exe.to_string_lossy());
+    let elevated = is_current_process_elevated();
+    let compat_admin = has_runasadmin_compat_flag(&cur_exe);
+    let uac_split = is_uac_split_token_active();
+
+    // 1. Reconcile Task Scheduler first if `\CopyBoxAutoStart` exists
+    match probe_startup_task() {
+        StartupTaskProbe::Present(task) => {
+            let task_matches = normalize_win_path_key(&task.exe_path) == cur_key;
+            let task_exe_exists = Path::new(strip_verbatim_prefix(&task.exe_path)).exists();
+            if setting_enabled {
+                let need_upgrade_highest = uac_split && compat_admin && !task.highest_available;
+                if (!task_matches || !task.enabled || need_upgrade_highest) && elevated {
+                    let _ = enable_task_scheduler_startup(
+                        task.highest_available || (uac_split && compat_admin),
+                    );
+                } else if task_matches && get_start_with_windows_command().is_some() {
+                    // Clean stale duplicate Registry Run entry
+                    let _ = set_registry_run_startup(false);
+                }
+                return true;
+            } else if task_matches {
+                return true;
+            } else if !task_exe_exists {
+                if elevated {
+                    let _ = enable_task_scheduler_startup(
+                        task.highest_available || (uac_split && compat_admin),
+                    );
+                }
+                return true;
+            } else {
+                return false;
+            }
+        }
+        StartupTaskProbe::PresentUnreadable => {
+            // Task Scheduler entry exists; never duplicate into `HKCU\...\Run`!
+            return setting_enabled;
+        }
+        StartupTaskProbe::Absent => {}
+    }
+
+    // 2. Only auto-upgrade Registry Run -> Task Scheduler when `RUNASADMIN` compat flag is actively
+    //    set under UAC Split-Token AND we are already elevated (zero UAC prompt, fixes Explorer skip
+    //    without breaking normal users who temporarily clicked "Restart as Admin" once!).
+    if setting_enabled && elevated && uac_split && compat_admin {
+        if enable_task_scheduler_startup(true) {
+            return true;
+        }
+    }
+
+    // 3. Reconcile standard HKCU\...\Run + StartupApproved\Run
     let reg_raw = get_start_with_windows_command();
     let reg_exe_exists = reg_raw
         .as_deref()
@@ -420,10 +1417,20 @@ pub fn reconcile_start_with_windows_on_startup(setting_enabled: bool) -> bool {
         .unwrap_or(false);
 
     match decide_startup_sync(setting_enabled, reg_raw.as_deref(), reg_exe_exists, &cur_exe) {
-        StartupSyncDecision::KeepAsIs => setting_enabled,
-        StartupSyncDecision::SetSettingTrueOnly => true,
+        StartupSyncDecision::KeepAsIs => {
+            if setting_enabled && is_run_startup_approved_disabled() {
+                reset_run_startup_approved(true);
+            }
+            setting_enabled
+        }
+        StartupSyncDecision::SetSettingTrueOnly => {
+            if is_run_startup_approved_disabled() {
+                reset_run_startup_approved(true);
+            }
+            true
+        }
         StartupSyncDecision::WriteCurrentExe { set_setting_true } => {
-            let wrote = set_start_with_windows(true);
+            let wrote = set_registry_run_startup(true);
             if set_setting_true {
                 wrote || setting_enabled
             } else {
@@ -510,7 +1517,7 @@ pub fn execute_custom_action(action: &CustomActionItem) -> bool {
         } else {
             PCWSTR(w_args.as_ptr())
         };
-        let _ = ShellExecuteW(
+        let res = ShellExecuteW(
             HWND::default(),
             w!("open"),
             PCWSTR(w_target.as_ptr()),
@@ -518,8 +1525,8 @@ pub fn execute_custom_action(action: &CustomActionItem) -> bool {
             None,
             SW_SHOWNORMAL,
         );
+        (res.0 as isize) > 32
     }
-    false
 }
 
 fn split_command_args(raw: &str) -> (String, String) {
@@ -835,6 +1842,7 @@ fn enumerate_windows_lan_candidates() -> Vec<LanAdapterCandidate> {
     let mut out = Vec::new();
     let mut buf_len: u32 = 16 * 1024;
     let mut aligned_buf: Vec<u64> = Vec::new();
+    let mut succeeded = false;
     for _ in 0..3 {
         let words = ((buf_len as usize) + 7) / 8;
         aligned_buf.resize(words.max(1), 0);
@@ -848,13 +1856,14 @@ fn enumerate_windows_lan_candidates() -> Vec<LanAdapterCandidate> {
             )
         };
         if rc == ERROR_SUCCESS.0 {
+            succeeded = true;
             break;
         }
         if rc != ERROR_BUFFER_OVERFLOW.0 {
             return out;
         }
     }
-    if aligned_buf.is_empty() {
+    if !succeeded || aligned_buf.is_empty() {
         return out;
     }
 
@@ -953,18 +1962,21 @@ const SECURITY_MANDATORY_HIGH_RID: u32 = 0x3000;
 unsafe fn query_token_integrity_rid(h_tok: HANDLE) -> Option<u32> {
     let mut len = 0u32;
     let _ = GetTokenInformation(h_tok, TokenIntegrityLevel, None, 0, &mut len);
-    if len == 0 {
+    if (len as usize) < size_of::<TOKEN_MANDATORY_LABEL>() {
         return None;
     }
-    let mut buf = vec![0u8; len as usize];
+    let words = ((len as usize) + 7) / 8;
+    let mut buf = vec![0u64; words];
+    let buf_bytes = (words * 8) as u32;
     if GetTokenInformation(
         h_tok,
         TokenIntegrityLevel,
         Some(buf.as_mut_ptr() as *mut c_void),
-        len,
+        buf_bytes,
         &mut len,
     )
     .is_err()
+        || (len as usize) < size_of::<TOKEN_MANDATORY_LABEL>()
     {
         return None;
     }
@@ -984,9 +1996,10 @@ unsafe fn query_token_integrity_rid(h_tok: HANDLE) -> Option<u32> {
     Some(*rid_ptr)
 }
 
-/// Returns the Mandatory Integrity Level RID for the current process (e.g. 0x2000 Medium, 0x3000 High).
+/// Returns the Mandatory Integrity Level RID for the current process (cached once per process).
 pub fn get_current_process_integrity_rid() -> u32 {
-    unsafe {
+    static CACHED_RID: OnceLock<u32> = OnceLock::new();
+    *CACHED_RID.get_or_init(|| unsafe {
         let mut h_tok = HANDLE::default();
         if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut h_tok).is_ok() {
             let rid = query_token_integrity_rid(h_tok);
@@ -995,8 +2008,8 @@ pub fn get_current_process_integrity_rid() -> u32 {
                 return v;
             }
         }
-    }
-    SECURITY_MANDATORY_MEDIUM_RID
+        SECURITY_MANDATORY_MEDIUM_RID
+    })
 }
 
 /// Returns true when CopyBox itself is running with High/Administrator integrity (RID >= 0x3000).
@@ -1053,11 +2066,9 @@ pub fn check_window_uipi_mismatch(target_hwnd: HWND) -> UipiMismatch {
     let self_rid = get_current_process_integrity_rid();
     match get_process_integrity_rid(target_pid) {
         Ok(target_rid) => {
-            if self_rid < SECURITY_MANDATORY_HIGH_RID && target_rid >= SECURITY_MANDATORY_HIGH_RID {
+            if target_rid > self_rid && target_rid >= SECURITY_MANDATORY_HIGH_RID {
                 UipiMismatch::TargetHigher
-            } else if self_rid >= SECURITY_MANDATORY_HIGH_RID
-                && target_rid < SECURITY_MANDATORY_HIGH_RID
-            {
+            } else if self_rid >= SECURITY_MANDATORY_HIGH_RID && self_rid > target_rid {
                 UipiMismatch::SelfHigher
             } else {
                 UipiMismatch::None

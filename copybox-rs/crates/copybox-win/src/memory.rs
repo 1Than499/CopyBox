@@ -84,6 +84,20 @@ pub fn get_private_working_set_bytes() -> u64 {
             return vm.private_working_set_size as u64;
         }
 
+        // Legacy Win10 (e.g. LTSC 2019 / 17763) fallback: retry with standard PROCESS_MEMORY_COUNTERS_EX size
+        // (excluding the 2 Win11/20H1 fields) so memory usage never reports 0.0 MB on older builds.
+        let legacy_cb = (size_of::<ProcessMemoryCountersEx2>() - size_of::<usize>() * 2) as u32;
+        let mut legacy_pmc: ProcessMemoryCountersEx2 = zeroed();
+        legacy_pmc.cb = legacy_cb;
+        if GetProcessMemoryInfo(hproc, &mut legacy_pmc, legacy_cb).as_bool() {
+            if legacy_pmc.private_usage > 0 {
+                return legacy_pmc.private_usage as u64;
+            }
+            if legacy_pmc.working_set_size > 0 {
+                return legacy_pmc.working_set_size as u64;
+            }
+        }
+
         pmc.working_set_size as u64
     }
 }

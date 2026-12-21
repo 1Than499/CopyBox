@@ -2,10 +2,11 @@ use std::collections::HashMap;
 use std::mem::{size_of, ManuallyDrop};
 use std::path::Path;
 use std::ptr;
+use std::time::{Duration, Instant};
 
 use copybox_core::theme::Rgba;
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
+use windows::Win32::Foundation::{BOOL, COLORREF, HWND, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
     D2D_SIZE_U,
@@ -296,14 +297,136 @@ impl GfxContext {
             let wide: Vec<u16> = text.encode_utf16().collect();
             if let Ok(layout) = self
                 .dwrite
-                .CreateTextLayout(&wide, self.format(role), 2000.0, 40.0)
+                .CreateTextLayout(&wide, self.format(role), 100_000.0, 40.0)
             {
+                let _ = layout.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                let no_trim = DWRITE_TRIMMING {
+                    granularity: DWRITE_TRIMMING_GRANULARITY_NONE,
+                    delimiter: 0,
+                    delimiterCount: 0,
+                };
+                let _ = layout.SetTrimming(&no_trim, None);
                 let mut metrics = Default::default();
                 if layout.GetMetrics(&mut metrics).is_ok() {
                     return metrics.widthIncludingTrailingWhitespace;
                 }
             }
             text.chars().count() as f32 * 8.0
+        }
+    }
+
+    /// Creates a DirectWrite text layout matching `draw_text_input(..., multiline=true)` so
+    /// soft-wrapped text rendering, range selection highlights, caret positioning, and mouse
+    /// `HitTestPoint` stay 100% pixel-aligned across CJK, ASCII, and surrogate-pair Emoji.
+    pub fn create_text_input_multiline_layout(
+        &self,
+        text: &str,
+        role: FontRole,
+        max_w: f32,
+    ) -> Option<IDWriteTextLayout> {
+        let fmt = self.format(role);
+        unsafe {
+            let wide: Vec<u16> = text.encode_utf16().collect();
+            let layout = self
+                .dwrite
+                .CreateTextLayout(&wide, fmt, max_w.max(24.0), 100_000.0)
+                .ok()?;
+            let _ = layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            let _ = layout.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+            let _ = layout.SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK);
+            let no_trim = DWRITE_TRIMMING {
+                granularity: DWRITE_TRIMMING_GRANULARITY_NONE,
+                delimiter: 0,
+                delimiterCount: 0,
+            };
+            let _ = layout.SetTrimming(&no_trim, None);
+            Some(layout)
+        }
+    }
+
+    /// Returns `(x, y, height)` relative to the layout origin for `char_idx` using DirectWrite
+    /// `HitTestTextPosition`, accurately tracking soft-wrapped lines and UTF-16 surrogate pairs.
+    pub fn caret_pos_in_layout(
+        layout: &IDWriteTextLayout,
+        text: &str,
+        char_idx: usize,
+    ) -> Option<(f32, f32, f32)> {
+        let u16_pos: u32 = text
+            .chars()
+            .take(char_idx)
+            .map(|c| c.len_utf16() as u32)
+            .sum();
+        let mut cx = 0.0f32;
+        let mut cy = 0.0f32;
+        let mut hm = DWRITE_HIT_TEST_METRICS::default();
+        unsafe {
+            layout
+                .HitTestTextPosition(u16_pos, false, &mut cx, &mut cy, &mut hm)
+                .ok()?;
+        }
+        Some((cx, cy, hm.height))
+    }
+
+    /// Maps a local DIP coordinate inside a `draw_text_input` box to the exact UTF-8 char index
+    /// using DirectWrite `HitTestPoint` (accurate across ASCII, CJK, and surrogate-pair Emoji).
+    pub fn hit_test_text_input(
+        &self,
+        text: &str,
+        role: FontRole,
+        local_x: f32,
+        local_y: f32,
+        max_w: f32,
+        multiline: bool,
+    ) -> usize {
+        if text.is_empty() {
+            return 0;
+        }
+        if !multiline && local_x <= 0.0 {
+            return 0;
+        }
+        unsafe {
+            let layout = if multiline {
+                let Some(l) = self.create_text_input_multiline_layout(text, role, max_w) else {
+                    return text.chars().count();
+                };
+                l
+            } else {
+                let wide: Vec<u16> = text.encode_utf16().collect();
+                let Ok(l) = self
+                    .dwrite
+                    .CreateTextLayout(&wide, self.format(role), 100_000.0, 40.0)
+                else {
+                    return text.chars().count();
+                };
+                let _ = l.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                let no_trim = DWRITE_TRIMMING {
+                    granularity: DWRITE_TRIMMING_GRANULARITY_NONE,
+                    delimiter: 0,
+                    delimiterCount: 0,
+                };
+                let _ = l.SetTrimming(&no_trim, None);
+                l
+            };
+            let mut trailing = BOOL(0);
+            let mut inside = BOOL(0);
+            let mut hm = DWRITE_HIT_TEST_METRICS::default();
+            let px = local_x.max(0.0);
+            let py = if multiline { local_y.max(0.0) } else { 8.0 };
+            if layout
+                .HitTestPoint(px, py, &mut trailing, &mut inside, &mut hm)
+                .is_ok()
+            {
+                let hit_u16 = hm.textPosition + if trailing.as_bool() { hm.length } else { 0 };
+                let mut u16_acc = 0u32;
+                for (ci, ch) in text.chars().enumerate() {
+                    if u16_acc >= hit_u16 {
+                        return ci;
+                    }
+                    u16_acc += ch.len_utf16() as u32;
+                }
+                return text.chars().count();
+            }
+            text.chars().count()
         }
     }
 
@@ -317,6 +440,7 @@ impl GfxContext {
                 .dwrite
                 .CreateTextLayout(&wide, self.format(role), max_width.max(40.0), 4000.0)
             {
+                let _ = layout.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
                 let mut metrics = Default::default();
                 if layout.GetMetrics(&mut metrics).is_ok() {
                     return metrics.height.max(18.0);
@@ -551,7 +675,9 @@ impl GfxContext {
 }
 
 pub struct ThumbCache {
-    map: HashMap<String, (ID2D1Bitmap, u32, u32)>,
+    map: HashMap<String, (ID2D1Bitmap, u32, u32, u64)>,
+    failed: HashMap<String, Instant>,
+    tick: u64,
 }
 
 impl Default for ThumbCache {
@@ -561,14 +687,20 @@ impl Default for ThumbCache {
 }
 
 impl ThumbCache {
+    const MAX_ENTRIES: usize = 48;
+    const FAILED_TTL: Duration = Duration::from_secs(30);
+
     pub fn new() -> Self {
         Self {
             map: HashMap::new(),
+            failed: HashMap::new(),
+            tick: 0,
         }
     }
 
     pub fn clear(&mut self) {
         self.map.clear();
+        self.failed.clear();
     }
 
     pub fn get_or_load(
@@ -582,18 +714,49 @@ impl ThumbCache {
             return None;
         }
         let key = format!("{path}@{max_w}");
-        if let Some(hit) = self.map.get(&key) {
-            return Some(hit.clone());
+        self.tick = self.tick.wrapping_add(1);
+        let now_tick = self.tick;
+        if let Some((bmp, w, h, last_used)) = self.map.get_mut(&key) {
+            *last_used = now_tick;
+            return Some((bmp.clone(), *w, *h));
         }
-        if !Path::new(path).exists() {
+        // Negative cache: avoid hammering disk I/O every frame for missing/corrupt image files!
+        if let Some(&failed_at) = self.failed.get(&key) {
+            if failed_at.elapsed() < Self::FAILED_TTL {
+                return None;
+            }
+            self.failed.remove(&key);
+        }
+        let p = Path::new(path);
+        if !p.exists() {
+            if self.failed.len() > 128 {
+                self.failed.clear();
+            }
+            self.failed.insert(key, Instant::now());
             return None;
         }
-        let loaded = load_d2d_bitmap_scaled(&gfx.wic, rt, Path::new(path), max_w)?;
-        if self.map.len() > 48 {
-            self.map.clear();
+        let Some((bmp, w, h)) = load_d2d_bitmap_scaled(&gfx.wic, rt, p, max_w) else {
+            if self.failed.len() > 128 {
+                self.failed.clear();
+            }
+            self.failed.insert(key, Instant::now());
+            return None;
+        };
+        // True LRU eviction: evict only the oldest 25% instead of wiping the entire viewport cache!
+        if self.map.len() >= Self::MAX_ENTRIES {
+            let mut order: Vec<(String, u64)> = self
+                .map
+                .iter()
+                .map(|(k, (_, _, _, t))| (k.clone(), *t))
+                .collect();
+            order.sort_unstable_by_key(|(_, t)| *t);
+            let evict_n = (Self::MAX_ENTRIES / 4).max(1);
+            for (old_k, _) in order.into_iter().take(evict_n) {
+                self.map.remove(&old_k);
+            }
         }
-        self.map.insert(key, loaded.clone());
-        Some(loaded)
+        self.map.insert(key, (bmp.clone(), w, h, now_tick));
+        Some((bmp, w, h))
     }
 }
 
@@ -957,6 +1120,85 @@ impl<'a> Canvas<'a> {
         align: TextAlign,
         v_center: bool,
     ) {
+        self.draw_text_ex(text, rect, role, color, align, v_center, false);
+    }
+
+    pub fn draw_text_wrapped(
+        &self,
+        text: &str,
+        rect: RectF,
+        role: FontRole,
+        color: Rgba,
+        align: TextAlign,
+        v_center: bool,
+    ) {
+        self.draw_text_ex(text, rect, role, color, align, v_center, true);
+    }
+
+    /// Draws single-line unwrapped text with ellipsis trimming disabled, used by focused
+    /// horizontally-scrolling inputs so arbitrarily long strings never truncate prematurely.
+    pub fn draw_text_untrimmed(
+        &self,
+        text: &str,
+        rect: RectF,
+        role: FontRole,
+        color: Rgba,
+        align: TextAlign,
+        v_center: bool,
+    ) {
+        if text.is_empty() || rect.w <= 1.0 || rect.h <= 1.0 {
+            return;
+        }
+        let Some(b) = self.brush(color) else { return };
+        let fmt = self.gfx.format(role);
+        unsafe {
+            let wide: Vec<u16> = text.encode_utf16().collect();
+            if let Ok(layout) = self
+                .gfx
+                .dwrite
+                .CreateTextLayout(&wide, fmt, rect.w.max(100_000.0), rect.h)
+            {
+                let _ = layout.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                let no_trim = DWRITE_TRIMMING {
+                    granularity: DWRITE_TRIMMING_GRANULARITY_NONE,
+                    delimiter: 0,
+                    delimiterCount: 0,
+                };
+                let _ = layout.SetTrimming(&no_trim, None);
+                let ta = match align {
+                    TextAlign::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
+                    TextAlign::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
+                    TextAlign::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
+                };
+                let _ = layout.SetTextAlignment(ta);
+                let _ = layout.SetParagraphAlignment(if v_center {
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+                } else {
+                    DWRITE_PARAGRAPH_ALIGNMENT_NEAR
+                });
+                self.rt.DrawTextLayout(
+                    D2D_POINT_2F {
+                        x: rect.x,
+                        y: rect.y,
+                    },
+                    &layout,
+                    b,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                );
+            }
+        }
+    }
+
+    fn draw_text_ex(
+        &self,
+        text: &str,
+        rect: RectF,
+        role: FontRole,
+        color: Rgba,
+        align: TextAlign,
+        v_center: bool,
+        force_wrap: bool,
+    ) {
         if text.is_empty() || rect.w <= 1.0 || rect.h <= 1.0 {
             return;
         }
@@ -969,6 +1211,9 @@ impl<'a> Canvas<'a> {
                 .dwrite
                 .CreateTextLayout(&wide, fmt, rect.w, rect.h)
             {
+                if force_wrap {
+                    let _ = layout.SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK);
+                }
                 let ta = match align {
                     TextAlign::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
                     TextAlign::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
@@ -1334,18 +1579,34 @@ impl<'a> Canvas<'a> {
 /// Gives razor-sharp anti-aliased 4-corner R-corners & background-only transparency on BOTH Win10 & Win11!
 /// Reuses a pooled backing DIBSection (256px buckets during live drag-resize), cached BindDC,
 /// solid brush, and ID2D1Layer so border resizing never causes D2D/WARP memory churn.
-pub struct LayeredSurface {
+struct GdiDibOwner {
     hdc: HDC,
     hbmp: HBITMAP,
     old_obj: HGDIOBJ,
+}
+
+impl Drop for GdiDibOwner {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = SelectObject(self.hdc, self.old_obj);
+            let _ = DeleteObject(self.hbmp);
+            let _ = DeleteDC(self.hdc);
+        }
+    }
+}
+
+pub struct LayeredSurface {
     pub width: u32,
     pub height: u32,
     pub cap_w: u32,
     pub cap_h: u32,
     dc_bound: bool,
     pub had_resize_grow: bool,
-    pub dc_rt: ID2D1DCRenderTarget,
+    // Declare Direct2D resources BEFORE `gdi` so Rust drops `brush_cache` and `dc_rt`
+    // strictly BEFORE `DeleteObject(hbmp)` / `DeleteDC(hdc)`!
     brush_cache: Option<ID2D1SolidColorBrush>,
+    pub dc_rt: ID2D1DCRenderTarget,
+    gdi: GdiDibOwner,
 }
 
 unsafe fn create_dc_render_target(gfx: &GfxContext) -> windows::core::Result<ID2D1DCRenderTarget> {
@@ -1382,33 +1643,46 @@ impl LayeredSurface {
                 .ok();
 
             let hdc = CreateCompatibleDC(HDC::default());
-            let (hbmp, old_obj) = create_dib_32(hdc, w, h)?;
+            let (hbmp, old_obj) = match create_dib_32(hdc, w, h) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = DeleteDC(hdc);
+                    return Err(e);
+                }
+            };
             Ok(Self {
-                hdc,
-                hbmp,
-                old_obj,
                 width: w,
                 height: h,
                 cap_w: w,
                 cap_h: h,
                 dc_bound: false,
                 had_resize_grow: false,
-                dc_rt,
                 brush_cache,
+                dc_rt,
+                gdi: GdiDibOwner { hdc, hbmp, old_obj },
             })
         }
     }
 
     fn reallocate_dib(&mut self, cap_w: u32, cap_h: u32) -> windows::core::Result<()> {
         unsafe {
-            let _ = SelectObject(self.hdc, self.old_obj);
-            let _ = DeleteObject(self.hbmp);
-            let (hbmp, old_obj) = create_dib_32(self.hdc, cap_w, cap_h)?;
-            self.hbmp = hbmp;
-            self.old_obj = old_obj;
-            self.cap_w = cap_w;
-            self.cap_h = cap_h;
-            self.dc_bound = false;
+            let prev_hbmp = self.gdi.hbmp;
+            let _ = SelectObject(self.gdi.hdc, self.gdi.old_obj);
+            match create_dib_32(self.gdi.hdc, cap_w, cap_h) {
+                Ok((hbmp, old_obj)) => {
+                    let _ = DeleteObject(prev_hbmp);
+                    self.gdi.hbmp = hbmp;
+                    self.gdi.old_obj = old_obj;
+                    self.cap_w = cap_w;
+                    self.cap_h = cap_h;
+                    self.dc_bound = false;
+                }
+                Err(e) => {
+                    // Roll back cleanly so Drop never double-deletes a freed HBITMAP!
+                    let _ = SelectObject(self.gdi.hdc, prev_hbmp);
+                    return Err(e);
+                }
+            }
         }
         Ok(())
     }
@@ -1442,6 +1716,10 @@ impl LayeredSurface {
         self.reallocate_dib(next_cw, next_ch)
     }
 
+    pub fn d2d_target(&self) -> &ID2D1RenderTarget {
+        &self.dc_rt
+    }
+
     pub fn render_only<F>(
         &mut self,
         gfx: &GfxContext,
@@ -1460,7 +1738,7 @@ impl LayeredSurface {
                     right: self.cap_w as i32,
                     bottom: self.cap_h as i32,
                 };
-                self.dc_rt.BindDC(self.hdc, &rc)?;
+                self.dc_rt.BindDC(self.gdi.hdc, &rc)?;
                 self.dc_bound = true;
             }
             self.dc_rt.SetDpi(96.0 * dpi_scale, 96.0 * dpi_scale);
@@ -1517,7 +1795,7 @@ impl LayeredSurface {
                 HDC::default(),
                 dst_ptr,
                 Some(&size),
-                self.hdc,
+                self.gdi.hdc,
                 Some(&pt_src),
                 COLORREF(0),
                 Some(&blend),
@@ -1540,16 +1818,6 @@ impl LayeredSurface {
     {
         self.render_only(gfx, thumbs, dpi_scale, draw_fn)?;
         self.present_at(hwnd, None, 255)
-    }
-}
-
-impl Drop for LayeredSurface {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = SelectObject(self.hdc, self.old_obj);
-            let _ = DeleteObject(self.hbmp);
-            let _ = DeleteDC(self.hdc);
-        }
     }
 }
 

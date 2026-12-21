@@ -6,9 +6,9 @@ use std::sync::OnceLock;
 use windows::core::{s, w, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW,
-    DWMWCP_DONOTROUND, DWMWCP_ROUND,
+    DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS,
+    DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW, DWMWCP_DONOTROUND, DWMWCP_ROUND,
 };
 use windows::Win32::Graphics::Gdi::{
     ClientToScreen, EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow,
@@ -28,9 +28,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetGUIThreadInfo, GetParent, GetWindow, GetWindowLongPtrW,
     GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
     SetForegroundWindow, SetWindowLongPtrW, ShowWindow, SystemParametersInfoW, ASFW_ANY, GA_ROOT,
-    GUITHREADINFO, GUI_INMENUMODE, GUI_POPUPMENUMODE, GWL_EXSTYLE, GW_HWNDPREV,
-    SPI_GETWHEELSCROLLLINES, SW_RESTORE, SW_SHOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    WS_EX_NOACTIVATE,
+    GUITHREADINFO, GUI_INMENUMODE, GUI_POPUPMENUMODE, GWL_EXSTYLE, GWL_STYLE, GW_HWNDPREV,
+    SPI_GETWHEELSCROLLLINES, SW_RESTORE, SW_SHOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WS_CAPTION,
+    WS_EX_NOACTIVATE, WS_THICKFRAME,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -574,8 +574,24 @@ pub fn is_foreground_fullscreen_or_game() -> bool {
             }
         }
 
+        // Exclude ordinary titled resizable windows (e.g. maximized browsers/IDEs on secondary
+        // monitors or auto-hide taskbar setups) — real fullscreen games/players drop WS_CAPTION/THICKFRAME.
+        let style = GetWindowLongPtrW(fg, GWL_STYLE) as u32;
+        if (style & WS_CAPTION.0) == WS_CAPTION.0 && (style & WS_THICKFRAME.0) != 0 {
+            return false;
+        }
+
+        // Use DWMWA_EXTENDED_FRAME_BOUNDS so invisible 7-8px DWM shadow borders never inflate a
+        // maximized window beyond rcMonitor into a false fullscreen trigger.
         let mut wr = RECT::default();
-        if GetWindowRect(fg, &mut wr).is_err() {
+        let got_dwm = DwmGetWindowAttribute(
+            fg,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut wr as *mut RECT as *mut c_void,
+            size_of::<RECT>() as u32,
+        )
+        .is_ok();
+        if !got_dwm && GetWindowRect(fg, &mut wr).is_err() {
             return false;
         }
         if wr.right <= wr.left || wr.bottom <= wr.top {
@@ -882,15 +898,35 @@ pub fn is_explorer_rename_edit_chain(
     in_file_list
 }
 
-/// Fast (<0.05ms), non-blocking probe for whether Windows File Explorer or Desktop currently has
-/// an active inline file-rename text box (`F2` / slow-double-click rename).
-/// Activating CopyBox or hijacking typing/F2 keys during this state immediately aborts renaming!
-pub fn is_foreground_explorer_inline_rename(fg: HWND) -> bool {
-    if fg.0.is_null() {
-        return false;
+fn get_window_class_ascii_stack<'a>(hwnd: HWND, utf8_buf: &'a mut [u8; 128]) -> Option<&'a str> {
+    if hwnd.0.is_null() {
+        return None;
     }
-    let root_cls = get_window_class_name(fg);
-    if !is_explorer_shell_root_class(&root_cls) {
+    let mut wide = [0u16; 128];
+    let len = unsafe { GetClassNameW(hwnd, &mut wide) } as usize;
+    if len == 0 || len > utf8_buf.len() {
+        return None;
+    }
+    for i in 0..len {
+        let u = wide[i];
+        if u > 0x7F {
+            return None;
+        }
+        utf8_buf[i] = u as u8;
+    }
+    std::str::from_utf8(&utf8_buf[..len]).ok()
+}
+
+fn hwnd_matches_transient_popup_class(hwnd: HWND) -> bool {
+    let mut stack_buf = [0u8; 128];
+    if let Some(s) = get_window_class_ascii_stack(hwnd, &mut stack_buf) {
+        return is_transient_popup_class_name(s);
+    }
+    is_transient_popup_class_name(&get_window_class_name(hwnd))
+}
+
+fn is_foreground_explorer_inline_rename_with_root(fg: HWND, root_cls: &str) -> bool {
+    if fg.0.is_null() || !is_explorer_shell_root_class(root_cls) {
         return false;
     }
     unsafe {
@@ -914,19 +950,46 @@ pub fn is_foreground_explorer_inline_rename(fg: HWND) -> bool {
         if focus_hwnd.0.is_null() {
             return false;
         }
-        let focus_cls = get_window_class_name(focus_hwnd);
-        let mut ancestors: Vec<String> = Vec::with_capacity(6);
-        let mut cur = GetParent(focus_hwnd).unwrap_or_default();
-        for _ in 0..6 {
-            if cur.0.is_null() || cur == fg {
-                break;
+        let mut focus_stack = [0u8; 128];
+        let focus_owned;
+        let focus_cls: &str = match get_window_class_ascii_stack(focus_hwnd, &mut focus_stack) {
+            Some(s) => s,
+            None => {
+                focus_owned = get_window_class_name(focus_hwnd);
+                &focus_owned
             }
-            ancestors.push(get_window_class_name(cur));
+        };
+        let mut anc_bufs = [[0u8; 128]; 6];
+        let mut anc_lens = [0usize; 6];
+        let mut anc_count = 0usize;
+        let mut cur = GetParent(focus_hwnd).unwrap_or_default();
+        while anc_count < 6 && !cur.0.is_null() && cur != fg {
+            if let Some(s) = get_window_class_ascii_stack(cur, &mut anc_bufs[anc_count]) {
+                anc_lens[anc_count] = s.len();
+                anc_count += 1;
+            }
             cur = GetParent(cur).unwrap_or_default();
         }
-        let anc_refs: Vec<&str> = ancestors.iter().map(String::as_str).collect();
-        is_explorer_rename_edit_chain(&root_cls, &focus_cls, &anc_refs)
+        let mut anc_refs: [&str; 6] = [""; 6];
+        for i in 0..anc_count {
+            anc_refs[i] = std::str::from_utf8(&anc_bufs[i][..anc_lens[i]]).unwrap_or("");
+        }
+        is_explorer_rename_edit_chain(root_cls, focus_cls, &anc_refs[..anc_count])
     }
+}
+
+/// Fast (<0.05ms), zero-heap-allocation probe for whether Windows File Explorer or Desktop currently
+/// has an active inline file-rename text box (`F2` / slow-double-click rename).
+pub fn is_foreground_explorer_inline_rename(fg: HWND) -> bool {
+    if fg.0.is_null() {
+        return false;
+    }
+    let mut root_stack = [0u8; 128];
+    if let Some(root_cls) = get_window_class_ascii_stack(fg, &mut root_stack) {
+        return is_foreground_explorer_inline_rename_with_root(fg, root_cls);
+    }
+    let root_cls = get_window_class_name(fg);
+    is_foreground_explorer_inline_rename_with_root(fg, &root_cls)
 }
 
 /// Fast (<0.1ms), non-blocking check for whether the foreground app currently has a light-dismiss
@@ -936,11 +999,19 @@ pub fn is_foreground_transient_popup(fg: HWND) -> bool {
     if fg.0.is_null() {
         return false;
     }
-    let fg_cls = get_window_class_name(fg);
-    if is_transient_popup_class_name(&fg_cls) {
+    let mut fg_stack = [0u8; 128];
+    let fg_owned;
+    let fg_cls: &str = match get_window_class_ascii_stack(fg, &mut fg_stack) {
+        Some(s) => s,
+        None => {
+            fg_owned = get_window_class_name(fg);
+            &fg_owned
+        }
+    };
+    if is_transient_popup_class_name(fg_cls) {
         return true;
     }
-    if is_foreground_explorer_inline_rename(fg) {
+    if is_foreground_explorer_inline_rename_with_root(fg, fg_cls) {
         return true;
     }
     unsafe {
@@ -961,13 +1032,13 @@ pub fn is_foreground_transient_popup(fg: HWND) -> bool {
             }
             for cand in [gui.hwndActive, gui.hwndFocus] {
                 if !cand.0.is_null() {
-                    if is_transient_popup_class_name(&get_window_class_name(cand)) {
+                    if hwnd_matches_transient_popup_class(cand) {
                         return true;
                     }
                     let root = GetAncestor(cand, GA_ROOT);
                     if !root.0.is_null()
                         && root != cand
-                        && is_transient_popup_class_name(&get_window_class_name(root))
+                        && hwnd_matches_transient_popup_class(root)
                     {
                         return true;
                     }
@@ -982,7 +1053,7 @@ pub fn is_foreground_transient_popup(fg: HWND) -> bool {
             if IsWindowVisible(cur).as_bool() {
                 let mut pid = 0u32;
                 GetWindowThreadProcessId(cur, Some(&mut pid));
-                if pid == fg_pid && is_transient_popup_class_name(&get_window_class_name(cur)) {
+                if pid == fg_pid && hwnd_matches_transient_popup_class(cur) {
                     return true;
                 }
             }

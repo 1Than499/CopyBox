@@ -8,7 +8,6 @@ use windows::Globalization::Language;
 use windows::Graphics::Imaging::BitmapDecoder;
 use windows::Media::Ocr::OcrEngine;
 use windows::Storage::Streams::{DataWriter, InMemoryRandomAccessStream};
-use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
 static OCR_GATE: Mutex<()> = Mutex::new(());
 
@@ -48,27 +47,27 @@ fn is_cjk(c: char) -> bool {
 
 /// Runs WinRT Windows.Media.Ocr strictly on a fresh MTA worker thread (never deadlocks STA UI!)
 pub fn recognize_image_bytes(bytes: &[u8]) -> String {
-    if bytes.is_empty() {
+    if bytes.is_empty() || bytes.len() > 32 * 1024 * 1024 {
         return String::new();
     }
     let data = bytes.to_vec();
-    let _guard = OCR_GATE.lock().unwrap();
+    let _guard = OCR_GATE.lock().unwrap_or_else(|e| e.into_inner());
 
     std::thread::spawn(move || -> String {
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        }
-        let res = recognize_in_mta(&data).unwrap_or_default();
-        unsafe {
-            CoUninitialize();
-        }
-        res
+        let _com = crate::clipboard::ComThreadGuard::enter();
+        recognize_in_mta(&data).unwrap_or_default()
     })
     .join()
     .unwrap_or_default()
 }
 
 pub fn recognize_image_file(path: &Path) -> String {
+    let Ok(meta) = fs::metadata(path) else {
+        return String::new();
+    };
+    if meta.len() == 0 || meta.len() > 32 * 1024 * 1024 {
+        return String::new();
+    }
     match fs::read(path) {
         Ok(bytes) => recognize_image_bytes(&bytes),
         Err(_) => String::new(),

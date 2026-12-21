@@ -116,7 +116,7 @@ pub fn is_valid_json_container(raw: &str) -> bool {
     }
     let looks_json = (trimmed.starts_with('{') && trimmed.ends_with('}'))
         || (trimmed.starts_with('[') && trimmed.ends_with(']'));
-    looks_json && serde_json::from_str::<serde_json::Value>(trimmed).is_ok()
+    looks_json && serde_json::from_str::<serde::de::IgnoredAny>(trimmed).is_ok()
 }
 
 pub fn try_format_json(raw: &str) -> Option<String> {
@@ -136,9 +136,23 @@ pub fn analyze_card_meta(content: &str, is_image: bool, is_file: bool) -> CardSm
             is_json: false,
         };
     }
+    if let Some(swatch) = parse_color_swatch(content) {
+        return CardSmartMeta {
+            color_swatch: Some(swatch),
+            extracted_url: None,
+            is_json: false,
+        };
+    }
+    if let Some(url) = extract_single_line_url(content) {
+        return CardSmartMeta {
+            color_swatch: None,
+            extracted_url: Some(url),
+            is_json: false,
+        };
+    }
     CardSmartMeta {
-        color_swatch: parse_color_swatch(content),
-        extracted_url: extract_single_line_url(content),
+        color_swatch: None,
+        extracted_url: None,
         is_json: is_valid_json_container(content),
     }
 }
@@ -164,7 +178,17 @@ pub fn detect_is_code(text: &str) -> bool {
     {
         return true;
     }
-    let lower = text.to_ascii_lowercase();
+    // Cap scan window to 8KB so 1MB+ clipboard text never triggers multi-megabyte lowercasing.
+    let sample = if trimmed.len() > 8192 {
+        let mut end = 8192;
+        while end > 0 && !trimmed.is_char_boundary(end) {
+            end -= 1;
+        }
+        &trimmed[..end]
+    } else {
+        trimmed
+    };
+    let lower = sample.to_ascii_lowercase();
     const CODE_KEYWORDS: &[&str] = &[
         "function",
         "class ",
@@ -547,6 +571,7 @@ pub fn parse_local_file_path_candidates(raw: &str) -> Option<Vec<String>> {
         .lines()
         .map(str::trim)
         .filter(|s| !s.is_empty())
+        .take(65)
         .collect();
     if lines.is_empty() || lines.len() > 64 {
         return None;
