@@ -173,6 +173,7 @@ pub struct PopupMenuMetrics {
     pub surface_w: f32,
     pub surface_h: f32,
     pub header_h: f32,
+    pub row_h: f32,
     pub has_left_column: bool,
     pub row_rects: Vec<(usize, RectF)>,
 }
@@ -183,6 +184,13 @@ pub fn measure_popup_menu(
     entries: &[PopupMenuEntry],
     max_panel_h: f32,
 ) -> PopupMenuMetrics {
+    let ui_sc = gfx.ui_font_scale.clamp(0.88, 1.24);
+    let row_h = (ROW_H * (1.0 + (ui_sc - 1.0).max(0.0) * 0.65))
+        .round()
+        .max(ROW_H);
+    let max_panel_w = (336.0 * (1.0 + (ui_sc - 1.0).max(0.0) * 0.75))
+        .round()
+        .max(336.0);
     let has_left_column = entries.iter().any(|e| match e {
         PopupMenuEntry::Item(it) => it.icon.is_some() || it.checked,
         PopupMenuEntry::Separator => false,
@@ -221,15 +229,21 @@ pub fn measure_popup_menu(
                     12.0
                 };
                 max_w = max_w.max(left_pad + lw + right_w + PAD_X);
-                row_rects.push((idx, RectF::new(PAD_X, content_y, 0.0, ROW_H)));
-                content_y += ROW_H;
+                row_rects.push((idx, RectF::new(PAD_X, content_y, 0.0, row_h)));
+                content_y += row_h;
             }
         }
     }
     content_y += PAD_Y;
 
-    let panel_w = max_w.clamp(164.0, 336.0).round();
-    let header_h = if header.is_some() { HEADER_H } else { 0.0 };
+    let panel_w = max_w.clamp(164.0, max_panel_w).round();
+    let header_h = if header.is_some() {
+        (HEADER_H * (1.0 + (ui_sc - 1.0).max(0.0) * 0.45))
+            .round()
+            .max(HEADER_H)
+    } else {
+        0.0
+    };
     let total_h = header_h + content_y;
     let panel_h = total_h.min(max_panel_h.max(120.0)).round();
 
@@ -244,6 +258,7 @@ pub fn measure_popup_menu(
         surface_w: panel_w + POPUP_SHADOW_PAD * 2.0,
         surface_h: panel_h + POPUP_SHADOW_PAD * 2.0,
         header_h,
+        row_h,
         has_left_column,
         row_rects,
     }
@@ -324,10 +339,12 @@ pub fn render_popup_menu_surface(
 
         draw_app_logo_mark(c, panel.x + 11.0, panel.y + (metrics.header_h - 20.0) * 0.5);
 
+        let ui_sc = c.gfx.ui_font_scale.clamp(0.88, 1.24);
         let mut text_right_limit = panel_right - 10.0;
         if let Some((ref badge, alert)) = hdr.status_badge {
-            let bw = (c.gfx.measure_text_width(badge, FontRole::Ui10) + 14.0).clamp(40.0, 90.0);
-            let bh = 18.0;
+            let bw = (c.gfx.measure_text_width(badge, FontRole::Ui10) + 14.0)
+                .clamp(40.0, (104.0 * ui_sc).round());
+            let bh = (18.0 * ui_sc).clamp(18.0, metrics.header_h - 8.0).round();
             let br = RectF::new(
                 panel_right - bw - 10.0,
                 panel.y + (metrics.header_h - bh) * 0.5,
@@ -401,6 +418,7 @@ pub fn render_popup_menu_surface(
     let has_scroll = metrics.content_h > body_r.h + 1.0;
     c.push_clip(body_r);
 
+    let row_h = metrics.row_h.max(ROW_H);
     let label_offset_x = if metrics.has_left_column { 36.0 } else { 14.0 };
     let mut y = list_top + PAD_Y - scroll_y;
     for (idx, entry) in entries.iter().enumerate() {
@@ -424,9 +442,9 @@ pub fn render_popup_menu_surface(
                     panel.x + PAD_X,
                     y,
                     panel.w - PAD_X * 2.0 - if has_scroll { 4.0 } else { 0.0 },
-                    ROW_H,
+                    row_h,
                 );
-                y += ROW_H;
+                y += row_h;
                 if row_r.y + row_r.h < list_top || row_r.y > panel_bottom {
                     continue;
                 }
@@ -475,7 +493,7 @@ pub fn render_popup_menu_surface(
                 };
 
                 // Left icon / checkmark column
-                let icon_r = RectF::new(panel.x + 14.0, row_r.y + (ROW_H - 14.0) * 0.5, 14.0, 14.0);
+                let icon_r = RectF::new(panel.x + 14.0, row_r.y + (row_h - 14.0) * 0.5, 14.0, 14.0);
                 if let Some(ic) = it.icon {
                     draw_icon(c, ic, icon_r, icon_col);
                 } else if it.checked {
@@ -493,7 +511,7 @@ pub fn render_popup_menu_surface(
                 if !it.submenu.is_empty() {
                     let chev_r = RectF::new(
                         row_right - 16.0,
-                        row_r.y + (ROW_H - 12.0) * 0.5,
+                        row_r.y + (row_h - 12.0) * 0.5,
                         12.0,
                         12.0,
                     );
@@ -511,7 +529,7 @@ pub fn render_popup_menu_surface(
                 } else if it.checked && it.icon.is_some() {
                     let chk_r = RectF::new(
                         row_right - 16.0,
-                        row_r.y + (ROW_H - 12.0) * 0.5,
+                        row_r.y + (row_h - 12.0) * 0.5,
                         12.0,
                         12.0,
                     );
@@ -524,7 +542,7 @@ pub fn render_popup_menu_surface(
                     right_reserve = 26.0;
                 } else if let Some(ref sc) = it.shortcut {
                     let sw = c.gfx.measure_text_width(sc, FontRole::Ui10) + 6.0;
-                    let sc_r = RectF::new(row_right - 6.0 - sw, row_r.y, sw, ROW_H);
+                    let sc_r = RectF::new(row_right - 6.0 - sw, row_r.y, sw, row_h);
                     c.draw_text(
                         sc,
                         sc_r,
@@ -546,7 +564,7 @@ pub fn render_popup_menu_surface(
                 };
                 c.draw_text(
                     &it.label,
-                    RectF::new(lbl_x, row_r.y, lbl_w, ROW_H),
+                    RectF::new(lbl_x, row_r.y, lbl_w, row_h),
                     font,
                     text_col,
                     TextAlign::Left,
@@ -1183,7 +1201,7 @@ impl PopupSession {
     }
 
     fn handle_wheel(&mut self, delta: f32, screen_pt: POINT) {
-        let step = -delta * ROW_H * 1.5;
+        let step = -delta * self.root_metrics.row_h.max(ROW_H) * 1.5;
         let over_sub = self.active_sub_idx.is_some()
             && self
                 .sub_hwnd
@@ -1564,12 +1582,30 @@ pub fn show_themed_popup_menu(
     entries: Vec<PopupMenuEntry>,
     placement: PopupPlacement,
 ) -> Option<u32> {
-    show_themed_popup_menu_with_theme(gfx, ThemeRuntime::from_state(st), header, entries, placement)
+    show_themed_popup_menu_with_theme_zoom(
+        gfx,
+        ThemeRuntime::from_state(st),
+        st.settings_mgr.settings.effective_ui_zoom(),
+        header,
+        entries,
+        placement,
+    )
 }
 
 pub fn show_themed_popup_menu_with_theme(
     gfx: &GfxContext,
     th: ThemeRuntime,
+    header: Option<PopupMenuHeader>,
+    entries: Vec<PopupMenuEntry>,
+    placement: PopupPlacement,
+) -> Option<u32> {
+    show_themed_popup_menu_with_theme_zoom(gfx, th, 1.0, header, entries, placement)
+}
+
+pub fn show_themed_popup_menu_with_theme_zoom(
+    gfx: &GfxContext,
+    th: ThemeRuntime,
+    ui_zoom: f32,
     header: Option<PopupMenuHeader>,
     entries: Vec<PopupMenuEntry>,
     placement: PopupPlacement,
@@ -1584,7 +1620,7 @@ pub fn show_themed_popup_menu_with_theme(
     SUPPRESS_NEXT_MAIN_CLICK.store(false, Ordering::Release);
     let cursor = get_cursor_pos().unwrap_or(POINT { x: 400, y: 300 });
     let mon = get_monitor_bounds_at_point(cursor);
-    let dpi_scale = mon.dpi_scale_x.max(1.0) as f32;
+    let dpi_scale = ((mon.dpi_scale_x.max(1.0) as f32) * ui_zoom.clamp(0.85, 1.40)).max(0.85);
     let initial_fg = unsafe { GetForegroundWindow() };
 
     let clamp_rect = mon.work_rect;
@@ -1653,7 +1689,7 @@ pub fn show_themed_popup_menu_with_theme(
         initial_fg,
         root_hwnd,
         root_surface,
-        root_thumbs: ThumbCache::new(),
+        root_thumbs: ThumbCache::with_budget(2, 512 * 1024),
         root_header: header,
         root_entries: entries,
         root_metrics: metrics,
@@ -1662,7 +1698,7 @@ pub fn show_themed_popup_menu_with_theme(
         root_tracking_leave: false,
         sub_hwnd: None,
         sub_surface: None,
-        sub_thumbs: ThumbCache::new(),
+        sub_thumbs: ThumbCache::with_budget(2, 512 * 1024),
         active_sub_idx: None,
         sub_metrics: None,
         sub_hovered: None,

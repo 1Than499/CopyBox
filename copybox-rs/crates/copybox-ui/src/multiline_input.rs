@@ -101,6 +101,22 @@ impl MultilineTextField {
         self.redo_stack.clear();
     }
 
+    /// Clears text + up to 64 undo/redo full-text snapshots and returns their heap allocations
+    /// to the allocator immediately when closing the Edit Card / Edit Snippet overlay.
+    pub fn clear_and_shrink(&mut self) {
+        self.text.clear();
+        self.text.shrink_to_fit();
+        self.cursor = 0;
+        self.anchor = 0;
+        self.scroll_y = 0.0;
+        self.max_scroll_y = 0.0;
+        self.dragging_selection = false;
+        self.undo_stack.clear();
+        self.undo_stack.shrink_to_fit();
+        self.redo_stack.clear();
+        self.redo_stack.shrink_to_fit();
+    }
+
     pub fn char_count(&self) -> usize {
         self.text.chars().count()
     }

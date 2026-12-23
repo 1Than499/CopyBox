@@ -266,9 +266,9 @@ impl LanSyncServer {
 
     pub fn broadcast_text(&self, text: &str) {
         if !self.running.load(Ordering::Relaxed)
-            || text.trim().is_empty()
             || text.len() > MAX_UDP_TEXT_BYTES
             || self.session_token.is_empty()
+            || text.trim().is_empty()
         {
             return;
         }
@@ -434,7 +434,16 @@ fn handle_http_client(
                     let (disp_text, disp_summary) = if is_img {
                         (it.summary.clone(), it.summary.clone())
                     } else if auto_mask {
-                        let m = inspect_and_mask(&it.content);
+                        let scan = if it.content.len() > 8_192 {
+                            let mut end = 8_192;
+                            while end > 0 && !it.content.is_char_boundary(end) {
+                                end -= 1;
+                            }
+                            &it.content[..end]
+                        } else {
+                            it.content.as_str()
+                        };
+                        let m = inspect_and_mask(scan);
                         let ms = inspect_and_mask(&it.summary);
                         (m.masked_text, ms.masked_text)
                     } else {

@@ -12,6 +12,7 @@
 ## ClipVault 本地用户数据与临时测试文件
 **/Data/
 **/images/
+**/app_icons/
 *.db
 *.db-shm
 *.db-wal

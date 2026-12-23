@@ -38,6 +38,9 @@ fn re_multi_newlines() -> &'static Regex {
 }
 
 pub fn parse_color_swatch(raw: &str) -> Option<Rgba> {
+    if raw.len() > 256 {
+        return None;
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 36 {
         return None;
@@ -89,6 +92,9 @@ pub fn parse_color_swatch(raw: &str) -> Option<Rgba> {
 }
 
 pub fn extract_single_line_url(raw: &str) -> Option<String> {
+    if raw.len() > 4_096 {
+        return None;
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed.len() > 1024
@@ -110,6 +116,9 @@ pub fn extract_single_line_url(raw: &str) -> Option<String> {
 }
 
 pub fn is_valid_json_container(raw: &str) -> bool {
+    if raw.len() > 262_144 {
+        return false;
+    }
     let trimmed = raw.trim();
     if trimmed.len() > 200_000 {
         return false;
@@ -168,25 +177,35 @@ pub fn normalize_plain_text(raw: &str) -> String {
 }
 
 pub fn detect_is_code(text: &str) -> bool {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    if (trimmed.starts_with('{') && trimmed.ends_with('}'))
-        || (trimmed.starts_with('[') && trimmed.ends_with(']'))
-        || (trimmed.starts_with('<') && trimmed.ends_with('>'))
-    {
-        return true;
-    }
-    // Cap scan window to 8KB so 1MB+ clipboard text never triggers multi-megabyte lowercasing.
-    let sample = if trimmed.len() > 8192 {
+    // Cap scan window BEFORE touching huge multi-megabyte tails so `trim()`/`ends_with()` stay O(1).
+    let sample_slice = if text.len() > 262_144 {
         let mut end = 8192;
-        while end > 0 && !trimmed.is_char_boundary(end) {
+        while end > 0 && !text.is_char_boundary(end) {
             end -= 1;
         }
-        &trimmed[..end]
+        text[..end].trim_start()
     } else {
+        let trimmed = text.trim();
+        if (trimmed.starts_with('{') && trimmed.ends_with('}'))
+            || (trimmed.starts_with('[') && trimmed.ends_with(']'))
+            || (trimmed.starts_with('<') && trimmed.ends_with('>'))
+        {
+            return true;
+        }
         trimmed
+    };
+    if sample_slice.is_empty() {
+        return false;
+    }
+    // Cap scan window to 8KB so 1MB+ clipboard text never triggers multi-megabyte lowercasing.
+    let sample = if sample_slice.len() > 8192 {
+        let mut end = 8192;
+        while end > 0 && !sample_slice.is_char_boundary(end) {
+            end -= 1;
+        }
+        &sample_slice[..end]
+    } else {
+        sample_slice
     };
     let lower = sample.to_ascii_lowercase();
     const CODE_KEYWORDS: &[&str] = &[
@@ -241,7 +260,7 @@ fn re_code_token() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r#"(?P<Key>"[^"\r\n]+"\s*:)|(?P<String>"[^"\r\n]*")|(?P<Brace>[{}\[\],:])|(?P<Number>\b\d+(?:\.\d+)?\b)|(?P<Keyword>\b(?:true|false|null|const|let|var|function|return|if|else|import|export|pub|fn|struct|impl|use|match)\b)|(?P<Other>[^"{}\[\],:\d\s]+|\s+)"#,
+            r#"(?P<Key>"[^"\r\n]+"\s*:)|(?P<String>"[^"\r\n]*")|(?P<Brace>[{}\[\],:])|(?P<Number>\b\d+(?:\.\d+)?\b)|(?P<Keyword>\b(?:true|false|null|const|let|var|function|return|if|else|import|export|pub|fn|struct|impl|use|match)\b)|(?P<Other>[A-Za-z_][A-Za-z0-9_]*|[^"{}\[\],:\d\s]+|\s+|\d+|")"#,
         )
         .expect("code token regex")
     })
@@ -264,7 +283,18 @@ pub fn tokenize_code_with_limit(raw: &str, max_chars: usize) -> Vec<CodeToken> {
     };
 
     let mut out = Vec::new();
+    let mut cursor = 0usize;
     for caps in re_code_token().captures_iter(&preview) {
+        let Some(full) = caps.get(0) else {
+            continue;
+        };
+        if full.start() > cursor {
+            out.push(CodeToken {
+                text: preview[cursor..full.start()].to_string(),
+                kind: CodeTokenKind::Plain,
+            });
+        }
+        cursor = full.end();
         if let Some(m) = caps.name("Key") {
             let v = m.as_str();
             if let Some(colon) = v.rfind(':') {
@@ -305,6 +335,12 @@ pub fn tokenize_code_with_limit(raw: &str, max_chars: usize) -> Vec<CodeToken> {
                 kind: CodeTokenKind::Plain,
             });
         }
+    }
+    if cursor < preview.len() {
+        out.push(CodeToken {
+            text: preview[cursor..].to_string(),
+            kind: CodeTokenKind::Plain,
+        });
     }
     out
 }
@@ -563,6 +599,9 @@ fn decode_file_uri_percent(raw: &str) -> String {
 /// and `file:///C:/...` URIs), strictly rejecting URLs, UNC network paths, relative paths,
 /// and non-path sentences.
 pub fn parse_local_file_path_candidates(raw: &str) -> Option<Vec<String>> {
+    if raw.len() > 65_536 {
+        return None;
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;

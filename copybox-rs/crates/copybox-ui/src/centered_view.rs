@@ -13,7 +13,8 @@ use crate::state::{
 };
 use crate::widgets::{
     card_height_for_density, compact_row_height, draw_app_logo_mark, draw_card,
-    draw_card_drag_ghost, draw_clipboard_empty_state, draw_compact_row, draw_drop_hover_overlay, draw_external_batch_bar,
+    draw_card_drag_ghost, draw_clipboard_empty_state, draw_compact_row,
+    draw_cursor_custom_pos_picker_overlay, draw_drop_hover_overlay, draw_external_batch_bar,
     draw_hover_tooltip, draw_icon_btn, draw_multi_select_bar, draw_paste_queue_bar,
     draw_pill_btn, draw_resize_badge, draw_scrollbar, draw_text_input, draw_toast,
     draw_toolbar_icon_btn, draw_window_chrome, external_batch_bar_height,
@@ -122,19 +123,39 @@ pub fn render_centered(
     // when header space is tight, keep the crisp Concept-A logo mark and hide the "CopyBox" text
     // so the segmented capsule still gets its full comfortable width with zero overlap.
     let show_legacy = st.settings_mgr.settings.enable_legacy_system_actions;
-    let compact_hdr_btns = is_cursor && show_legacy && dip_w < 500.0;
-    let bs = if compact_hdr_btns { 22.0 } else { 26.0 };
-    let b_gap = if compact_hdr_btns { 2.0 } else { 4.0 };
+    let ultra_narrow_hdr = dip_w < 380.0;
+    let compact_hdr_btns = dip_w < 520.0 && (is_cursor || show_legacy);
+    let bs = if ultra_narrow_hdr {
+        20.0
+    } else if compact_hdr_btns {
+        22.0
+    } else {
+        26.0
+    };
+    let b_gap = if ultra_narrow_hdr {
+        1.5
+    } else if compact_hdr_btns {
+        2.0
+    } else {
+        4.0
+    };
+    let r_margin = if ultra_narrow_hdr { 8.0 } else { 12.0 };
     let by = (header_h - bs) * 0.5;
-    let right_ctrl_count = if is_cursor { 6.0 } else { 5.0 };
-    let right_ctrl_left =
-        dip_w - 12.0 - (right_ctrl_count * bs + (right_ctrl_count - 1.0) * b_gap) - 8.0;
+    let right_ctrl_count = if is_cursor { 7.0 } else { 6.0 };
+    let right_ctrl_left = dip_w
+        - r_margin
+        - (right_ctrl_count * bs + (right_ctrl_count - 1.0) * b_gap)
+        - if ultra_narrow_hdr { 6.0 } else { 8.0 };
     let seg_pref_w = if show_legacy { 236.0 } else { 184.0 };
     let seg_min_with_title = if show_legacy { 196.0 } else { 150.0 };
     let show_title = (right_ctrl_left - 118.0) >= seg_min_with_title;
+    let show_logo =
+        show_title || (right_ctrl_left - 40.0) >= if show_legacy { 116.0 } else { 86.0 };
 
     // Unified Concept-A layered glass clipboard logo mark (+ title when header has comfortable room)
-    draw_app_logo_mark(c, if show_title { 14.0 } else { 12.0 }, 13.0);
+    if show_logo {
+        draw_app_logo_mark(c, if show_title { 14.0 } else { 12.0 }, 13.0);
+    }
     if show_title {
         c.draw_text(
             tr(&lang, "AppTitle"),
@@ -146,14 +167,21 @@ pub fn render_centered(
         );
     }
 
-    let seg_x = if show_title { 118.0 } else { 40.0 };
-    let seg_w = (right_ctrl_left - seg_x).clamp(112.0, seg_pref_w);
+    let seg_x = if show_title {
+        118.0
+    } else if show_logo {
+        40.0
+    } else {
+        8.0
+    };
+    let seg_avail = (right_ctrl_left - seg_x).max(52.0);
+    let seg_w = seg_avail.min(seg_pref_w);
     draw_main_tab_switcher(c, st, &th, RectF::new(seg_x, 7.0, seg_w, 32.0), hover_pt);
 
     // Right controls (100% consistent left-to-right order between Compact & Wide!):
     // - Centered:      [LAN] [Theme] [Settings] [Minimize] [Close]
     // - Cursor (Wide): [LayoutSwitch] [LAN] [Theme] [Pin] [Settings] [Close]
-    let mut rx = dip_w - 12.0;
+    let mut rx = dip_w - r_margin;
     let close_r = RectF::new(rx - bs, by, bs, bs);
     rx -= bs + b_gap;
     if is_cursor {
@@ -164,6 +192,8 @@ pub fn render_centered(
         let thm_r = RectF::new(rx - bs, by, bs, bs);
         rx -= bs + b_gap;
         let lan_r = RectF::new(rx - bs, by, bs, bs);
+        rx -= bs + b_gap;
+        let min_r = RectF::new(rx - bs, by, bs, bs);
         rx -= bs + b_gap;
         let lay_r = RectF::new(rx - bs, by, bs, bs);
 
@@ -177,6 +207,17 @@ pub fn render_centered(
             false,
             hover_pt.map(|(x, y)| lay_r.contains(x, y)).unwrap_or(false),
             UiAction::ToggleCursorPanelStyle,
+        );
+        draw_icon_btn(
+            c,
+            st,
+            &th,
+            min_r,
+            IconKind::MinimalMode,
+            st.settings_mgr.settings.minimal_ui_mode,
+            false,
+            hover_pt.map(|(x, y)| min_r.contains(x, y)).unwrap_or(false),
+            UiAction::ToggleMinimalUiMode,
         );
         draw_icon_btn(
             c,
@@ -240,13 +281,26 @@ pub fn render_centered(
         );
     } else {
         let min_r = RectF::new(rx - bs, by, bs, bs);
-        rx -= bs + 4.0;
+        rx -= bs + b_gap;
         let set_r = RectF::new(rx - bs, by, bs, bs);
-        rx -= bs + 4.0;
+        rx -= bs + b_gap;
         let thm_r = RectF::new(rx - bs, by, bs, bs);
-        rx -= bs + 4.0;
+        rx -= bs + b_gap;
         let lan_r = RectF::new(rx - bs, by, bs, bs);
+        rx -= bs + b_gap;
+        let minimal_r = RectF::new(rx - bs, by, bs, bs);
 
+        draw_icon_btn(
+            c,
+            st,
+            &th,
+            minimal_r,
+            IconKind::MinimalMode,
+            st.settings_mgr.settings.minimal_ui_mode,
+            false,
+            hover_pt.map(|(x, y)| minimal_r.contains(x, y)).unwrap_or(false),
+            UiAction::ToggleMinimalUiMode,
+        );
         draw_icon_btn(
             c,
             st,
@@ -322,10 +376,10 @@ pub fn render_centered(
         draw_sidebar_actions(c, st, &th, ar, hover_pt);
     } else {
     // 2a. Toolbar: Search + Category Pills + Compact/Multi/Batch/Scratchpad (responsive 1-row or 2-row when narrow!)
-    let pad = 16.0;
+    let pad = if dip_w < 340.0 { 10.0 } else { 16.0 };
     let mut y = header_h + 12.0;
-    let btn_w = 29.0;
-    let btn_gap = 5.0;
+    let btn_w = if dip_w < 340.0 { 24.0 } else { 29.0 };
+    let btn_gap = if dip_w < 340.0 { 3.0 } else { 5.0 };
     let note_r = RectF::new(dip_w - pad - btn_w, y, btn_w, 32.0);
     let ext_r = RectF::new(note_r.x - btn_gap - btn_w, y, btn_w, 32.0);
     let multi_r = RectF::new(ext_r.x - btn_gap - btn_w, y, btn_w, 32.0);
@@ -337,7 +391,7 @@ pub fn render_centered(
     let search_w = if wide_toolbar {
         (dip_w * 0.32).clamp(200.0, 295.0)
     } else {
-        (compact_r.x - 8.0 - pad).max(112.0)
+        (compact_r.x - if dip_w < 340.0 { 6.0 } else { 8.0 } - pad).max(80.0)
     };
     let search_r = RectF::new(pad, y, search_w, 32.0);
     let search_state = st.search_input.clone();
@@ -708,7 +762,7 @@ pub fn render_centered(
         st.push_hit(bounds, UiAction::CloseSettings, false);
 
         let base_dw: f32 = if is_hotkeys { 430.0 } else { 386.0 };
-        let dw = base_dw.min((dip_w - 20.0).max(260.0));
+        let dw = base_dw.min((dip_w - 20.0).max(200.0));
         let dr = RectF::new(dip_w - dw - 10.0, 10.0, dw, dip_h - 20.0);
         c.fill_rounded(dr, 10.0, th.spec.canvas.with_alpha(drawer_a));
         c.stroke_rounded(dr.inset(0.5), 10.0, 1.0, th.border);
@@ -738,16 +792,16 @@ pub fn render_centered(
             );
             st.push_hit(back_r, UiAction::CloseHotkeysView, true);
 
+            let rst_w = if lang == "en-US" { 58.0 } else { 68.0 };
+            let rst_r = RectF::new(dr.x + dw - 12.0 - rst_w, dr.y + 8.0, rst_w, 26.0);
             c.draw_text(
                 tr(&lang, "HotkeysSectionTitle"),
-                RectF::new(dr.x + 82.0, dr.y, 180.0, dh),
+                RectF::new(dr.x + 82.0, dr.y, (rst_r.x - dr.x - 86.0).max(40.0), dh),
                 FontRole::Title13Semi,
                 th.text_primary,
                 TextAlign::Left,
                 true,
             );
-            let rst_w = if lang == "en-US" { 58.0 } else { 68.0 };
-            let rst_r = RectF::new(dr.x + dw - 12.0 - rst_w, dr.y + 8.0, rst_w, 26.0);
             draw_pill_btn(
                 c,
                 st,
@@ -769,18 +823,18 @@ pub fn render_centered(
                 hover_pt,
             );
         } else {
+            let done_r = RectF::new(dr.x + dw - 66.0, dr.y + 8.0, 54.0, 26.0);
+            let ver_badge = format!("v{}", copybox_core::APP_VERSION);
+            let vw = (c.gfx.measure_text_width(&ver_badge, FontRole::Mono10) + 14.0).clamp(48.0, 68.0);
+            let ver_r = RectF::new(done_r.x - vw - 8.0, dr.y + 10.0, vw, 22.0);
             c.draw_text(
                 tr(&lang, "SettingsTitle"),
-                RectF::new(dr.x + 16.0, dr.y, 140.0, dh),
+                RectF::new(dr.x + 16.0, dr.y, (ver_r.x - dr.x - 20.0).max(40.0), dh),
                 FontRole::Title13Semi,
                 th.text_primary,
                 TextAlign::Left,
                 true,
             );
-            let done_r = RectF::new(dr.x + dw - 66.0, dr.y + 8.0, 54.0, 26.0);
-            let ver_badge = format!("v{}", copybox_core::APP_VERSION);
-            let vw = (c.gfx.measure_text_width(&ver_badge, FontRole::Mono10) + 14.0).clamp(48.0, 68.0);
-            let ver_r = RectF::new(done_r.x - vw - 8.0, dr.y + 10.0, vw, 22.0);
             let ver_h = hover_pt.map(|(x, y)| ver_r.contains(x, y)).unwrap_or(false);
             c.fill_rounded(ver_r, 6.0, if ver_h { th.accent_soft } else { th.card_bg });
             c.stroke_rounded(
@@ -823,6 +877,7 @@ pub fn render_centered(
     }
 
     draw_active_overlay(c, st, &th, bounds, hover_pt);
+    draw_cursor_custom_pos_picker_overlay(c, st, &th, bounds, corner_r, hover_pt);
     draw_drop_hover_overlay(c, st, &th, bounds, corner_r);
     draw_resize_badge(c, st, &th, bounds);
     draw_card_drag_ghost(c, st, &th, bounds);

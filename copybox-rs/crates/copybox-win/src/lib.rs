@@ -1,3 +1,4 @@
+pub mod app_icon;
 pub mod clipboard;
 pub mod hotkey;
 pub mod media;

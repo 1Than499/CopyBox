@@ -15,12 +15,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE,
     KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, MOUSEEVENTF_LEFTDOWN,
     MOUSEEVENTF_LEFTUP, MOUSEINPUT, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_ESCAPE, VK_LBUTTON,
-    VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_RCONTROL, VK_RETURN, VK_RMENU,
-    VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_TAB, VK_V,
+    VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_RBUTTON, VK_RCONTROL, VK_RETURN,
+    VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_TAB, VK_V,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindow, GetWindowThreadProcessId, IsWindow, IsWindowVisible,
-    SetForegroundWindow, GW_OWNER,
+    GetForegroundWindow, GetSystemMetrics, GetWindow, GetWindowThreadProcessId, IsWindow,
+    IsWindowVisible, SetForegroundWindow, GW_OWNER, SM_SWAPBUTTON,
 };
 
 use crate::clipboard::{
@@ -206,11 +206,46 @@ pub fn simulate_key_taps_fast(vk: VIRTUAL_KEY, count: usize, extended: bool) {
     if n == 0 {
         return;
     }
+    let scan = vk_scan_code(vk);
     let ext_flag = if extended {
         KEYEVENTF_EXTENDEDKEY
     } else {
         Default::default()
     };
+    // Single Backspace (e.g. VV leading-'v' cleanup): split Down/Up by 6ms with real hardware scan
+    // code so RDP / VMs / Electron / IME targets never drop a 0ms zero-scan Backspace!
+    if n == 1 && vk == VK_BACK {
+        let down = [INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: scan,
+                    dwFlags: ext_flag,
+                    ..Default::default()
+                },
+            },
+        }];
+        let up = [INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: scan,
+                    dwFlags: ext_flag | KEYEVENTF_KEYUP,
+                    ..Default::default()
+                },
+            },
+        }];
+        unsafe {
+            SendInput(&down, size_of::<INPUT>() as i32);
+        }
+        std::thread::sleep(Duration::from_millis(6));
+        unsafe {
+            SendInput(&up, size_of::<INPUT>() as i32);
+        }
+        return;
+    }
     const CHUNK_TAPS: usize = 16;
     let mut remaining = n;
     let mut batch: Vec<INPUT> = Vec::with_capacity(CHUNK_TAPS * 2);
@@ -223,6 +258,7 @@ pub fn simulate_key_taps_fast(vk: VIRTUAL_KEY, count: usize, extended: bool) {
                 Anonymous: INPUT_0 {
                     ki: KEYBDINPUT {
                         wVk: vk,
+                        wScan: scan,
                         dwFlags: ext_flag,
                         ..Default::default()
                     },
@@ -233,6 +269,7 @@ pub fn simulate_key_taps_fast(vk: VIRTUAL_KEY, count: usize, extended: bool) {
                 Anonymous: INPUT_0 {
                     ki: KEYBDINPUT {
                         wVk: vk,
+                        wScan: scan,
                         dwFlags: ext_flag | KEYEVENTF_KEYUP,
                         ..Default::default()
                     },
@@ -643,16 +680,26 @@ fn release_held_modifiers_for_paste() {
 /// then synthesizes clean keyups for any still-held modifiers + short settle so target apps (e.g. WPS)
 /// receive a pure, uncontaminated `Ctrl+V`.
 fn wait_and_release_modifiers_for_paste() {
+    let primary_btn_vk = unsafe {
+        if GetSystemMetrics(SM_SWAPBUTTON) != 0 {
+            VK_RBUTTON.0 as i32
+        } else {
+            VK_LBUTTON.0 as i32
+        }
+    };
     for _ in 0..14 {
         let busy = unsafe {
+            let cl = (GetAsyncKeyState(VK_LCONTROL.0 as i32) as u16 & 0x8000) != 0;
+            let cr = (GetAsyncKeyState(VK_RCONTROL.0 as i32) as u16 & 0x8000) != 0;
             let s = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
             let al = (GetAsyncKeyState(VK_LMENU.0 as i32) as u16 & 0x8000) != 0;
             let ar = (GetAsyncKeyState(VK_RMENU.0 as i32) as u16 & 0x8000) != 0;
             let wl = (GetAsyncKeyState(VK_LWIN.0 as i32) as u16 & 0x8000) != 0;
             let wr = (GetAsyncKeyState(VK_RWIN.0 as i32) as u16 & 0x8000) != 0;
             let v = (GetAsyncKeyState(VK_V.0 as i32) as u16 & 0x8000) != 0;
-            let lbtn = (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0;
-            s || al || ar || wl || wr || v || lbtn
+            let ret = (GetAsyncKeyState(VK_RETURN.0 as i32) as u16 & 0x8000) != 0;
+            let pbtn = (GetAsyncKeyState(primary_btn_vk) as u16 & 0x8000) != 0;
+            cl || cr || s || al || ar || wl || wr || v || ret || pbtn
         };
         if !busy {
             break;
@@ -661,6 +708,43 @@ fn wait_and_release_modifiers_for_paste() {
     }
     release_held_modifiers_for_paste();
     std::thread::sleep(Duration::from_millis(15));
+}
+
+/// Checks whether the current live foreground window belongs to the same external process as
+/// `expected_raw_hwnd`, waiting briefly (up to ~60ms) if CopyBox itself is still relinquishing focus.
+fn verify_foreground_matches_target_for_backspace(expected_raw_hwnd: isize) -> bool {
+    if expected_raw_hwnd == 0 {
+        return true;
+    }
+    let expected = HWND(expected_raw_hwnd as *mut _);
+    let mut expected_pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(expected, Some(&mut expected_pid));
+    }
+    if expected_pid == 0 {
+        return true;
+    }
+    let self_pid = unsafe { GetCurrentProcessId() };
+    for attempt in 0..6 {
+        let fg = unsafe { GetForegroundWindow() };
+        let mut fg_pid = 0u32;
+        if !fg.0.is_null() {
+            unsafe {
+                GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+            }
+        }
+        if fg == expected || (fg_pid != 0 && fg_pid == expected_pid) {
+            return true;
+        }
+        if fg_pid != 0 && fg_pid != self_pid {
+            // Foreground switched to a DIFFERENT external application — abort Backspace!
+            return false;
+        }
+        if attempt < 5 {
+            std::thread::sleep(Duration::from_millis(12));
+        }
+    }
+    false
 }
 
 /// Focuses the exact input control under the current mouse cursor (via foreground activation + left-click)
@@ -915,6 +999,31 @@ pub fn paste_item_to_target_with_mode(
     file_mode: FileOutputMode,
     on_hide: impl FnOnce(),
 ) -> bool {
+    paste_item_to_target_with_mode_ex(
+        item,
+        target_hwnd,
+        settings,
+        guard,
+        input_values,
+        plain_text_only,
+        file_mode,
+        0,
+        on_hide,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn paste_item_to_target_with_mode_ex(
+    item: &ClipboardItem,
+    target_hwnd: HWND,
+    settings: &AppSettings,
+    guard: &ClipboardGuard,
+    input_values: Option<&HashMap<String, String>>,
+    plain_text_only: bool,
+    file_mode: FileOutputMode,
+    leading_backspaces: usize,
+    on_hide: impl FnOnce(),
+) -> bool {
     let mut sequential_followup: Option<String> = None;
     let mut cursor_back_steps = 0usize;
     let prepared = if item.is_file() {
@@ -990,10 +1099,16 @@ pub fn paste_item_to_target_with_mode(
 
     let delay_ms = if already_fg { 20 } else { 60 };
     let settings_clone = settings.clone();
+    let suppressor = guard.suppressor();
+    let target_raw = target_hwnd.0 as isize;
     std::thread::spawn(move || {
         let _serial = lock_paste_serial();
         std::thread::sleep(Duration::from_millis(delay_ms));
         wait_and_release_modifiers_for_paste();
+        if leading_backspaces > 0 && verify_foreground_matches_target_for_backspace(target_raw) {
+            simulate_key_taps_fast(VK_BACK, leading_backspaces, false);
+            std::thread::sleep(Duration::from_millis(24));
+        }
         play_paste_cue(&settings_clone);
         simulate_ctrl_v();
         if cursor_back_steps > 0 {
@@ -1003,6 +1118,7 @@ pub fn paste_item_to_target_with_mode(
         if let Some(txt) = sequential_followup {
             // Let target app (WeChat / Word / QQ / Explorer) consume CF_HDROP cleanly, then paste path text
             std::thread::sleep(Duration::from_millis(180));
+            suppressor.suppress_internal(1200);
             if set_clipboard_text(&txt) {
                 std::thread::sleep(Duration::from_millis(25));
                 simulate_ctrl_v();
@@ -1220,6 +1336,7 @@ pub fn paste_multiple_items_to_target_with_mode(
     let already_fg = ensure_external_foreground_for_paste(target_hwnd);
     let delay_ms = if already_fg { 20 } else { 60 };
     let settings_clone = settings.clone();
+    let suppressor = guard.suppressor();
     std::thread::spawn(move || {
         let _serial = lock_paste_serial();
         std::thread::sleep(Duration::from_millis(delay_ms));
@@ -1228,6 +1345,7 @@ pub fn paste_multiple_items_to_target_with_mode(
         simulate_ctrl_v();
         if let Some(txt) = sequential_followup {
             std::thread::sleep(Duration::from_millis(180));
+            suppressor.suppress_internal(1200);
             if set_clipboard_text(&txt) {
                 std::thread::sleep(Duration::from_millis(25));
                 simulate_ctrl_v();

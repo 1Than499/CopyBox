@@ -6,7 +6,7 @@ use copybox_core::card_meta::{
     analyze_card_meta, inspect_local_image_text_path, tokenize_code_with_limit, CodeTokenKind,
 };
 use copybox_core::i18n::tr;
-use copybox_core::models::{ClipboardItem, SnippetItem};
+use copybox_core::models::{ClipboardItem, SnippetItem, UiScaleMode};
 use copybox_core::sensitive::inspect_if_sensitive;
 use copybox_core::theme::{get_spec, PaletteSpec, Rgba};
 use copybox_win::clipboard::{set_clipboard_image_file, set_clipboard_text};
@@ -51,7 +51,7 @@ use crate::gfx::{
 };
 use crate::icons::{draw_icon, IconKind};
 use crate::popup_menu::{
-    self, show_themed_popup_menu_with_theme, PopupMenuEntry, PopupMenuItem, PopupPlacement,
+    self, show_themed_popup_menu_with_theme_zoom, PopupMenuEntry, PopupMenuItem, PopupPlacement,
 };
 use crate::widgets::{RgbaAlphaExt, ThemeRuntime};
 
@@ -127,10 +127,45 @@ pub struct PinCardSpec {
     pub spec: PaletteSpec,
     pub lang: String,
     pub font_size_percent: i32,
+    pub scale_mode: UiScaleMode,
+}
+
+impl PinCardSpec {
+    pub fn with_scale_mode(mut self, mode: UiScaleMode) -> Self {
+        self.scale_mode = mode;
+        self
+    }
+
+    pub fn with_ui_scale(mut self, enabled: bool) -> Self {
+        self.scale_mode = if enabled {
+            UiScaleMode::UiAndText
+        } else {
+            UiScaleMode::TextOnly
+        };
+        self
+    }
+
+    pub fn effective_ui_zoom(&self) -> f32 {
+        self.scale_mode.ui_zoom(self.font_size_percent)
+    }
+
+    pub fn effective_gfx_font_scales(&self) -> (f32, f32) {
+        self.scale_mode.gfx_font_scales(self.font_size_percent)
+    }
+
+    pub fn effective_gfx_font_percent(&self) -> i32 {
+        match self.scale_mode {
+            UiScaleMode::UiAndText => 100,
+            UiScaleMode::TextOnly => self.font_size_percent.clamp(85, 140),
+            UiScaleMode::UiOnly => {
+                (10_000.0 / (self.font_size_percent.clamp(85, 140) as f32)).round() as i32
+            }
+        }
+    }
 }
 
 fn truncate_display_text(raw: &str) -> String {
-    if raw.chars().count() <= MAX_DISPLAY_CHARS {
+    if raw.chars().nth(MAX_DISPLAY_CHARS).is_none() {
         raw.to_string()
     } else {
         let mut s: String = raw.chars().take(MAX_DISPLAY_CHARS).collect();
@@ -189,6 +224,7 @@ pub fn build_pin_spec_from_card(
             spec,
             lang: lang.to_string(),
             font_size_percent,
+            scale_mode: UiScaleMode::TextOnly,
         });
     }
 
@@ -215,6 +251,7 @@ pub fn build_pin_spec_from_card(
                     spec,
                     lang: lang.to_string(),
                     font_size_percent,
+                    scale_mode: UiScaleMode::TextOnly,
                 });
             }
         }
@@ -267,6 +304,7 @@ pub fn build_pin_spec_from_card(
         spec,
         lang: lang.to_string(),
         font_size_percent,
+        scale_mode: UiScaleMode::TextOnly,
     })
 }
 
@@ -307,6 +345,7 @@ pub fn build_pin_spec_from_snippet(
             spec,
             lang: lang.to_string(),
             font_size_percent,
+            scale_mode: UiScaleMode::TextOnly,
         });
     }
 
@@ -343,6 +382,7 @@ pub fn build_pin_spec_from_snippet(
         spec,
         lang: lang.to_string(),
         font_size_percent,
+        scale_mode: UiScaleMode::TextOnly,
     })
 }
 
@@ -509,7 +549,7 @@ pub fn adjust_sizing_rect(
 
 /// Computes sensible initial DIP size `(width, height)` (including outer `SHADOW_PAD`) for a pinned card.
 pub fn compute_initial_pin_dip_size(gfx: &GfxContext, spec: &PinCardSpec) -> (f32, f32) {
-    let fs = (spec.font_size_percent.clamp(85, 140) as f32) / 100.0;
+    let fs = spec.effective_gfx_font_scales().0;
     let grow = 1.0 + (fs - 1.0).max(0.0) * 0.20;
     let pad2 = SHADOW_PAD * 2.0;
     match &spec.content {
@@ -517,7 +557,10 @@ pub fn compute_initial_pin_dip_size(gfx: &GfxContext, spec: &PinCardSpec) -> (f3
             (*orig_w).max(160) as f32 + pad2,
             (*orig_h).max(110) as f32 + pad2,
         ),
-        PinContent::Color { .. } => ((292.0 * grow + pad2).round(), (166.0 * grow + pad2).round()),
+        PinContent::Color { .. } => (
+            (292.0 * grow + pad2).round(),
+            (166.0 + (fs - 1.0).max(0.0) * 32.0 + pad2).round(),
+        ),
         PinContent::Code { text } => {
             if spec.is_masked {
                 return ((340.0 * grow + pad2).round(), 132.0 + pad2);
@@ -654,6 +697,7 @@ struct PinWindowData {
     tracking_client: bool,
     tracking_nc: bool,
     hits: PinHitRects,
+    monitor_dpi_scale: f32,
     dpi_scale: f32,
 }
 
@@ -690,7 +734,7 @@ impl PinWindowData {
 
     fn ensure_text_layout(&mut self, rt: &ID2D1RenderTarget, max_w: f32) {
         let w = max_w.max(40.0);
-        let scale = (self.spec.font_size_percent.clamp(85, 140) as f32 / 100.0) * self.text_zoom;
+        let scale = self.spec.effective_gfx_font_scales().0 * self.text_zoom;
         let need_rebuild = self.cached_layout.is_none()
             || (self.cached_layout_w - w).abs() > 0.75
             || (self.cached_layout_scale - scale).abs() > 0.005
@@ -702,7 +746,7 @@ impl PinWindowData {
 
         let is_mono = self.is_code_mode() || self.spec.is_masked;
         let base_pt = if is_mono { 11.5 } else { 12.5 };
-        let font_px = (base_pt * scale).clamp(8.5, 30.0);
+        let font_px = (base_pt * scale).clamp(7.5, 30.0);
         let line_h = (font_px * if is_mono { 1.40 } else { 1.46 }).max(font_px + 3.0);
         let text = self.effective_body_text();
 
@@ -803,6 +847,7 @@ pub fn spawn_pin_image_window(image_path: &Path) -> bool {
         spec: get_spec("Dark"),
         lang: "zh-CN".to_string(),
         font_size_percent: 100,
+        scale_mode: UiScaleMode::TextOnly,
     })
 }
 
@@ -812,7 +857,7 @@ pub fn spawn_pin_window(mut spec: PinCardSpec) -> bool {
     let Ok(mut gfx) = GfxContext::new() else {
         return false;
     };
-    gfx.set_font_size_percent(spec.font_size_percent);
+    gfx.apply_scale_mode(spec.font_size_percent, spec.scale_mode);
 
     unsafe {
         let Ok(hinst) = GetModuleHandleW(None) else {
@@ -831,7 +876,8 @@ pub fn spawn_pin_window(mut spec: PinCardSpec) -> bool {
         });
 
         let mon = copybox_win::window_fx::get_target_monitor_bounds("FollowCursor");
-        let dpi_scale = mon.dpi_scale_x.max(1.0) as f32;
+        let monitor_dpi_scale = mon.dpi_scale_x.max(1.0) as f32;
+        let dpi_scale = (monitor_dpi_scale * spec.effective_ui_zoom()).max(0.85);
         let work_w = (mon.work_rect.right - mon.work_rect.left).max(320);
         let work_h = (mon.work_rect.bottom - mon.work_rect.top).max(240);
         let max_w = (work_w as f32 * 0.72).max(240.0);
@@ -965,6 +1011,7 @@ pub fn spawn_pin_window(mut spec: PinCardSpec) -> bool {
             tracking_client: false,
             tracking_nc: false,
             hits: PinHitRects::default(),
+            monitor_dpi_scale,
             dpi_scale,
         });
 
@@ -1014,8 +1061,13 @@ pub fn close_all_pin_windows() {
     }
 }
 
-/// Synchronizes theme palette, font size, and language across all currently open pin windows.
-pub fn refresh_all_pin_window_themes(spec: PaletteSpec, font_size_percent: i32, lang: &str) {
+/// Synchronizes theme palette, font/UI scaling mode, and language across all currently open pin windows.
+pub fn refresh_all_pin_window_themes(
+    spec: PaletteSpec,
+    font_size_percent: i32,
+    scale_mode: UiScaleMode,
+    lang: &str,
+) {
     let hwnds: Vec<HWND> = ACTIVE_PINS.with(|list| list.borrow().iter().map(|e| e.hwnd).collect());
     unsafe {
         for h in hwnds {
@@ -1025,10 +1077,13 @@ pub fn refresh_all_pin_window_themes(spec: PaletteSpec, font_size_percent: i32, 
             if let Some(d) = get_pin_data(h) {
                 d.spec.spec = spec;
                 d.spec.font_size_percent = font_size_percent;
+                d.spec.scale_mode = scale_mode;
                 d.spec.lang = lang.to_string();
-                d.gfx.set_font_size_percent(font_size_percent);
+                d.gfx.apply_scale_mode(d.spec.font_size_percent, d.spec.scale_mode);
+                d.dpi_scale = (d.monitor_dpi_scale * d.spec.effective_ui_zoom()).max(0.85);
                 d.invalidate_layout();
                 copybox_win::window_fx::apply_window_backdrop(h, "Default", !spec.is_light, false);
+                // Keep each pinned window's physical frame fixed on screen while reflowing internal UI & text
                 render_and_present_pin(h, d, None, false);
             }
         }
@@ -1050,30 +1105,7 @@ fn build_code_token_utf16_ranges(text: &str) -> Vec<(u32, u32, CodeTokenKind)> {
 }
 
 fn probe_image_size(gfx: &GfxContext, path: &Path) -> Option<(u32, u32)> {
-    unsafe {
-        let wide: Vec<u16> = path
-            .to_string_lossy()
-            .encode_utf16()
-            .chain(Some(0))
-            .collect();
-        let dec = gfx
-            .wic
-            .CreateDecoderFromFilename(
-                PCWSTR(wide.as_ptr()),
-                None,
-                windows::Win32::Foundation::GENERIC_READ,
-                windows::Win32::Graphics::Imaging::WICDecodeMetadataCacheOnLoad,
-            )
-            .ok()?;
-        let frame = dec.GetFrame(0).ok()?;
-        let (mut w, mut h) = (0u32, 0u32);
-        frame.GetSize(&mut w, &mut h).ok()?;
-        if w > 0 && h > 0 {
-            Some((w, h))
-        } else {
-            None
-        }
-    }
+    crate::gfx::probe_wic_image_dimensions(&gfx.wic, path)
 }
 
 unsafe fn get_pin_data(hwnd: HWND) -> Option<&'static mut PinWindowData> {
@@ -1250,6 +1282,8 @@ unsafe fn show_pin_context_menu(hwnd: HWND) {
     let cur_op = (d.opacity * 100.0).round() as i32;
     let th = ThemeRuntime::from_spec(d.spec.spec, "Default", 0.98);
     let font_pct = d.spec.font_size_percent;
+    let scale_mode = d.spec.scale_mode;
+    let ui_zoom = d.spec.effective_ui_zoom();
     d.context_menu_open = true;
     // End mutable reference to `PinWindowData` BEFORE creating modal popup so `WM_DESTROY`
     // (e.g. triggered by burn-after-reading timer during the modal loop) can NEVER cause UAF!
@@ -1257,7 +1291,7 @@ unsafe fn show_pin_context_menu(hwnd: HWND) {
         d.context_menu_open = false;
         return;
     };
-    menu_gfx.set_font_size_percent(font_pct);
+    menu_gfx.apply_scale_mode(font_pct, scale_mode);
 
     let mut entries = vec![PopupMenuEntry::Item(
         PopupMenuItem::new(PIN_CMD_COPY, tr(&lang, "PinMenuCopy"))
@@ -1307,9 +1341,10 @@ unsafe fn show_pin_context_menu(hwnd: HWND) {
     ));
 
     // Pass stack-owned `menu_gfx` (independent of `PinWindowData`'s lifetime) and re-check `IsWindow`.
-    let choice = show_themed_popup_menu_with_theme(
+    let choice = show_themed_popup_menu_with_theme_zoom(
         &menu_gfx,
         th,
+        ui_zoom,
         None,
         entries,
         PopupPlacement::CursorStandard,
@@ -1378,8 +1413,8 @@ unsafe extern "system" fn pin_wnd_proc(
                     ((mon.work_rect.right - mon.work_rect.left) as f32 * 0.94).max(320.0) as i32;
                 let max_h =
                     ((mon.work_rect.bottom - mon.work_rect.top) as f32 * 0.94).max(240.0) as i32;
-                mmi.ptMinTrackSize.x = (min_dw * d.dpi_scale).round() as i32;
-                mmi.ptMinTrackSize.y = (min_dh * d.dpi_scale).round() as i32;
+                mmi.ptMinTrackSize.x = ((min_dw * d.dpi_scale).round() as i32).min(max_w);
+                mmi.ptMinTrackSize.y = ((min_dh * d.dpi_scale).round() as i32).min(max_h);
                 mmi.ptMaxTrackSize.x = max_w;
                 mmi.ptMaxTrackSize.y = max_h;
                 return LRESULT(0);
@@ -1526,11 +1561,13 @@ unsafe extern "system" fn pin_wnd_proc(
             if let Some(d) = get_pin_data(hwnd) {
                 let new_dpi = (wparam.0 & 0xFFFF) as u16 as f32;
                 if new_dpi >= 96.0 {
-                    let old_scale = d.dpi_scale.max(1.0);
-                    let new_scale = (new_dpi / 96.0).max(1.0);
+                    let old_scale = d.dpi_scale.max(0.85);
+                    let new_mon = (new_dpi / 96.0).max(1.0);
+                    let new_scale = (new_mon * d.spec.effective_ui_zoom()).max(0.85);
                     let ratio = new_scale / old_scale;
                     d.init_px_w = ((d.init_px_w as f32) * ratio).round().max(108.0) as i32;
                     d.init_px_h = ((d.init_px_h as f32) * ratio).round().max(80.0) as i32;
+                    d.monitor_dpi_scale = new_mon;
                     d.dpi_scale = new_scale;
                     d.invalidate_layout();
                 }
@@ -2163,13 +2200,15 @@ fn paint_pin_surface(
                     d.opacity * 100.0
                 )
             };
+            let ui_sc = c.gfx.ui_font_scale.clamp(0.88, 1.24);
+            let hud_h = (18.0 * ui_sc).round().max(18.0);
             let hw = (c.gfx.measure_text_width(&hud, FontRole::Mono10) + 16.0)
                 .min((card_r.w - 30.0).max(40.0));
             let hr = RectF::new(
                 card_r.x + 8.0,
-                (card_r.y + card_r.h - 25.0).max(card_r.y + 8.0),
+                (card_r.y + card_r.h - hud_h - 7.0).max(card_r.y + 8.0),
                 hw,
-                18.0,
+                hud_h,
             );
             c.fill_rounded(
                 hr,
@@ -2311,12 +2350,16 @@ fn paint_pin_surface(
         );
     }
 
+    let ui_sc = c.gfx.ui_font_scale.clamp(0.88, 1.24);
+    let font_sc = c.gfx.font_scale.clamp(0.85, 1.40);
     let mut lx = card_r.x + 10.0;
     let badge = d.spec.badge_label.as_str();
     if !badge.is_empty() {
-        let bw = (c.gfx.measure_text_width(badge, FontRole::Ui10) + 12.0).clamp(32.0, 68.0);
+        let bw = (c.gfx.measure_text_width(badge, FontRole::Ui10) + 12.0)
+            .clamp(32.0, (68.0 * ui_sc).round());
+        let bh = (17.0 * ui_sc).clamp(17.0, HEADER_H_DIP - 6.0).round();
         if lx + bw + 4.0 < bx {
-            let br = RectF::new(lx, card_r.y + (HEADER_H_DIP - 17.0) * 0.5, bw, 17.0);
+            let br = RectF::new(lx, card_r.y + (HEADER_H_DIP - bh) * 0.5, bw, bh);
             c.fill_rounded(br, 4.5, accent_soft);
             c.draw_text(badge, br, FontRole::Ui10, accent, TextAlign::Center, true);
             lx += bw + 6.0;
@@ -2348,14 +2391,17 @@ fn paint_pin_surface(
             let hsl_str = format!("HSL({}°, {}%, {}%)", h, s, l);
 
             if body_r.h >= body_r.w * 0.72 && body_r.h >= 120.0 {
-                let sw_h = (body_r.h - 66.0).clamp(38.0, body_r.h * 0.65);
+                let title_h = (20.0 * font_sc).clamp(20.0, 28.0).round();
+                let sub_h = (16.0 * font_sc).clamp(16.0, 23.0).round();
+                let text_block = title_h + sub_h + 12.0;
+                let sw_h = (body_r.h - text_block - 8.0).clamp(32.0, body_r.h * 0.65);
                 let sw_r = RectF::new(body_r.x, body_r.y, body_r.w, sw_h);
                 c.fill_rounded(sw_r, 8.0, swatch);
                 c.stroke_rounded(sw_r.inset(0.5), 8.0, 1.0, border_col);
                 let ty = sw_r.y + sw_r.h + 8.0;
                 c.draw_text(
                     raw_text,
-                    RectF::new(body_r.x, ty, body_r.w, 20.0),
+                    RectF::new(body_r.x, ty, body_r.w, title_h),
                     FontRole::Title13Semi,
                     text_primary,
                     TextAlign::Left,
@@ -2363,13 +2409,15 @@ fn paint_pin_surface(
                 );
                 c.draw_text(
                     &format!("{}  ·  {}", rgb_str, hsl_str),
-                    RectF::new(body_r.x, ty + 22.0, body_r.w, 16.0),
+                    RectF::new(body_r.x, ty + title_h + 2.0, body_r.w, sub_h),
                     FontRole::Mono10,
                     text_secondary,
                     TextAlign::Left,
                     true,
                 );
             } else {
+                let title_h = (22.0 * font_sc).clamp(22.0, 30.0).round();
+                let sub_h = (16.0 * font_sc).clamp(16.0, 23.0).round();
                 let sw_s = (body_r.h.min(body_r.w * 0.42)).clamp(38.0, 160.0);
                 let sw_r = RectF::new(
                     body_r.x,
@@ -2382,12 +2430,17 @@ fn paint_pin_surface(
 
                 let ix = sw_r.x + sw_r.w + 12.0;
                 let iw = (body_r.x + body_r.w - ix).max(32.0);
-                let total_info_h = if body_r.h >= 78.0 { 62.0 } else { 42.0 };
+                let show_third = body_r.h >= title_h + sub_h * 2.0 + 10.0;
+                let total_info_h = if show_third {
+                    title_h + sub_h * 2.0 + 6.0
+                } else {
+                    title_h + sub_h + 3.0
+                };
                 let iy = body_r.y + ((body_r.h - total_info_h) * 0.5).max(0.0);
 
                 c.draw_text(
                     raw_text,
-                    RectF::new(ix, iy, iw, 22.0),
+                    RectF::new(ix, iy, iw, title_h),
                     FontRole::Title13Semi,
                     text_primary,
                     TextAlign::Left,
@@ -2395,13 +2448,13 @@ fn paint_pin_surface(
                 );
                 c.draw_text(
                     &rgb_str,
-                    RectF::new(ix, iy + 23.0, iw, 16.0),
+                    RectF::new(ix, iy + title_h + 2.0, iw, sub_h),
                     FontRole::Mono10,
                     text_secondary,
                     TextAlign::Left,
                     true,
                 );
-                if body_r.h >= 78.0 {
+                if show_third {
                     let third = if raw_text.eq_ignore_ascii_case(&hex_str) {
                         hsl_str
                     } else {
@@ -2409,7 +2462,7 @@ fn paint_pin_surface(
                     };
                     c.draw_text(
                         &third,
-                        RectF::new(ix, iy + 41.0, iw, 16.0),
+                        RectF::new(ix, iy + title_h + sub_h + 4.0, iw, sub_h),
                         FontRole::Mono10,
                         text_secondary,
                         TextAlign::Left,
@@ -2516,13 +2569,14 @@ fn paint_pin_surface(
         } else {
             format!("{:.0}% · {:.0}%", d.text_zoom * 100.0, d.opacity * 100.0)
         };
+        let hud_h = (17.0 * ui_sc).round().max(17.0);
         let hw = (c.gfx.measure_text_width(&hud, FontRole::Mono10) + 14.0)
             .min((card_r.w - 30.0).max(40.0));
         let hr = RectF::new(
             card_r.x + 8.0,
-            (card_r.y + card_r.h - 23.0).max(card_r.y + HEADER_H_DIP + 4.0),
+            (card_r.y + card_r.h - hud_h - 6.0).max(card_r.y + HEADER_H_DIP + 4.0),
             hw,
-            17.0,
+            hud_h,
         );
         let pill_bg = if d.copied_flash {
             success.with_alpha_override(230)
@@ -2581,7 +2635,7 @@ pub fn render_pin_card_offscreen(
     let Ok(mut gfx) = GfxContext::new() else {
         return;
     };
-    gfx.set_font_size_percent(spec.font_size_percent);
+    gfx.apply_scale_mode(spec.font_size_percent, spec.scale_mode);
     let display_text = match &spec.content {
         PinContent::Code { text } | PinContent::Text { text, .. } => truncate_display_text(text),
         PinContent::Color { raw_text, .. } => raw_text.clone(),
@@ -2624,6 +2678,7 @@ pub fn render_pin_card_offscreen(
         tracking_client: false,
         tracking_nc: false,
         hits: PinHitRects::default(),
+        monitor_dpi_scale: 1.0,
         dpi_scale: 1.0,
     };
 

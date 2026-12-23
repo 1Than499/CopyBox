@@ -1,0 +1,1536 @@
+use copybox_core::card_meta::{format_file_size, shorten_dir_path};
+use copybox_core::i18n::{tr, tr_fmt1};
+use copybox_core::models::FileOutputMode;
+use copybox_core::pinyin_search::extract_highlight_keyword;
+use copybox_core::theme::Rgba;
+
+use crate::gfx::{Canvas, FontRole, RectF, TextAlign};
+use crate::icons::{draw_icon, IconKind};
+use crate::sidebar_view::{
+    draw_active_overlay, draw_hotkeys_content, draw_settings_content, draw_snippets_view,
+};
+use crate::state::{AppState, FocusedField, ScrollbarTarget, SidebarView, UiAction};
+use crate::widgets::{
+    custom_card_title, draw_card_drag_ghost, draw_clipboard_empty_state,
+    draw_cursor_custom_pos_picker_overlay, draw_drop_hover_overlay, draw_external_batch_bar,
+    draw_hover_tooltip, draw_icon_btn, draw_multi_select_bar, draw_paste_queue_bar, draw_pill_btn,
+    draw_resize_badge, draw_scrollbar, draw_text_input, draw_toast, draw_window_chrome,
+    external_batch_bar_height, multi_select_bar_height, paste_queue_bar_height, RgbaAlphaExt,
+    ThemeRuntime,
+};
+
+pub const MINIMAL_RAIL_W: f32 = 40.0;
+const ROW_PAD_L: f32 = 12.0;
+const ROW_RIGHT_RESERVE: f32 = 48.0; // 16px app icon + 4px gap + 18px `⋮` button + 10px margin
+const SENSITIVE_EYE_EXTRA_RESERVE: f32 = 22.0;
+const ROW_PAD_V: f32 = 8.0;
+const IMG_MAX_H: f32 = 114.0;
+const FILE_IMG_MAX_H: f32 = 74.0;
+const MINIMAL_SB_RESERVE: f32 = 11.0;
+
+fn minimal_file_mode_bar_h(ui_sc: f32) -> f32 {
+    (20.0 * ui_sc).round().clamp(20.0, 25.0)
+}
+
+/// Pure-RAM O(1) initial row-height estimator (zero disk stat, zero DirectWrite COM layout,
+/// zero card_visual_cache churn). Keeps opening & resizing 1000-5000 item lists under 0.3ms!
+fn estimate_minimal_row_height_fast(
+    st: &AppState,
+    idx: usize,
+    row_w: f32,
+    font_sc: f32,
+    ui_sc: f32,
+) -> f32 {
+    let Some(item) = st.cards.get(idx) else {
+        return 36.0;
+    };
+    let bar_h = minimal_file_mode_bar_h(ui_sc);
+    let title_extra = if custom_card_title(item).is_some() {
+        (16.0 * ui_sc).clamp(15.0, 20.0) + 2.0
+    } else {
+        0.0
+    };
+
+    if item.is_image() {
+        return (ROW_PAD_V * 2.0 + title_extra + 96.0).ceil();
+    }
+    if item.is_file() {
+        if let Some(fm) = st.file_meta_cache.get(&item.id) {
+            if fm.is_single_local_image() {
+                let name_h = (15.5 * ui_sc).clamp(14.5, 19.0);
+                return (ROW_PAD_V * 2.0 + title_extra + 62.0 + 4.0 + name_h + 5.0 + bar_h).ceil();
+            }
+        }
+        let line1_h = (17.5 * font_sc).clamp(16.0, 22.0);
+        return (ROW_PAD_V * 2.0 + title_extra + line1_h + 6.0 + bar_h).ceil();
+    }
+
+    let is_code = item.is_code();
+    let line_h = if is_code {
+        (11.0 * font_sc * 1.38).max(11.0 * font_sc + 3.0)
+    } else {
+        (12.0 * font_sc * 1.42).max(12.0 * font_sc + 3.0)
+    };
+    let body_w = (row_w - ROW_PAD_L - ROW_RIGHT_RESERVE).max(80.0);
+    let approx_char_w = (if is_code { 6.8 } else { 6.6 }) * font_sc;
+    let cols_per_line = (body_w / approx_char_w).max(12.0);
+
+    let mut lines = 1usize;
+    let mut cur_cols = 0.0f32;
+    for ch in item.content.trim().chars().take(180) {
+        if ch == '\n' {
+            lines += 1;
+            cur_cols = 0.0;
+            if lines >= 3 {
+                break;
+            }
+        } else if ch != '\r' {
+            cur_cols += if ch.is_ascii() { 1.0 } else { 1.95 };
+            if cur_cols > cols_per_line {
+                lines += 1;
+                cur_cols = if ch.is_ascii() { 1.0 } else { 1.95 };
+                if lines >= 3 {
+                    break;
+                }
+            }
+        }
+    }
+    let text_h = (lines.clamp(1, 3) as f32 * line_h).ceil();
+    (ROW_PAD_V * 2.0 + title_extra + text_h).ceil().max(34.0)
+}
+
+/// Exact DirectWrite + file-meta row-height measurement invoked lazily ONLY for rows inside
+/// (or immediately adjacent to) the live viewport.
+fn measure_minimal_row_height_exact(
+    c: &Canvas<'_>,
+    st: &mut AppState,
+    idx: usize,
+    row_w: f32,
+) -> f32 {
+    let font_sc = c.gfx.font_scale;
+    let ui_sc = c.gfx.ui_font_scale;
+    let bar_h = minimal_file_mode_bar_h(ui_sc);
+
+    st.ensure_file_meta_for_card(idx);
+    let Some(visual) = st.get_or_build_card_visual(idx) else {
+        return 38.0;
+    };
+    let item = &st.cards[idx];
+    let item_id = item.id;
+    let item_is_image = item.is_image();
+    let item_is_file = item.is_file();
+    let has_file_meta = st.file_meta_cache.contains_key(&item_id);
+    let item_is_code = item.is_code();
+    let is_sensitive = visual.sensitive.is_some();
+    let right_reserve = if is_sensitive {
+        ROW_RIGHT_RESERVE + SENSITIVE_EYE_EXTRA_RESERVE
+    } else {
+        ROW_RIGHT_RESERVE
+    };
+    let body_w = (row_w - ROW_PAD_L - right_reserve).max(70.0);
+
+    let title_extra = if visual.custom_title.is_some() {
+        (16.0 * ui_sc).clamp(15.0, 20.0) + 2.0
+    } else {
+        0.0
+    };
+
+    if item_is_image {
+        let img_h = if let Some((iw, ih)) = visual.image_dims {
+            if iw > 0 && ih > 0 {
+                let scale = (body_w / iw as f32).min(IMG_MAX_H / ih as f32).min(1.0);
+                (ih as f32 * scale).clamp(34.0, IMG_MAX_H)
+            } else {
+                86.0
+            }
+        } else {
+            86.0
+        };
+        return (ROW_PAD_V * 2.0 + title_extra + img_h).ceil();
+    }
+
+    if item_is_file || has_file_meta {
+        let mode_bar_extra = if item_is_file { 5.0 + bar_h } else { 0.0 };
+        let is_single_img = st
+            .file_meta_cache
+            .get(&item_id)
+            .map(|fm| fm.is_single_local_image())
+            .unwrap_or(false);
+        if is_single_img {
+            let thumb_h = if let Some((iw, ih)) = visual.image_dims {
+                if iw > 0 && ih > 0 {
+                    let scale = (body_w / iw as f32)
+                        .min(FILE_IMG_MAX_H / ih as f32)
+                        .min(1.0);
+                    (ih as f32 * scale).clamp(38.0, FILE_IMG_MAX_H)
+                } else {
+                    60.0
+                }
+            } else {
+                60.0
+            };
+            let name_h = (15.5 * ui_sc).clamp(14.5, 19.0);
+            return (ROW_PAD_V * 2.0 + title_extra + thumb_h + 4.0 + name_h + mode_bar_extra)
+                .ceil();
+        }
+        let line1_h = (17.5 * font_sc).clamp(16.0, 22.0);
+        return (ROW_PAD_V * 2.0
+            + title_extra
+            + line1_h
+            + if item_is_file { 6.0 + bar_h } else { 0.0 })
+        .ceil();
+    }
+
+    if visual.meta.color_swatch.is_some() {
+        return (ROW_PAD_V * 2.0 + title_extra + (19.0 * font_sc).clamp(18.0, 24.0)).ceil();
+    }
+
+    let is_masked = is_sensitive
+        && st.settings_mgr.settings.auto_mask_sensitive_data
+        && !st.revealed_masks.contains(&item_id);
+    if is_masked {
+        return (ROW_PAD_V * 2.0 + title_extra + 22.0).ceil();
+    }
+
+    let role = if item_is_code {
+        FontRole::Mono11
+    } else {
+        FontRole::Ui12
+    };
+    let line_h = if item_is_code {
+        (11.0 * font_sc * 1.38).max(11.0 * font_sc + 3.0)
+    } else {
+        (12.0 * font_sc * 1.42).max(12.0 * font_sc + 3.0)
+    };
+    let max_text_h = (line_h * 3.0).ceil();
+    let measured = c
+        .gfx
+        .measure_text_height(&visual.preview_snippet, role, body_w);
+    let text_h = measured.clamp(line_h, max_text_h);
+    (ROW_PAD_V * 2.0 + title_extra + text_h).ceil().max(34.0)
+}
+
+fn ensure_minimal_layout_estimated(c: &Canvas<'_>, st: &mut AppState, row_w: f32) {
+    let w_bucket = row_w.round() as u32;
+    let fs_bits = c.gfx.font_scale.to_bits();
+    let ui_fs_bits = c.gfx.ui_font_scale.to_bits();
+    let auto_mask = st.settings_mgr.settings.auto_mask_sensitive_data;
+    let count = st.cards.len();
+    if st.minimal_layout_ver == st.cards_version
+        && st.minimal_layout_w_bits == w_bucket
+        && st.minimal_layout_fs_bits == fs_bits
+        && st.minimal_layout_ui_fs_bits == ui_fs_bits
+        && st.minimal_layout_auto_mask == auto_mask
+        && st.minimal_row_heights.len() == count
+        && st.minimal_row_offsets.len() == count
+        && st.minimal_row_measured.len() == count
+    {
+        return;
+    }
+    st.minimal_row_heights.clear();
+    st.minimal_row_offsets.clear();
+    st.minimal_row_measured.clear();
+    st.minimal_row_heights.reserve(count);
+    st.minimal_row_offsets.reserve(count);
+    st.minimal_row_measured.resize(count, false);
+
+    let font_sc = c.gfx.font_scale;
+    let ui_sc = c.gfx.ui_font_scale;
+    let mut y = 0.0f32;
+    for idx in 0..count {
+        let h = estimate_minimal_row_height_fast(st, idx, row_w, font_sc, ui_sc);
+        st.minimal_row_offsets.push(y);
+        st.minimal_row_heights.push(h);
+        y += h;
+    }
+    st.minimal_total_h = y + 6.0;
+    st.minimal_layout_ver = st.cards_version;
+    st.minimal_layout_w_bits = w_bucket;
+    st.minimal_layout_fs_bits = fs_bits;
+    st.minimal_layout_ui_fs_bits = ui_fs_bits;
+    st.minimal_layout_auto_mask = auto_mask;
+}
+
+/// Lazily refines row heights ONLY for rows intersecting the live viewport (+ small prefetch margin),
+/// adjusting suffix offsets in-place and compensating `list_scroll_y` for rows above the top edge.
+fn refine_visible_minimal_rows(
+    c: &Canvas<'_>,
+    st: &mut AppState,
+    row_w: f32,
+    viewport_h: f32,
+) {
+    let count = st.cards.len();
+    if count == 0 {
+        return;
+    }
+    let visible_top = st.list_scroll_y;
+    let visible_bot = st.list_scroll_y + viewport_h;
+    let first_vis = st
+        .minimal_row_offsets
+        .partition_point(|&off| off < visible_top)
+        .saturating_sub(1);
+    let mut last_vis = first_vis;
+    while last_vis < count && st.minimal_row_offsets[last_vis] <= visible_bot + 120.0 {
+        last_vis += 1;
+    }
+    let range_start = first_vis.saturating_sub(2);
+    let range_end = (last_vis + 4).min(count);
+
+    let mut any_changed = false;
+    let mut above_delta = 0.0f32;
+    for idx in range_start..range_end {
+        if st.minimal_row_measured[idx] {
+            continue;
+        }
+        let exact_h = measure_minimal_row_height_exact(c, st, idx, row_w);
+        st.minimal_row_measured[idx] = true;
+        let old_h = st.minimal_row_heights[idx];
+        let diff = exact_h - old_h;
+        if diff.abs() > 0.5 {
+            st.minimal_row_heights[idx] = exact_h;
+            any_changed = true;
+            if idx < first_vis {
+                above_delta += diff;
+            }
+        }
+    }
+    if any_changed {
+        let mut acc = if range_start == 0 {
+            0.0
+        } else {
+            st.minimal_row_offsets[range_start - 1] + st.minimal_row_heights[range_start - 1]
+        };
+        for i in range_start..count {
+            st.minimal_row_offsets[i] = acc;
+            acc += st.minimal_row_heights[i];
+        }
+        st.minimal_total_h = acc + 6.0;
+        if above_delta.abs() > 0.5 && st.list_scroll_y > 0.0 {
+            st.list_scroll_y = (st.list_scroll_y + above_delta).max(0.0);
+        }
+    }
+}
+
+pub fn render_minimal(
+    c: &mut Canvas<'_>,
+    st: &mut AppState,
+    dip_w: f32,
+    dip_h: f32,
+    hover_pt: Option<(f32, f32)>,
+) {
+    st.hit_zones.clear();
+    st.hit_clip_stack.clear();
+    st.active_scrollbars.clear();
+    st.text_field_layouts.clear();
+    st.card_rects.clear();
+    st.list_viewport = RectF::default();
+    st.snippet_list_viewport = RectF::default();
+    st.pills_rect = RectF::default();
+    st.snippet_pills_rect = RectF::default();
+    st.tags_rect = RectF::default();
+    st.hovered_card_idx = None;
+    st.hovered_card_rect = None;
+
+    let th = ThemeRuntime::from_state(st);
+    let bounds = RectF::new(0.0, 0.0, dip_w, dip_h);
+    let is_floating = !st.settings_mgr.settings.is_sidebar_mode();
+    let corner_r = if is_floating { 12.0 } else { 0.0 };
+
+    if is_floating {
+        c.clear(Rgba::new(0, 0, 0, 0));
+    }
+    draw_window_chrome(c, st, &th, bounds, corner_r);
+
+    let rail_r = RectF::new(0.0, 0.0, MINIMAL_RAIL_W, dip_h);
+    let right_r = RectF::new(
+        MINIMAL_RAIL_W,
+        0.0,
+        (dip_w - MINIMAL_RAIL_W).max(80.0),
+        dip_h,
+    );
+
+    // Subtle left rail fill clipped cleanly to left slice so floating 12px R-corners stay razor sharp
+    c.push_clip(rail_r);
+    let rail_bg = if th.spec.is_light {
+        th.header_bg
+    } else {
+        Rgba::new(
+            th.header_bg.r.saturating_sub(4),
+            th.header_bg.g.saturating_sub(4),
+            th.header_bg.b.saturating_sub(4),
+            th.header_bg.a,
+        )
+    };
+    if corner_r > 0.5 {
+        c.fill_rounded(
+            RectF::new(0.0, 0.0, MINIMAL_RAIL_W + corner_r, dip_h),
+            corner_r,
+            rail_bg,
+        );
+    } else {
+        c.fill_rect(rail_r, rail_bg);
+    }
+    c.pop_clip();
+    c.draw_line(
+        MINIMAL_RAIL_W - 0.5,
+        0.0,
+        MINIMAL_RAIL_W - 0.5,
+        dip_h,
+        1.0,
+        th.border.with_alpha_override(130),
+    );
+
+    if is_floating {
+        // Dragging any empty space on the left rail smoothly moves the floating minimal window
+        st.push_hit(rail_r, UiAction::DragWindowHeader, false);
+    }
+
+    draw_left_icon_rail(c, st, &th, rail_r, hover_pt);
+
+    match st.sidebar_view {
+        SidebarView::Settings | SidebarView::Hotkeys => {
+            draw_minimal_settings_or_hotkeys(c, st, &th, right_r, corner_r, hover_pt);
+        }
+        SidebarView::Snippets => {
+            // Keep bottom safe breathing inset so floating 12px bottom-right R-corner is never clipped
+            let sn_r = if corner_r > 0.5 {
+                RectF::new(right_r.x, right_r.y + 2.0, right_r.w, (right_r.h - 8.0).max(40.0))
+            } else {
+                right_r
+            };
+            draw_snippets_view(c, st, &th, sn_r, hover_pt, false);
+        }
+        SidebarView::Clipboard | SidebarView::Actions => {
+            draw_minimal_clipboard_feed(c, st, &th, right_r, hover_pt);
+        }
+    }
+
+    // Shared overlays, interactive custom position picker, DnD highlight, toast & tooltips
+    draw_active_overlay(c, st, &th, bounds, hover_pt);
+    draw_cursor_custom_pos_picker_overlay(c, st, &th, bounds, corner_r, hover_pt);
+    draw_drop_hover_overlay(c, st, &th, bounds, corner_r);
+    draw_resize_badge(c, st, &th, bounds);
+    // Keep drag ghost strictly inside the right feed pane so it never covers the left icon rail
+    draw_card_drag_ghost(c, st, &th, right_r);
+    draw_toast(c, st, &th, bounds, hover_pt);
+    draw_hover_tooltip(c, st, &th, bounds, hover_pt);
+
+    if is_floating {
+        c.stroke_rounded(bounds.inset(0.5), corner_r - 0.5, 1.0, th.border);
+    }
+}
+
+fn draw_rail_btn(
+    c: &Canvas<'_>,
+    st: &mut AppState,
+    th: &ThemeRuntime,
+    r: RectF,
+    icon: IconKind,
+    active: bool,
+    dot_accent: bool,
+    hover_pt: Option<(f32, f32)>,
+    action: UiAction,
+) {
+    let hovered = hover_pt.map(|(x, y)| r.contains(x, y)).unwrap_or(false);
+    let rad = (r.w * 0.25).clamp(5.0, 7.0);
+    if active {
+        c.fill_rounded(r, rad, th.accent_soft);
+        let ind_h = (r.h * 0.5).clamp(10.0, 14.0);
+        c.fill_rounded(
+            RectF::new(0.0, r.y + (r.h - ind_h) * 0.5, 2.5, ind_h),
+            1.25,
+            th.accent,
+        );
+    } else if hovered {
+        c.fill_rounded(r, rad, th.card_hover);
+    }
+    let col = if active {
+        th.accent
+    } else if hovered {
+        th.text_primary
+    } else {
+        th.text_secondary
+    };
+    let inset = ((r.w - 15.0) * 0.5).clamp(4.0, 6.5);
+    draw_icon(c, icon, r.inset(inset), col);
+    if dot_accent {
+        c.fill_circle(r.x + r.w - 5.0, r.y + 5.0, 2.3, th.accent);
+    }
+    st.push_hit(r, action, true);
+}
+
+fn draw_left_icon_rail(
+    c: &Canvas<'_>,
+    st: &mut AppState,
+    th: &ThemeRuntime,
+    rail_r: RectF,
+    hover_pt: Option<(f32, f32)>,
+) {
+    let in_settings = matches!(
+        st.sidebar_view,
+        SidebarView::Settings | SidebarView::Hotkeys
+    );
+    let in_snippets = st.sidebar_view == SidebarView::Snippets;
+    let in_clip = !in_settings && !in_snippets;
+    let active_cat = st.active_category.clone();
+    let search_open = st.minimal_search_open
+        || !st.search_input.text.is_empty()
+        || st.focused == FocusedField::Search;
+
+    // Responsive rail density: fits all 10 controls cleanly down to 300 DIP height with zero overlap!
+    let (bs, top_y, top_gap, div_gap, bot_gap) = if rail_r.h >= 376.0 {
+        (28.0f32, 8.0f32, 4.0f32, 7.0f32, 6.0f32)
+    } else if rail_r.h >= 306.0 {
+        (24.0f32, 6.0f32, 3.0f32, 5.0f32, 4.0f32)
+    } else {
+        (22.0f32, 5.0f32, 2.0f32, 4.0f32, 3.0f32)
+    };
+    let bx = rail_r.x + (rail_r.w - bs) * 0.5;
+
+    // 1. Top utility pair: Settings (or Back) + Search toggle
+    let settings_r = RectF::new(bx, top_y, bs, bs);
+    if in_settings {
+        let back_act = if st.sidebar_view == SidebarView::Hotkeys {
+            UiAction::CloseHotkeysView
+        } else {
+            UiAction::CloseSettings
+        };
+        draw_rail_btn(
+            c,
+            st,
+            th,
+            settings_r,
+            IconKind::Back,
+            true,
+            false,
+            hover_pt,
+            back_act,
+        );
+    } else {
+        draw_rail_btn(
+            c,
+            st,
+            th,
+            settings_r,
+            IconKind::Settings,
+            false,
+            false,
+            hover_pt,
+            UiAction::OpenSettings,
+        );
+    }
+
+    let search_y = top_y + bs + top_gap;
+    let search_r = RectF::new(bx, search_y, bs, bs);
+    draw_rail_btn(
+        c,
+        st,
+        th,
+        search_r,
+        IconKind::Search,
+        in_clip && search_open,
+        !st.search_input.text.is_empty(),
+        hover_pt,
+        UiAction::ToggleMinimalSearch,
+    );
+
+    let div_y = search_y + bs + div_gap;
+    c.draw_line(
+        rail_r.x + 11.0,
+        div_y,
+        rail_r.x + rail_r.w - 11.0,
+        div_y,
+        1.0,
+        th.border.with_alpha_override(125),
+    );
+
+    // 3. Reserve bottom controls first so middle items NEVER collide with Pin / Exit even on tiny heights
+    let exit_r = RectF::new(bx, (rail_r.h - top_y - bs).max(div_y + 8.0), bs, bs);
+    let pin_r = RectF::new(bx, (exit_r.y - bot_gap - bs).max(div_y + 4.0), bs, bs);
+    let mid_top = div_y + div_gap;
+    let mid_limit = (pin_r.y - 6.0).max(mid_top);
+
+    // 2. Middle quick filters + Snippets tab (always keeps All + Tag + Snippets even on ultra-short windows)
+    let is_extra_cat = active_cat.starts_with("tag:")
+        || matches!(active_cat.as_str(), "code" | "pinned" | "link" | "color");
+    let full_filters: [(IconKind, bool, bool, UiAction); 6] = [
+        (
+            IconKind::Clipboard,
+            in_clip && active_cat == "all",
+            false,
+            UiAction::SelectCategory("all".to_string()),
+        ),
+        (
+            IconKind::Note,
+            in_clip && active_cat == "text",
+            false,
+            UiAction::SelectCategory("text".to_string()),
+        ),
+        (
+            IconKind::Image,
+            in_clip && active_cat == "image",
+            false,
+            UiAction::SelectCategory("image".to_string()),
+        ),
+        (
+            IconKind::Folder,
+            in_clip && active_cat == "file",
+            false,
+            UiAction::SelectCategory("file".to_string()),
+        ),
+        (
+            IconKind::Tag,
+            in_clip && is_extra_cat,
+            is_extra_cat,
+            UiAction::OpenMinimalTagFilterMenu,
+        ),
+        (
+            IconKind::Star,
+            in_snippets,
+            false,
+            UiAction::SwitchTab(SidebarView::Snippets),
+        ),
+    ];
+
+    let avail_mid = (mid_limit - mid_top).max(0.0);
+    let max_fit = ((avail_mid + 2.0) / (bs + 2.0)).floor() as usize;
+    let indices: &[usize] = if max_fit >= 6 {
+        &[0, 1, 2, 3, 4, 5]
+    } else if max_fit >= 4 {
+        &[0, 2, 4, 5]
+    } else if max_fit >= 3 {
+        &[0, 4, 5]
+    } else if max_fit >= 2 {
+        &[0, 5]
+    } else if max_fit >= 1 {
+        &[5]
+    } else {
+        &[]
+    };
+    let n = indices.len();
+    let step = if n <= 1 {
+        bs
+    } else {
+        let ideal = if rail_r.h >= 376.0 { bs + 6.0 } else { bs + 3.0 };
+        let max_step = (avail_mid - bs) / (n - 1) as f32;
+        ideal.min(max_step).max(bs + 1.0)
+    };
+    for (pos, &fi) in indices.iter().enumerate() {
+        let (icon, active, dot, ref act) = full_filters[fi];
+        let y = mid_top + pos as f32 * step;
+        if y + bs <= mid_limit + 1.0 {
+            draw_rail_btn(
+                c,
+                st,
+                th,
+                RectF::new(bx, y, bs, bs),
+                icon,
+                active,
+                dot,
+                hover_pt,
+                act.clone(),
+            );
+        }
+    }
+
+    draw_rail_btn(
+        c,
+        st,
+        th,
+        pin_r,
+        IconKind::Pin,
+        st.is_pinned,
+        false,
+        hover_pt,
+        UiAction::TogglePinWindow,
+    );
+    draw_rail_btn(
+        c,
+        st,
+        th,
+        exit_r,
+        IconKind::ExpandView,
+        false,
+        false,
+        hover_pt,
+        UiAction::ToggleMinimalUiMode,
+    );
+}
+
+fn draw_minimal_settings_or_hotkeys(
+    c: &mut Canvas<'_>,
+    st: &mut AppState,
+    th: &ThemeRuntime,
+    right_r: RectF,
+    corner_r: f32,
+    hover_pt: Option<(f32, f32)>,
+) {
+    let lang = st.lang().to_string();
+    let is_hotkeys = st.sidebar_view == SidebarView::Hotkeys;
+    let hdr_h = 40.0;
+    let hdr_r = RectF::new(right_r.x, right_r.y, right_r.w, hdr_h);
+    if corner_r > 0.5 {
+        c.push_clip(hdr_r);
+        c.fill_top_rounded(
+            RectF::new(right_r.x - corner_r, right_r.y, right_r.w + corner_r, hdr_h),
+            corner_r,
+            th.header_bg,
+        );
+        c.pop_clip();
+    } else {
+        c.fill_rect(hdr_r, th.header_bg);
+    }
+    c.draw_line(
+        hdr_r.x,
+        hdr_r.y + hdr_h - 0.5,
+        hdr_r.x + hdr_r.w,
+        hdr_r.y + hdr_h - 0.5,
+        1.0,
+        th.border,
+    );
+    if corner_r > 0.5 {
+        st.push_hit(hdr_r, UiAction::DragWindowHeader, false);
+    }
+
+    let hdr_title = if is_hotkeys {
+        tr(&lang, "HotkeysSectionTitle")
+    } else {
+        tr(&lang, "SettingsTitle")
+    };
+    c.draw_text(
+        hdr_title,
+        RectF::new(hdr_r.x + 12.0, hdr_r.y, (hdr_r.w - 92.0).max(60.0), hdr_h),
+        FontRole::Title13Semi,
+        th.text_primary,
+        TextAlign::Left,
+        true,
+    );
+
+    if is_hotkeys {
+        let rst_w = if lang == "en-US" { 58.0 } else { 68.0 };
+        let rst_r = RectF::new(hdr_r.x + hdr_r.w - 10.0 - rst_w, hdr_r.y + 7.0, rst_w, 26.0);
+        draw_pill_btn(
+            c,
+            st,
+            th,
+            rst_r,
+            tr(&lang, "HotkeysResetAll"),
+            false,
+            false,
+            false,
+            hover_pt.map(|(x, y)| rst_r.contains(x, y)).unwrap_or(false),
+            UiAction::ResetAllHotkeys,
+        );
+    } else {
+        let ver_badge = format!("v{}", copybox_core::APP_VERSION);
+        let vw = (c.gfx.measure_text_width(&ver_badge, FontRole::Mono10) + 14.0).clamp(48.0, 68.0);
+        let ver_r = RectF::new(
+            hdr_r.x + hdr_r.w - 10.0 - vw,
+            hdr_r.y + (hdr_h - 22.0) * 0.5,
+            vw,
+            22.0,
+        );
+        let ver_h = hover_pt.map(|(x, y)| ver_r.contains(x, y)).unwrap_or(false);
+        c.fill_rounded(ver_r, 6.0, if ver_h { th.accent_soft } else { th.card_bg });
+        c.stroke_rounded(
+            ver_r.inset(0.5),
+            6.0,
+            1.0,
+            if ver_h { th.accent } else { th.border },
+        );
+        c.draw_text(
+            &ver_badge,
+            ver_r,
+            FontRole::Mono10,
+            if ver_h { th.accent } else { th.text_secondary },
+            TextAlign::Center,
+            true,
+        );
+        st.push_hit(ver_r, UiAction::OpenGithubReleases, true);
+    }
+
+    let bot_pad = if corner_r > 0.5 { 6.0 } else { 0.0 };
+    let body_r = RectF::new(
+        right_r.x,
+        right_r.y + hdr_h,
+        right_r.w,
+        (right_r.h - hdr_h - bot_pad).max(40.0),
+    );
+    if is_hotkeys {
+        draw_hotkeys_content(c, st, th, body_r, hover_pt);
+    } else {
+        draw_settings_content(c, st, th, body_r, hover_pt);
+    }
+}
+
+fn draw_minimal_clipboard_feed(
+    c: &mut Canvas<'_>,
+    st: &mut AppState,
+    th: &ThemeRuntime,
+    area: RectF,
+    hover_pt: Option<(f32, f32)>,
+) {
+    let lang = st.lang().to_string();
+    let is_floating = !st.settings_mgr.settings.is_sidebar_mode();
+    let mut y = area.y + if is_floating { 4.0 } else { 0.0 };
+
+    // On-demand slim search strip (0px wasted when idle!)
+    let show_search = st.minimal_search_open
+        || !st.search_input.text.is_empty()
+        || st.focused == FocusedField::Search;
+    if show_search {
+        let bar_h = 38.0;
+        let search_r = RectF::new(area.x + 8.0, y + 5.0, (area.w - 16.0).max(80.0), 28.0);
+        let search_state = st.search_input.clone();
+        draw_text_input(
+            c,
+            st,
+            th,
+            search_r,
+            FocusedField::Search,
+            &search_state,
+            tr(&lang, "MinimalSearchPlaceholder"),
+            Some(IconKind::Search),
+            false,
+        );
+        let close_r = RectF::new(search_r.x + search_r.w - 23.0, search_r.y + 4.0, 20.0, 20.0);
+        let close_h = hover_pt.map(|(hx, hy)| close_r.contains(hx, hy)).unwrap_or(false);
+        let close_act = if search_state.text.is_empty() {
+            UiAction::ToggleMinimalSearch
+        } else {
+            UiAction::ClearSearch
+        };
+        draw_icon_btn(
+            c,
+            st,
+            th,
+            close_r,
+            IconKind::Close,
+            false,
+            false,
+            close_h,
+            close_act,
+        );
+        c.draw_line(
+            area.x + 6.0,
+            y + bar_h - 0.5,
+            area.x + area.w - 6.0,
+            y + bar_h - 0.5,
+            1.0,
+            th.border.with_alpha_override(125),
+        );
+        y += bar_h;
+    }
+
+    // Active tag / extended category ribbon (inset rounded pill so floating top-right 12px R-corner stays crisp)
+    let active_cat = st.active_category.clone();
+    let extra_filter_label = if let Some(tag) = active_cat.strip_prefix("tag:") {
+        Some(format!("#{tag}"))
+    } else if active_cat == "code" {
+        Some(tr(&lang, "MinimalTagMenuCode").to_string())
+    } else if active_cat == "pinned" {
+        Some(tr(&lang, "MinimalTagMenuPinned").to_string())
+    } else if active_cat == "link" {
+        Some(tr(&lang, "MinimalTagMenuLink").to_string())
+    } else if active_cat == "color" {
+        Some(tr(&lang, "MinimalTagMenuColor").to_string())
+    } else {
+        None
+    };
+    if let Some(lbl) = extra_filter_label {
+        let strip_h = 24.0;
+        let strip_r = RectF::new(area.x + 6.0, y + 2.0, (area.w - 12.0).max(60.0), strip_h - 2.0);
+        c.fill_rounded(strip_r, 6.0, th.accent_soft.with_alpha_override(32));
+        c.draw_text(
+            &lbl,
+            RectF::new(strip_r.x + 8.0, strip_r.y, (strip_r.w - 34.0).max(40.0), strip_r.h),
+            FontRole::Ui105,
+            th.accent,
+            TextAlign::Left,
+            true,
+        );
+        let clr_r = RectF::new(strip_r.x + strip_r.w - 22.0, strip_r.y + 2.0, 18.0, 18.0);
+        let clr_h = hover_pt.map(|(hx, hy)| clr_r.contains(hx, hy)).unwrap_or(false);
+        draw_icon_btn(
+            c,
+            st,
+            th,
+            clr_r,
+            IconKind::Close,
+            false,
+            false,
+            clr_h,
+            UiAction::SelectCategory("all".to_string()),
+        );
+        y += strip_h + 2.0;
+    }
+
+    // On-demand action bars (External batch / In-app multi-select / Paste queue + step-back recovery) — 0px when idle
+    let bar_w = (area.w - 12.0).max(80.0);
+    if st.external_batch_active {
+        let bh = external_batch_bar_height(bar_w);
+        let br = RectF::new(area.x + 6.0, y + 4.0, bar_w, bh);
+        draw_external_batch_bar(c, st, th, br, hover_pt);
+        y += bh + 6.0;
+    }
+    if st.multi_select_mode || !st.selected_card_ids.is_empty() {
+        let bh = multi_select_bar_height(bar_w);
+        let br = RectF::new(area.x + 6.0, y + 4.0, bar_w, bh);
+        draw_multi_select_bar(c, st, th, br, hover_pt);
+        y += bh + 6.0;
+    }
+
+    let show_queue_bar = !st.paste_queue.is_empty() || st.paste_queue.can_step_back();
+    let queue_h = if show_queue_bar {
+        paste_queue_bar_height(st, bar_w) + 6.0
+    } else {
+        0.0
+    };
+    let bot_pad = if is_floating { 6.0 } else { 0.0 };
+    let list_r = RectF::new(
+        area.x,
+        y,
+        area.w,
+        (area.y + area.h - bot_pad - y - queue_h).max(40.0),
+    );
+    st.list_viewport = list_r;
+
+    if st.cards.is_empty() {
+        st.list_max_scroll = 0.0;
+        st.list_scroll_y = 0.0;
+        c.push_clip(list_r);
+        st.push_hit_clip(list_r);
+        draw_clipboard_empty_state(c, st, th, list_r, hover_pt);
+        st.pop_hit_clip();
+        c.pop_clip();
+    } else {
+        // Reserve consistent scrollbar lane width across layout & paint so wrapping NEVER mismatches
+        let layout_row_w = (list_r.w - MINIMAL_SB_RESERVE).max(80.0);
+        ensure_minimal_layout_estimated(c, st, layout_row_w);
+        st.list_max_scroll = (st.minimal_total_h - list_r.h).max(0.0);
+        st.list_scroll_y = st.list_scroll_y.clamp(0.0, st.list_max_scroll);
+
+        // Lazily refine ONLY visible (+ nearby) rows using exact DirectWrite & file-meta metrics
+        refine_visible_minimal_rows(c, st, layout_row_w, list_r.h);
+        st.list_max_scroll = (st.minimal_total_h - list_r.h).max(0.0);
+        st.list_scroll_y = st.list_scroll_y.clamp(0.0, st.list_max_scroll);
+
+        let sb_reserve = if st.list_max_scroll > 1.0 {
+            MINIMAL_SB_RESERVE
+        } else {
+            2.0
+        };
+        let row_w = (list_r.w - sb_reserve).max(80.0);
+
+        let visible_top = st.list_scroll_y;
+        let visible_bot = st.list_scroll_y + list_r.h;
+        let first_vis = st
+            .minimal_row_offsets
+            .partition_point(|&off| off < visible_top)
+            .saturating_sub(1);
+
+        let reorder_dragging_id = st.card_reorder.as_ref().map(|d| d.item_id);
+        let search_q = extract_highlight_keyword(&st.search_input.text);
+
+        // Pre-compute the static 4-way File output pill bar metrics ONCE per frame (not per row!)
+        let ui_sc = c.gfx.ui_font_scale;
+        let file_bar_h = minimal_file_mode_bar_h(ui_sc);
+        let max_file_lbl_w = [
+            tr(&lang, "FileModeFile"),
+            tr(&lang, "FileModePath"),
+            tr(&lang, "FileModeBoth"),
+            tr(&lang, "FileModeSequential"),
+        ]
+        .iter()
+        .map(|l| c.gfx.measure_text_width(l, FontRole::Ui10))
+        .fold(24.0f32, f32::max);
+
+        c.push_clip(list_r);
+        st.push_hit_clip(list_r);
+        for idx in first_vis..st.cards.len() {
+            let off_y = st.minimal_row_offsets[idx];
+            if off_y > visible_bot + 16.0 {
+                break;
+            }
+            let rh = st.minimal_row_heights[idx];
+            if off_y + rh < visible_top - 16.0 {
+                continue;
+            }
+            let row_r = RectF::new(list_r.x, list_r.y + off_y - st.list_scroll_y, row_w, rh);
+            let hovered = hover_pt
+                .filter(|&(hx, hy)| list_r.contains(hx, hy))
+                .map(|(hx, hy)| row_r.contains(hx, hy))
+                .unwrap_or(false);
+            if hovered {
+                st.hovered_card_idx = Some(idx);
+                // Clamp hovered_card_rect vertically to visible viewport so hover preview NEVER flies above window!
+                let vis_top = row_r.y.max(list_r.y);
+                let vis_bot = (row_r.y + row_r.h).min(list_r.y + list_r.h);
+                st.hovered_card_rect = Some(RectF::new(
+                    row_r.x,
+                    vis_top,
+                    row_r.w,
+                    (vis_bot - vis_top).max(12.0),
+                ));
+            }
+            st.card_rects.push((idx, row_r));
+
+            if reorder_dragging_id == Some(st.cards[idx].id) {
+                let slot_r = RectF::new(
+                    row_r.x + 4.0,
+                    row_r.y + 1.5,
+                    (row_r.w - 8.0).max(40.0),
+                    (row_r.h - 3.5).max(16.0),
+                );
+                c.fill_rounded(slot_r, 6.0, th.accent_soft.with_alpha_override(42));
+                c.draw_line(
+                    row_r.x + 10.0,
+                    row_r.y + row_r.h - 0.5,
+                    row_r.x + row_r.w - 8.0,
+                    row_r.y + row_r.h - 0.5,
+                    1.0,
+                    th.accent.with_alpha_override(120),
+                );
+                continue;
+            }
+
+            draw_minimal_feed_row(
+                c,
+                st,
+                th,
+                &lang,
+                idx,
+                row_r,
+                hovered,
+                hover_pt,
+                &search_q,
+                file_bar_h,
+                max_file_lbl_w,
+            );
+        }
+        st.pop_hit_clip();
+        c.pop_clip();
+
+        if st.list_max_scroll > 1.0 {
+            draw_scrollbar(
+                c,
+                st,
+                th,
+                ScrollbarTarget::CardList,
+                list_r,
+                st.list_scroll_y,
+                st.list_max_scroll,
+                hover_pt,
+                st.has_right_resize_edge,
+            );
+        }
+    }
+
+    if queue_h > 0.0 {
+        let qr = RectF::new(
+            area.x + 6.0,
+            area.y + area.h - bot_pad - queue_h + 2.0,
+            bar_w,
+            queue_h - 6.0,
+        );
+        draw_paste_queue_bar(c, st, th, qr, hover_pt);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_minimal_feed_row(
+    c: &mut Canvas<'_>,
+    st: &mut AppState,
+    th: &ThemeRuntime,
+    lang: &str,
+    idx: usize,
+    row_r: RectF,
+    hovered: bool,
+    hover_pt: Option<(f32, f32)>,
+    search_q: &str,
+    file_bar_h: f32,
+    max_file_lbl_w: f32,
+) {
+    let Some(visual) = st.get_or_build_card_visual(idx) else {
+        return;
+    };
+
+    let item_id = st.cards[idx].id;
+    let item_is_pinned = st.cards[idx].is_pinned;
+    let item_is_image = st.cards[idx].is_image();
+    let item_is_code = st.cards[idx].is_code();
+    let item_is_file = st.cards[idx].is_file();
+    let item_source_proc = st.cards[idx].source_process.clone();
+    let app_icon_path = st.resolve_app_icon_cached(&item_source_proc);
+
+    let is_selected = idx == st.selected_index;
+    let multi_pos = st.multi_select_position(item_id);
+    let is_sensitive = visual.sensitive.is_some();
+    let is_masked = is_sensitive
+        && st.settings_mgr.settings.auto_mask_sensitive_data
+        && !st.revealed_masks.contains(&item_id);
+
+    // Subtle inset rounded row highlight (zero card chrome, never bleeds past floating 12px R-corners)
+    let hl_r = RectF::new(
+        row_r.x + 4.0,
+        row_r.y + 1.5,
+        (row_r.w - 8.0).max(40.0),
+        (row_r.h - 3.5).max(16.0),
+    );
+    if multi_pos.is_some() {
+        c.fill_rounded(
+            hl_r,
+            6.0,
+            th.accent_soft
+                .with_alpha_override(if th.spec.is_light { 42 } else { 54 }),
+        );
+    } else if hovered {
+        c.fill_rounded(
+            hl_r,
+            6.0,
+            th.card_hover
+                .with_alpha_override(if th.spec.is_light { 155 } else { 145 }),
+        );
+    } else if is_selected {
+        c.fill_rounded(
+            hl_r,
+            6.0,
+            th.accent_soft
+                .with_alpha_override(if th.spec.is_light { 16 } else { 26 }),
+        );
+    }
+
+    // Whisper-thin left edge indicator for pinned or keyboard-selected item
+    if is_selected {
+        c.fill_rounded(
+            RectF::new(row_r.x + 2.0, row_r.y + 6.0, 2.5, (row_r.h - 12.0).max(8.0)),
+            1.25,
+            th.accent,
+        );
+    } else if item_is_pinned {
+        let pin_col = if th.spec.is_light {
+            Rgba::new(0xD9, 0x77, 0x06, 210)
+        } else {
+            Rgba::new(0xFB, 0xBF, 0x24, 210)
+        };
+        c.fill_rounded(
+            RectF::new(row_r.x + 2.0, row_r.y + 7.0, 2.0, (row_r.h - 14.0).max(8.0)),
+            1.0,
+            pin_col,
+        );
+    }
+
+    // Subtle 1px bottom hairline divider (matching ultra-clean stream aesthetic)
+    c.draw_line(
+        row_r.x + 12.0,
+        row_r.y + row_r.h - 0.5,
+        row_r.x + row_r.w - 8.0,
+        row_r.y + row_r.h - 0.5,
+        1.0,
+        th.border
+            .with_alpha_override(if th.spec.is_light { 120 } else { 105 }),
+    );
+
+    // Base row hit zone (pushed first so inline buttons like 4-mode pills and `⋮` win hit-testing)
+    st.push_card_hit(row_r, idx);
+
+    let hl_bg = th
+        .accent
+        .with_alpha_override(if th.spec.is_light { 56 } else { 82 });
+    let ui_sc = c.gfx.ui_font_scale;
+    let body_x = row_r.x + ROW_PAD_L;
+    let right_reserve = if is_sensitive {
+        ROW_RIGHT_RESERVE + SENSITIVE_EYE_EXTRA_RESERVE
+    } else {
+        ROW_RIGHT_RESERVE
+    };
+    let body_w = (row_r.w - ROW_PAD_L - right_reserve).max(70.0);
+    let mut cy = row_r.y + ROW_PAD_V;
+
+    // Optional user-customized card note / title
+    if let Some(ref title) = visual.custom_title {
+        let title_h = (16.0 * ui_sc).clamp(15.0, 20.0);
+        c.draw_text_highlighted(
+            title,
+            search_q,
+            RectF::new(body_x, cy, body_w, title_h),
+            FontRole::Ui115Med,
+            th.accent,
+            hl_bg,
+            TextAlign::Left,
+            true,
+        );
+        cy += title_h + 2.0;
+    }
+
+    let body_h = (row_r.y + row_r.h - ROW_PAD_V - cy).max(16.0);
+    let has_file_meta = st.file_meta_cache.contains_key(&item_id);
+
+    // Main content rendering
+    if item_is_image {
+        let img_box = RectF::new(body_x, cy, body_w, body_h.min(IMG_MAX_H));
+        let img_path = st.cards[idx].full_image_path.clone();
+        if let Some(fitted) = c.draw_image_left_fit(&img_path, img_box, 360) {
+            c.stroke_rounded(
+                fitted.inset(0.5),
+                3.0,
+                1.0,
+                th.border
+                    .with_alpha_override(if th.spec.is_light { 125 } else { 110 }),
+            );
+        } else {
+            let summary = st.cards[idx].summary.clone();
+            c.draw_text(
+                &summary,
+                img_box,
+                FontRole::Ui115,
+                th.text_secondary,
+                TextAlign::Left,
+                true,
+            );
+        }
+    } else if item_is_file || has_file_meta {
+        // File & Text-File-Path rows: keep compact 4-mode switcher right inside the minimal row!
+        let mode_bar_y = (row_r.y + row_r.h - ROW_PAD_V - file_bar_h).max(cy + 18.0);
+        let top_h = if item_is_file {
+            (mode_bar_y - cy - 5.0).max(16.0)
+        } else {
+            body_h
+        };
+
+        if let Some(fm) = st.file_meta_cache.get(&item_id).cloned() {
+            if fm.is_single_local_image() && top_h >= 46.0 {
+                let cap_h = (15.5 * ui_sc).clamp(14.5, 19.0);
+                let img_box = RectF::new(body_x, cy, body_w, (top_h - cap_h - 3.0).max(28.0));
+                if let Some(fitted) = c.draw_image_left_fit(&fm.first.path, img_box, 360) {
+                    c.stroke_rounded(
+                        fitted.inset(0.5),
+                        3.0,
+                        1.0,
+                        th.border.with_alpha_override(120),
+                    );
+                }
+                let mut cap = fm.first.name.clone();
+                if let Some(sz) = fm.total_size_bytes {
+                    cap.push_str(&format!(" · {}", format_file_size(sz)));
+                }
+                c.draw_text_highlighted(
+                    &cap,
+                    search_q,
+                    RectF::new(body_x, cy + img_box.h + 3.0, body_w, cap_h),
+                    FontRole::Ui105,
+                    th.text_secondary,
+                    hl_bg,
+                    TextAlign::Left,
+                    true,
+                );
+            } else {
+                let icon_kind = if fm.first.is_dir {
+                    IconKind::Folder
+                } else {
+                    IconKind::FileDoc
+                };
+                let icon_col = if fm.first.is_dir {
+                    Rgba::new(0xD9, 0x77, 0x06, 255)
+                } else {
+                    th.accent
+                };
+                draw_icon(
+                    c,
+                    icon_kind,
+                    RectF::new(body_x, cy + (top_h - 15.0) * 0.5, 15.0, 15.0),
+                    icon_col,
+                );
+                let mut title = if fm.total_count > 1 {
+                    format!(
+                        "{}  {}",
+                        fm.first.name,
+                        tr_fmt1(lang, "FileCountMore", fm.total_count)
+                    )
+                } else {
+                    fm.first.name.clone()
+                };
+                if let Some(sz) = fm.total_size_bytes {
+                    title.push_str(&format!(" · {}", format_file_size(sz)));
+                } else if !fm.first.parent_dir.is_empty() {
+                    title.push_str(&format!(" · {}", shorten_dir_path(&fm.first.parent_dir, 22)));
+                }
+                c.draw_text_highlighted(
+                    &title,
+                    search_q,
+                    RectF::new(body_x + 20.0, cy, (body_w - 20.0).max(40.0), top_h),
+                    FontRole::Ui115Med,
+                    if fm.existing_count == 0 {
+                        th.text_secondary
+                    } else {
+                        th.text_primary
+                    },
+                    hl_bg,
+                    TextAlign::Left,
+                    true,
+                );
+            }
+        } else {
+            let summary = st.cards[idx].summary.clone();
+            draw_icon(
+                c,
+                IconKind::FileDoc,
+                RectF::new(body_x, cy + (top_h - 15.0) * 0.5, 15.0, 15.0),
+                th.accent,
+            );
+            c.draw_text_highlighted(
+                &summary,
+                search_q,
+                RectF::new(body_x + 20.0, cy, (body_w - 20.0).max(40.0), top_h),
+                FontRole::Ui115Med,
+                th.text_primary,
+                hl_bg,
+                TextAlign::Left,
+                true,
+            );
+        }
+
+        // Compact 4-way File output mode switcher (`文件 | 路径 | 共存 | 连贴`)
+        if item_is_file {
+            draw_minimal_file_mode_bar(
+                c,
+                st,
+                th,
+                lang,
+                item_id,
+                RectF::new(
+                    body_x,
+                    mode_bar_y,
+                    (row_r.w - ROW_PAD_L - 12.0).max(80.0),
+                    file_bar_h,
+                ),
+                max_file_lbl_w,
+                hover_pt,
+            );
+        }
+    } else if let Some(swatch) = visual.meta.color_swatch {
+        let sw_r = RectF::new(body_x, cy + (body_h - 15.0) * 0.5, 15.0, 15.0);
+        c.fill_rounded(sw_r, 4.0, swatch);
+        c.stroke_rounded(sw_r.inset(0.5), 3.5, 1.0, th.border);
+        c.draw_text_highlighted(
+            &visual.color_label,
+            search_q,
+            RectF::new(body_x + 22.0, cy, (body_w - 22.0).max(40.0), body_h),
+            FontRole::Mono11,
+            th.text_primary,
+            hl_bg,
+            TextAlign::Left,
+            true,
+        );
+    } else if is_masked {
+        let pill_h = 20.0;
+        let pill_r = RectF::new(
+            body_x,
+            cy + (body_h - pill_h) * 0.5,
+            body_w.min(180.0),
+            pill_h,
+        );
+        c.fill_rounded(pill_r, 5.0, th.input_bg);
+        let mask_lbl = if let Some(ref s) = visual.sensitive {
+            format!("{}  ({})", s.masked_text, tr(lang, s.badge_key))
+        } else {
+            "••••••••".to_string()
+        };
+        c.draw_text(
+            &mask_lbl,
+            RectF::new(pill_r.x + 8.0, pill_r.y, (pill_r.w - 16.0).max(30.0), pill_h),
+            FontRole::Ui105,
+            th.text_secondary,
+            TextAlign::Left,
+            true,
+        );
+    } else {
+        let role = if item_is_code {
+            FontRole::Mono11
+        } else {
+            FontRole::Ui12
+        };
+        let fg = if visual.meta.extracted_url.is_some() {
+            th.accent
+        } else {
+            th.text_primary
+        };
+        let line_h = if item_is_code {
+            (11.0 * c.gfx.font_scale * 1.38).max(11.0 * c.gfx.font_scale + 3.0)
+        } else {
+            (12.0 * c.gfx.font_scale * 1.42).max(12.0 * c.gfx.font_scale + 3.0)
+        };
+        // Only vertically center when row truly fits on a single line (never top/bottom clip multi-line wraps!)
+        let is_single_line = body_h <= line_h * 1.25 && !visual.preview_snippet.contains('\n');
+        c.draw_text_highlighted(
+            &visual.preview_snippet,
+            search_q,
+            RectF::new(body_x, cy, body_w, body_h),
+            role,
+            fg,
+            hl_bg,
+            TextAlign::Left,
+            is_single_line,
+        );
+    }
+
+    // Top-right corner: [Optional Sensitive Eye] + [16x16 Source App Icon] + [`⋮` More Menu]
+    let more_r = RectF::new(row_r.x + row_r.w - 24.0, row_r.y + 6.0, 18.0, 22.0);
+    let more_h = hover_pt.map(|(hx, hy)| more_r.contains(hx, hy)).unwrap_or(false);
+    if more_h {
+        c.fill_rounded(more_r, 4.5, th.card_bg);
+    }
+    draw_icon(
+        c,
+        IconKind::MoreVertical,
+        RectF::new(more_r.x + 2.0, more_r.y + 4.0, 14.0, 14.0),
+        if more_h {
+            th.text_primary
+        } else if hovered {
+            th.text_secondary
+        } else {
+            th.text_secondary.with_alpha_override(155)
+        },
+    );
+    st.push_hit(more_r, UiAction::CardContextMenu(item_id), true);
+
+    let app_icon_r = RectF::new(more_r.x - 19.0, row_r.y + 9.0, 16.0, 16.0);
+    let drew_app_icon = app_icon_path
+        .as_deref()
+        .map(|p| c.draw_icon_bitmap(p, app_icon_r))
+        .unwrap_or(false);
+    if !drew_app_icon {
+        let fallback_icon = if item_is_image {
+            IconKind::Image
+        } else if item_is_file {
+            IconKind::Folder
+        } else if item_is_code {
+            IconKind::Code
+        } else if visual.meta.extracted_url.is_some() {
+            IconKind::Link
+        } else {
+            IconKind::AppWindow
+        };
+        draw_icon(
+            c,
+            fallback_icon,
+            app_icon_r.inset(1.5),
+            th.text_secondary.with_alpha_override(145),
+        );
+    }
+
+    // Sensitive quick peek toggle (safe inside reserved eye slot — zero overlap with text/pill)
+    if is_sensitive && (hovered || !is_masked) {
+        let eye_r = RectF::new(app_icon_r.x - 21.0, row_r.y + 8.0, 18.0, 18.0);
+        let eye_h = hover_pt.map(|(hx, hy)| eye_r.contains(hx, hy)).unwrap_or(false);
+        draw_icon_btn(
+            c,
+            st,
+            th,
+            eye_r,
+            IconKind::Eye,
+            !is_masked,
+            false,
+            eye_h,
+            UiAction::CardToggleMask(item_id),
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_minimal_file_mode_bar(
+    c: &mut Canvas<'_>,
+    st: &mut AppState,
+    th: &ThemeRuntime,
+    lang: &str,
+    item_id: i64,
+    area: RectF,
+    max_lbl_w: f32,
+    hover_pt: Option<(f32, f32)>,
+) {
+    let active_mode = st.effective_file_mode(item_id);
+    let modes = [
+        (FileOutputMode::File, tr(lang, "FileModeFile")),
+        (FileOutputMode::Path, tr(lang, "FileModePath")),
+        (FileOutputMode::Both, tr(lang, "FileModeBoth")),
+        (FileOutputMode::Sequential, tr(lang, "FileModeSequential")),
+    ];
+    let max_bar = area.w.clamp(96.0, 196.0);
+    let bar_w = ((max_lbl_w + 10.0) * 4.0 + 4.0).clamp(max_bar.min(132.0), max_bar);
+    let bar_r = RectF::new(area.x, area.y, bar_w, area.h);
+    c.fill_rounded(bar_r, 5.5, th.input_bg);
+    c.stroke_rounded(
+        bar_r.inset(0.5),
+        5.0,
+        1.0,
+        th.border.with_alpha_override(155),
+    );
+
+    let seg_w = (bar_w - 4.0) / 4.0;
+    for (mi, (mode, lbl)) in modes.iter().enumerate() {
+        let sr = RectF::new(
+            bar_r.x + 2.0 + mi as f32 * seg_w,
+            bar_r.y + 2.0,
+            seg_w,
+            (bar_r.h - 4.0).max(12.0),
+        );
+        let active = active_mode == *mode;
+        let hovered = hover_pt.map(|(hx, hy)| sr.contains(hx, hy)).unwrap_or(false);
+        let (bg, bd, fg) = if active {
+            match mode {
+                FileOutputMode::File => (
+                    th.accent_soft,
+                    th.accent.with_alpha_override(135),
+                    th.accent,
+                ),
+                FileOutputMode::Path => (
+                    Rgba::new(0x10, 0xB9, 0x81, if th.spec.is_light { 36 } else { 48 }),
+                    Rgba::new(0x10, 0xB9, 0x81, 145),
+                    if th.spec.is_light {
+                        Rgba::new(0x05, 0x96, 0x69, 255)
+                    } else {
+                        Rgba::new(0x34, 0xD3, 0x99, 255)
+                    },
+                ),
+                FileOutputMode::Both => (
+                    Rgba::new(0x8B, 0x5C, 0xF6, if th.spec.is_light { 34 } else { 52 }),
+                    Rgba::new(0x8B, 0x5C, 0xF6, 150),
+                    if th.spec.is_light {
+                        Rgba::new(0x7C, 0x3A, 0xED, 255)
+                    } else {
+                        Rgba::new(0xA7, 0x8B, 0xFA, 255)
+                    },
+                ),
+                FileOutputMode::Sequential => (
+                    Rgba::new(0xF5, 0x9E, 0x0B, if th.spec.is_light { 36 } else { 52 }),
+                    Rgba::new(0xF5, 0x9E, 0x0B, 155),
+                    if th.spec.is_light {
+                        Rgba::new(0xB4, 0x53, 0x09, 255)
+                    } else {
+                        Rgba::new(0xFB, 0xBF, 0x24, 255)
+                    },
+                ),
+            }
+        } else if hovered {
+            (
+                th.card_hover,
+                th.border.with_alpha_override(110),
+                th.text_primary,
+            )
+        } else {
+            (
+                Rgba::new(0, 0, 0, 0),
+                Rgba::new(0, 0, 0, 0),
+                th.text_secondary,
+            )
+        };
+        if bg.a > 0 {
+            c.fill_rounded(sr, 4.0, bg);
+        }
+        if bd.a > 0 {
+            c.stroke_rounded(sr.inset(0.5), 3.5, 1.0, bd);
+        }
+        c.draw_text(lbl, sr, FontRole::Ui10, fg, TextAlign::Center, true);
+        st.push_hit(sr, UiAction::SetCardFileMode(item_id, *mode), true);
+    }
+}

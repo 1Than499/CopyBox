@@ -8,7 +8,10 @@ use chrono::{Duration as ChronoDuration, Local};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use uuid::Uuid;
 
-use crate::models::{now_iso_string, parse_iso_datetime, ClipboardItem, CustomTagItem, DbStats, SnippetItem};
+use crate::models::{
+    now_iso_string, parse_iso_datetime, ClipboardItem, CustomTagItem, DbStats, SnippetItem,
+    LIST_PREVIEW_CONTENT_MAX_CHARS,
+};
 use crate::pinyin_search::{field_matches_term, ParsedSearchQuery};
 
 /// Snapshot of a deleted clipboard card so a 5-second Undo (`Ctrl+Z` / Toast button)
@@ -61,6 +64,13 @@ impl DatabaseService {
     pub fn checkpoint_wal(&self) {
         let guard = self.lock_inner();
         let _ = guard.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    }
+
+    /// Asks SQLite to release as much idle page-cache & lookaside heap memory as possible
+    /// back to the process allocator (called on idle sleep and manual TrimMemoryNow).
+    pub fn shrink_memory(&self) {
+        let guard = self.lock_inner();
+        let _ = guard.conn.execute_batch("PRAGMA shrink_memory;");
     }
 
     pub fn switch_storage_directory(&self, new_dir: impl AsRef<Path>) -> rusqlite::Result<()> {
@@ -195,8 +205,12 @@ impl DatabaseService {
             limit
         };
 
+        // Project ONLY the first `LIST_PREVIEW_CONTENT_MAX_CHARS + 1` characters of `Content`
+        // for list display & Rust-side filtering so legacy multi-tens-of-MB Excel rows never
+        // balloon heap RAM or crash CopyBox on open; full text is fetched on-demand by Id.
+        let probe_chars = LIST_PREVIEW_CONTENT_MAX_CHARS + 1;
         let sql = format!(
-            "SELECT Id, ItemType, Content, Summary, SourceApp, SourceProcess, CreatedAt, IsPinned, CharCount, Sha256, CustomTag, OcrText, COALESCE(ExpiresAt, '')
+            "SELECT Id, ItemType, SUBSTR(Content, 1, {probe_chars}), Summary, SourceApp, SourceProcess, CreatedAt, IsPinned, CharCount, Sha256, CustomTag, OcrText, COALESCE(ExpiresAt, '')
              FROM ClipboardItems
              {where_clause}
              ORDER BY IsPinned DESC, SortOrder DESC, CreatedAt DESC, Id DESC
@@ -208,7 +222,7 @@ impl DatabaseService {
             bind_vals.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
 
         let rows = stmt.query_map(params_refs.as_slice(), |row| {
-            read_item_row(row, &guard.storage_dir)
+            read_list_item_row(row, &guard.storage_dir)
         })?;
 
         let now = Local::now();
@@ -481,27 +495,44 @@ impl DatabaseService {
 
     /// Deletes one or more items and captures lossless `DeletedCardBackup` snapshots (including
     /// cached image PNG/WebP bytes if any) so the user can undo accidental deletion within 5s.
+    /// Oversized legacy text items (>2M chars) are still deleted cleanly from SQLite without
+    /// pulling tens of megabytes into the in-memory undo snapshot.
     pub fn delete_items_with_backup(&self, ids: &[i64]) -> rusqlite::Result<Vec<DeletedCardBackup>> {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
+        const MAX_UNDO_TEXT_CHARS: i64 = 2_000_000;
         let mut guard = self.lock_inner();
         let storage_dir = guard.storage_dir.clone();
         let mut backups = Vec::with_capacity(ids.len());
+        let mut ids_to_delete = Vec::with_capacity(ids.len());
+        let mut deleted_any_image = false;
         {
             let mut stmt = guard.conn.prepare(
-                "SELECT Id, ItemType, Content, Summary, SourceApp, SourceProcess, CreatedAt, IsPinned, CharCount, Sha256, CustomTag, OcrText, COALESCE(ExpiresAt, ''), COALESCE(SortOrder, 0)
+                "SELECT Id, ItemType,
+                        CASE WHEN LENGTH(Content) > ?2 THEN '' ELSE Content END,
+                        Summary, SourceApp, SourceProcess, CreatedAt, IsPinned, CharCount, Sha256, CustomTag, OcrText,
+                        COALESCE(ExpiresAt, ''), COALESCE(SortOrder, 0),
+                        CASE WHEN LENGTH(Content) > ?2 THEN 1 ELSE 0 END
                  FROM ClipboardItems WHERE Id = ?1 LIMIT 1",
             )?;
             for &id in ids {
-                if let Some((item, sort_order)) = stmt
-                    .query_row(params![id], |row| {
+                if let Some((item, sort_order, too_large)) = stmt
+                    .query_row(params![id, MAX_UNDO_TEXT_CHARS], |row| {
                         let it = read_item_row(row, &storage_dir)?;
                         let so: i64 = row.get(13).unwrap_or(0);
-                        Ok((it, so))
+                        let tl: i64 = row.get(14).unwrap_or(0);
+                        Ok((it, so, tl != 0))
                     })
                     .optional()?
                 {
+                    ids_to_delete.push(item.id);
+                    if item.is_image() {
+                        deleted_any_image = true;
+                    }
+                    if too_large {
+                        continue;
+                    }
                     let image_bytes = if item.is_image() && !item.full_image_path.is_empty() {
                         // Cap undo in-memory image snapshot at 12 MB per image to stay lightweight
                         fs::metadata(&item.full_image_path)
@@ -519,20 +550,19 @@ impl DatabaseService {
                 }
             }
         }
-        if backups.is_empty() {
+        if ids_to_delete.is_empty() {
             return Ok(backups);
         }
         {
             let tx = guard.conn.transaction()?;
             {
                 let mut del = tx.prepare("DELETE FROM ClipboardItems WHERE Id = ?1")?;
-                for b in &backups {
-                    del.execute(params![b.item.id])?;
+                for id in &ids_to_delete {
+                    del.execute(params![id])?;
                 }
             }
             tx.commit()?;
         }
-        let deleted_any_image = backups.iter().any(|b| b.item.is_image());
         let all_images_backed_up = backups
             .iter()
             .all(|b| !b.item.is_image() || b.image_bytes.is_some());
@@ -1417,6 +1447,29 @@ impl DatabaseService {
         self.get_snippets("", "all")
     }
 
+    /// Ultra-lightweight projection returning ONLY `(Id, ShortcutAlias, Title, SUBSTR(Content, 1, 96))`
+    /// for snippets with a non-empty alias — avoids loading full snippet bodies into RAM just for
+    /// alias conflict checks or Text Expander startup.
+    pub fn get_snippet_alias_summaries(
+        &self,
+    ) -> rusqlite::Result<Vec<(i64, String, String, String)>> {
+        let guard = self.lock_inner();
+        let mut stmt = guard.conn.prepare(
+            "SELECT Id, COALESCE(ShortcutAlias, ''), COALESCE(Title, ''), SUBSTR(Content, 1, 96)
+             FROM Snippets
+             WHERE ShortcutAlias IS NOT NULL AND TRIM(ShortcutAlias) != ''",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
     pub fn get_snippets(&self, search: &str, folder_filter: &str) -> rusqlite::Result<Vec<SnippetItem>> {
         let guard = self.lock_inner();
         let folder = folder_filter.trim();
@@ -1787,7 +1840,7 @@ fn open_inner(storage_dir: &Path) -> rusqlite::Result<DbInner> {
         "PRAGMA journal_mode = WAL;
          PRAGMA synchronous = NORMAL;
          PRAGMA busy_timeout = 3000;
-         PRAGMA cache_size = -8000;
+         PRAGMA cache_size = -2000;
          PRAGMA temp_store = MEMORY;
 
          CREATE TABLE IF NOT EXISTS ClipboardItems (
@@ -1993,15 +2046,15 @@ fn seed_if_empty(conn: &Connection) -> rusqlite::Result<()> {
     let seeds = [
         (
             "Code",
-            "{\n  \"app\": \"CopyBox\",\n  \"version\": \"5.0.0\",\n  \"engine\": \"Rust + Direct2D\"\n}",
+            "{\n  \"app\": \"CopyBox\",\n  \"version\": \"5.1.1\",\n  \"engine\": \"Rust + Direct2D\"\n}",
             "[代码] JSON Config",
             "VS Code",
             "Code.exe",
         ),
         (
             "Text",
-            "欢迎使用 CopyBox v5.0.0 纯 Rust 原生版：全新「常用」片段与动态模板库、跨模式统一导航、拼音首字母检索与本地离线隐私守护。",
-            "欢迎使用 CopyBox v5.0.0 纯 Rust 原生版",
+            "欢迎使用 CopyBox v5.1.1 纯 Rust 原生版：全新「常用」片段与动态模板库、无焦点防断焦检索、自定义呼出位置与本地离线隐私守护。",
+            "欢迎使用 CopyBox v5.1.1 纯 Rust 原生版",
             "CopyBox",
             "CopyBox.exe",
         ),
@@ -2052,6 +2105,15 @@ fn read_snippet_row(r: &Row<'_>, storage_dir: &Path) -> rusqlite::Result<Snippet
     })
 }
 
+fn read_list_item_row(r: &Row<'_>, storage_dir: &Path) -> rusqlite::Result<ClipboardItem> {
+    let mut item = read_item_row(r, storage_dir)?;
+    if let Some((cut_byte, _)) = item.content.char_indices().nth(LIST_PREVIEW_CONTENT_MAX_CHARS) {
+        item.content.truncate(cut_byte);
+        item.content_truncated = true;
+    }
+    Ok(item)
+}
+
 fn read_item_row(r: &Row<'_>, storage_dir: &Path) -> rusqlite::Result<ClipboardItem> {
     let item_type: String = r.get(1)?;
     let content: String = r.get(2)?;
@@ -2076,6 +2138,7 @@ fn read_item_row(r: &Row<'_>, storage_dir: &Path) -> rusqlite::Result<ClipboardI
         expires_at: r.get::<_, Option<String>>(12).ok().flatten().unwrap_or_default(),
         full_image_path,
         is_ocr_keyword_matched: false,
+        content_truncated: false,
     })
 }
 

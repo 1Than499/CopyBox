@@ -16,6 +16,9 @@ use windows::Win32::Foundation::{
     ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HANDLE, HWND, LPARAM, LocalFree, RECT, WAIT_OBJECT_0,
     WPARAM,
 };
+use windows::Win32::Globalization::{
+    MultiByteToWideChar, CP_ACP, CP_OEMCP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS,
+};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{
@@ -801,6 +804,29 @@ fn startup_task_cache_exists() -> Option<bool> {
     }
 }
 
+fn decode_win32_codepage(bytes: &[u8], codepage: u32) -> Option<String> {
+    if bytes.is_empty() {
+        return Some(String::new());
+    }
+    unsafe {
+        let needed = MultiByteToWideChar(codepage, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0), bytes, None);
+        if needed <= 0 {
+            return None;
+        }
+        let mut wide = vec![0u16; needed as usize];
+        let written = MultiByteToWideChar(
+            codepage,
+            MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0),
+            bytes,
+            Some(&mut wide),
+        );
+        if written <= 0 {
+            return None;
+        }
+        Some(String::from_utf16_lossy(&wide[..written as usize]))
+    }
+}
+
 fn decode_schtasks_output(bytes: &[u8]) -> String {
     if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
         let units: Vec<u16> = bytes[2..]
@@ -809,7 +835,12 @@ fn decode_schtasks_output(bytes: &[u8]) -> String {
             .collect();
         return String::from_utf16_lossy(&units);
     }
-    String::from_utf8_lossy(bytes).into_owned()
+    if let Ok(utf8) = std::str::from_utf8(bytes) {
+        return utf8.to_string();
+    }
+    decode_win32_codepage(bytes, CP_OEMCP)
+        .or_else(|| decode_win32_codepage(bytes, CP_ACP))
+        .unwrap_or_else(|| String::from_utf8_lossy(bytes).into_owned())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2096,7 +2127,8 @@ pub fn restart_as_administrator(start_silent: bool) -> bool {
     let Ok(exe) = std::env::current_exe() else {
         return false;
     };
-    let exe_str = exe.to_string_lossy();
+    let exe_raw = exe.to_string_lossy();
+    let exe_str = strip_verbatim_prefix(&exe_raw);
     let args = if start_silent {
         "--wait-mutex --silent"
     } else {

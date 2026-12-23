@@ -4,23 +4,27 @@ use copybox_core::card_meta::analyze_card_meta;
 use copybox_core::hotkeys::{effective_binding, HotkeyAction};
 use copybox_core::i18n::{tr, tr_fmt1};
 use copybox_core::models::{ClipboardItem, CustomTagItem, SnippetItem};
-use copybox_core::sensitive::inspect_and_mask;
+use copybox_core::sensitive::inspect_if_sensitive;
 use copybox_core::text_transform::{
-    convert_markdown_excel_table, convert_timestamp, text_contains_http_url, TextTransformKind,
+    convert_timestamp, looks_like_markdown_or_excel_table, text_contains_http_url,
+    TextTransformKind,
 };
 use copybox_core::APP_VERSION;
 use copybox_win::tray::{
     TRAY_CMD_CLEAR, TRAY_CMD_CLEAR_SYS_CLIP, TRAY_CMD_DND, TRAY_CMD_ELEVATE, TRAY_CMD_EXIT,
-    TRAY_CMD_EXT_BATCH, TRAY_CMD_GITHUB_RELEASES, TRAY_CMD_PAUSE, TRAY_CMD_SETTINGS, TRAY_CMD_SHOW,
+    TRAY_CMD_EXT_BATCH, TRAY_CMD_GITHUB_RELEASES, TRAY_CMD_MINIMAL_MODE, TRAY_CMD_PAUSE,
+    TRAY_CMD_SETTINGS, TRAY_CMD_SHOW,
 };
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::HWND;
-use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoFreeUnusedLibraries, CoTaskMemFree, CLSCTX_ALL,
+};
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
     FileOpenDialog, FileSaveDialog, IFileOpenDialog, IFileSaveDialog, IShellItem,
-    SHCreateItemFromParsingName, FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST,
-    FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
+    SHCreateItemFromParsingName, FOS_DONTADDTORECENT, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR,
+    FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     MessageBoxW, IDYES, MB_ICONQUESTION, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO,
@@ -135,6 +139,26 @@ pub fn build_tray_context_menu_with_hotkey(
     is_elevated: bool,
     ext_batch_hotkey: Option<&str>,
 ) -> (PopupMenuHeader, Vec<PopupMenuEntry>) {
+    build_tray_context_menu_full(
+        lang,
+        is_paused,
+        is_dnd,
+        is_ext_batch,
+        is_elevated,
+        false,
+        ext_batch_hotkey,
+    )
+}
+
+pub fn build_tray_context_menu_full(
+    lang: &str,
+    is_paused: bool,
+    is_dnd: bool,
+    is_ext_batch: bool,
+    is_elevated: bool,
+    is_minimal: bool,
+    ext_batch_hotkey: Option<&str>,
+) -> (PopupMenuHeader, Vec<PopupMenuEntry>) {
     let is_en = lang.to_ascii_lowercase().starts_with("en");
     let status_badge = if is_paused {
         Some((
@@ -182,6 +206,11 @@ pub fn build_tray_context_menu_with_hotkey(
     let mut entries = vec![
         PopupMenuEntry::Item(
             PopupMenuItem::new(TRAY_CMD_SHOW, tr(lang, "TrayShow")).icon(IconKind::AppWindow),
+        ),
+        PopupMenuEntry::Item(
+            PopupMenuItem::new(TRAY_CMD_MINIMAL_MODE, tr(lang, "TrayMinimalMode"))
+                .icon(IconKind::MinimalMode)
+                .checked(is_minimal),
         ),
         PopupMenuEntry::Separator,
         PopupMenuEntry::Item(
@@ -251,18 +280,30 @@ pub fn show_tray_context_menu(
     is_elevated: bool,
 ) -> u32 {
     let ext_hk = effective_binding(&st.settings_mgr.settings, HotkeyAction::ExternalBatch);
-    let (header, entries) = build_tray_context_menu_with_hotkey(
+    let (header, entries) = build_tray_context_menu_full(
         lang,
         is_paused,
         is_dnd,
         is_ext_batch,
         is_elevated,
+        st.settings_mgr.settings.minimal_ui_mode,
         Some(ext_hk.as_str()),
     );
     show_themed_popup_menu(gfx, st, Some(header), entries, PopupPlacement::TrayUpward).unwrap_or(0)
 }
 
 /// Builds the CopyBox-styled Card right-click menu (including cascaded Transform & Tag submenus).
+fn utf8_prefix(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 pub fn build_card_context_menu(
     lang: &str,
     item: &ClipboardItem,
@@ -272,11 +313,12 @@ pub fn build_card_context_menu(
     is_revealed: bool,
 ) -> Vec<PopupMenuEntry> {
     let mut entries: Vec<PopupMenuEntry> = Vec::new();
+    let scan = utf8_prefix(&item.content, 16_384);
     let meta = analyze_card_meta(&item.content, item.is_image(), item.is_file());
     let is_sens = !item.is_image()
         && !item.is_file()
         && auto_mask
-        && inspect_and_mask(&item.content).is_sensitive;
+        && inspect_if_sensitive(utf8_prefix(&item.content, 8_192)).is_some();
 
     entries.push(PopupMenuEntry::Item(
         PopupMenuItem::new(CMD_COPY, tr(lang, "MenuCopy")).icon(IconKind::Copy),
@@ -318,10 +360,10 @@ pub fn build_card_context_menu(
     }
     if !item.is_image() && !item.is_file() {
         let mut tf_sub: Vec<PopupMenuEntry> = Vec::new();
-        let has_url = text_contains_http_url(&item.content);
-        let has_nl = item.content.contains('\n');
-        let has_ts = convert_timestamp(&item.content).is_some();
-        let has_tbl = convert_markdown_excel_table(&item.content).is_some();
+        let has_url = text_contains_http_url(scan);
+        let has_nl = scan.contains('\n');
+        let has_ts = item.content.len() <= 64 && convert_timestamp(&item.content).is_some();
+        let has_tbl = looks_like_markdown_or_excel_table(scan);
         let has_color = meta.color_swatch.is_some();
 
         let mut added_top = false;
@@ -606,6 +648,81 @@ pub fn show_tag_assign_menu(
     }
 }
 
+/// Themed Direct2D popup menu triggered by the Tag filter icon on Minimal Mode's left rail.
+pub fn show_minimal_tag_filter_menu(
+    gfx: &GfxContext,
+    st: &AppState,
+    lang: &str,
+    active_cat: &str,
+    tags: &[CustomTagItem],
+) -> Option<String> {
+    const M_ALL: u32 = 4001;
+    const M_PINNED: u32 = 4002;
+    const M_CODE: u32 = 4003;
+    const M_LINK: u32 = 4004;
+    const M_COLOR: u32 = 4005;
+    const M_TAG_BASE: u32 = 4100;
+
+    let mut entries = vec![
+        PopupMenuEntry::Item(
+            PopupMenuItem::new(M_ALL, tr(lang, "MinimalTagMenuAll"))
+                .icon(IconKind::Clipboard)
+                .checked(active_cat == "all"),
+        ),
+        PopupMenuEntry::Item(
+            PopupMenuItem::new(M_PINNED, tr(lang, "MinimalTagMenuPinned"))
+                .icon(IconKind::Pin)
+                .checked(active_cat == "pinned"),
+        ),
+        PopupMenuEntry::Item(
+            PopupMenuItem::new(M_CODE, tr(lang, "MinimalTagMenuCode"))
+                .icon(IconKind::Code)
+                .checked(active_cat == "code"),
+        ),
+        PopupMenuEntry::Item(
+            PopupMenuItem::new(M_LINK, tr(lang, "MinimalTagMenuLink"))
+                .icon(IconKind::Link)
+                .checked(active_cat == "link"),
+        ),
+        PopupMenuEntry::Item(
+            PopupMenuItem::new(M_COLOR, tr(lang, "MinimalTagMenuColor"))
+                .icon(IconKind::Sparkles)
+                .checked(active_cat == "color"),
+        ),
+    ];
+
+    if !tags.is_empty() {
+        entries.push(PopupMenuEntry::Separator);
+        for (i, tag) in tags.iter().enumerate() {
+            let key = format!("tag:{}", tag.tag_name);
+            let label = if tag.tag_icon.trim().is_empty() {
+                format!("# {}", tag.tag_name)
+            } else {
+                format!("{} {}", tag.tag_icon.trim(), tag.tag_name)
+            };
+            entries.push(PopupMenuEntry::Item(
+                PopupMenuItem::new(M_TAG_BASE + i as u32, label)
+                    .icon(IconKind::Tag)
+                    .checked(active_cat == key),
+            ));
+        }
+    }
+
+    let cmd = show_themed_popup_menu(gfx, st, None, entries, PopupPlacement::CursorStandard)?;
+    match cmd {
+        M_ALL => Some("all".to_string()),
+        M_PINNED => Some("pinned".to_string()),
+        M_CODE => Some("code".to_string()),
+        M_LINK => Some("link".to_string()),
+        M_COLOR => Some("color".to_string()),
+        n if n >= M_TAG_BASE => {
+            let idx = (n - M_TAG_BASE) as usize;
+            tags.get(idx).map(|t| format!("tag:{}", t.tag_name))
+        }
+        _ => None,
+    }
+}
+
 pub fn show_snippet_context_menu(
     gfx: &GfxContext,
     st: &AppState,
@@ -724,16 +841,52 @@ unsafe fn pwstr_to_pathbuf(ps: PWSTR) -> Option<PathBuf> {
     Some(PathBuf::from(s))
 }
 
+/// Restores the process Current Working Directory and unloads idle Shell preview/thumbnail COM
+/// extensions after any Windows File Open/Save dialog closes so CopyBox NEVER holds a directory
+/// or file handle blocking deletion in File Explorer.
+struct DialogHandleCleanupGuard {
+    saved_cwd: Option<PathBuf>,
+}
+
+impl DialogHandleCleanupGuard {
+    fn enter() -> Self {
+        Self {
+            saved_cwd: std::env::current_dir().ok(),
+        }
+    }
+}
+
+impl Drop for DialogHandleCleanupGuard {
+    fn drop(&mut self) {
+        if let Some(ref dir) = self.saved_cwd {
+            let _ = std::env::set_current_dir(dir);
+        }
+        unsafe {
+            CoFreeUnusedLibraries();
+        }
+    }
+}
+
 pub fn pick_folder(hwnd: HWND) -> Option<PathBuf> {
+    let _guard = DialogHandleCleanupGuard::enter();
     unsafe {
         let dlg: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL).ok()?;
         let opts = dlg.GetOptions().ok()?;
-        dlg.SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST)
-            .ok()?;
+        dlg.SetOptions(
+            opts | FOS_PICKFOLDERS
+                | FOS_FORCEFILESYSTEM
+                | FOS_PATHMUSTEXIST
+                | FOS_NOCHANGEDIR
+                | FOS_DONTADDTORECENT,
+        )
+        .ok()?;
         dlg.Show(hwnd).ok()?;
         let item = dlg.GetResult().ok()?;
         let ps = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
-        pwstr_to_pathbuf(ps)
+        let res = pwstr_to_pathbuf(ps);
+        drop(item);
+        drop(dlg);
+        res
     }
 }
 
@@ -747,11 +900,17 @@ pub fn pick_open_file_with_dir(
     filter_spec: &str,
     initial_dir: Option<&Path>,
 ) -> Option<PathBuf> {
+    let _guard = DialogHandleCleanupGuard::enter();
     unsafe {
         let dlg: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL).ok()?;
         let opts = dlg.GetOptions().ok()?;
-        dlg.SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST)
-            .ok()?;
+        dlg.SetOptions(
+            opts | FOS_FORCEFILESYSTEM
+                | FOS_PATHMUSTEXIST
+                | FOS_NOCHANGEDIR
+                | FOS_DONTADDTORECENT,
+        )
+        .ok()?;
         let n = to_wide(filter_name);
         let s = to_wide(filter_spec);
         let filters = [COMDLG_FILTERSPEC {
@@ -770,7 +929,10 @@ pub fn pick_open_file_with_dir(
         dlg.Show(hwnd).ok()?;
         let item = dlg.GetResult().ok()?;
         let ps = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
-        pwstr_to_pathbuf(ps)
+        let res = pwstr_to_pathbuf(ps);
+        drop(item);
+        drop(dlg);
+        res
     }
 }
 
@@ -780,11 +942,17 @@ pub fn pick_save_file(
     filter_name: &str,
     filter_spec: &str,
 ) -> Option<PathBuf> {
+    let _guard = DialogHandleCleanupGuard::enter();
     unsafe {
         let dlg: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_ALL).ok()?;
         let opts = dlg.GetOptions().ok()?;
-        dlg.SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_OVERWRITEPROMPT)
-            .ok()?;
+        dlg.SetOptions(
+            opts | FOS_FORCEFILESYSTEM
+                | FOS_OVERWRITEPROMPT
+                | FOS_NOCHANGEDIR
+                | FOS_DONTADDTORECENT,
+        )
+        .ok()?;
         let n = to_wide(filter_name);
         let s = to_wide(filter_spec);
         let filters = [COMDLG_FILTERSPEC {
@@ -797,6 +965,9 @@ pub fn pick_save_file(
         dlg.Show(hwnd).ok()?;
         let item = dlg.GetResult().ok()?;
         let ps = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
-        pwstr_to_pathbuf(ps)
+        let res = pwstr_to_pathbuf(ps);
+        drop(item);
+        drop(dlg);
+        res
     }
 }

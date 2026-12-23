@@ -1,20 +1,54 @@
 <div align="center">
 
-# CopyBox 📦 v5.0.0
+# CopyBox 📦 v5.1.1
 
 **纯 Rust 原生打造的 Windows 10 / 11 极简剪贴板管理器、常用短语工作台与桌面效率抽屉 — 100% 本地离线，零依赖单文件。**  
 *A blazingly fast, zero-dependency, 100% offline clipboard manager, reusable snippets workbench & productivity drawer for Windows 10/11 — built in pure Rust + Win32 / Direct2D 1.1 / DirectWrite.*
 
 [![Rust](https://img.shields.io/badge/Rust-Native%20Win32%20%2F%20Direct2D-DEA584?logo=rust&logoColor=white)](https://www.rust-lang.org/)
-[![Single File](https://img.shields.io/badge/Single--File-4.0%20MB%20%7C%20~0.1%20MB%20Idle-10B981)](#)
+[![Single File](https://img.shields.io/badge/Single--File-4.2%20MB%20%7C%20~0.1%20MB%20Idle-10B981)](#)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011-0078D4?logo=windows&logoColor=white)](https://microsoft.com/windows)
-[![Release](https://img.shields.io/badge/Release-v5.0.0-success?logo=github&logoColor=white)](https://github.com/1Than499/CopyBox/releases)
+[![Release](https://img.shields.io/badge/Release-v5.1.1-success?logo=github&logoColor=white)](https://github.com/1Than499/CopyBox/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Offline First](https://img.shields.io/badge/Privacy-100%25%20Offline-success.svg)](#)
 
-[ **✨ v5.0.0 重大更新** ](#-v500-重大更新-whats-new-in-v500) | [ **🇨🇳 简体中文** ](#-简体中文) | [ **🇺🇸 English** ](#-english)
+[ **🚀 v5.1.1 更新亮点** ](#-v511-更新亮点-whats-new-in-v511) | [ **✨ v5.0.0 里程碑** ](#-v500-重大更新-whats-new-in-v500) | [ **🇨🇳 简体中文** ](#-简体中文) | [ **🇺🇸 English** ](#-english)
 
 </div>
+
+---
+
+## 🚀 v5.1.1 更新亮点 (What's New in v5.1.1)
+
+**CopyBox v5.1.1** 聚焦高频交互痛点根治、极简高效定制与超大剪贴板稳定性防线，带来九大核心进化：
+
+1. **🪶 全新「极简流式模式（Minimal Stream Mode）」+ 来源应用真实图标**：
+   - 侧边栏 / 居中 / 跟随鼠标全形态均支持一键切换（与完整视图无缝互切不隐窗）：隐藏厚重顶栏与底栏，改为 **40px 左侧极窄垂直图标轨**（设置、按需搜索、全部/文本/图片/文件、自绘标签筛选菜单、常用短语、钉住与一键还原完整视图）；
+   - 右侧 0px 起步呈现 **无边框 1px 分割线平铺流**——短文本极紧凑单行、图片保持真实纵横比左对齐留白、**文件与文件路径卡片继续保留紧凑「文件 | 路径 | 共存 | 连贴」四态切换条**；
+   - 全新零句柄占用 Win32 来源应用图标引擎，在每条记录右上角展示 **16×16 真实彩色应用图标**（如资源管理器、PowerShell、画图、浏览器、记事本等）与 `⋮` 极简菜单入口；搜索框平时隐藏零占位，`Ctrl+F` 或点击放大镜丝滑滑出、`Esc` 自动收起。
+2. **🔍 三模式定框缩放（`UI + 文字` / `仅布局 UI` / `仅文字`）+ 拖边可选联动**：
+   - 「设置 → 外观」支持 **`界面 + 文字`**、**`仅布局 UI`** 与 **`仅调节文字`** 三模式自由切换（配 85%–140% 无级滑块、4 档预设及 `Ctrl + +/-/0`、`Ctrl + 滚轮` 快捷缩放）；
+   - **保持当前窗口外框大小不变**，仅内部排版、按钮图标、卡片间距与字号随所选模式精准自适应缩放，彻底告别窗口越调越撑爆屏幕的困扰；
+   - 新增 **「拖动边框联动缩放 UI」** 独立开关，拖拽调节窗口大小时可按需选择常规重排或联动缩放 UI，并完整纳入配置备份。
+3. **⚡ 双击快唤模式（`双击 V (VV)` / `双击 Ctrl` / `双击 Alt` · 呼出/隐藏双向支持）**：
+   - 「设置 → 通用」新增可选双击快唤触发器（默认关闭），支持 **`双击 V (VV)`**、**`双击 Ctrl`**、**`双击 Alt`** 与 **灵敏 / 标准 / 宽松** 3 档判定速度；窗口隐藏时连按瞬间呼出、窗口已显示时再连按一键隐藏（在搜索框/编辑框内正常打字绝不误触）；
+   - `VV` 模式配套 **「选贴后自动清理前导 `v` 字符」** 开关，在任意外部输入框连按两次 `V` 选贴后自动退格清理残留字符，流畅替代传统快捷短语/快贴工具手感。
+4. **🛡️ 无焦点防断焦检索（重命名 / Excel 筛选框零失焦）**：
+   - 在资源管理器 `F2` 文件重命名框、Excel / WPS 筛选框等极易失焦的前台输入场景下，点击或使用 CopyBox 搜索框（剪贴板 & 常用页签）保持无焦点 `WS_EX_NOACTIVATE` 状态，并通过低级键盘直通引擎实现拼音首字母、英文与符号实时检索及 `Enter` 直贴，外部重命名框/筛选框全程不关闭、不断焦；
+   - 防断焦态下搜索框呈现翠绿保护提示色，双击搜索框可随时切回常规前景窗口启用系统中文输入法。
+5. **🪟 居中模式双料修复（唤醒置顶 + 点击外部/切窗秒隐藏）**：
+   - 修复打开文件管理器等其它窗口后，再按快捷键偶尔无法将居中窗口唤醒至最上层的问题，同时修复任务栏持有焦点时的误判；
+   - 为居中模式「点击外部自动隐藏」引入全局鼠标钩子 + 前台窗口切换监听双引擎，彻底解决点击任务栏、`Win+E`、`Alt+Tab` 或切换到管理员权限窗口时自动隐藏不灵的问题。
+6. **🔓 彻底根治删除文件 / 文件夹提示「文件已被 CopyBox 占用」**：
+   - 全仓清除全部基于文件路径直锁句柄的 WIC 图片解码调用，全面重构为显式带 `FILE_SHARE_DELETE` 的短命句柄一次性读入内存并即刻释放系统句柄，再经纯内存流解码（同步消灭临时 `.bmp` 文件落地）；
+   - 系统文件/文件夹选择框全面补充 `FOS_NOCHANGEDIR | FOS_DONTADDTORECENT` 与进程工作目录守卫，启动锚定程序根目录，并在 OLE 拖放结束后主动释放 COM 对象，随时删除/移动文件与文件夹零占用。
+7. **📍 跟随鼠标模式新增「自定义」固定呼出位置**：
+   - 设置页「唤出对齐位置」由 3 档升级为 4 档（`光标旁` / `居中靠右` / `居中对准` / `自定义`）；
+   - 选中「自定义」后可打开所见即所得拖动定位浮层，定位期间自动暂停失焦隐藏，支持整窗自由拖拽至主屏或副屏任意位置（实时显示 `(X, Y)` 坐标，`Enter` 保存 / `Esc` 取消），跨屏/混合 DPI 自动防出界钳制，并完整支持配置备份与恢复。
+8. **🧱 Excel / 超大数据量防卡死崩溃五道防线**：
+   - 针对复制巨型 Excel 表格（数万行 / 数十 MB）后打开主界面卡顿甚至崩溃的问题，建立全链路五道护栏：**4 MiB 捕获零放大上限**（超长纯文本安全截断且严禁 Excel 大表格回退抓取巨型 `CF_DIB` 位图）、**SQLite 列表 4,096 字符轻量投影**（点击粘贴/预览/导出时按需无损拉取完整内容）、**右键菜单 O(1) 表格结构快检**，以及 **256 KB 自动化规则/搜索/编辑防卡死阈值**，通过 10 MiB / 24 MiB 超大负载压测零崩溃秒开。
+9. **🪶 6 项零功能损失深度内存瘦身**：
+   - 引入 **5 秒轻休眠 / 30 秒深休眠** 两段式后台回收机制（自动释放 GPU 渲染面与内存列表，唤醒毫秒恢复）、缩略图缓存 **16 MiB / 4 MiB 像素字节预算 LRU**、SQLite `2 MB` 页缓存与闲时 `shrink_memory()`、静默开机延迟拉库 + 常用页签按需加载，以及关闭多行编辑器即刻释放 64 级撤销栈；实机静默后台工作集仅 **`~0.12 MB`**，私有内存压至 **`~2.3 MB`**。
 
 ---
 
@@ -54,22 +88,30 @@
 ---
 
 <p align="center">
-  <img src="assets/v500_wide_dark.png" alt="CopyBox v5.0.0 居中宽屏深色界面（行自适应网格、文件四态、敏感脱敏、代码高亮与统一页签）" width="66%" />
-  <img src="assets/v500_sidebar_light_compact.png" alt="CopyBox v5.0.0 侧边栏浅色紧凑密度视图" width="31%" />
+  <img src="assets/v511_wide_dark.png" alt="CopyBox v5.1.1 居中宽屏深色界面（行自适应网格、文件四态、敏感脱敏、代码高亮与底栏双击快唤提示）" width="66%" />
+  <img src="assets/v511_minimal_dark.png" alt="CopyBox v5.1.1 极简流式模式深色视图（40px 极窄左轨、1px 分割线流、16×16 真实应用图标与文件四态条）" width="27%" />
 </p>
 <p align="center">
-  <em>上左：v5.0.0 宽屏深色界面（内容优先卡片、行自适应网格、文件四态胶囊、敏感脱敏与阅后即焚） &nbsp;|&nbsp; 上右：侧边栏浅色紧凑密度模式</em><br/>
-  <em>Top Left: v5.0.0 Wide Dark UI (content-first cards, row-adaptive grid, 4-way File modes, privacy mask &amp; burn countdown) &nbsp;|&nbsp; Top Right: Sidebar Light Compact density</em>
+  <em>上左：v5.1.1 居中宽屏深色界面（行自适应网格、文件四态胶囊、Rust 代码高亮、敏感阅后即焚与 <code>V+V</code> 状态提示） &nbsp;|&nbsp; 上右：全新「极简流式模式」深色视图（40px 左轨 + 真实来源应用图标）</em><br/>
+  <em>Top Left: v5.1.1 Centered Wide Dark UI (row-adaptive grid, 4-way File modes, code highlight, burn countdown &amp; <code>V+V</code> status) &nbsp;|&nbsp; Top Right: New Minimal Stream Mode (Dark) with 40px rail &amp; real source-app icons</em>
 </p>
 
 <p align="center">
-  <img src="assets/v500_snippets_dark.png" alt="CopyBox v5.0.0 常用短语工作台（;;daily 全局快输、连贴组与动态模板）" width="30%" />
-  <img src="assets/v500_settings_anchors_dark.png" alt="CopyBox v5.0.0 设置抽屉（6 分区快捷锚点条与实时搜索）" width="46%" />
-  <img src="assets/v500_pin_code_card.png" alt="CopyBox v5.0.0 真圆角可缩放钉屏代码浮窗" width="22%" />
+  <img src="assets/v511_minimal_light.png" alt="CopyBox v5.1.1 极简流式模式浅色视图 + 顶部翠绿防断焦无焦点搜索框" width="27%" />
+  <img src="assets/v511_settings_dark.png" alt="CopyBox v5.1.1 设置抽屉（自定义呼出位置定位与双击快唤 VV/Ctrl/Alt 配置）" width="66%" />
 </p>
 <p align="center">
-  <em>下左：全新「常用」短语工作台（<code>;;daily</code> 快输别名、连贴队列组、动态宏） &nbsp;|&nbsp; 下中：设置抽屉与 6 分区锚点条 &nbsp;|&nbsp; 下右：真透明圆角可缩放钉屏浮窗</em><br/>
-  <em>Bottom Left: Snippets Workbench (<code>;;daily</code> expander alias, Queue Groups, macros) &nbsp;|&nbsp; Bottom Center: Settings drawer with 6-section anchors &nbsp;|&nbsp; Bottom Right: True R-corner resizable Pin card</em>
+  <em>中左：极简流式模式浅色视图 + 翠绿「防断焦」无焦点实时搜索框 &nbsp;|&nbsp; 中右：设置抽屉（自定义固定呼出位置坐标 + 双击快唤 <code>VV / Ctrl / Alt</code> 3 档速度与自动清前导 v）</em><br/>
+  <em>Middle Left: Minimal Stream Mode (Light) with emerald focus-preserving search &nbsp;|&nbsp; Middle Right: Settings drawer (Custom popup coordinates + Double-Tap Wake <code>VV / Ctrl / Alt</code>)</em>
+</p>
+
+<p align="center">
+  <img src="assets/v511_snippets_dark.png" alt="CopyBox v5.1.1 常用短语工作台（;;fp / ;;daily 全局快输、3 步连贴组与置顶历史收藏）" width="30%" />
+  <img src="assets/v511_pin_code_card.png" alt="CopyBox v5.1.1 真透明圆角可缩放钉屏 Rust 代码浮窗" width="48%" />
+</p>
+<p align="center">
+  <em>下左：「常用」短语工作台（<code>;;fp</code> / <code>;;daily</code> 动态宏模板、多步连贴队列组与置顶收藏） &nbsp;|&nbsp; 下右：真透明圆角 8 方向可缩放钉屏代码浮窗</em><br/>
+  <em>Bottom Left: Snippets Workbench (<code>;;fp</code> / <code>;;daily</code> macros, Queue Groups &amp; pinned favorites) &nbsp;|&nbsp; Bottom Right: True R-corner 8-way resizable Pin card</em>
 </p>
 
 <div align="center">
@@ -77,8 +119,8 @@
 ### 📥 绿色便携免安装版下载 (零依赖，双击即用)
 无需安装 `.NET Runtime`、WebView2 或任何第三方运行库，单文件双击即用，数据默认随程序目录便携存储：
 
-[![Download Portable Zip](https://img.shields.io/badge/下载便携压缩包-CopyBox--v5.0.0--Portable.zip-0078D4?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/1Than499/CopyBox/releases/download/v5.0.0/CopyBox-v5.0.0-Windows-x64-Portable.zip)  
-[![Direct EXE](https://img.shields.io/badge/直接下载单文件-CopyBox.exe%20(v5.0.0%20·%204.0MB)-10B981?style=for-the-badge&logo=rust&logoColor=white)](https://github.com/1Than499/CopyBox/releases/download/v5.0.0/CopyBox.exe)
+[![Download Portable Zip](https://img.shields.io/badge/下载便携压缩包-CopyBox--v5.1.1--Portable.zip-0078D4?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/1Than499/CopyBox/releases/download/v5.1.1/CopyBox-v5.1.1-Windows-x64-Portable.zip)  
+[![Direct EXE](https://img.shields.io/badge/直接下载单文件-CopyBox.exe%20(v5.1.1%20·%204.2MB)-10B981?style=for-the-badge&logo=rust&logoColor=white)](https://github.com/1Than499/CopyBox/releases/download/v5.1.1/CopyBox.exe)
 
 *(所有历史版本可在 [📦 GitHub Releases](https://github.com/1Than499/CopyBox/releases) 查阅与下载)*
 
@@ -88,11 +130,11 @@
 
 # 🇨🇳 简体中文
 
-## 🌟 为什么选择 CopyBox v5.0.0？
+## 🌟 为什么选择 CopyBox v5.1.1？
 
-市面上许多剪贴板工具要么基于 Electron 动辄占用数百 MB 内存，要么强制绑定云账号同步导致 API Key、密码与工作文档面临外泄风险。**CopyBox v5.0.0** 坚持纯 Rust 原生开发，将极致性能、零联网隐私与高频效率融于一体：
+市面上许多剪贴板工具要么基于 Electron 动辄占用数百 MB 内存，要么强制绑定云账号同步导致 API Key、密码与工作文档面临外泄风险。**CopyBox v5.1.1** 坚持纯 Rust 原生开发，将极致性能、零联网隐私与高频效率融于一体：
 
-- **极致轻量与零依赖**：单文件仅 **`4.0 MB`**，静默后台工作集仅 **`~0.1 MB`**，不依赖 WebView2 / .NET / VC++ 运行库，冷启动约 10 毫秒级响应。
+- **极致轻量与零依赖**：单文件仅 **`4.2 MB`**，静默后台工作集仅 **`~0.12 MB`**（两段休眠自动回收渲染面与缓存），不依赖 WebView2 / .NET / VC++ 运行库，冷启动约 10 毫秒级响应。
 - **100% 纯本地离线**：零外网请求、零埋点遥测；内置敏感信息自动识别遮罩（API Key / 密码 / 私钥 / 身份证 / 银行卡 / 手机号）、阅后即焚倒计时与 AES-256-GCM 加密本地备份。
 - **三形态自由切换**：**侧边栏贴边抽屉**（支持左右贴边、贴边悬停延迟防误触、长度与对齐自定义）、**经典居中宽屏**（1/2/3 列自适应网格）、**跟随鼠标 / 光标浮窗**（精简/宽屏双样式，不抢占 Excel 筛选框与资源管理器重命名焦点）。
 - **无缝跨工具迁移**：内置 `Ditto.db` 离线只读导入器，几秒即可将 Ditto 历史剪贴板、图片、置顶与分组完整迁入 CopyBox。
@@ -119,6 +161,7 @@
 | 快捷键 | 作用说明 |
 | :--- | :--- |
 | `Alt + V` / `Win + V` | 全局呼出 / 隐藏 CopyBox（支持免改注册表双轨接管 `Win+V`） |
+| `双击 V (VV) / Ctrl / Alt` | 可选双击快唤 / 隐藏（设置 → 通用开启，支持 3 档连击速度与 `VV` 选贴自动清前导 `v`） |
 | `屏幕贴边悬停` | 侧边栏收起后，鼠标在贴边边缘停留达设定时长（默认 100ms）自动滑出 |
 | `1` ~ `9` / `Alt + 1~9` | 瞬间贴入第 1~9 条剪贴板记录 |
 | `↑` / `↓` / `Enter` / `Shift+Enter` | 上下选择、`Enter` 贴入、`Shift+Enter` 纯文本贴入 |
@@ -149,7 +192,7 @@ cargo build -p copybox-app --release
 ### 📁 便携数据目录结构
 ```text
 CopyBox/
-├── CopyBox.exe           # 主程序（单文件 3.9 MB，零外部依赖）
+├── CopyBox.exe           # 主程序（单文件 4.2 MB，零外部依赖）
 ├── settings.json         # 用户偏好、自动化规则与快捷键配置
 ├── clipboard.db          # SQLite 数据库（剪贴板历史、标签、常用短语，WAL 模式）
 ├── images/               # 图片缓存目录（<64位sha256>.png）
@@ -161,6 +204,18 @@ CopyBox/
 <br/>
 
 # 🇺🇸 English
+
+## 🚀 What's New in v5.1.1
+
+1. **🪶 Minimal Stream Mode + Real Source-App Icons**: One-click switch (works seamlessly across Sidebar, Centered, and Follow-Cursor modes without hiding the window) replacing top/bottom chrome bars with a **40px left icon rail** and a **borderless 1px-divider flat feed** — ultra-compact single-line short text, aspect-preserving left-aligned image thumbs, **inline 4-way File output pills (`File | Path | Both | Seq`)** on file cards, zero-lock **16×16 real Win32 source-app icons** + `⋮` menu in the top-right corner, and an on-demand `Ctrl+F` search bar (`Esc` to collapse).
+2. **🔍 3-Mode Fixed-Frame Scaling (`UI + Text` / `UI Layout Only` / `Text Only`) + Optional Resize-Linked UI**: Keeps the outer window frame dimensions fixed while scaling internal layout, icons, spacing, and/or typography across `85%–140%` (`Ctrl + +/-/0` & `Ctrl + Wheel` supported), plus a dedicated **Resize-Border Scales UI** toggle in Settings — all persisted in profile backups.
+3. **⚡ Double-Tap Quick Wake (`Double V (VV)` / `Double Ctrl` / `Double Alt`)**: Optional toggleable double-tap trigger (off by default) with 3 sensitivity speeds (`Fast` / `Normal` / `Relaxed`) that both **summons and dismisses** CopyBox cleanly while ignoring typing inside search/editor fields; `VV` mode includes automatic cleanup of the leading `v` characters after pasting.
+4. **🛡️ Focus-Preserving No-Activate Search**: Search Clipboard & Snippets with Pinyin initials, ASCII, and instant `Enter` paste while keeping `WS_EX_NOACTIVATE` — zero focus loss in Windows Explorer `F2` rename boxes and Excel/WPS filter popups (emerald guard styling; double-click the search box anytime to switch into full foreground IME input).
+5. **🪟 Centered Mode Raise & Auto-Dismiss Overhaul**: Fixed Centered Mode occasionally failing to rise above newly opened windows (such as File Explorer) when summoned by hotkey, and upgraded Click-Outside Auto-Hide with a dual global mouse hook + foreground window-change observer so taskbar clicks, `Win+E`, `Alt+Tab`, and elevated windows dismiss reliably.
+6. **🔓 Zero File/Folder Handle Locks**: Eliminated all path-locking `IWICImagingFactory::CreateDecoderFromFilename` calls and temp `.bmp` writes across the entire codebase in favor of short-lived `FILE_SHARE_DELETE` reads + in-memory WIC decoding, added `FOS_NOCHANGEDIR` / CWD restoration guards on all file dialogs, pinned process CWD on startup, and explicitly released OLE drag-and-drop COM handles.
+7. **📍 Custom Fixed Popup Position in Follow-Cursor Mode**: Upgraded cursor popup alignment to 4 options (`Near Cursor` / `Center-Right` / `Center on Cursor` / `Custom`), with a WYSIWYG drag-to-place overlay (live `(X, Y)` readout, multi-monitor & negative-coordinate clamping, `Enter` to save / `Esc` to cancel) persisted across restarts and config backups.
+8. **🧱 Mega-Excel / Huge Payload 5-Layer Crash Guard**: Prevents freezes and crashes after copying massive Excel spreadsheets via a **4 MiB zero-amplification capture cap** (blocking huge `CF_DIB` fallbacks on large tables), **4,096-char lightweight SQLite list projections** with lossless on-demand full loading on paste/preview/export, **O(1) context-menu table detection**, and **256 KB** rule/search/editor safety limits — stress-tested with 10 MiB / 24 MiB payloads.
+9. **🪶 6-Point Zero-Compromise RAM Optimization**: Two-stage idle hibernation (**5s light / 30s deep** reclaiming GPU render targets and in-memory lists), byte-budgeted LRU thumbnail cache (`16 MiB` active / `4 MiB` idle), `2 MB` SQLite page cache + `shrink_memory()`, deferred `--silent` DB loading, lazy Snippets tab loading, and immediate 64-level undo-stack cleanup on editor close — holding idle working set at **`~0.12 MB`** and private bytes around **`~2.3 MB`**.
 
 ## ✨ What's New in v5.0.0
 
@@ -195,7 +250,7 @@ CopyBox/
 
 ## 🌟 Core Highlights
 
-- **Ultra-Lightweight Native Rust**: `4.0 MB` standalone `.exe`, `~0.1 MB` idle working set, zero runtime installs (no Electron, no WebView2, no `.NET`).
+- **Ultra-Lightweight Native Rust**: `4.2 MB` standalone `.exe`, `~0.12 MB` idle working set (`~2.3 MB` private bytes with 2-stage hibernation), zero runtime installs (no Electron, no WebView2, no `.NET`).
 - **100% Offline & Privacy-First**: Zero network calls or telemetry; automatic sensitive data masking (`👁` to peek, pastes raw plaintext), password-manager blacklist, fullscreen gaming DND, and burn-after-reading timers.
 - **3 Adaptive Window Modes**: Edge-docked **Sidebar Drawer** (left/right dock, edge hover dwell), **Centered Wide Grid**, and **Follow-Cursor / Text-Caret Popup** with Per-Monitor V2 HiDPI support.
 - **Zero-Dependency Pinyin & Structured Search**: Instant CJK Pinyin initials + `@app`, `#tag`, `/regex/`, `@today`/`@7d`/`date:30d`, plus built-in offline `Windows.Media.Ocr` image text search.
@@ -204,7 +259,7 @@ CopyBox/
 
 ---
 
-## 🚀 Build from Source (v5.0.0 Rust Native)
+## 🚀 Build from Source (v5.1.1 Rust Native)
 
 ```bash
 git clone https://github.com/1Than499/CopyBox.git

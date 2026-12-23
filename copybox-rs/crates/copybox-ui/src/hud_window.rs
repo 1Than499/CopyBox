@@ -43,7 +43,7 @@ impl QueueHudWindow {
         Self {
             hwnd: None,
             surface: None,
-            thumbs: ThumbCache::new(),
+            thumbs: ThumbCache::with_budget(2, 512 * 1024),
             visible: false,
         }
     }
@@ -236,6 +236,14 @@ impl QueueHudWindow {
             }
         }
         self.visible = false;
+    }
+
+    /// Releases offscreen DIB + Software D2D surface while HUD is hidden so idle Private Bytes drop.
+    pub fn reclaim_resources(&mut self) {
+        if !self.visible {
+            self.thumbs.clear_and_shrink();
+            self.surface = None;
+        }
     }
 
     pub fn destroy(&mut self) {

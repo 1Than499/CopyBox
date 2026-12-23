@@ -220,10 +220,13 @@ impl GfxContext {
         }
     }
 
-    /// Updates all DirectWrite font formats when `font_size_percent` changes (zero cost if unchanged).
-    pub fn set_font_size_percent(&mut self, percent: i32) {
-        let (c_sc, u_sc) = compute_font_scales(percent);
-        if (self.font_scale - c_sc).abs() < 0.004 {
+    /// Updates all DirectWrite font formats to explicit `(content_scale, ui_scale)` multipliers.
+    /// Used directly by `UiOnly` mode (exact reciprocal `1.0 / ui_zoom` so physical text size stays 100%)
+    /// as well as `TextOnly` and `UiAndText`.
+    pub fn set_font_scales(&mut self, content_scale: f32, ui_scale: f32) {
+        let c_sc = content_scale.clamp(0.65, 1.50);
+        let u_sc = ui_scale.clamp(0.65, 1.50);
+        if (self.font_scale - c_sc).abs() < 0.002 && (self.ui_font_scale - u_sc).abs() < 0.002 {
             return;
         }
         unsafe {
@@ -240,6 +243,18 @@ impl GfxContext {
                 self.fmt_mono_10 = f.mono_10;
             }
         }
+    }
+
+    /// Applies the DirectWrite font scaling curve for a given `(font_size_percent, UiScaleMode)`.
+    pub fn apply_scale_mode(&mut self, percent: i32, mode: copybox_core::models::UiScaleMode) {
+        let (c_sc, u_sc) = mode.gfx_font_scales(percent);
+        self.set_font_scales(c_sc, u_sc);
+    }
+
+    /// Updates all DirectWrite font formats when `font_size_percent` changes (zero cost if unchanged).
+    pub fn set_font_size_percent(&mut self, percent: i32) {
+        let (c_sc, u_sc) = compute_font_scales(percent);
+        self.set_font_scales(c_sc, u_sc);
     }
 
     pub fn format(&self, role: FontRole) -> &IDWriteTextFormat {
@@ -440,7 +455,7 @@ impl GfxContext {
                 .dwrite
                 .CreateTextLayout(&wide, self.format(role), max_width.max(40.0), 4000.0)
             {
-                let _ = layout.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+                let _ = layout.SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK);
                 let mut metrics = Default::default();
                 if layout.GetMetrics(&mut metrics).is_ok() {
                     return metrics.height.max(18.0);
@@ -675,8 +690,12 @@ impl GfxContext {
 }
 
 pub struct ThumbCache {
-    map: HashMap<String, (ID2D1Bitmap, u32, u32, u64)>,
+    map: HashMap<String, (ID2D1Bitmap, u32, u32, usize, u64)>,
+    icon_map: HashMap<String, (ID2D1Bitmap, u32, u32, u64)>,
     failed: HashMap<String, Instant>,
+    total_bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
     tick: u64,
 }
 
@@ -687,20 +706,94 @@ impl Default for ThumbCache {
 }
 
 impl ThumbCache {
-    const MAX_ENTRIES: usize = 48;
+    const DEFAULT_MAX_ENTRIES: usize = 28;
+    const DEFAULT_MAX_BYTES: usize = 16 * 1024 * 1024;
+    const MAX_ICONS: usize = 96;
     const FAILED_TTL: Duration = Duration::from_secs(30);
 
     pub fn new() -> Self {
+        Self::with_budget(Self::DEFAULT_MAX_ENTRIES, Self::DEFAULT_MAX_BYTES)
+    }
+
+    pub fn with_budget(max_entries: usize, max_bytes: usize) -> Self {
         Self {
             map: HashMap::new(),
+            icon_map: HashMap::new(),
             failed: HashMap::new(),
+            total_bytes: 0,
+            max_entries: max_entries.max(1),
+            max_bytes: max_bytes.max(256 * 1024),
             tick: 0,
         }
     }
 
     pub fn clear(&mut self) {
         self.map.clear();
+        self.icon_map.clear();
         self.failed.clear();
+        self.total_bytes = 0;
+    }
+
+    pub fn clear_and_shrink(&mut self) {
+        self.clear();
+        self.map.shrink_to_fit();
+        self.icon_map.shrink_to_fit();
+        self.failed.shrink_to_fit();
+    }
+
+    pub fn cached_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    pub fn cached_entries(&self) -> usize {
+        self.map.len()
+    }
+
+    /// Dedicated small-icon bitmap pool (up to 96 cached 32x32 icons, <384 KB total) so
+    /// Minimal Mode source-app icons NEVER evict heavy screenshot thumbnails or custom wallpapers!
+    pub fn get_or_load_icon(
+        &mut self,
+        gfx: &GfxContext,
+        rt: &ID2D1RenderTarget,
+        path: &str,
+    ) -> Option<(ID2D1Bitmap, u32, u32)> {
+        if path.is_empty() {
+            return None;
+        }
+        self.tick = self.tick.wrapping_add(1);
+        let now_tick = self.tick;
+        if let Some((bmp, w, h, last_used)) = self.icon_map.get_mut(path) {
+            *last_used = now_tick;
+            return Some((bmp.clone(), *w, *h));
+        }
+        if let Some(&failed_at) = self.failed.get(path) {
+            if failed_at.elapsed() < Self::FAILED_TTL {
+                return None;
+            }
+            self.failed.remove(path);
+        }
+        let p = Path::new(path);
+        let Some((bmp, w, h)) = load_d2d_bitmap_scaled(&gfx.wic, rt, p, 64) else {
+            if self.failed.len() > 128 {
+                self.failed.clear();
+            }
+            self.failed.insert(path.to_string(), Instant::now());
+            return None;
+        };
+        if self.icon_map.len() >= Self::MAX_ICONS {
+            let mut order: Vec<(String, u64)> = self
+                .icon_map
+                .iter()
+                .map(|(k, (_, _, _, t))| (k.clone(), *t))
+                .collect();
+            order.sort_unstable_by_key(|(_, t)| *t);
+            for (old_k, _) in order.into_iter().take(Self::MAX_ICONS / 4) {
+                self.icon_map.remove(&old_k);
+            }
+        }
+        self.icon_map
+            .insert(path.to_string(), (bmp.clone(), w, h, now_tick));
+        Some((bmp, w, h))
     }
 
     pub fn get_or_load(
@@ -716,7 +809,7 @@ impl ThumbCache {
         let key = format!("{path}@{max_w}");
         self.tick = self.tick.wrapping_add(1);
         let now_tick = self.tick;
-        if let Some((bmp, w, h, last_used)) = self.map.get_mut(&key) {
+        if let Some((bmp, w, h, _, last_used)) = self.map.get_mut(&key) {
             *last_used = now_tick;
             return Some((bmp.clone(), *w, *h));
         }
@@ -742,21 +835,64 @@ impl ThumbCache {
             self.failed.insert(key, Instant::now());
             return None;
         };
-        // True LRU eviction: evict only the oldest 25% instead of wiping the entire viewport cache!
-        if self.map.len() >= Self::MAX_ENTRIES {
+        let entry_bytes = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+        // Dual byte-budget + entry-count true-LRU eviction so browsing dense screenshot histories
+        // or high-res wallpapers stays silky smooth while strictly capping decoded bitmap RAM!
+        if self.map.len() >= self.max_entries
+            || (self.total_bytes.saturating_add(entry_bytes) > self.max_bytes && !self.map.is_empty())
+        {
             let mut order: Vec<(String, u64)> = self
                 .map
                 .iter()
-                .map(|(k, (_, _, _, t))| (k.clone(), *t))
+                .map(|(k, (_, _, _, _, t))| (k.clone(), *t))
                 .collect();
             order.sort_unstable_by_key(|(_, t)| *t);
-            let evict_n = (Self::MAX_ENTRIES / 4).max(1);
-            for (old_k, _) in order.into_iter().take(evict_n) {
-                self.map.remove(&old_k);
+            let target_entries = self.max_entries.saturating_sub((self.max_entries / 4).max(1));
+            let target_bytes = self.max_bytes.saturating_sub(entry_bytes);
+            for (old_k, _) in order {
+                if self.map.len() <= target_entries && self.total_bytes <= target_bytes {
+                    break;
+                }
+                if let Some((_, _, _, old_bytes, _)) = self.map.remove(&old_k) {
+                    self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
+                }
             }
         }
-        self.map.insert(key, (bmp.clone(), w, h, now_tick));
+        self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
+        self.map
+            .insert(key, (bmp.clone(), w, h, entry_bytes, now_tick));
         Some((bmp, w, h))
+    }
+}
+
+/// Probes image pixel dimensions without EVER holding an exclusive or non-delete-shared OS file
+/// handle: uses our pure-Rust 4KB header parser first, falling back to an in-memory `IWICStream`
+/// (read with `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE`, closed immediately) for
+/// uncommon WIC formats (ICO/TIFF/HEIF/AVIF).
+pub fn probe_wic_image_dimensions(wic: &IWICImagingFactory, path: &Path) -> Option<(u32, u32)> {
+    if let Some(s) = path.to_str() {
+        if let Some(dims) = crate::state::probe_image_dims_fast(s) {
+            return Some(dims);
+        }
+    }
+    let bytes = copybox_win::clipboard::read_file_bytes_delete_safe(path, 64 * 1024 * 1024)?;
+    unsafe {
+        let wic_stream = wic.CreateStream().ok()?;
+        wic_stream.InitializeFromMemory(&bytes).ok()?;
+        let decoder = wic
+            .CreateDecoderFromStream(&wic_stream, ptr::null(), WICDecodeMetadataCacheOnLoad)
+            .ok()?;
+        let frame = decoder.GetFrame(0).ok()?;
+        let (mut w, mut h) = (0u32, 0u32);
+        frame.GetSize(&mut w, &mut h).ok()?;
+        drop(frame);
+        drop(decoder);
+        drop(wic_stream);
+        if w > 0 && h > 0 {
+            Some((w, h))
+        } else {
+            None
+        }
     }
 }
 
@@ -766,19 +902,15 @@ pub fn load_d2d_bitmap_scaled(
     path: &Path,
     max_width: u32,
 ) -> Option<(ID2D1Bitmap, u32, u32)> {
+    // NEVER call `CreateDecoderFromFilename` (it opens with FILE_SHARE_READ only — omitting
+    // FILE_SHARE_DELETE — and codecs/D2D can hold file locks that block deleting user files!).
+    // Read bytes into RAM with full FILE_SHARE_DELETE and close the OS file handle BEFORE WIC runs.
+    let bytes = copybox_win::clipboard::read_file_bytes_delete_safe(path, 64 * 1024 * 1024)?;
     unsafe {
-        let wide: Vec<u16> = path
-            .to_string_lossy()
-            .encode_utf16()
-            .chain(Some(0))
-            .collect();
+        let wic_stream = wic.CreateStream().ok()?;
+        wic_stream.InitializeFromMemory(&bytes).ok()?;
         let decoder = wic
-            .CreateDecoderFromFilename(
-                PCWSTR(wide.as_ptr()),
-                None,
-                windows::Win32::Foundation::GENERIC_READ,
-                WICDecodeMetadataCacheOnLoad,
-            )
+            .CreateDecoderFromStream(&wic_stream, ptr::null(), WICDecodeMetadataCacheOnLoad)
             .ok()?;
         let frame = decoder.GetFrame(0).ok()?;
         let (mut w, mut h) = (0u32, 0u32);
@@ -821,6 +953,10 @@ pub fn load_d2d_bitmap_scaled(
         }
 
         let bmp = rt.CreateBitmapFromWicBitmap(&conv, None).ok()?;
+        drop(conv);
+        drop(frame);
+        drop(decoder);
+        drop(wic_stream);
         Some((bmp, w, h))
     }
 }
@@ -1475,6 +1611,64 @@ impl<'a> Canvas<'a> {
             return false;
         }
         let scale = (dest.w / bw as f32).min(dest.h / bh as f32).min(1.0);
+        let dw = bw as f32 * scale;
+        let dh = bh as f32 * scale;
+        let dx = dest.x + (dest.w - dw) * 0.5;
+        let dy = dest.y + (dest.h - dh) * 0.5;
+        let draw_rect = RectF::new(dx, dy, dw, dh).to_d2d();
+        unsafe {
+            self.rt.DrawBitmap(
+                &bmp,
+                Some(&draw_rect),
+                1.0,
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                None,
+            );
+        }
+        true
+    }
+
+    /// Left-aligned aspect-preserving image fit (used in Minimal Stream Mode so portrait
+    /// screenshots sit crisply on the left with natural breathing room on the right).
+    /// Returns the exact rendered `RectF` on success.
+    pub fn draw_image_left_fit(
+        &mut self,
+        path: &str,
+        dest: RectF,
+        max_decode_w: u32,
+    ) -> Option<RectF> {
+        let (bmp, bw, bh) = self.thumbs.get_or_load(self.gfx, self.rt, path, max_decode_w)?;
+        if bw == 0 || bh == 0 {
+            return None;
+        }
+        let scale = (dest.w / bw as f32).min(dest.h / bh as f32).min(1.0);
+        let dw = (bw as f32 * scale).max(1.0);
+        let dh = (bh as f32 * scale).max(1.0);
+        let dy = dest.y + (dest.h - dh) * 0.5;
+        let fitted = RectF::new(dest.x, dy, dw, dh);
+        let draw_rect = fitted.to_d2d();
+        unsafe {
+            self.rt.DrawBitmap(
+                &bmp,
+                Some(&draw_rect),
+                1.0,
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                None,
+            );
+        }
+        Some(fitted)
+    }
+
+    /// Draws a small crisp icon bitmap (such as a 32x32 cached Win32 source-app PNG) fitted cleanly
+    /// inside `dest` (allows upscaling/downscaling smoothly for HiDPI 16x16 icons).
+    pub fn draw_icon_bitmap(&mut self, path: &str, dest: RectF) -> bool {
+        let Some((bmp, bw, bh)) = self.thumbs.get_or_load_icon(self.gfx, self.rt, path) else {
+            return false;
+        };
+        if bw == 0 || bh == 0 {
+            return false;
+        }
+        let scale = (dest.w / bw as f32).min(dest.h / bh as f32);
         let dw = bw as f32 * scale;
         let dh = bh as f32 * scale;
         let dx = dest.x + (dest.w - dw) * 0.5;

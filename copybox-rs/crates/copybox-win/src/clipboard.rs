@@ -4,12 +4,13 @@ use std::mem::size_of;
 use std::path::Path;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use copybox_core::card_meta::{detect_is_code, extract_existing_local_file_paths};
 use copybox_core::lan_crypto::sha256_hex;
 use copybox_core::models::{now_iso_string, AppSettings, ClipboardItem};
-use windows::core::{w, PCWSTR};
+use windows::core::w;
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
 use windows::Win32::Graphics::Gdi::{BITMAPINFOHEADER, BI_BITFIELDS, BI_RGB};
 use windows::Win32::Graphics::Imaging::{
@@ -57,9 +58,19 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
+#[derive(Clone)]
+pub struct ClipboardSuppressor(Arc<AtomicU64>);
+
+impl ClipboardSuppressor {
+    pub fn suppress_internal(&self, duration_ms: u64) {
+        let deadline = now_ms().saturating_add(duration_ms);
+        self.0.fetch_max(deadline, Ordering::SeqCst);
+    }
+}
+
 pub struct ClipboardGuard {
     pub is_paused: AtomicBool,
-    suppress_until_ms: AtomicU64,
+    suppress_until_ms: Arc<AtomicU64>,
     last_img_w: AtomicI32,
     last_img_h: AtomicI32,
     last_img_until_ms: AtomicU64,
@@ -75,11 +86,15 @@ impl ClipboardGuard {
     pub fn new() -> Self {
         Self {
             is_paused: AtomicBool::new(false),
-            suppress_until_ms: AtomicU64::new(0),
+            suppress_until_ms: Arc::new(AtomicU64::new(0)),
             last_img_w: AtomicI32::new(0),
             last_img_h: AtomicI32::new(0),
             last_img_until_ms: AtomicU64::new(0),
         }
+    }
+
+    pub fn suppressor(&self) -> ClipboardSuppressor {
+        ClipboardSuppressor(Arc::clone(&self.suppress_until_ms))
     }
 
     pub fn suppress_internal(&self, duration_ms: u64) {
@@ -189,14 +204,15 @@ fn thread_clipboard_owner_hwnd() -> HWND {
 }
 
 fn open_clipboard_retry(owner: Option<HWND>) -> bool {
+    const BACKOFF_MS: [u64; 10] = [2, 4, 6, 8, 12, 16, 16, 20, 20, 24];
     let hwnd = owner.unwrap_or_else(thread_clipboard_owner_hwnd);
-    for _ in 0..10 {
+    for delay in BACKOFF_MS {
         unsafe {
             if OpenClipboard(hwnd).is_ok() {
                 return true;
             }
         }
-        std::thread::sleep(Duration::from_millis(15));
+        std::thread::sleep(Duration::from_millis(delay));
     }
     false
 }
@@ -212,13 +228,46 @@ pub fn clear_system_clipboard() -> bool {
     }
 }
 
+/// Hard cap on single clipboard text payload captured into history (4 MiB UTF-8, ~1.3M–4M chars).
+/// Covers ~15,000+ row everyday Excel tables while safely skipping massive multi-tens-of-MB sheet dumps
+/// so CopyBox never OOMs or stalls Excel delayed rendering / SQLite storage.
+pub const MAX_CAPTURE_TEXT_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum pixel count for real-time clipboard DIB capture (36 MP — supports full 8K 7680×4320
+/// screenshots while blocking runaway 250MB+ spreadsheet bitmap renders).
+const MAX_CLIPBOARD_IMAGE_PIXELS: u64 = 36_000_000;
+
+/// Outcome of inspecting the live Windows clipboard on `WM_CLIPBOARDUPDATE`.
+pub enum ClipboardCaptureResult {
+    Captured(ClipboardItem),
+    SkippedTooLarge { utf16_bytes: usize },
+    None,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum UnicodeReadOutcome {
+    Empty,
+    Text(String),
+    TooLarge { utf16_bytes: usize },
+    Unavailable,
+}
+
+fn is_spreadsheet_process(proc_name: &str) -> bool {
+    let lower = proc_name.trim().to_ascii_lowercase();
+    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+    matches!(stem, "excel" | "et" | "scalc")
+}
+
 pub fn get_clipboard_text() -> Option<String> {
     if !open_clipboard_retry(None) {
         return None;
     }
     let result = unsafe {
         let text = if IsClipboardFormatAvailable(CF_UNICODETEXT.0 as u32).is_ok() {
-            read_unicode_text_locked()
+            match read_unicode_text_locked() {
+                UnicodeReadOutcome::Text(s) => Some(s),
+                _ => None,
+            }
         } else {
             None
         };
@@ -229,13 +278,29 @@ pub fn get_clipboard_text() -> Option<String> {
 }
 
 pub fn set_clipboard_text(text: &str) -> bool {
+    // Pre-reserve UTF-16 buffer fallibly so writing a huge legacy item never OOM-aborts in release mode.
+    let mut utf16: Vec<u16> = Vec::new();
+    let est_units = text.len().saturating_add(1);
+    if utf16.try_reserve(est_units).is_err() {
+        return false;
+    }
+    for u in text.encode_utf16() {
+        if utf16.len() == utf16.capacity() && utf16.try_reserve(4096).is_err() {
+            return false;
+        }
+        utf16.push(u);
+    }
+    if utf16.len() == utf16.capacity() && utf16.try_reserve(1).is_err() {
+        return false;
+    }
+    utf16.push(0);
+
     if !open_clipboard_retry(None) {
         return false;
     }
     unsafe {
         let _ = EmptyClipboard();
-        let utf16: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
-        let bytes = utf16.len() * 2;
+        let bytes = utf16.len().saturating_mul(2);
         let ok = match GlobalAlloc(GMEM_MOVEABLE, bytes) {
             Ok(hmem) => {
                 let ptr = GlobalLock(hmem) as *mut u16;
@@ -410,31 +475,43 @@ pub fn set_clipboard_image_file(path: &Path) -> Option<(i32, i32)> {
     }
 }
 
-/// Captures current clipboard contents with full v3.9.0 parity:
+/// Captures current clipboard contents with full v3.9.0 parity + mega-payload OOM protection:
 /// - Skips paused / internal writes / blacklisted privacy processes
 /// - Prioritizes real text over bitmap preview (fixes PPTX/Office rich text copy)
+/// - Rejects >4 MiB text BEFORE UTF-8 allocation and NEVER falls back to Excel CF_DIB rendering
 /// - Fixes 32bpp DIB all-zero Alpha channel from GDI / WeChat / QQ screenshots
 pub fn capture_current_clipboard(
     settings: &AppSettings,
     guard: &ClipboardGuard,
 ) -> Option<ClipboardItem> {
+    match capture_current_clipboard_ex(settings, guard) {
+        ClipboardCaptureResult::Captured(it) => Some(it),
+        ClipboardCaptureResult::SkippedTooLarge { .. } | ClipboardCaptureResult::None => None,
+    }
+}
+
+pub fn capture_current_clipboard_ex(
+    settings: &AppSettings,
+    guard: &ClipboardGuard,
+) -> ClipboardCaptureResult {
     if guard.is_paused.load(Ordering::Relaxed) || guard.is_suppressed() {
-        return None;
+        return ClipboardCaptureResult::None;
     }
 
     let (source_app, source_proc) = get_foreground_window_info();
     if is_process_blacklisted(&source_proc, settings) {
-        return None;
+        return ClipboardCaptureResult::None;
     }
 
     if !open_clipboard_retry(None) {
-        return None;
+        return ClipboardCaptureResult::None;
     }
 
     enum RawClip {
         Text(String),
         Image { w: i32, h: i32, bgra: Vec<u8> },
         Files(Vec<String>),
+        TooLarge { utf16_bytes: usize },
         None,
     }
 
@@ -445,18 +522,40 @@ pub fn capture_current_clipboard(
         let has_files = IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_ok();
 
         let extracted = if has_text && !has_files {
-            if let Some(t) = read_unicode_text_locked() {
-                if let Some(clean_item_text) = filter_text_candidate(&t, &source_proc, has_dib) {
-                    RawClip::Text(clean_item_text)
-                } else if has_dib {
-                    extract_dib_locked().map_or(RawClip::None, |(w, h, bgra)| RawClip::Image { w, h, bgra })
-                } else {
-                    RawClip::None
+            match read_unicode_text_locked() {
+                UnicodeReadOutcome::Text(t) => {
+                    if let Some(clean_item_text) = filter_text_candidate(t, &source_proc, has_dib) {
+                        RawClip::Text(clean_item_text)
+                    } else if has_dib {
+                        extract_dib_locked()
+                            .map_or(RawClip::None, |(w, h, bgra)| RawClip::Image { w, h, bgra })
+                    } else {
+                        RawClip::None
+                    }
                 }
-            } else if has_dib {
-                extract_dib_locked().map_or(RawClip::None, |(w, h, bgra)| RawClip::Image { w, h, bgra })
-            } else {
-                RawClip::None
+                UnicodeReadOutcome::TooLarge { utf16_bytes } => {
+                    // Intentionally oversized text (e.g. massive Excel sheet copy):
+                    // NEVER fall back to CF_DIB, which would force Excel to render a giant bitmap!
+                    RawClip::TooLarge { utf16_bytes }
+                }
+                UnicodeReadOutcome::Empty => {
+                    if has_dib {
+                        extract_dib_locked()
+                            .map_or(RawClip::None, |(w, h, bgra)| RawClip::Image { w, h, bgra })
+                    } else {
+                        RawClip::None
+                    }
+                }
+                UnicodeReadOutcome::Unavailable => {
+                    // When Excel/WPS fails or times out rendering CF_UNICODETEXT for a huge range,
+                    // do NOT hammer it again by requesting CF_DIB.
+                    if has_dib && !is_spreadsheet_process(&source_proc) {
+                        extract_dib_locked()
+                            .map_or(RawClip::None, |(w, h, bgra)| RawClip::Image { w, h, bgra })
+                    } else {
+                        RawClip::None
+                    }
+                }
             }
         } else if has_files {
             let files = read_hdrop_locked();
@@ -484,9 +583,12 @@ pub fn capture_current_clipboard(
         } else if has_dib {
             extract_dib_locked().map_or(RawClip::None, |(w, h, bgra)| RawClip::Image { w, h, bgra })
         } else if has_text {
-            read_unicode_text_locked()
-                .and_then(|t| filter_text_candidate(&t, &source_proc, false))
-                .map_or(RawClip::None, RawClip::Text)
+            match read_unicode_text_locked() {
+                UnicodeReadOutcome::Text(t) => filter_text_candidate(t, &source_proc, false)
+                    .map_or(RawClip::None, RawClip::Text),
+                UnicodeReadOutcome::TooLarge { utf16_bytes } => RawClip::TooLarge { utf16_bytes },
+                UnicodeReadOutcome::Empty | UnicodeReadOutcome::Unavailable => RawClip::None,
+            }
         } else {
             RawClip::None
         };
@@ -496,12 +598,16 @@ pub fn capture_current_clipboard(
     };
 
     match raw {
+        RawClip::TooLarge { utf16_bytes } => {
+            ClipboardCaptureResult::SkippedTooLarge { utf16_bytes }
+        }
         RawClip::Text(text) => {
             // Upgrade copied existing local file/folder path(s) (e.g. Explorer Ctrl+Shift+C "Copy as path")
             // directly into a full-featured File card when enabled, sharing identical normalized content & SHA-256.
-            if settings.detect_text_file_paths {
+            if settings.detect_text_file_paths && text.len() <= 65_536 {
                 if let Some(files) = extract_existing_local_file_paths(&text) {
-                    return build_file_clipboard_item(files, source_app, source_proc);
+                    return build_file_clipboard_item(files, source_app, source_proc)
+                        .map_or(ClipboardCaptureResult::None, ClipboardCaptureResult::Captured);
                 }
             }
             let hash = sha256_hex(text.as_bytes());
@@ -541,7 +647,7 @@ pub fn capture_current_clipboard(
             } else {
                 summary
             };
-            Some(ClipboardItem {
+            ClipboardCaptureResult::Captured(ClipboardItem {
                 item_type: if is_code { "Code" } else { "Text" }.to_string(),
                 char_count: text.chars().count() as i64,
                 content: text,
@@ -555,10 +661,12 @@ pub fn capture_current_clipboard(
         }
         RawClip::Image { w, h, mut bgra } => {
             if guard.matches_recent_internal_image(w, h) {
-                return None;
+                return ClipboardCaptureResult::None;
             }
             fix_dib_zero_alpha(&mut bgra);
-            let png_bytes = encode_bgra_to_png(w as u32, h as u32, &bgra)?;
+            let Some(png_bytes) = encode_bgra_to_png(w as u32, h as u32, &bgra) else {
+                return ClipboardCaptureResult::None;
+            };
             let hash = sha256_hex(&png_bytes);
             let storage = Path::new(&settings.storage_directory);
             let images_dir = storage.join("images");
@@ -566,9 +674,23 @@ pub fn capture_current_clipboard(
             let rel_path = format!("images\\{hash}.png");
             let full_path = images_dir.join(format!("{hash}.png"));
             if !full_path.exists() {
-                let _ = fs::write(&full_path, &png_bytes);
+                let tmp_path = images_dir.join(format!("{hash}.{}.tmp", std::process::id()));
+                let saved = if fs::write(&tmp_path, &png_bytes).is_ok() {
+                    if fs::rename(&tmp_path, &full_path).is_ok() {
+                        true
+                    } else {
+                        let _ = fs::remove_file(&tmp_path);
+                        full_path.exists() || fs::write(&full_path, &png_bytes).is_ok()
+                    }
+                } else {
+                    let _ = fs::remove_file(&tmp_path);
+                    false
+                };
+                if !saved {
+                    return ClipboardCaptureResult::None;
+                }
             }
-            Some(ClipboardItem {
+            ClipboardCaptureResult::Captured(ClipboardItem {
                 item_type: "Image".to_string(),
                 content: rel_path,
                 full_image_path: full_path.to_string_lossy().into_owned(),
@@ -581,8 +703,9 @@ pub fn capture_current_clipboard(
                 ..Default::default()
             })
         }
-        RawClip::Files(files) => build_file_clipboard_item(files, source_app, source_proc),
-        RawClip::None => None,
+        RawClip::Files(files) => build_file_clipboard_item(files, source_app, source_proc)
+            .map_or(ClipboardCaptureResult::None, ClipboardCaptureResult::Captured),
+        RawClip::None => ClipboardCaptureResult::None,
     }
 }
 
@@ -600,8 +723,9 @@ fn build_file_clipboard_item(
         .map(|s| s.to_string_lossy().into_owned())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| first_raw.clone());
+    let is_unc = first_raw.starts_with(r"\\");
     let summary = if files.len() == 1 {
-        if first_path.is_dir() {
+        if !is_unc && first_path.is_dir() {
             format!("[文件夹] {first_name}")
         } else {
             format!("[文件] {first_name}")
@@ -647,66 +771,123 @@ fn is_transient_chat_image_file(files: &[String], source_proc: &str) -> bool {
     is_img && is_temp
 }
 
-fn filter_text_candidate(raw: &str, source_proc: &str, has_bitmap: bool) -> Option<String> {
-    if raw.trim().is_empty() {
-        return None;
-    }
-    let visible = raw
-        .replace('\u{FFFC}', "")
-        .replace('\u{200B}', "")
-        .trim()
-        .to_string();
-    if visible.is_empty() {
-        return None;
-    }
+/// Zero-amplification text candidate filter: takes ownership of `raw` so multi-megabyte
+/// Excel/TSV pastes never trigger 5–6× duplicate heap allocations (`replace`/`trim`/`to_ascii_lowercase`).
+fn filter_text_candidate(raw: String, source_proc: &str, has_bitmap: bool) -> Option<String> {
+    let is_invisible = |c: char| c.is_whitespace() || c == '\u{FFFC}' || c == '\u{200B}';
 
-    let text = if raw.contains('\u{000B}') {
-        raw.replace("\r\u{000B}", "\r\n").replace('\u{000B}', "\r\n")
-    } else {
-        raw.to_string()
-    };
+    // Find byte span of visible content in O(leading + trailing whitespace), zero allocation.
+    let first_vis = raw.char_indices().find(|&(_, c)| !is_invisible(c))?.0;
+    let last_vis_end = raw
+        .char_indices()
+        .rev()
+        .find(|&(_, c)| !is_invisible(c))
+        .map(|(idx, c)| idx + c.len_utf8())?;
 
-    let lower = visible.to_ascii_lowercase();
-    if (lower.starts_with("images\\") || lower.starts_with("images/")) && lower.ends_with(".png") {
-        return None;
-    }
-    if source_proc.eq_ignore_ascii_case("CopyBox") && lower.starts_with("images") {
-        return None;
-    }
-
-    if has_bitmap {
-        if lower == "[图片]" || lower == "[image]" {
+    // Placeholder / internal image path / single-line local image path rules can only match
+    // short visible strings; skip allocating `visible` / `lower` for multi-KB/MB payloads!
+    let vis_span = &raw[first_vis..last_vis_end];
+    if vis_span.len() <= 512 {
+        let visible = if vis_span.contains('\u{FFFC}') || vis_span.contains('\u{200B}') {
+            std::borrow::Cow::Owned(vis_span.replace(['\u{FFFC}', '\u{200B}'], ""))
+        } else {
+            std::borrow::Cow::Borrowed(vis_span)
+        };
+        if visible.is_empty() {
             return None;
         }
-        if !visible.contains('\n')
-            && (visible.starts_with("\\\\") || visible.get(1..3) == Some(":\\"))
-            && [".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".ico"]
-                .iter()
-                .any(|ext| lower.ends_with(ext))
+
+        let lower = visible.to_ascii_lowercase();
+        if (lower.starts_with("images\\") || lower.starts_with("images/")) && lower.ends_with(".png")
         {
             return None;
         }
+        if source_proc.eq_ignore_ascii_case("CopyBox") && lower.starts_with("images") {
+            return None;
+        }
+
+        if has_bitmap {
+            if lower == "[图片]" || lower == "[image]" {
+                return None;
+            }
+            if !visible.contains('\n')
+                && (visible.starts_with("\\\\") || visible.get(1..3) == Some(":\\"))
+                && [".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".ico"]
+                    .iter()
+                    .any(|ext| lower.ends_with(ext))
+            {
+                return None;
+            }
+        }
     }
 
-    Some(text)
+    if raw.contains('\u{000B}') {
+        Some(raw.replace("\r\u{000B}", "\r\n").replace('\u{000B}', "\r\n"))
+    } else {
+        Some(raw)
+    }
 }
 
-unsafe fn read_unicode_text_locked() -> Option<String> {
-    let h = GetClipboardData(CF_UNICODETEXT.0 as u32).ok()?;
+/// Decodes a NUL-terminated UTF-16 slice into UTF-8 while strictly enforcing `max_utf8_bytes`
+/// BEFORE allocating the output `String` (zero-alloc early reject on multi-tens-of-MB Excel dumps).
+fn decode_utf16_bounded(slice: &[u16], max_utf8_bytes: usize) -> UnicodeReadOutcome {
+    // Every UTF-16 code unit maps to at least 1 UTF-8 byte (surrogate pairs: 2 units -> 4 bytes;
+    // BMP: 1 unit -> 1..3 bytes), so > max_utf8_bytes units before NUL is guaranteed oversized.
+    let probe_limit = slice.len().min(max_utf8_bytes.saturating_add(1));
+    let probe = &slice[..probe_limit];
+    let len = match probe.iter().position(|&c| c == 0) {
+        Some(pos) => pos,
+        None if slice.len() > max_utf8_bytes => {
+            return UnicodeReadOutcome::TooLarge {
+                utf16_bytes: slice.len().saturating_mul(2),
+            };
+        }
+        None => probe.len(),
+    };
+    if len == 0 {
+        return UnicodeReadOutcome::Empty;
+    }
+
+    let valid = &slice[..len];
+    let mut utf8_bytes = 0usize;
+    for res in std::char::decode_utf16(valid.iter().copied()) {
+        let ch = res.unwrap_or('\u{FFFD}');
+        utf8_bytes = utf8_bytes.saturating_add(ch.len_utf8());
+        if utf8_bytes > max_utf8_bytes {
+            return UnicodeReadOutcome::TooLarge {
+                utf16_bytes: valid.len().saturating_mul(2),
+            };
+        }
+    }
+
+    let mut s = String::new();
+    if s.try_reserve_exact(utf8_bytes).is_err() {
+        return UnicodeReadOutcome::TooLarge {
+            utf16_bytes: valid.len().saturating_mul(2),
+        };
+    }
+    for res in std::char::decode_utf16(valid.iter().copied()) {
+        s.push(res.unwrap_or('\u{FFFD}'));
+    }
+    UnicodeReadOutcome::Text(s)
+}
+
+unsafe fn read_unicode_text_locked() -> UnicodeReadOutcome {
+    let Ok(h) = GetClipboardData(CF_UNICODETEXT.0 as u32) else {
+        return UnicodeReadOutcome::Unavailable;
+    };
     let hmem = HGLOBAL(h.0);
     let sz = GlobalSize(hmem);
     if sz < 2 {
-        return None;
+        return UnicodeReadOutcome::Empty;
     }
     let p = GlobalLock(hmem) as *const u16;
     if p.is_null() {
-        return None;
+        return UnicodeReadOutcome::Unavailable;
     }
+    let _unlock = GlobalLockGuard(hmem);
     let slice = std::slice::from_raw_parts(p, sz / 2);
-    let len = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
-    let s = String::from_utf16_lossy(&slice[..len]);
-    let _ = GlobalUnlock(hmem);
-    Some(s)
+    decode_utf16_bounded(slice, MAX_CAPTURE_TEXT_BYTES)
 }
 
 unsafe fn read_hdrop_locked() -> Vec<String> {
@@ -737,9 +918,16 @@ impl Drop for GlobalLockGuard {
 }
 
 unsafe fn extract_dib_locked() -> Option<(i32, i32, Vec<u8>)> {
-    let h = GetClipboardData(CF_DIBV5.0 as u32)
-        .or_else(|_| GetClipboardData(CF_DIB.0 as u32))
-        .ok()?;
+    if let Ok(h) = GetClipboardData(CF_DIBV5.0 as u32) {
+        if let Some(img) = extract_dib_from_handle(h) {
+            return Some(img);
+        }
+    }
+    let h = GetClipboardData(CF_DIB.0 as u32).ok()?;
+    extract_dib_from_handle(h)
+}
+
+unsafe fn extract_dib_from_handle(h: HANDLE) -> Option<(i32, i32, Vec<u8>)> {
     let hmem = HGLOBAL(h.0);
     let total_sz = GlobalSize(hmem);
     if total_sz < size_of::<BITMAPINFOHEADER>() {
@@ -765,7 +953,13 @@ unsafe fn extract_dib_locked() -> Option<(i32, i32, Vec<u8>)> {
     let top_down = h_signed < 0;
     let bpp = bih.biBitCount;
 
-    if w <= 0 || h_abs <= 0 || w > 16384 || h_abs > 16384 || (bpp != 24 && bpp != 32) {
+    if w <= 0
+        || h_abs <= 0
+        || w > 16384
+        || h_abs > 16384
+        || (w as u64).saturating_mul(h_abs as u64) > MAX_CLIPBOARD_IMAGE_PIXELS
+        || (bpp != 24 && bpp != 32)
+    {
         return None;
     }
 
@@ -787,7 +981,9 @@ unsafe fn extract_dib_locked() -> Option<(i32, i32, Vec<u8>)> {
 
     let dst_row_bytes = w_usize.checked_mul(4)?;
     let dst_total = dst_row_bytes.checked_mul(h_usize)?;
-    let mut bgra = vec![0u8; dst_total];
+    let mut bgra = Vec::new();
+    bgra.try_reserve_exact(dst_total).ok()?;
+    bgra.resize(dst_total, 0u8);
     for row in 0..h_usize {
         let src_row = if top_down { row } else { h_usize - 1 - row };
         let src_ptr = base.add(offset + src_row * src_stride);
@@ -819,8 +1015,10 @@ pub fn fix_dib_zero_alpha(bgra: &mut [u8]) {
     }
 }
 
+#[cfg(test)]
 static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 
+#[cfg(test)]
 fn unique_temp_file(prefix: &str, ext: &str) -> std::path::PathBuf {
     let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
     let nanos = std::time::SystemTime::now()
@@ -899,7 +1097,10 @@ fn parse_dib_24_32_to_bgra(dib: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
         return None;
     }
 
-    let mut bgra = vec![0u8; wu.checked_mul(hu)?.checked_mul(4)?];
+    let dst_total = wu.checked_mul(hu)?.checked_mul(4)?;
+    let mut bgra = Vec::new();
+    bgra.try_reserve_exact(dst_total).ok()?;
+    bgra.resize(dst_total, 0u8);
     for row in 0..hu {
         let src_row = if top_down { row } else { hu - 1 - row };
         let src = &dib[offset + src_row * src_stride..offset + src_row * src_stride + src_stride];
@@ -958,11 +1159,7 @@ pub fn dib_bytes_to_png(dib: &[u8]) -> Option<Vec<u8>> {
         bmp.extend_from_slice(&(bf_off_bits as u32).to_le_bytes());
         bmp.extend_from_slice(dib);
 
-        let tmp = unique_temp_file("cb_dib", "bmp");
-        fs::write(&tmp, &bmp).ok()?;
-        let decoded = decode_image_file_bgra(&tmp);
-        let _ = fs::remove_file(&tmp);
-        let (wi, hi, buf) = decoded?;
+        let (wi, hi, buf) = decode_image_bytes_bgra(&bmp)?;
         if wi <= 0 || hi <= 0 {
             return None;
         }
@@ -1000,6 +1197,9 @@ pub fn encode_bgra_to_png(w: u32, h: u32, bgra: &[u8]) -> Option<Vec<u8>> {
         frame.SetSize(w, h).ok()?;
         let mut fmt = GUID_WICPixelFormat32bppBGRA;
         frame.SetPixelFormat(&mut fmt).ok()?;
+        if fmt != GUID_WICPixelFormat32bppBGRA {
+            return None;
+        }
         frame.WritePixels(h, stride, &bgra[..expected]).ok()?;
         frame.Commit().ok()?;
         encoder.Commit().ok()?;
@@ -1025,27 +1225,56 @@ pub fn encode_bgra_to_png(w: u32, h: u32, bgra: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-pub fn decode_image_file_bgra(path: &Path) -> Option<(i32, i32, Vec<u8>)> {
-    if !path.exists() {
+/// Opens a file with full delete/write/read sharing (`FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE`),
+/// reads all bytes into RAM (capped at `max_bytes`), and immediately closes the OS file handle.
+/// Guarantees Windows File Explorer can ALWAYS delete/rename/move the file without "file in use by CopyBox"!
+pub fn read_file_bytes_delete_safe(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
+    use std::io::Read;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    const FILE_SHARE_ALL: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0004;
+    let f = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_ALL)
+        .open(path)
+        .ok()?;
+    let len = f.metadata().ok()?.len();
+    if len == 0 || len > max_bytes as u64 {
+        return None;
+    }
+    let mut buf = Vec::with_capacity(len as usize);
+    f.take(max_bytes as u64).read_to_end(&mut buf).ok()?;
+    if buf.is_empty() {
+        None
+    } else {
+        Some(buf)
+    }
+}
+
+/// Decodes an in-memory image buffer via WIC `IWICStream::InitializeFromMemory` (zero OS file handle!).
+pub fn decode_image_bytes_bgra(bytes: &[u8]) -> Option<(i32, i32, Vec<u8>)> {
+    if bytes.is_empty() || bytes.len() > 64 * 1024 * 1024 {
         return None;
     }
     let _com = ComThreadGuard::enter();
     unsafe {
         let wic: IWICImagingFactory =
             CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_ALL).ok()?;
-        let wide: Vec<u16> = path.to_string_lossy().encode_utf16().chain(Some(0)).collect();
+        let wic_stream = wic.CreateStream().ok()?;
+        wic_stream.InitializeFromMemory(bytes).ok()?;
         let decoder = wic
-            .CreateDecoderFromFilename(
-                PCWSTR(wide.as_ptr()),
-                None,
-                windows::Win32::Foundation::GENERIC_READ,
-                WICDecodeMetadataCacheOnLoad,
-            )
+            .CreateDecoderFromStream(&wic_stream, ptr::null(), WICDecodeMetadataCacheOnLoad)
             .ok()?;
         let frame = decoder.GetFrame(0).ok()?;
         let (mut w, mut h) = (0u32, 0u32);
         frame.GetSize(&mut w, &mut h).ok()?;
-        if w == 0 || h == 0 || w > 16384 || h > 16384 {
+        const MAX_IMAGE_PIXELS: u64 = 64_000_000;
+        if w == 0
+            || h == 0
+            || w > 16384
+            || h > 16384
+            || (w as u64).saturating_mul(h as u64) > MAX_IMAGE_PIXELS
+        {
             return None;
         }
         let stride = w.checked_mul(4)?;
@@ -1060,10 +1289,21 @@ pub fn decode_image_file_bgra(path: &Path) -> Option<(i32, i32, Vec<u8>)> {
             windows::Win32::Graphics::Imaging::WICBitmapPaletteTypeCustom,
         )
         .ok()?;
-        let mut buf = vec![0u8; total];
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(total).ok()?;
+        buf.resize(total, 0u8);
         conv.CopyPixels(ptr::null(), stride, &mut buf).ok()?;
+        drop(conv);
+        drop(frame);
+        drop(decoder);
+        drop(wic_stream);
         Some((w as i32, h as i32, buf))
     }
+}
+
+pub fn decode_image_file_bgra(path: &Path) -> Option<(i32, i32, Vec<u8>)> {
+    let bytes = read_file_bytes_delete_safe(path, 64 * 1024 * 1024)?;
+    decode_image_bytes_bgra(&bytes)
 }
 
 #[cfg(test)]
@@ -1168,5 +1408,97 @@ mod tests {
             assert!(encode_bgra_to_png(4, 4, &bgra).is_none());
         });
         handle.join().expect("worker thread must not panic");
+    }
+
+    #[test]
+    fn test_image_decode_and_read_never_lock_file_against_delete() {
+        let dir = std::env::temp_dir().join(format!(
+            "cb_nolock_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("user_photo.png");
+        let bgra = vec![
+            0x10, 0x20, 0x30, 0xFF, 0x40, 0x50, 0x60, 0xFF, 0x70, 0x80, 0x90, 0xFF, 0xA0, 0xB0,
+            0xC0, 0xFF,
+        ];
+        let png = encode_bgra_to_png(2, 2, &bgra).unwrap();
+        fs::write(&file_path, &png).unwrap();
+
+        let bytes = read_file_bytes_delete_safe(&file_path, 1024 * 1024).unwrap();
+        assert_eq!(bytes, png);
+        let (w, h, decoded) = decode_image_file_bgra(&file_path).unwrap();
+        assert_eq!((w, h), (2, 2));
+        assert_eq!(decoded, bgra);
+
+        // Must delete both the decoded image file AND its parent folder immediately with zero handle lock!
+        fs::remove_file(&file_path).expect("decoded user image must be immediately deletable");
+        fs::remove_dir(&dir).expect("parent folder must be immediately deletable");
+    }
+
+    #[test]
+    fn test_large_excel_clipboard_decode_and_filter_bounds() {
+        // 1. Normal 256 KiB Excel TSV decodes cleanly and preserves exact content
+        let row = "项目名称\t部门\t2026预算\t负责人\t13800138000\r\n";
+        let normal_excel = row.repeat(5000);
+        assert!(normal_excel.len() < MAX_CAPTURE_TEXT_BYTES);
+        let mut normal_u16: Vec<u16> = normal_excel.encode_utf16().collect();
+        normal_u16.push(0);
+        match decode_utf16_bounded(&normal_u16, MAX_CAPTURE_TEXT_BYTES) {
+            UnicodeReadOutcome::Text(s) => assert_eq!(s, normal_excel),
+            other => panic!("Expected Text for normal Excel TSV, got {other:?}"),
+        }
+
+        // 2. Oversized GlobalAlloc padding AFTER early NUL terminator must NOT falsely trigger TooLarge
+        let mut padded_u16: Vec<u16> = "A1\tB1\r\n1\t2".encode_utf16().collect();
+        padded_u16.push(0);
+        padded_u16.resize(4096, 0x0041);
+        match decode_utf16_bounded(&padded_u16, 1024) {
+            UnicodeReadOutcome::Text(s) => assert_eq!(s, "A1\tB1\r\n1\t2"),
+            other => panic!("Expected early-NUL padded buffer to succeed, got {other:?}"),
+        }
+
+        // 3. Oversized >max_utf8_bytes ASCII & CJK buffers must reject cleanly as TooLarge
+        let over_ascii = vec![b'A' as u16; 2048];
+        assert!(matches!(
+            decode_utf16_bounded(&over_ascii, 1024),
+            UnicodeReadOutcome::TooLarge { .. }
+        ));
+        // 400 CJK chars = 800 bytes UTF-16, but 1200 bytes UTF-8 (> 1024 limit) -> TooLarge!
+        let over_cjk: Vec<u16> = "表".repeat(400).encode_utf16().chain(Some(0)).collect();
+        assert!(matches!(
+            decode_utf16_bounded(&over_cjk, 1024),
+            UnicodeReadOutcome::TooLarge { .. }
+        ));
+        assert_eq!(
+            decode_utf16_bounded(&[0u16, 0x0041], 1024),
+            UnicodeReadOutcome::Empty
+        );
+
+        // 4. Zero-amplification filter_text_candidate preserves large TSV & keeps short placeholder filters
+        let big_excel = row.repeat(30_000);
+        let big_len = big_excel.len();
+        let filtered = filter_text_candidate(big_excel, "EXCEL", true)
+            .expect("large Excel TSV must pass filter_text_candidate");
+        assert_eq!(filtered.len(), big_len);
+
+        assert!(filter_text_candidate("  \u{FFFC}\u{200B}  ".to_string(), "WeChat", true).is_none());
+        assert!(filter_text_candidate("[图片]".to_string(), "WeChat", true).is_none());
+        assert!(filter_text_candidate("images\\abc123.png".to_string(), "CopyBox", false).is_none());
+        assert!(
+            filter_text_candidate(r"C:\Users\demo\pic.png".to_string(), "WeChat", true).is_none()
+        );
+        assert_eq!(
+            filter_text_candidate("line1\u{000B}line2".to_string(), "WINWORD", false).as_deref(),
+            Some("line1\r\nline2")
+        );
+
+        // 5. Spreadsheet process guard blocks CF_DIB fallback on Excel/WPS/Calc render failure
+        assert!(is_spreadsheet_process("EXCEL.EXE"));
+        assert!(is_spreadsheet_process("excel"));
+        assert!(is_spreadsheet_process("et.exe"));
+        assert!(is_spreadsheet_process("scalc"));
+        assert!(!is_spreadsheet_process("chrome.exe"));
     }
 }

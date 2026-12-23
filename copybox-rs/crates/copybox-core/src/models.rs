@@ -39,6 +39,141 @@ impl FileOutputMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UiScaleMode {
+    /// Both UI/layout chrome and text scale together inside the stationary outer window.
+    UiAndText,
+    /// Only UI/layout chrome scales; physical text size stays fixed at 100% via reciprocal font scaling.
+    UiOnly,
+    /// Only text size changes; UI controls and layout stay fixed at 100%.
+    TextOnly,
+}
+
+impl UiScaleMode {
+    pub fn from_str_lossy(raw: &str) -> Option<Self> {
+        let t = raw.trim();
+        if t.eq_ignore_ascii_case("UiOnly")
+            || t.eq_ignore_ascii_case("LayoutOnly")
+            || t.eq_ignore_ascii_case("UiLayoutOnly")
+        {
+            Some(Self::UiOnly)
+        } else if t.eq_ignore_ascii_case("TextOnly") {
+            Some(Self::TextOnly)
+        } else if t.eq_ignore_ascii_case("UiAndText") || t.eq_ignore_ascii_case("Linked") {
+            Some(Self::UiAndText)
+        } else {
+            None
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::UiAndText => "UiAndText",
+            Self::UiOnly => "UiOnly",
+            Self::TextOnly => "TextOnly",
+        }
+    }
+
+    pub const fn scales_ui(self) -> bool {
+        matches!(self, Self::UiAndText | Self::UiOnly)
+    }
+
+    pub fn ui_zoom(self, font_size_percent: i32) -> f32 {
+        match self {
+            Self::UiAndText | Self::UiOnly => (font_size_percent.clamp(85, 140) as f32) / 100.0,
+            Self::TextOnly => 1.0,
+        }
+    }
+
+    /// Returns `(content_scale, ui_text_scale)` for DirectWrite text formats so that:
+    /// - `UiAndText`: `(1.0, 1.0)` (D2D DPI handles full scaling cleanly without double-scaling)
+    /// - `UiOnly`: `(1.0 / zoom, 1.0 / zoom)` (exact reciprocal keeps physical text size at 100%)
+    /// - `TextOnly`: `(zoom, damped_harmonic)` (scales text while keeping UI chrome at 100%)
+    pub fn gfx_font_scales(self, font_size_percent: i32) -> (f32, f32) {
+        let clamped = font_size_percent.clamp(85, 140) as f32;
+        match self {
+            Self::UiAndText => (1.0, 1.0),
+            Self::UiOnly => {
+                let inv = 100.0 / clamped;
+                (inv, inv)
+            }
+            Self::TextOnly => {
+                let content_scale = clamped / 100.0;
+                let ui_scale = (1.0 + (content_scale - 1.0) * 0.60).clamp(0.88, 1.24);
+                (content_scale, ui_scale)
+            }
+        }
+    }
+}
+
+/// Optional double-tap global quick-wake trigger (Scheme B: VV mode + zero-char modifier double-taps).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DoubleTapWakeMode {
+    Off,
+    /// ZSClip-style VV quick-paste wake: double-tap `V` rapidly in any input to pop CopyBox;
+    /// 2nd `V` is swallowed at hook level and 1st `V` is optionally erased on paste (never on Esc).
+    DoubleV,
+    /// Zero-character, IME-independent double-tap `Ctrl` toggle.
+    DoubleCtrl,
+    /// Zero-character, IME-independent double-tap `Alt` toggle (with 0xE8 menu-bar mask).
+    DoubleAlt,
+}
+
+impl DoubleTapWakeMode {
+    pub fn from_str_lossy(raw: &str) -> Self {
+        let t = raw.trim();
+        if t.eq_ignore_ascii_case("DoubleV") || t.eq_ignore_ascii_case("VV") {
+            Self::DoubleV
+        } else if t.eq_ignore_ascii_case("DoubleCtrl") || t.eq_ignore_ascii_case("Ctrl") {
+            Self::DoubleCtrl
+        } else if t.eq_ignore_ascii_case("DoubleAlt") || t.eq_ignore_ascii_case("Alt") {
+            Self::DoubleAlt
+        } else {
+            Self::Off
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::DoubleV => "DoubleV",
+            Self::DoubleCtrl => "DoubleCtrl",
+            Self::DoubleAlt => "DoubleAlt",
+        }
+    }
+
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::Off => 0,
+            Self::DoubleV => 1,
+            Self::DoubleCtrl => 2,
+            Self::DoubleAlt => 3,
+        }
+    }
+
+    pub const fn from_u8(code: u8) -> Self {
+        match code {
+            1 => Self::DoubleV,
+            2 => Self::DoubleCtrl,
+            3 => Self::DoubleAlt,
+            _ => Self::Off,
+        }
+    }
+
+    pub const fn display_badge(self) -> Option<&'static str> {
+        match self {
+            Self::Off => None,
+            Self::DoubleV => Some("V+V"),
+            Self::DoubleCtrl => Some("Ctrl×2"),
+            Self::DoubleAlt => Some("Alt×2"),
+        }
+    }
+
+    pub const fn is_enabled(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct AppSettings {
@@ -49,10 +184,15 @@ pub struct AppSettings {
     pub hotkey_key: String,
     pub hotkey_bindings: BTreeMap<String, String>,
     pub takeover_win_v: bool,
+    pub double_tap_wake_mode: String,
+    pub double_tap_interval_ms: i32,
+    pub vv_auto_erase_char: bool,
 
     pub window_mode: String,
     pub cursor_panel_style: String,
     pub cursor_anchor: String,
+    pub cursor_custom_x: Option<i32>,
+    pub cursor_custom_y: Option<i32>,
     pub prefer_text_caret: bool,
     pub auto_focus_search_on_open: bool,
     pub enable_window_animations: bool,
@@ -74,6 +214,9 @@ pub struct AppSettings {
     pub background_overlay_opacity: f64,
     pub window_opacity: f64,
     pub font_size_percent: i32,
+    pub ui_scale_with_font: bool,
+    pub ui_scale_mode: String,
+    pub resize_scales_ui: bool,
 
     pub language: String,
 
@@ -94,6 +237,7 @@ pub struct AppSettings {
     pub monitor_strategy: String,
     pub auto_mask_sensitive_data: bool,
     pub enable_hover_preview: bool,
+    pub minimal_ui_mode: bool,
     pub compact_list_mode: bool,
     pub card_density: String,
     pub show_actions_module: bool,
@@ -139,9 +283,14 @@ impl Default for AppSettings {
             hotkey_key: "V".to_string(),
             hotkey_bindings: BTreeMap::new(),
             takeover_win_v: false,
+            double_tap_wake_mode: "Off".to_string(),
+            double_tap_interval_ms: 300,
+            vv_auto_erase_char: true,
             window_mode: "Sidebar".to_string(),
             cursor_panel_style: "Compact".to_string(),
             cursor_anchor: "NearCursor".to_string(),
+            cursor_custom_x: None,
+            cursor_custom_y: None,
             prefer_text_caret: true,
             auto_focus_search_on_open: false,
             enable_window_animations: true,
@@ -162,6 +311,9 @@ impl Default for AppSettings {
             background_overlay_opacity: 0.75,
             window_opacity: 0.92,
             font_size_percent: 100,
+            ui_scale_with_font: true,
+            ui_scale_mode: String::new(),
+            resize_scales_ui: false,
             language: "zh-CN".to_string(),
             ignore_password_managers: true,
             custom_privacy_blacklist: String::new(),
@@ -179,6 +331,7 @@ impl Default for AppSettings {
             monitor_strategy: "FollowCursor".to_string(),
             auto_mask_sensitive_data: true,
             enable_hover_preview: true,
+            minimal_ui_mode: false,
             compact_list_mode: false,
             card_density: "Comfortable".to_string(),
             show_actions_module: false,
@@ -285,12 +438,70 @@ impl AppSettings {
         self.window_mode.eq_ignore_ascii_case("Cursor")
     }
 
+    pub fn is_cursor_custom_anchor(&self) -> bool {
+        self.cursor_anchor.eq_ignore_ascii_case("CustomPosition")
+            || self.cursor_anchor.eq_ignore_ascii_case("Custom")
+    }
+
+    pub fn cursor_custom_pos(&self) -> Option<(i32, i32)> {
+        match (self.cursor_custom_x, self.cursor_custom_y) {
+            (Some(x), Some(y)) => Some((x, y)),
+            _ => None,
+        }
+    }
+
     pub fn cursor_uses_wide(&self) -> bool {
         self.cursor_panel_style.eq_ignore_ascii_case("Wide")
     }
 
+    pub fn effective_double_tap_wake_mode(&self) -> DoubleTapWakeMode {
+        DoubleTapWakeMode::from_str_lossy(&self.double_tap_wake_mode)
+    }
+
+    pub fn effective_double_tap_interval_ms(&self) -> u32 {
+        self.double_tap_interval_ms.clamp(150, 550) as u32
+    }
+
+    pub fn effective_scale_mode(&self) -> UiScaleMode {
+        UiScaleMode::from_str_lossy(&self.ui_scale_mode).unwrap_or(if self.ui_scale_with_font {
+            UiScaleMode::UiAndText
+        } else {
+            UiScaleMode::TextOnly
+        })
+    }
+
+    pub fn set_scale_mode(&mut self, mode: UiScaleMode) {
+        self.ui_scale_mode = mode.as_str().to_string();
+        self.ui_scale_with_font = mode.scales_ui();
+    }
+
+    pub fn effective_ui_zoom(&self) -> f32 {
+        self.effective_scale_mode().ui_zoom(self.font_size_percent)
+    }
+
+    pub fn effective_gfx_font_scales(&self) -> (f32, f32) {
+        self.effective_scale_mode()
+            .gfx_font_scales(self.font_size_percent)
+    }
+
+    pub fn effective_gfx_font_percent(&self) -> i32 {
+        match self.effective_scale_mode() {
+            UiScaleMode::UiAndText => 100,
+            UiScaleMode::TextOnly => self.font_size_percent.clamp(85, 140),
+            UiScaleMode::UiOnly => {
+                (10_000.0 / (self.font_size_percent.clamp(85, 140) as f32)).round() as i32
+            }
+        }
+    }
+
+    pub fn uses_minimal_layout(&self) -> bool {
+        self.minimal_ui_mode
+    }
+
     pub fn uses_compact_layout(&self) -> bool {
-        self.is_sidebar_mode() || (self.is_cursor_mode() && !self.cursor_uses_wide())
+        self.minimal_ui_mode
+            || self.is_sidebar_mode()
+            || (self.is_cursor_mode() && !self.cursor_uses_wide())
     }
 
     pub fn uses_wide_layout(&self) -> bool {
@@ -367,19 +578,41 @@ impl AppSettings {
             self.background_overlay_opacity = 0.65;
         }
         self.background_overlay_opacity = self.background_overlay_opacity.clamp(0.0, 1.0);
-        self.font_size_percent = self.font_size_percent.clamp(70, 200);
-        if self.max_history_count != 0 {
+        self.double_tap_wake_mode = self.effective_double_tap_wake_mode().as_str().to_string();
+        self.double_tap_interval_ms = self.double_tap_interval_ms.clamp(150, 550);
+        self.font_size_percent = self.font_size_percent.clamp(85, 140);
+        if !self.ui_scale_mode.trim().is_empty() {
+            if let Some(m) = UiScaleMode::from_str_lossy(&self.ui_scale_mode) {
+                self.ui_scale_mode = m.as_str().to_string();
+                self.ui_scale_with_font = m.scales_ui();
+            } else {
+                self.ui_scale_mode.clear();
+            }
+        }
+        if self.max_history_count <= 0 {
+            self.max_history_count = 0;
+        } else {
             self.max_history_count = self.max_history_count.clamp(50, 50_000);
         }
-        self.sidebar_height_percent = self.sidebar_height_percent.clamp(35, 100);
+        self.sidebar_height_percent = self.sidebar_height_percent.clamp(45, 100);
         self.sidebar_edge_delay_ms = self.sidebar_edge_delay_ms.clamp(0, 2000);
-        self.sidebar_width_dip = self.sidebar_width_dip.clamp(280, 620);
-        self.centered_width_dip = self.centered_width_dip.clamp(420, 1800);
-        self.centered_height_dip = self.centered_height_dip.clamp(360, 1200);
-        self.cursor_compact_width_dip = self.cursor_compact_width_dip.clamp(320, 560);
+        self.sidebar_width_dip = self.sidebar_width_dip.clamp(300, 560);
+        self.centered_width_dip = self.centered_width_dip.clamp(420, 1400);
+        self.centered_height_dip = self.centered_height_dip.clamp(380, 1050);
+        self.cursor_compact_width_dip = self.cursor_compact_width_dip.clamp(300, 560);
         self.cursor_compact_height_dip = self.cursor_compact_height_dip.clamp(360, 980);
         self.cursor_wide_width_dip = self.cursor_wide_width_dip.clamp(420, 1400);
         self.cursor_wide_height_dip = self.cursor_wide_height_dip.clamp(360, 1050);
+        match (self.cursor_custom_x, self.cursor_custom_y) {
+            (Some(cx), Some(cy)) => {
+                self.cursor_custom_x = Some(cx.clamp(-32768, 32768));
+                self.cursor_custom_y = Some(cy.clamp(-32768, 32768));
+            }
+            _ => {
+                self.cursor_custom_x = None;
+                self.cursor_custom_y = None;
+            }
+        }
         self.sensitive_burn_after_mins = self.sensitive_burn_after_mins.clamp(0, 1440);
         self.lan_fixed_token = crate::lan_sync::validate_lan_fixed_token(&self.lan_fixed_token)
             .ok()
@@ -427,6 +660,12 @@ impl Default for CustomActionItem {
     }
 }
 
+/// Maximum number of characters loaded into `ClipboardItem.content` for UI list queries.
+/// 4,096 chars cleanly covers card previews (260 chars), hover popups (2,000 chars), code syntax
+/// highlighting, sensitive masking, and file path lists while keeping 1,000-card list RAM tiny;
+/// full content remains intact in SQLite and is resolved on-demand via `get_item_by_id`.
+pub const LIST_PREVIEW_CONTENT_MAX_CHARS: usize = 4_096;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct ClipboardItem {
@@ -448,6 +687,8 @@ pub struct ClipboardItem {
     pub full_image_path: String,
     #[serde(skip)]
     pub is_ocr_keyword_matched: bool,
+    #[serde(skip)]
+    pub content_truncated: bool,
 }
 
 impl Default for ClipboardItem {
@@ -468,6 +709,7 @@ impl Default for ClipboardItem {
             expires_at: String::new(),
             full_image_path: String::new(),
             is_ocr_keyword_matched: false,
+            content_truncated: false,
         }
     }
 }
@@ -811,6 +1053,7 @@ impl SnippetItem {
             expires_at: String::new(),
             full_image_path: self.full_image_path.clone(),
             is_ocr_keyword_matched: false,
+            content_truncated: false,
         }
     }
 
@@ -921,4 +1164,43 @@ pub fn parse_iso_datetime(raw: &str) -> Option<DateTime<Local>> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_v511_settings_sanitize_minimal_width_custom_pos_and_font_bounds() {
+        let mut s = AppSettings::default();
+        s.font_size_percent = 50;
+        s.sidebar_width_dip = 300;
+        s.cursor_compact_width_dip = 300;
+        s.cursor_custom_x = Some(420);
+        s.cursor_custom_y = None;
+        s.sanitize();
+        assert_eq!(s.font_size_percent, 85);
+        assert_eq!(s.sidebar_width_dip, 300);
+        assert_eq!(
+            s.cursor_compact_width_dip, 300,
+            "minimal 300 DIP width must be preserved, not overwritten to 320"
+        );
+        assert_eq!(s.cursor_custom_x, None);
+        assert_eq!(s.cursor_custom_y, None);
+
+        s.font_size_percent = 250;
+        s.cursor_compact_width_dip = 120;
+        s.cursor_custom_x = Some(999_999);
+        s.cursor_custom_y = Some(-999_999);
+        s.max_history_count = -1;
+        s.sanitize();
+        assert_eq!(s.font_size_percent, 140);
+        assert_eq!(s.cursor_compact_width_dip, 300);
+        assert_eq!(s.cursor_custom_x, Some(32_768));
+        assert_eq!(s.cursor_custom_y, Some(-32_768));
+        assert_eq!(
+            s.max_history_count, 0,
+            "negative max_history_count must normalize to 0 (unlimited), never clamp to 50!"
+        );
+    }
 }

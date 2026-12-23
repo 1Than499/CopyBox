@@ -1,4 +1,3 @@
-use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -62,15 +61,9 @@ pub fn recognize_image_bytes(bytes: &[u8]) -> String {
 }
 
 pub fn recognize_image_file(path: &Path) -> String {
-    let Ok(meta) = fs::metadata(path) else {
-        return String::new();
-    };
-    if meta.len() == 0 || meta.len() > 32 * 1024 * 1024 {
-        return String::new();
-    }
-    match fs::read(path) {
-        Ok(bytes) => recognize_image_bytes(&bytes),
-        Err(_) => String::new(),
+    match crate::clipboard::read_file_bytes_delete_safe(path, 32 * 1024 * 1024) {
+        Some(bytes) if !bytes.is_empty() => recognize_image_bytes(&bytes),
+        _ => String::new(),
     }
 }
 

@@ -105,9 +105,14 @@ fn main() {
         .map(|w| PathBuf::from(&w[1]));
 
     let mut settings_mgr = match custom_dir {
-        Some(dir) => SettingsManager::load_with_root(dir),
+        Some(ref dir) => SettingsManager::load_with_root(dir.clone()),
         None => SettingsManager::load_default(),
     };
+    // Pin CWD to the app directory so launching CopyBox from an arbitrary user folder NEVER
+    // keeps that folder locked against deletion/renaming in File Explorer!
+    if !self_test {
+        let _ = std::env::set_current_dir(get_app_root_directory());
+    }
     let lang = settings_mgr.settings.language.clone();
 
     let _single_guard = if self_test {

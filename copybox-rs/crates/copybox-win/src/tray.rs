@@ -28,6 +28,7 @@ pub const TRAY_CMD_EXT_BATCH: u32 = 1007;
 pub const TRAY_CMD_ELEVATE: u32 = 1008;
 pub const TRAY_CMD_GITHUB_RELEASES: u32 = 1009;
 pub const TRAY_CMD_CLEAR_SYS_CLIP: u32 = 1010;
+pub const TRAY_CMD_MINIMAL_MODE: u32 = 1011;
 
 pub struct SingleInstanceGuard {
     handle: HANDLE,

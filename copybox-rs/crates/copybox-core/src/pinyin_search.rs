@@ -160,12 +160,26 @@ fn contains_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
     false
 }
 
+const MAX_SEARCH_FIELD_SCAN_BYTES: usize = 64 * 1024;
+
+fn bounded_search_slice(s: &str) -> &str {
+    if s.len() <= MAX_SEARCH_FIELD_SCAN_BYTES {
+        return s;
+    }
+    let mut end = MAX_SEARCH_FIELD_SCAN_BYTES;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 /// Matches `field` against `needle_lower` via direct case-insensitive substring FIRST,
 /// then falling back to Pinyin initials when `needle_lower` is pure ASCII alphanumeric.
 pub fn field_matches_term(field: &str, needle_lower: &str, allow_pinyin: bool) -> bool {
     if field.is_empty() || needle_lower.is_empty() {
         return false;
     }
+    let field = bounded_search_slice(field);
     let direct_hit = if needle_lower.is_ascii() {
         contains_ascii_case_insensitive(field, needle_lower)
     } else {
@@ -331,8 +345,9 @@ impl ParsedSearchQuery {
         let mut ocr_hit = false;
 
         for re in &self.regex_filters {
-            let hit_ocr = !item.ocr_text.trim().is_empty() && re.is_match(&item.ocr_text);
-            let hit_main = re.is_match(&item.content)
+            let hit_ocr = !item.ocr_text.trim().is_empty()
+                && re.is_match(bounded_search_slice(&item.ocr_text));
+            let hit_main = re.is_match(bounded_search_slice(&item.content))
                 || re.is_match(&item.summary)
                 || re.is_match(&item.source_app)
                 || re.is_match(&item.custom_tag);

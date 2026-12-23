@@ -11,8 +11,7 @@ use copybox_core::sensitive::inspect_and_mask;
 use copybox_core::theme::Rgba;
 use copybox_win::window_fx::MonitorBounds;
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{GENERIC_READ, HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Imaging::WICDecodeMetadataCacheOnLoad;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, SetWindowPos, ShowWindow,
@@ -45,7 +44,7 @@ impl PreviewPopup {
         Self {
             hwnd: None,
             surface: None,
-            thumbs: ThumbCache::new(),
+            thumbs: ThumbCache::with_budget(6, 4 * 1024 * 1024),
             visible: false,
             shown_card_id: None,
         }
@@ -124,21 +123,40 @@ impl PreviewPopup {
         let th = ThemeRuntime::from_state(st);
         let lang = st.lang();
         let is_masked = compute_is_masked(st, item);
-        let (dip_w, dip_h) = compute_preview_dip_size(gfx, item, is_masked);
+        let (mut dip_w, mut dip_h) = compute_preview_dip_size(gfx, item, is_masked);
 
-        let px_w = (dip_w * dpi_scale).round().max(80.0) as i32;
-        let px_h = (dip_h * dpi_scale).round().max(80.0) as i32;
-
-        // Smart monitor-clamped placement beside the Sidebar or Centered window
+        // Smart monitor-clamped placement beside the Sidebar, Minimal, Cursor, or Centered window
         let gap = (8.0 * dpi_scale).round() as i32;
         let margin = (8.0 * dpi_scale).round() as i32;
         let work = mon.work_rect;
 
+        let max_work_w_dip = ((work.right - work.left - margin * 2).max(160) as f32) / dpi_scale;
+        let max_work_h_dip = ((work.bottom - work.top - margin * 2).max(140) as f32) / dpi_scale;
+        dip_w = dip_w.min(max_work_w_dip).max(80.0);
+        dip_h = dip_h.min(max_work_h_dip).max(80.0);
+
+        let avail_right = work.right - margin - (owner_rect.right + gap);
+        let avail_left = (owner_rect.left - gap) - (work.left + margin);
+        let max_side_px = avail_right.max(avail_left).max(0);
+        let raw_px_w = (dip_w * dpi_scale).round().max(80.0) as i32;
+        let min_fit_px = (240.0 * dpi_scale).round() as i32;
+        if raw_px_w > max_side_px && max_side_px >= min_fit_px {
+            dip_w = (max_side_px as f32 / dpi_scale).clamp(240.0, dip_w).floor();
+        }
+
+        let px_w = (dip_w * dpi_scale).round().max(80.0) as i32;
+        let px_h = (dip_h * dpi_scale).round().max(80.0) as i32;
+
         let place_right = owner_rect.right + gap;
         let place_left = owner_rect.left - px_w - gap;
+        let owner_w_dip = ((owner_rect.right - owner_rect.left).max(1) as f32 / dpi_scale).max(120.0);
 
         let popup_x = if is_centered {
-            let prefer_right = card_rect_dip.x + card_rect_dip.w * 0.5 > 360.0;
+            let prefer_right = if card_rect_dip.w < owner_w_dip * 0.62 {
+                card_rect_dip.x + card_rect_dip.w * 0.5 > owner_w_dip * 0.5
+            } else {
+                avail_right >= avail_left
+            };
             if prefer_right {
                 if place_right + px_w <= work.right - margin {
                     place_right
@@ -214,7 +232,15 @@ impl PreviewPopup {
     }
 
     pub fn clear_cache(&mut self) {
-        self.thumbs.clear();
+        self.thumbs.clear_and_shrink();
+    }
+
+    /// Releases decoded preview thumbnails AND the offscreen DIB + Software D2D surface while hidden.
+    pub fn reclaim_resources(&mut self) {
+        self.thumbs.clear_and_shrink();
+        if !self.visible {
+            self.surface = None;
+        }
     }
 
     pub fn hide(&mut self) {
@@ -260,6 +286,18 @@ unsafe extern "system" fn preview_wnd_proc(
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
+/// Bounds regex/JSON scanning on huge clipboard items (e.g. 5 MB logs) so hovering NEVER freezes UI.
+fn safe_scan_slice(raw: &str, max_bytes: usize) -> &str {
+    if raw.len() <= max_bytes {
+        return raw;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    &raw[..end]
+}
+
 pub fn compute_is_masked(st: &AppState, item: &ClipboardItem) -> bool {
     if item.is_image() || item.is_file() || !st.settings_mgr.settings.auto_mask_sensitive_data {
         return false;
@@ -267,47 +305,26 @@ pub fn compute_is_masked(st: &AppState, item: &ClipboardItem) -> bool {
     if st.revealed_masks.contains(&item.id) {
         return false;
     }
-    inspect_and_mask(&item.content).is_sensitive
+    inspect_and_mask(safe_scan_slice(&item.content, 16_384)).is_sensitive
 }
 
 fn probe_image_dimensions(gfx: &GfxContext, path: &Path) -> Option<(u32, u32)> {
-    if !path.exists() {
-        return None;
-    }
-    unsafe {
-        let wide: Vec<u16> = path
-            .to_string_lossy()
-            .encode_utf16()
-            .chain(Some(0))
-            .collect();
-        let dec = gfx
-            .wic
-            .CreateDecoderFromFilename(
-                PCWSTR(wide.as_ptr()),
-                None,
-                GENERIC_READ,
-                WICDecodeMetadataCacheOnLoad,
-            )
-            .ok()?;
-        let frame = dec.GetFrame(0).ok()?;
-        let (mut w, mut h) = (0u32, 0u32);
-        frame.GetSize(&mut w, &mut h).ok()?;
-        if w > 0 && h > 0 {
-            Some((w, h))
-        } else {
-            None
-        }
-    }
+    crate::gfx::probe_wic_image_dimensions(&gfx.wic, path)
 }
 
 fn truncate_chars(raw: &str, max_chars: usize) -> String {
-    if raw.chars().count() > max_chars {
-        let mut s: String = raw.chars().take(max_chars).collect();
-        s.push_str("\n...");
-        s
-    } else {
-        raw.to_string()
+    let mut it = raw.chars();
+    let mut out = String::new();
+    for _ in 0..max_chars {
+        let Some(ch) = it.next() else {
+            return raw.to_string();
+        };
+        out.push(ch);
     }
+    if it.next().is_some() {
+        out.push_str("\n...");
+    }
+    out
 }
 
 fn resolve_local_image_preview(item: &ClipboardItem) -> Option<(String, FileCardMeta)> {
@@ -329,11 +346,12 @@ pub fn compute_preview_dip_size(
     item: &ClipboardItem,
     is_masked: bool,
 ) -> (f32, f32) {
-    let fs = gfx.font_scale.clamp(0.85, 1.40);
-    let ui_sc = gfx.ui_font_scale.clamp(0.88, 1.24);
+    let fs = gfx.font_scale.clamp(0.70, 1.40);
+    let ui_sc = gfx.ui_font_scale.clamp(0.70, 1.24);
     let width_grow = 1.0 + (fs - 1.0).max(0.0) * 0.22;
     let chrome_overhead = 34.0 + 24.0 + SHADOW_PAD * 2.0;
-    let meta = analyze_card_meta(&item.content, item.is_image(), item.is_file());
+    let scan_slice = safe_scan_slice(&item.content, 16_384);
+    let meta = analyze_card_meta(scan_slice, item.is_image(), item.is_file());
 
     if item.is_image() {
         let (raw_iw, raw_ih) = probe_image_dimensions(gfx, Path::new(&item.full_image_path))
@@ -362,14 +380,17 @@ pub fn compute_preview_dip_size(
         let scale = (max_img_w / iw as f32).min(max_img_h / ih as f32).min(1.0);
         let disp_w = (iw as f32 * scale).clamp(240.0, max_img_w);
         let disp_h = (ih as f32 * scale).clamp(110.0, max_img_h);
-        let cap_h = (32.0 * ui_sc).round();
+        let cap_h = (34.0 * ui_sc).round();
         let w = (disp_w + 24.0 + SHADOW_PAD * 2.0).clamp(300.0, 444.0);
         let h = (chrome_overhead + disp_h + 22.0 + cap_h).clamp(190.0, 488.0);
         return (w.round(), h.round());
     }
 
     if meta.color_swatch.is_some() {
-        return ((292.0 * width_grow).round(), (154.0 + (fs - 1.0).max(0.0) * 26.0).round());
+        return (
+            (292.0 * width_grow).round(),
+            (154.0 + (fs - 1.0).max(0.0) * 34.0).round(),
+        );
     }
 
     if is_masked {
@@ -402,8 +423,13 @@ pub fn compute_preview_dip_size(
 
     // Plain text / URL
     let snippet = truncate_chars(&item.content, 2000);
-    let char_cnt = item.content.chars().count();
-    let line_cnt = item.content.lines().count();
+    let short_probe = safe_scan_slice(&item.content, 512);
+    let char_cnt = if item.content.len() > 512 {
+        512
+    } else {
+        short_probe.chars().count()
+    };
+    let line_cnt = short_probe.lines().take(3).count();
     let base_w = if char_cnt < 90 && line_cnt <= 2 {
         328.0
     } else {
@@ -454,7 +480,13 @@ pub fn render_preview_card(
     // High-legibility card canvas background
     c.fill_rounded(card_r, CARD_RADIUS, th.spec.canvas.with_alpha(248));
 
-    let meta = analyze_card_meta(&item.content, item.is_image(), item.is_file());
+    let ui_sc = c.gfx.ui_font_scale.clamp(0.70, 1.24);
+    let font_sc = c.gfx.font_scale.clamp(0.70, 1.40);
+    let meta = analyze_card_meta(
+        safe_scan_slice(&item.content, 16_384),
+        item.is_image(),
+        item.is_file(),
+    );
     let header_h = 34.0;
     let footer_h = 24.0;
 
@@ -482,8 +514,10 @@ pub fn render_preview_card(
     } else {
         tr(lang, "SidebarFilterText")
     };
-    let pill_w = (c.gfx.measure_text_width(type_label, FontRole::Ui10) + 14.0).clamp(38.0, 74.0);
-    let pill_r = RectF::new(card_r.x + 12.0, card_r.y + 8.0, pill_w, 18.0);
+    let pill_h = (18.0 * ui_sc).clamp(18.0, header_h - 8.0).round();
+    let pill_w = (c.gfx.measure_text_width(type_label, FontRole::Ui10) + 14.0)
+        .clamp(38.0, (86.0 * ui_sc).round());
+    let pill_r = RectF::new(card_r.x + 12.0, card_r.y + (header_h - pill_h) * 0.5, pill_w, pill_h);
     c.fill_rounded(pill_r, 5.0, th.accent_soft);
     c.draw_text(
         type_label,
@@ -497,7 +531,8 @@ pub fn render_preview_card(
     // Custom card title (prioritized) or source app name next to type pill
     let app_x = pill_r.x + pill_r.w + 8.0;
     let rel_time = format_relative_time(lang, item);
-    let time_w = (c.gfx.measure_text_width(&rel_time, FontRole::Ui10) + 8.0).clamp(44.0, 84.0);
+    let time_w = (c.gfx.measure_text_width(&rel_time, FontRole::Ui10) + 8.0)
+        .clamp(44.0, (96.0 * ui_sc).round());
     let hdr_w = (card_r.x + card_r.w - 12.0 - time_w - app_x).max(20.0);
     if let Some(custom_title) = item.custom_title() {
         let hdr_txt = if !item.source_app.is_empty() {
@@ -546,8 +581,10 @@ pub fn render_preview_card(
     if item.is_image() {
         img_dims = probe_image_dimensions(c.gfx, Path::new(&item.full_image_path));
         let has_ocr = item.has_ocr_text();
+        let ocr_box_h = (48.0 * ui_sc).round().max(46.0);
+        let ocr_lbl_h = (14.0 * ui_sc).round().max(14.0);
         let img_r = if has_ocr {
-            RectF::new(body.x, body.y, body.w, (body.h - 52.0).max(60.0))
+            RectF::new(body.x, body.y, body.w, (body.h - ocr_box_h - 6.0).max(60.0))
         } else {
             body
         };
@@ -564,12 +601,12 @@ pub fn render_preview_card(
             );
         }
         if has_ocr {
-            let ocr_box = RectF::new(body.x, img_r.y + img_r.h + 6.0, body.w, 46.0);
+            let ocr_box = RectF::new(body.x, img_r.y + img_r.h + 6.0, body.w, ocr_box_h);
             c.fill_rounded(ocr_box, 6.0, th.card_bg);
             c.stroke_rounded(ocr_box.inset(0.5), 6.0, 1.0, th.border.with_alpha_override(130));
             c.draw_text(
                 tr(lang, "PreviewOcrLabel"),
-                RectF::new(ocr_box.x + 8.0, ocr_box.y + 3.0, ocr_box.w - 16.0, 14.0),
+                RectF::new(ocr_box.x + 8.0, ocr_box.y + 3.0, ocr_box.w - 16.0, ocr_lbl_h),
                 FontRole::Ui10,
                 th.accent,
                 TextAlign::Left,
@@ -578,7 +615,12 @@ pub fn render_preview_card(
             let ocr_clean = item.ocr_text.replace(['\r', '\n'], " ");
             c.draw_text(
                 &ocr_clean,
-                RectF::new(ocr_box.x + 8.0, ocr_box.y + 17.0, ocr_box.w - 16.0, 26.0),
+                RectF::new(
+                    ocr_box.x + 8.0,
+                    ocr_box.y + 3.0 + ocr_lbl_h,
+                    ocr_box.w - 16.0,
+                    (ocr_box_h - ocr_lbl_h - 6.0).max(16.0),
+                ),
                 FontRole::Ui105,
                 th.text_primary,
                 TextAlign::Left,
@@ -587,7 +629,9 @@ pub fn render_preview_card(
         }
     } else if let Some((ref img_path, ref fm)) = local_img_preview {
         img_dims = probe_image_dimensions(c.gfx, Path::new(img_path));
-        let cap_h = 30.0;
+        let title_h = (17.0 * ui_sc).round().max(16.0);
+        let dir_h = (15.0 * ui_sc).round().max(14.0);
+        let cap_h = title_h + dir_h + 2.0;
         let img_r = RectF::new(body.x, body.y, body.w, (body.h - cap_h - 6.0).max(60.0));
         c.fill_rounded(img_r, 8.0, th.input_bg);
         let ok = c.draw_image_fit(img_path, img_r.inset(3.0), 640);
@@ -613,7 +657,7 @@ pub fn render_preview_card(
         };
         c.draw_text(
             &title_str,
-            RectF::new(body.x, cap_y, body.w, 16.0),
+            RectF::new(body.x, cap_y, body.w, title_h),
             FontRole::Ui115Med,
             th.text_primary,
             TextAlign::Left,
@@ -623,7 +667,7 @@ pub fn render_preview_card(
             let dir_str = shorten_dir_path(&fm.first.parent_dir, 54);
             c.draw_text(
                 &dir_str,
-                RectF::new(body.x, cap_y + 15.0, body.w, 14.0),
+                RectF::new(body.x, cap_y + title_h + 1.0, body.w, dir_h),
                 FontRole::Mono10,
                 th.text_secondary,
                 TextAlign::Left,
@@ -631,14 +675,18 @@ pub fn render_preview_card(
             );
         }
     } else if let Some(swatch) = meta.color_swatch {
-        let sw = RectF::new(body.x, body.y + 2.0, 62.0, 62.0);
+        let t_h = (22.0 * font_sc).clamp(22.0, 30.0).round();
+        let m1_h = (18.0 * font_sc).clamp(18.0, 25.0).round();
+        let m2_h = (16.0 * font_sc).clamp(16.0, 23.0).round();
+        let sw_s = (t_h + m1_h + m2_h + 4.0).clamp(62.0, (body.h - 4.0).max(62.0));
+        let sw = RectF::new(body.x, body.y + 2.0, sw_s, sw_s);
         c.fill_rounded(sw, 10.0, swatch);
         c.stroke_rounded(sw.inset(0.5), 10.0, 1.0, th.border);
         let info_x = sw.x + sw.w + 14.0;
         let info_w = (body.x + body.w - info_x).max(40.0);
         c.draw_text(
             item.content.trim(),
-            RectF::new(info_x, body.y + 4.0, info_w, 22.0),
+            RectF::new(info_x, body.y + 2.0, info_w, t_h),
             FontRole::Title13Semi,
             th.text_primary,
             TextAlign::Left,
@@ -646,7 +694,7 @@ pub fn render_preview_card(
         );
         c.draw_text(
             &format!("RGB({}, {}, {})", swatch.r, swatch.g, swatch.b),
-            RectF::new(info_x, body.y + 28.0, info_w, 16.0),
+            RectF::new(info_x, body.y + 4.0 + t_h, info_w, m1_h),
             FontRole::Mono11,
             th.text_secondary,
             TextAlign::Left,
@@ -654,14 +702,14 @@ pub fn render_preview_card(
         );
         c.draw_text(
             &format!("HEX #{:02X}{:02X}{:02X}", swatch.r, swatch.g, swatch.b),
-            RectF::new(info_x, body.y + 46.0, info_w, 16.0),
+            RectF::new(info_x, body.y + 6.0 + t_h + m1_h, info_w, m2_h),
             FontRole::Mono10,
             th.text_secondary,
             TextAlign::Left,
             true,
         );
     } else if is_masked {
-        let masked = inspect_and_mask(&item.content).masked_text;
+        let masked = inspect_and_mask(safe_scan_slice(&item.content, 8_192)).masked_text;
         let box_r = RectF::new(body.x, body.y, body.w, body.h);
         c.fill_rounded(box_r, 7.0, Rgba::new(0xF5, 0x9E, 0x0B, 22));
         c.stroke_rounded(box_r.inset(0.5), 7.0, 1.0, Rgba::new(0xF5, 0x9E, 0x0B, 90));
@@ -742,17 +790,21 @@ pub fn render_preview_card(
                     break;
                 }
             }
-            if fm.total_count == 1 && !fm.first.parent_dir.is_empty() && fy + 16.0 <= body.y + body.h + 4.0 {
+            let tail_h = (17.0 * ui_sc).round().max(16.0);
+            if fm.total_count == 1
+                && !fm.first.parent_dir.is_empty()
+                && fy + tail_h <= body.y + body.h + 4.0
+            {
                 let dir_str = shorten_dir_path(&fm.first.parent_dir, 46);
                 c.draw_text(
                     &dir_str,
-                    RectF::new(body.x + 18.0, fy + 2.0, (body.w - 18.0).max(20.0), 16.0),
+                    RectF::new(body.x + 18.0, fy + 2.0, (body.w - 18.0).max(20.0), tail_h),
                     FontRole::Mono10,
                     th.text_secondary,
                     TextAlign::Left,
                     true,
                 );
-            } else if fm.total_count > max_show && fy + 16.0 <= body.y + body.h + 4.0 {
+            } else if fm.total_count > max_show && fy + tail_h <= body.y + body.h + 4.0 {
                 let more = if lang == "en-US" {
                     format!("+{} more items...", fm.total_count - max_show)
                 } else {
@@ -760,7 +812,7 @@ pub fn render_preview_card(
                 };
                 c.draw_text(
                     &more,
-                    RectF::new(body.x + 18.0, fy, (body.w - 18.0).max(20.0), 16.0),
+                    RectF::new(body.x + 18.0, fy, (body.w - 18.0).max(20.0), tail_h),
                     FontRole::Ui105,
                     th.text_secondary,
                     TextAlign::Left,
@@ -839,9 +891,18 @@ pub fn render_preview_card(
             .count();
         tr_fmt1(lang, "PreviewFilesCount", count)
     } else {
-        let chars = item.content.chars().count();
-        let lines = item.content.lines().count().max(1);
-        tr_fmt2(lang, "PreviewCharsLines", chars, lines)
+        let chars = if item.char_count > 0 {
+            item.char_count as usize
+        } else {
+            safe_scan_slice(&item.content, 65_536).chars().count()
+        };
+        let lines = safe_scan_slice(&item.content, 65_536).lines().count().max(1);
+        let lines_disp = if item.content_truncated {
+            format!("{lines}+")
+        } else {
+            lines.to_string()
+        };
+        tr_fmt2(lang, "PreviewCharsLines", chars, lines_disp)
     };
     c.draw_text(
         &meta_left,

@@ -59,6 +59,10 @@ pub enum IconKind {
     Sparkles,
     AppWindow,
     Code,
+    Image,
+    MoreVertical,
+    MinimalMode,
+    ExpandView,
 }
 
 /// Crisp 16x16 monochrome linear icons matching DesignSystem.xaml (zero font glyph fallback issues)
@@ -529,6 +533,36 @@ pub fn draw_icon(c: &Canvas<'_>, icon: IconKind, r: RectF, color: Rgba) {
             line(10.2, 4.6, 13.4, 8.0);
             line(13.4, 8.0, 10.2, 11.4);
             line(8.8, 3.4, 7.2, 12.6);
+        }
+        IconKind::Image => {
+            rect_s(2.4, 3.0, 11.2, 10.0, 1.8);
+            let (sx, sy) = p(5.6, 6.2);
+            c.fill_circle(sx, sy, 1.05 * s, color);
+            line(3.2, 11.6, 6.8, 8.2);
+            line(6.8, 8.2, 9.2, 10.4);
+            line(8.4, 9.6, 10.8, 7.4);
+            line(10.8, 7.4, 13.0, 11.6);
+        }
+        IconKind::MoreVertical => {
+            for dy in [4.2, 8.0, 11.8] {
+                let (cx, cy) = p(8.0, dy);
+                c.fill_circle(cx, cy, 1.15 * s, color);
+            }
+        }
+        IconKind::MinimalMode => {
+            // Left slim rail + clean horizontal feed rows
+            rect_s(2.2, 2.6, 11.6, 10.8, 1.8);
+            line(5.6, 2.8, 5.6, 13.2);
+            line(7.6, 5.8, 11.8, 5.8);
+            line(7.6, 8.2, 11.8, 8.2);
+            line(7.6, 10.6, 10.6, 10.6);
+        }
+        IconKind::ExpandView => {
+            // Return to full expanded UI (left rail expanding right with outward chevron)
+            rect_s(2.2, 2.6, 11.6, 10.8, 1.8);
+            line(6.2, 2.8, 6.2, 13.2);
+            line(8.6, 6.0, 11.0, 8.0);
+            line(11.0, 8.0, 8.6, 10.0);
         }
     }
 }

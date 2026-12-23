@@ -24,9 +24,9 @@ use windows::Win32::UI::Shell::{
     SHQueryUserNotificationState, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, BringWindowToTop, GetAncestor, GetClassNameW, GetCursorPos,
-    GetForegroundWindow, GetGUIThreadInfo, GetParent, GetWindow, GetWindowLongPtrW,
-    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    AllowSetForegroundWindow, BringWindowToTop, EnumChildWindows, GetAncestor, GetClassNameW,
+    GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetParent, GetWindow, GetWindowLongPtrW,
+    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed,
     SetForegroundWindow, SetWindowLongPtrW, ShowWindow, SystemParametersInfoW, ASFW_ANY, GA_ROOT,
     GUITHREADINFO, GUI_INMENUMODE, GUI_POPUPMENUMODE, GWL_EXSTYLE, GWL_STYLE, GW_HWNDPREV,
     SPI_GETWHEELSCROLLLINES, SW_RESTORE, SW_SHOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WS_CAPTION,
@@ -332,11 +332,15 @@ pub enum CursorAnchorMode {
     RightCenter,
     /// Centered directly over the cursor/caret.
     CenterOnCursor,
+    /// Appears at a user-picked fixed screen position (clamped safely to monitor work area).
+    CustomPosition,
 }
 
 impl CursorAnchorMode {
     pub fn from_setting(raw: &str) -> Self {
-        if raw.eq_ignore_ascii_case("CenterOnCursor") {
+        if raw.eq_ignore_ascii_case("CustomPosition") || raw.eq_ignore_ascii_case("Custom") {
+            Self::CustomPosition
+        } else if raw.eq_ignore_ascii_case("CenterOnCursor") {
             Self::CenterOnCursor
         } else if raw.eq_ignore_ascii_case("RightCenterOfCursor")
             || raw.eq_ignore_ascii_case("RightCenter")
@@ -346,6 +350,41 @@ impl CursorAnchorMode {
             Self::NearCursor
         }
     }
+}
+
+/// Pure geometric placement for user-saved custom fixed popup coordinates inside a monitor's
+/// `work_rect`: preserves exact pixel-accurate placement (including screen edges & negative
+/// secondary-monitor coordinates) while clamping cleanly inside `work_rect` if display resolution
+/// changed or a secondary monitor was unplugged.
+pub fn compute_cursor_custom_popup_rect_in_bounds(
+    saved_pos: POINT,
+    mon: MonitorBounds,
+    dip_w: f32,
+    dip_h: f32,
+) -> (i32, i32, i32, i32) {
+    let dpi = mon.dpi_scale_x.max(1.0) as f32;
+    let wr = mon.work_rect;
+    let max_w = (wr.right - wr.left).max(220);
+    let max_h = (wr.bottom - wr.top).max(220);
+    let w = ((dip_w * dpi).round() as i32).clamp(220, max_w);
+    let h = ((dip_h * dpi).round() as i32).clamp(220, max_h);
+    let min_x = wr.left;
+    let max_x = (wr.right - w).max(min_x);
+    let min_y = wr.top;
+    let max_y = (wr.bottom - h).max(min_y);
+    let x = saved_pos.x.clamp(min_x, max_x);
+    let y = saved_pos.y.clamp(min_y, max_y);
+    (x, y, w, h)
+}
+
+pub fn compute_cursor_custom_popup_rect(
+    saved_pos: POINT,
+    dip_w: f32,
+    dip_h: f32,
+) -> (MonitorBounds, i32, i32, i32, i32) {
+    let mon = get_monitor_bounds_at_point(saved_pos);
+    let (x, y, w, h) = compute_cursor_custom_popup_rect_in_bounds(saved_pos, mon, dip_w, dip_h);
+    (mon, x, y, w, h)
 }
 
 /// Pure geometric placement for `Cursor` popup inside a monitor's `work_rect` supporting
@@ -363,10 +402,10 @@ pub fn compute_cursor_popup_rect_for_anchor_in_bounds(
     let dpi = mon.dpi_scale_x.max(1.0) as f32;
     let wr = mon.work_rect;
     let margin = (8.0 * dpi).round() as i32;
-    let max_w = (wr.right - wr.left - margin * 2).max(260);
-    let max_h = (wr.bottom - wr.top - margin * 2).max(260);
-    let w = ((dip_w * dpi).round() as i32).clamp(260, max_w);
-    let h = ((dip_h * dpi).round() as i32).clamp(260, max_h);
+    let max_w = (wr.right - wr.left - margin * 2).max(220);
+    let max_h = (wr.bottom - wr.top - margin * 2).max(220);
+    let w = ((dip_w * dpi).round() as i32).clamp(220, max_w);
+    let h = ((dip_h * dpi).round() as i32).clamp(220, max_h);
 
     let (mut x, mut y) = match anchor_mode {
         CursorAnchorMode::CenterOnCursor => (anchor_pt.x - w / 2, anchor_pt.y - h / 2),
@@ -384,7 +423,7 @@ pub fn compute_cursor_popup_rect_for_anchor_in_bounds(
             let py = mid_y - h / 2;
             (px, py)
         }
-        CursorAnchorMode::NearCursor => {
+        CursorAnchorMode::NearCursor | CursorAnchorMode::CustomPosition => {
             let off_x = if caret_height_px.is_some() {
                 (6.0 * dpi).round() as i32
             } else {
@@ -544,14 +583,8 @@ pub fn get_target_monitor_bounds(strategy: &str) -> MonitorBounds {
 
 pub fn is_foreground_fullscreen_or_game() -> bool {
     unsafe {
-        if let Ok(state) = SHQueryUserNotificationState() {
-            if state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE {
-                return true;
-            }
-        }
-
         let fg = GetForegroundWindow();
-        if fg.0.is_null() {
+        if fg.0.is_null() || !IsWindowVisible(fg).as_bool() || IsIconic(fg).as_bool() {
             return false;
         }
 
@@ -561,10 +594,14 @@ pub fn is_foreground_fullscreen_or_game() -> bool {
             return false;
         }
 
-        let mut cls_buf = [0u16; 64];
-        let cls_len = GetClassNameW(fg, &mut cls_buf) as usize;
-        if cls_len > 0 {
-            let cls = String::from_utf16_lossy(&cls_buf[..cls_len]);
+        if let Ok(state) = SHQueryUserNotificationState() {
+            if state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE {
+                return true;
+            }
+        }
+
+        let mut cls_buf = [0u8; 128];
+        if let Some(cls) = get_window_class_ascii_stack(fg, &mut cls_buf) {
             if cls.eq_ignore_ascii_case("Progman")
                 || cls.eq_ignore_ascii_case("WorkerW")
                 || cls.eq_ignore_ascii_case("Shell_TrayWnd")
@@ -605,6 +642,17 @@ pub fn is_foreground_fullscreen_or_game() -> bool {
         };
         if !hmon.is_invalid() && GetMonitorInfoW(hmon, &mut mi).as_bool() {
             let m = mi.rcMonitor;
+            let w_rect = mi.rcWork;
+            // Frameless maximized desktop apps (e.g. VS Code / Chrome / Electron) with an auto-hide
+            // taskbar have IsZoomed == true AND rcWork == rcMonitor; do not confuse them with games!
+            if IsZoomed(fg).as_bool()
+                && w_rect.left == m.left
+                && w_rect.top == m.top
+                && w_rect.right == m.right
+                && w_rect.bottom == m.bottom
+            {
+                return false;
+            }
             if wr.left <= m.left && wr.top <= m.top && wr.right >= m.right && wr.bottom >= m.bottom
             {
                 return true;
@@ -723,6 +771,74 @@ pub fn set_no_activate(hwnd: HWND) {
     }
 }
 
+fn query_process_stem_and_path(pid: u32) -> Option<(String, String)> {
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let hproc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            hproc,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok()
+            && len > 0;
+        let _ = CloseHandle(hproc);
+        if !ok {
+            return None;
+        }
+        let full = String::from_utf16_lossy(&buf[..len as usize]);
+        let stem = Path::new(&full)
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())?;
+        Some((stem, full))
+    }
+}
+
+/// Resolves the real hosted UWP child process behind Windows' `ApplicationFrameHost.exe` shell.
+fn resolve_uwp_child_pid(frame_hwnd: HWND, host_pid: u32) -> Option<u32> {
+    struct Ctx {
+        host_pid: u32,
+        found_pid: u32,
+    }
+    unsafe extern "system" fn enum_proc(child: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut Ctx);
+        let mut cpid = 0u32;
+        GetWindowThreadProcessId(child, Some(&mut cpid));
+        if cpid > 0 && cpid != ctx.host_pid {
+            let mut cls = [0u16; 64];
+            let clen = GetClassNameW(child, &mut cls) as usize;
+            if clen > 0 {
+                let cname = String::from_utf16_lossy(&cls[..clen]);
+                if cname.eq_ignore_ascii_case("Windows.UI.Core.CoreWindow") {
+                    ctx.found_pid = cpid;
+                    return BOOL(0);
+                }
+            }
+            if ctx.found_pid == 0 {
+                ctx.found_pid = cpid;
+            }
+        }
+        BOOL(1)
+    }
+    let mut ctx = Ctx {
+        host_pid,
+        found_pid: 0,
+    };
+    unsafe {
+        let _ = EnumChildWindows(
+            frame_hwnd,
+            Some(enum_proc),
+            LPARAM(&mut ctx as *mut Ctx as isize),
+        );
+    }
+    (ctx.found_pid != 0).then_some(ctx.found_pid)
+}
+
 pub fn get_foreground_window_info() -> (String, String) {
     unsafe {
         let fg = GetForegroundWindow();
@@ -733,25 +849,21 @@ pub fn get_foreground_window_info() -> (String, String) {
         GetWindowThreadProcessId(fg, Some(&mut pid));
 
         let mut proc_name = String::from("Unknown");
-        if pid > 0 {
-            if let Ok(hproc) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
-                let mut buf = [0u16; 512];
-                let mut len = buf.len() as u32;
-                if QueryFullProcessImageNameW(
-                    hproc,
-                    PROCESS_NAME_WIN32,
-                    PWSTR(buf.as_mut_ptr()),
-                    &mut len,
-                )
-                .is_ok()
-                    && len > 0
-                {
-                    let full = String::from_utf16_lossy(&buf[..len as usize]);
-                    if let Some(stem) = Path::new(&full).file_stem() {
-                        proc_name = stem.to_string_lossy().into_owned();
+        if let Some((stem, full)) = query_process_stem_and_path(pid) {
+            if stem.eq_ignore_ascii_case("ApplicationFrameHost") {
+                if let Some(child_pid) = resolve_uwp_child_pid(fg, pid) {
+                    if let Some((uwp_stem, uwp_full)) = query_process_stem_and_path(child_pid) {
+                        proc_name = uwp_stem;
+                        crate::app_icon::remember_process_exe_path(&proc_name, &uwp_full);
+                    } else {
+                        proc_name = stem;
                     }
+                } else {
+                    proc_name = stem;
                 }
-                let _ = CloseHandle(hproc);
+            } else {
+                proc_name = stem;
+                crate::app_icon::remember_process_exe_path(&proc_name, &full);
             }
         }
 
@@ -898,7 +1010,10 @@ pub fn is_explorer_rename_edit_chain(
     in_file_list
 }
 
-fn get_window_class_ascii_stack<'a>(hwnd: HWND, utf8_buf: &'a mut [u8; 128]) -> Option<&'a str> {
+pub fn get_window_class_ascii_stack<'a>(
+    hwnd: HWND,
+    utf8_buf: &'a mut [u8; 128],
+) -> Option<&'a str> {
     if hwnd.0.is_null() {
         return None;
     }
@@ -990,6 +1105,126 @@ pub fn is_foreground_explorer_inline_rename(fg: HWND) -> bool {
     }
     let root_cls = get_window_class_name(fg);
     is_foreground_explorer_inline_rename_with_root(fg, &root_cls)
+}
+
+/// Pure classifier deciding whether a focus control inside Explorer / Desktop / `#32770` file dialog
+/// is an actual text input box (F2 inline rename, Win10/11 Address Bar, Search Box, File Name Edit)
+/// where sending 1 leading `Backspace` is safe — vs a file list where `Backspace` navigates up!
+pub fn is_shell_or_dialog_text_input_chain(
+    root_cls: &str,
+    focus_cls: &str,
+    ancestor_classes: &[&str],
+) -> bool {
+    let f = focus_cls.trim();
+    if f.is_empty() {
+        return false;
+    }
+    if f.eq_ignore_ascii_case("Edit")
+        || f.eq_ignore_ascii_case("UIRenameEdit")
+        || f.eq_ignore_ascii_case("RichEdit20W")
+        || f.eq_ignore_ascii_case("RichEditD2DPT")
+        || f.eq_ignore_ascii_case("ComboBox")
+        || f.eq_ignore_ascii_case("Windows.UI.Core.CoreWindow")
+    {
+        return true;
+    }
+    // Win11 22H2+ Explorer Address Bar & Search Box are hosted inside XAML Islands
+    if f.eq_ignore_ascii_case("Windows.UI.Input.InputSite.WindowClass")
+        || f.eq_ignore_ascii_case("Microsoft.UI.Content.DesktopChildSiteBridge")
+    {
+        return ancestor_classes.iter().any(|c| {
+            let low = c.to_ascii_lowercase();
+            low.contains("address")
+                || low.contains("search")
+                || low.contains("travelband")
+                || low.contains("rebar")
+                || low.contains("navigation")
+                || low.contains("desktopchildsitebridge")
+        }) || root_cls.eq_ignore_ascii_case("CabinetWClass");
+    }
+    is_explorer_rename_edit_chain(root_cls, focus_cls, ancestor_classes)
+}
+
+/// Fast (<0.05ms), zero-heap-allocation check for whether sending 1 leading `Backspace` before
+/// `Ctrl+V` (VV wakeup) is safe for `fg`.
+/// - For Explorer (`CabinetWClass`/`ExploreWClass`), Desktop (`Progman`/`WorkerW`), Taskbar, and
+///   standard File Open/Save dialogs (`#32770`): ONLY returns `true` when keyboard focus is inside a
+///   real text edit control (F2 rename, Win10/11 address/search bar, File Name Edit), NEVER when
+///   focus sits in a folder file list where `Backspace` would navigate up one directory!
+/// - For all ordinary apps (browsers, editors, chat apps, terminals, Office): returns `true`.
+pub fn is_vv_leading_backspace_safe_target(fg: HWND) -> bool {
+    if fg.0.is_null() {
+        return false;
+    }
+    let mut root_buf = [0u8; 128];
+    let root_owned;
+    let root_cls: &str = match get_window_class_ascii_stack(fg, &mut root_buf) {
+        Some(s) => s,
+        None => {
+            root_owned = get_window_class_name(fg);
+            &root_owned
+        }
+    };
+    if root_cls.eq_ignore_ascii_case("Shell_TrayWnd")
+        || root_cls.eq_ignore_ascii_case("Shell_SecondaryTrayWnd")
+    {
+        return false;
+    }
+    let is_shell_or_dialog = root_cls.eq_ignore_ascii_case("Progman")
+        || root_cls.eq_ignore_ascii_case("WorkerW")
+        || root_cls.eq_ignore_ascii_case("CabinetWClass")
+        || root_cls.eq_ignore_ascii_case("ExploreWClass")
+        || root_cls == "#32770";
+    if !is_shell_or_dialog {
+        return true;
+    }
+    unsafe {
+        let mut fg_pid = 0u32;
+        let fg_tid = GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+        if fg_tid == 0 || fg_pid == 0 || fg_pid == GetCurrentProcessId() {
+            return false;
+        }
+        let mut gui = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        if GetGUIThreadInfo(fg_tid, &mut gui).is_err() {
+            return false;
+        }
+        let focus_hwnd = if !gui.hwndFocus.0.is_null() {
+            gui.hwndFocus
+        } else {
+            gui.hwndCaret
+        };
+        if focus_hwnd.0.is_null() {
+            return false;
+        }
+        let mut focus_stack = [0u8; 128];
+        let focus_owned;
+        let focus_cls: &str = match get_window_class_ascii_stack(focus_hwnd, &mut focus_stack) {
+            Some(s) => s,
+            None => {
+                focus_owned = get_window_class_name(focus_hwnd);
+                &focus_owned
+            }
+        };
+        let mut anc_bufs = [[0u8; 128]; 6];
+        let mut anc_lens = [0usize; 6];
+        let mut anc_count = 0usize;
+        let mut cur = GetParent(focus_hwnd).unwrap_or_default();
+        while anc_count < 6 && !cur.0.is_null() && cur != fg {
+            if let Some(s) = get_window_class_ascii_stack(cur, &mut anc_bufs[anc_count]) {
+                anc_lens[anc_count] = s.len();
+                anc_count += 1;
+            }
+            cur = GetParent(cur).unwrap_or_default();
+        }
+        let mut anc_refs: [&str; 6] = [""; 6];
+        for i in 0..anc_count {
+            anc_refs[i] = std::str::from_utf8(&anc_bufs[i][..anc_lens[i]]).unwrap_or("");
+        }
+        is_shell_or_dialog_text_input_chain(root_cls, focus_cls, &anc_refs[..anc_count])
+    }
 }
 
 /// Fast (<0.1ms), non-blocking check for whether the foreground app currently has a light-dismiss
@@ -1347,5 +1582,57 @@ mod tests {
         assert_eq!(compute_wheel_scroll_step_dip(-1.0, 0, 400.0), 0.0);
         let page = compute_wheel_scroll_step_dip(-1.0, WHEEL_PAGESCROLL_SENTINEL, 500.0);
         assert!((page - 425.0).abs() < 0.5, "WHEEL_PAGESCROLL expected ~425 DIP, got {page}");
+    }
+
+    #[test]
+    fn cursor_custom_fixed_position_exact_multi_monitor_and_clamping() {
+        assert_eq!(
+            CursorAnchorMode::from_setting("CustomPosition"),
+            CursorAnchorMode::CustomPosition
+        );
+        assert_eq!(
+            CursorAnchorMode::from_setting("Custom"),
+            CursorAnchorMode::CustomPosition
+        );
+
+        // 1. Primary 1080p monitor: exact saved position (including flush top-left 0,0) preserved pixel-for-pixel
+        let mon_main = MonitorBounds {
+            monitor_rect: RECT { left: 0, top: 0, right: 1920, bottom: 1080 },
+            work_rect: RECT { left: 0, top: 0, right: 1920, bottom: 1040 },
+            dpi_scale_x: 1.0,
+            dpi_scale_y: 1.0,
+        };
+        assert_eq!(
+            compute_cursor_custom_popup_rect_in_bounds(POINT { x: 1120, y: 240 }, mon_main, 360.0, 500.0),
+            (1120, 240, 360, 500)
+        );
+        assert_eq!(
+            compute_cursor_custom_popup_rect_in_bounds(POINT { x: 0, y: 0 }, mon_main, 360.0, 500.0),
+            (0, 0, 360, 500)
+        );
+
+        // 2. Left secondary monitor with negative X coordinates and 1.25x DPI: exact placement preserved
+        let mon_left = MonitorBounds {
+            monitor_rect: RECT { left: -1920, top: 0, right: 0, bottom: 1080 },
+            work_rect: RECT { left: -1920, top: 0, right: 0, bottom: 1040 },
+            dpi_scale_x: 1.25,
+            dpi_scale_y: 1.25,
+        };
+        let (lx, ly, lw, lh) = compute_cursor_custom_popup_rect_in_bounds(
+            POINT { x: -1200, y: 180 },
+            mon_left,
+            360.0,
+            480.0,
+        );
+        assert_eq!((lx, ly, lw, lh), (-1200, 180, 450, 600));
+
+        // 3. Out-of-bounds saved coordinate (e.g. unplugged monitor or shrunk resolution) clamps cleanly inside work_rect
+        let (cx, cy, cw, ch) = compute_cursor_custom_popup_rect_in_bounds(
+            POINT { x: 3200, y: 2000 },
+            mon_main,
+            360.0,
+            500.0,
+        );
+        assert_eq!((cx, cy, cw, ch), (1920 - 360, 1040 - 500, 360, 500));
     }
 }

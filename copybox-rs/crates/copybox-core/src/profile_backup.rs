@@ -12,7 +12,9 @@ use uuid::Uuid;
 
 use crate::auto_rules::AutoRuleItem;
 use crate::database::DatabaseService;
-use crate::models::{now_iso_string, ClipboardItem, CustomActionItem, CustomTagItem, SnippetItem};
+use crate::models::{
+    now_iso_string, ClipboardItem, CustomActionItem, CustomTagItem, SnippetItem, UiScaleMode,
+};
 use crate::settings::SettingsManager;
 use crate::APP_VERSION;
 
@@ -61,8 +63,18 @@ pub struct ProfileBackupPackage {
     pub detect_text_file_paths: Option<bool>,
     pub show_tray_icon: Option<bool>,
     pub cursor_anchor: Option<String>,
+    pub cursor_custom_x: Option<i32>,
+    pub cursor_custom_y: Option<i32>,
     pub lan_fixed_token: Option<String>,
     pub card_density: Option<String>,
+    pub minimal_ui_mode: Option<bool>,
+    pub font_size_percent: Option<i32>,
+    pub ui_scale_with_font: Option<bool>,
+    pub ui_scale_mode: Option<String>,
+    pub resize_scales_ui: Option<bool>,
+    pub double_tap_wake_mode: Option<String>,
+    pub double_tap_interval_ms: Option<i32>,
+    pub vv_auto_erase_char: Option<bool>,
 }
 
 fn derive_backup_key(password: &str, salt: &[u8], rounds: u32) -> [u8; 32] {
@@ -113,10 +125,26 @@ fn try_parse_encrypted_envelope(raw: &str) -> Option<EncryptedBackupEnvelope> {
     }
 }
 
+fn open_read_delete_safe(file_path: &Path) -> std::io::Result<fs::File> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_ALL: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0004;
+        fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_ALL)
+            .open(file_path)
+    }
+    #[cfg(not(windows))]
+    {
+        fs::File::open(file_path)
+    }
+}
+
 /// Fast header sniff (reads at most 512 bytes) to detect CopyBox AES-256-GCM encrypted backups
-/// without loading multi-megabyte archives on the UI thread.
+/// without loading multi-megabyte archives on the UI thread or blocking file deletion.
 pub fn is_encrypted_backup_file(file_path: &Path) -> bool {
-    let Ok(mut f) = fs::File::open(file_path) else {
+    let Ok(mut f) = open_read_delete_safe(file_path) else {
         return false;
     };
     let mut buf = [0u8; 512];
@@ -131,8 +159,15 @@ fn write_file_atomic(file_path: &Path, content: &str) -> std::io::Result<()> {
     if let Some(parent) = file_path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let tmp = file_path.with_extension("cbak.tmp");
-    fs::write(&tmp, content)?;
+    let tmp = file_path.with_extension(format!(
+        "{}.{}.cbak.tmp",
+        std::process::id(),
+        Uuid::new_v4().simple()
+    ));
+    if let Err(e) = fs::write(&tmp, content) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
     match fs::rename(&tmp, file_path) {
         Ok(()) => Ok(()),
         Err(_) => {
@@ -209,8 +244,18 @@ pub fn build_backup_package(
         detect_text_file_paths: Some(s.detect_text_file_paths),
         show_tray_icon: Some(s.show_tray_icon),
         cursor_anchor: Some(s.cursor_anchor.clone()),
+        cursor_custom_x: s.cursor_custom_x,
+        cursor_custom_y: s.cursor_custom_y,
         lan_fixed_token: Some(s.lan_fixed_token.clone()),
         card_density: Some(s.effective_card_density().to_string()),
+        minimal_ui_mode: Some(s.minimal_ui_mode),
+        font_size_percent: Some(s.font_size_percent.clamp(85, 140)),
+        ui_scale_with_font: Some(s.ui_scale_with_font),
+        ui_scale_mode: Some(s.effective_scale_mode().as_str().to_string()),
+        resize_scales_ui: Some(s.resize_scales_ui),
+        double_tap_wake_mode: Some(s.effective_double_tap_wake_mode().as_str().to_string()),
+        double_tap_interval_ms: Some(s.double_tap_interval_ms.clamp(150, 550)),
+        vv_auto_erase_char: Some(s.vv_auto_erase_char),
     })
 }
 
@@ -238,7 +283,18 @@ pub fn read_and_decrypt_backup_package(
     file_path: &Path,
     password: Option<&str>,
 ) -> Result<ProfileBackupPackage, std::io::Error> {
-    let raw = fs::read_to_string(file_path)?;
+    const MAX_BACKUP_FILE_BYTES: u64 = 64 * 1024 * 1024;
+    let mut f = open_read_delete_safe(file_path)?;
+    if let Ok(meta) = f.metadata() {
+        if meta.len() > MAX_BACKUP_FILE_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Backup file exceeds 64 MiB safety limit",
+            ));
+        }
+    }
+    let mut raw = String::new();
+    f.read_to_string(&mut raw)?;
     let trimmed = raw.trim_start_matches('\u{feff}');
 
     // Pre-check JSON envelope format so unknown future `CopyBoxEncryptedBackupV2` or arbitrary JSON
@@ -252,7 +308,7 @@ pub fn read_and_decrypt_backup_package(
         ));
     };
 
-    let plain_json = if let Some(fmt) = top_obj.get("Format").and_then(|v| v.as_str()) {
+    if let Some(fmt) = top_obj.get("Format").and_then(|v| v.as_str()) {
         if fmt != ENCRYPTED_FORMAT_TAG {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -304,29 +360,32 @@ pub fn read_and_decrypt_backup_package(
                     "Wrong backup password or corrupted archive",
                 )
             })?;
-        String::from_utf8(decrypted)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?
-    } else {
-        // Verify this plaintext JSON is genuinely a CopyBox profile backup!
-        const KNOWN_KEYS: &[&str] = &[
-            "Version",
-            "ExportedAt",
-            "CustomTags",
-            "PinnedAndTaggedSnippets",
-            "ReusableSnippets",
-            "CustomActions",
-            "CustomAutoRules",
-        ];
-        if !KNOWN_KEYS.iter().any(|k| top_obj.contains_key(*k)) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "Not a valid CopyBox backup file",
-            ));
-        }
-        trimmed.to_string()
-    };
+        let plain_json = String::from_utf8(decrypted)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+        return serde_json::from_str::<ProfileBackupPackage>(
+            plain_json.trim_start_matches('\u{feff}'),
+        )
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()));
+    }
 
-    serde_json::from_str::<ProfileBackupPackage>(plain_json.trim_start_matches('\u{feff}'))
+    // Verify this plaintext JSON is genuinely a CopyBox profile backup, then decode directly
+    // from the already-parsed `top_val` (zero duplicate full-file JSON parse!).
+    const KNOWN_KEYS: &[&str] = &[
+        "Version",
+        "ExportedAt",
+        "CustomTags",
+        "PinnedAndTaggedSnippets",
+        "ReusableSnippets",
+        "CustomActions",
+        "CustomAutoRules",
+    ];
+    if !KNOWN_KEYS.iter().any(|k| top_obj.contains_key(*k)) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Not a valid CopyBox backup file",
+        ));
+    }
+    serde_json::from_value::<ProfileBackupPackage>(top_val)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))
 }
 
@@ -480,6 +539,10 @@ pub fn apply_backup_package(
             settings_mgr.settings.cursor_anchor = v;
         }
     }
+    if let (Some(cx), Some(cy)) = (pkg.cursor_custom_x, pkg.cursor_custom_y) {
+        settings_mgr.settings.cursor_custom_x = Some(cx);
+        settings_mgr.settings.cursor_custom_y = Some(cy);
+    }
     if let Some(v) = pkg.lan_fixed_token {
         settings_mgr.settings.lan_fixed_token = v;
     }
@@ -487,6 +550,39 @@ pub fn apply_backup_package(
         if !v.trim().is_empty() {
             settings_mgr.settings.set_card_density(&v);
         }
+    }
+    if let Some(v) = pkg.minimal_ui_mode {
+        settings_mgr.settings.minimal_ui_mode = v;
+    }
+    if let Some(v) = pkg.font_size_percent {
+        settings_mgr.settings.font_size_percent = v.clamp(85, 140);
+    }
+    let valid_imported_scale_mode = pkg
+        .ui_scale_mode
+        .as_deref()
+        .and_then(UiScaleMode::from_str_lossy);
+    if let Some(v) = pkg.ui_scale_with_font {
+        settings_mgr.settings.ui_scale_with_font = v;
+        if valid_imported_scale_mode.is_none() {
+            settings_mgr.settings.ui_scale_mode.clear();
+        }
+    }
+    if let Some(mode) = valid_imported_scale_mode {
+        settings_mgr.settings.set_scale_mode(mode);
+    }
+    if let Some(v) = pkg.resize_scales_ui {
+        settings_mgr.settings.resize_scales_ui = v;
+    }
+    if let Some(v) = pkg.double_tap_wake_mode {
+        if !v.trim().is_empty() {
+            settings_mgr.settings.double_tap_wake_mode = v;
+        }
+    }
+    if let Some(v) = pkg.double_tap_interval_ms {
+        settings_mgr.settings.double_tap_interval_ms = v.clamp(150, 550);
+    }
+    if let Some(v) = pkg.vv_auto_erase_char {
+        settings_mgr.settings.vv_auto_erase_char = v;
     }
     settings_mgr.settings.sanitize();
     settings_mgr.save()?;
@@ -530,10 +626,19 @@ mod tests {
 
         let mut src_mgr = SettingsManager::load_with_root(src_dir.clone());
         src_mgr.settings.show_tray_icon = false;
-        src_mgr.settings.cursor_anchor = "RightCenter".to_string();
+        src_mgr.settings.cursor_anchor = "CustomPosition".to_string();
+        src_mgr.settings.cursor_custom_x = Some(1180);
+        src_mgr.settings.cursor_custom_y = Some(260);
         src_mgr.settings.detect_text_file_paths = false;
         src_mgr.settings.lan_fixed_token = "Studio_Key-2026".to_string();
         src_mgr.settings.set_card_density("Compact");
+        src_mgr.settings.minimal_ui_mode = true;
+        src_mgr.settings.font_size_percent = 125;
+        src_mgr.settings.set_scale_mode(UiScaleMode::UiOnly);
+        src_mgr.settings.resize_scales_ui = true;
+        src_mgr.settings.double_tap_wake_mode = "DoubleV".to_string();
+        src_mgr.settings.double_tap_interval_ms = 220;
+        src_mgr.settings.vv_auto_erase_char = false;
         let src_db = DatabaseService::open(&src_dir).unwrap();
 
         let backup_file = dir.join("prefs.copybox.json");
@@ -547,8 +652,20 @@ mod tests {
 
         import_package(&backup_file, &mut dst_mgr, &dst_db).unwrap();
         assert!(!dst_mgr.settings.show_tray_icon);
-        assert_eq!(dst_mgr.settings.cursor_anchor, "RightCenter");
+        assert_eq!(dst_mgr.settings.cursor_anchor, "CustomPosition");
+        assert_eq!(dst_mgr.settings.cursor_custom_pos(), Some((1180, 260)));
         assert!(!dst_mgr.settings.detect_text_file_paths);
+        assert!(dst_mgr.settings.minimal_ui_mode);
+        assert_eq!(dst_mgr.settings.font_size_percent, 125);
+        assert_eq!(dst_mgr.settings.effective_scale_mode(), UiScaleMode::UiOnly);
+        assert!(dst_mgr.settings.ui_scale_with_font);
+        assert!(dst_mgr.settings.resize_scales_ui);
+        assert_eq!(
+            dst_mgr.settings.effective_double_tap_wake_mode(),
+            crate::models::DoubleTapWakeMode::DoubleV
+        );
+        assert_eq!(dst_mgr.settings.double_tap_interval_ms, 220);
+        assert!(!dst_mgr.settings.vv_auto_erase_char);
         assert_eq!(dst_mgr.settings.lan_fixed_token, "Studio_Key-2026");
         assert_eq!(dst_mgr.settings.effective_card_density(), "Compact");
 
@@ -561,8 +678,19 @@ mod tests {
         .unwrap();
         import_package(&legacy_file, &mut dst_mgr, &dst_db).unwrap();
         assert!(!dst_mgr.settings.show_tray_icon);
-        assert_eq!(dst_mgr.settings.cursor_anchor, "RightCenter");
+        assert_eq!(dst_mgr.settings.cursor_anchor, "CustomPosition");
+        assert_eq!(dst_mgr.settings.cursor_custom_pos(), Some((1180, 260)));
         assert!(!dst_mgr.settings.detect_text_file_paths);
+        assert!(dst_mgr.settings.minimal_ui_mode);
+        assert_eq!(dst_mgr.settings.font_size_percent, 125);
+        assert_eq!(dst_mgr.settings.effective_scale_mode(), UiScaleMode::UiOnly);
+        assert!(dst_mgr.settings.resize_scales_ui);
+        assert_eq!(
+            dst_mgr.settings.effective_double_tap_wake_mode(),
+            crate::models::DoubleTapWakeMode::DoubleV
+        );
+        assert_eq!(dst_mgr.settings.double_tap_interval_ms, 220);
+        assert!(!dst_mgr.settings.vv_auto_erase_char);
         assert_eq!(dst_mgr.settings.lan_fixed_token, "Studio_Key-2026");
 
         let _ = fs::remove_dir_all(&dir);

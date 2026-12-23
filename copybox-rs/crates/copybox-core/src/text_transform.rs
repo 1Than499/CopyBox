@@ -5,6 +5,12 @@ use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, TimeZone};
 use crate::card_meta::parse_color_swatch;
 use crate::theme::Rgba;
 
+/// Maximum UTF-8 payload size accepted by general in-memory text transforms (1 MiB).
+pub const MAX_TEXT_TRANSFORM_BYTES: usize = 1024 * 1024;
+/// Maximum UTF-8 payload size for Markdown <-> Excel TSV table conversion (512 KiB),
+/// since Markdown formatting expands column padding and allocates per-cell buffers.
+pub const MAX_TABLE_TRANSFORM_BYTES: usize = 512 * 1024;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextTransformKind {
     CleanUrlTracking,
@@ -546,8 +552,53 @@ fn split_md_row(line: &str) -> Vec<String> {
     t.split('|').map(|cell| cell.trim().to_string()).collect()
 }
 
+/// Fast O(1)-bounded detector for context menus: inspects at most the first 8 non-empty lines
+/// (within the first 8 KiB) with zero heap allocation, NEVER converting a huge Excel sheet just
+/// to decide whether to show the "Markdown <-> Excel" menu entry!
+pub fn looks_like_markdown_or_excel_table(text: &str) -> bool {
+    let window = if text.len() > 8_192 {
+        let mut end = 8_192;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        &text[..end]
+    } else {
+        text
+    };
+    let mut non_empty = 0usize;
+    let mut pipe_lines = 0usize;
+    let mut has_md_sep = false;
+    let mut has_tsv_row = false;
+    for raw_line in window.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        non_empty += 1;
+        if raw_line.contains('|') {
+            pipe_lines += 1;
+        }
+        if is_md_separator_row(trimmed) {
+            has_md_sep = true;
+        }
+        if raw_line.contains('\t') && raw_line.split('\t').count() >= 2 {
+            has_tsv_row = true;
+        }
+        if non_empty >= 8 {
+            break;
+        }
+    }
+    if non_empty < 2 {
+        return false;
+    }
+    (pipe_lines >= 2 && has_md_sep) || has_tsv_row
+}
+
 /// Bidirectional Markdown table <-> Excel/WPS TSV table converter.
 pub fn convert_markdown_excel_table(text: &str) -> Option<String> {
+    if text.len() > MAX_TABLE_TRANSFORM_BYTES {
+        return None;
+    }
     let norm = text.replace("\r\n", "\n").replace('\r', "\n");
     let lines: Vec<&str> = norm.lines().filter(|l| !l.trim().is_empty()).collect();
     if lines.len() < 2 {
@@ -638,6 +689,13 @@ pub fn rgba_to_hsl_css(c: Rgba) -> String {
 
 /// Applies the requested `TextTransformKind` to `text`.
 pub fn apply_text_transform(text: &str, kind: TextTransformKind) -> Option<String> {
+    let max_bytes = match kind {
+        TextTransformKind::MarkdownExcelTable => MAX_TABLE_TRANSFORM_BYTES,
+        _ => MAX_TEXT_TRANSFORM_BYTES,
+    };
+    if text.len() > max_bytes {
+        return None;
+    }
     match kind {
         TextTransformKind::CleanUrlTracking => clean_url_tracking_params(text),
         TextTransformKind::MergePdfLines => merge_pdf_broken_lines(text),

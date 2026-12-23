@@ -1,6 +1,6 @@
 use chrono::Local;
 use copybox_core::card_meta::{format_file_size, shorten_dir_path, CodeTokenKind};
-use copybox_core::i18n::{tr, tr_fmt1};
+use copybox_core::i18n::{tr, tr_fmt1, tr_fmt2};
 use copybox_core::models::{ClipboardItem, FileOutputMode};
 use copybox_core::pinyin_search::extract_highlight_keyword;
 use copybox_core::queue::format_queue_preview;
@@ -330,14 +330,20 @@ pub fn draw_segmented(
         } else if hov {
             c.fill_rounded(cr, 5.0, th.card_hover);
         }
+        let base_role = if *active {
+            FontRole::Ui115Med
+        } else {
+            FontRole::Ui115
+        };
+        let label_role = if c.gfx.measure_text_width(label, base_role) > (cell_w - 6.0).max(12.0) {
+            FontRole::Ui10
+        } else {
+            base_role
+        };
         c.draw_text(
             label,
             cr,
-            if *active {
-                FontRole::Ui115Med
-            } else {
-                FontRole::Ui115
-            },
+            label_role,
             if *active || hov {
                 th.text_primary
             } else {
@@ -462,12 +468,24 @@ pub fn draw_text_input(
     multiline: bool,
 ) {
     let focused = st.focused == field;
+    let noact_search = focused
+        && st.noactivate_search_mode
+        && matches!(field, FocusedField::Search | FocusedField::SnippetSearch);
+    let active_accent = if noact_search {
+        if th.spec.is_light {
+            Rgba::new(5, 150, 105, 255)
+        } else {
+            Rgba::new(52, 211, 153, 255)
+        }
+    } else {
+        th.accent
+    };
     c.fill_rounded(rect, 7.0, th.input_bg);
     c.stroke_rounded(
         rect.inset(0.5),
         7.0,
-        1.0,
-        if focused { th.accent } else { th.border },
+        if noact_search { 1.25 } else { 1.0 },
+        if focused { active_accent } else { th.border },
     );
 
     let mut tx = rect.x + 10.0;
@@ -477,7 +495,7 @@ pub fn draw_text_input(
             ic,
             RectF::new(rect.x + 9.0, rect.y + (rect.h - 14.0) * 0.5, 14.0, 14.0),
             if focused {
-                th.accent
+                active_accent
             } else {
                 th.text_secondary
             },
@@ -485,7 +503,11 @@ pub fn draw_text_input(
         tx += 20.0;
     }
 
-    let right_pad = if !multiline && leading_icon == Some(IconKind::Search) && !state.text.is_empty()
+    let minimal_persistent_close =
+        field == FocusedField::Search && st.settings_mgr.settings.minimal_ui_mode;
+    let right_pad = if !multiline
+        && leading_icon == Some(IconKind::Search)
+        && (!state.text.is_empty() || minimal_persistent_close)
     {
         26.0
     } else {
@@ -617,7 +639,7 @@ pub fn draw_text_input(
         // Single-line input: draw crisp selection highlight behind text when focused
         if focused {
             if let Some((sel_lo, sel_hi)) = state.selection_range() {
-                let sel_bg = th.accent.with_alpha_override(if th.spec.is_light {
+                let sel_bg = active_accent.with_alpha_override(if th.spec.is_light {
                     72
                 } else {
                     102
@@ -639,11 +661,24 @@ pub fn draw_text_input(
         }
 
         if state.text.is_empty() {
+            let (effective_ph, ph_color) = if noact_search {
+                let key = if text_rect.w >= 195.0 {
+                    "NoFocusSearchPlaceholderWide"
+                } else {
+                    "NoFocusSearchPlaceholderNarrow"
+                };
+                (
+                    tr(st.lang(), key),
+                    active_accent.with_alpha_override(if th.spec.is_light { 225 } else { 230 }),
+                )
+            } else {
+                (placeholder, th.text_secondary)
+            };
             c.draw_text(
-                placeholder,
+                effective_ph,
                 text_rect,
                 role,
-                th.text_secondary,
+                ph_color,
                 TextAlign::Left,
                 true,
             );
@@ -679,7 +714,7 @@ pub fn draw_text_input(
             let cx =
                 (text_rect.x + cx_off - scroll_x).clamp(text_rect.x, text_rect.x + text_rect.w - 1.0);
             let cy1 = rect.y + (rect.h - caret_h) * 0.5;
-            c.draw_line(cx, cy1, cx, cy1 + caret_h, 1.3, th.accent);
+            c.draw_line(cx, cy1, cx, cy1 + caret_h, 1.3, active_accent);
             st.caret_anchor_dip = (cx, cy1 + caret_h + 3.0);
         }
     }
@@ -720,7 +755,8 @@ fn rgb_to_hsl_card(r: u8, g: u8, b: u8) -> (u16, u8, u8) {
     )
 }
 
-/// Draws a subtle low-contrast checkerboard clipped inside `rect` so transparent PNGs remain crisp.
+/// Draws a subtle low-contrast checkerboard inside `rect` with ZERO `ID2D1Layer` offscreen allocation
+/// so scrolling image-heavy lists stays ultra-fast even on software `ID2D1DCRenderTarget`!
 fn draw_subtle_checkerboard(c: &Canvas<'_>, rect: RectF, radius: f32, is_light: bool) {
     let base = if is_light {
         Rgba::new(0xEC, 0xEE, 0xF2, 255)
@@ -732,25 +768,27 @@ fn draw_subtle_checkerboard(c: &Canvas<'_>, rect: RectF, radius: f32, is_light: 
     } else {
         Rgba::new(0x24, 0x27, 0x30, 255)
     };
-    let clipped = c.push_rounded_clip(rect, radius);
-    c.fill_rect(rect, base);
-    let cell = 12.0f32;
-    let cols = ((rect.w / cell).ceil() as usize).min(30);
-    let rows = ((rect.h / cell).ceil() as usize).min(12);
+    c.fill_rounded(rect, radius, base);
+    // Draw sparse inset tiles safely inside the rounded corner radius (no PushLayer / Geometry alloc!)
+    let pad = (radius * 0.45).clamp(1.5, 4.0);
+    let inner = rect.inset(pad);
+    if inner.w < 12.0 || inner.h < 12.0 {
+        return;
+    }
+    let cell = 16.0f32;
+    let cols = ((inner.w / cell).ceil() as usize).min(18);
+    let rows = ((inner.h / cell).ceil() as usize).min(8);
     for r in 0..rows {
         let start_col = r % 2;
-        let y = rect.y + r as f32 * cell;
-        let h = (rect.y + rect.h - y).min(cell);
+        let y = inner.y + r as f32 * cell;
+        let h = (inner.y + inner.h - y).min(cell);
         let mut col = start_col;
         while col < cols {
-            let x = rect.x + col as f32 * cell;
-            let w = (rect.x + rect.w - x).min(cell);
+            let x = inner.x + col as f32 * cell;
+            let w = (inner.x + inner.w - x).min(cell);
             c.fill_rect(RectF::new(x, y, w, h), alt);
             col += 2;
         }
-    }
-    if clipped {
-        c.pop_rounded_clip();
     }
 }
 
@@ -763,11 +801,12 @@ pub fn card_height_for_density(
     font_scale: f32,
     compact_density: bool,
 ) -> f32 {
-    let fs = font_scale.clamp(0.85, 1.40);
+    let fs = font_scale.clamp(0.70, 1.40);
     let grow = (fs - 1.0).max(0.0);
     let shrink = (1.0 - fs).max(0.0);
     let title_bonus = if custom_card_title(item).is_some() {
-        if compact_density { 16.0 } else { 18.0 }
+        let base_t = if compact_density { 16.0 } else { 18.0 };
+        (base_t + grow * 10.0).round()
     } else {
         0.0
     };
@@ -1556,7 +1595,7 @@ pub fn draw_card(
         c.fill_rounded(ic_r, 4.5, th.accent_soft);
         draw_icon(c, IconKind::Link, ic_r.inset(3.0), th.accent);
         let text_r = RectF::new(body.x + ic_s + 6.0, body.y, (body.w - ic_s - 6.0).max(30.0), body.h);
-        let v_center = visual.line_count <= 1 && body.h <= 26.0;
+        let v_center = visual.line_count <= 1 && body.h <= 26.0 * c.gfx.font_scale.max(1.0);
         c.draw_text_highlighted(
             &visual.preview_snippet,
             &search_q,
@@ -1568,7 +1607,9 @@ pub fn draw_card(
             v_center,
         );
     } else {
-        let v_center = visual.line_count <= 1 && visual.char_count <= 36 && body.h <= 26.0;
+        let v_center = visual.line_count <= 1
+            && visual.char_count <= 36
+            && body.h <= 26.0 * c.gfx.font_scale.max(1.0);
         c.draw_text_highlighted(
             &visual.preview_snippet,
             &search_q,
@@ -1860,7 +1901,7 @@ pub fn draw_card(
 
 /// Height (in DIP) of a single high-density Ditto-style compact strip row.
 pub fn compact_row_height(font_scale: f32) -> f32 {
-    let fs = font_scale.clamp(0.85, 1.40);
+    let fs = font_scale.clamp(0.70, 1.40);
     (34.0 + (fs - 1.0).max(0.0) * 14.0).round()
 }
 
@@ -2850,44 +2891,79 @@ pub fn draw_paste_queue_bar(
     // Row 2: Action buttons — Paste Next | StepBack/Undo | Skip | Auto-Fill All (Tab/Enter) | Sep | Clear
     let can_back = st.paste_queue.can_step_back();
     let r2_y = rect.y + 31.0;
-    let iw = rect.w - 12.0;
-    let w_clear = 38.0;
-    let w_back = 38.0;
-    let w_sep = 28.0;
-    let w_skip = 38.0;
-    let rem = (iw - w_clear - w_back - w_sep - w_skip - gap * 5.0).max(88.0);
-    let w_next = (rem * 0.45).round().max(44.0);
-    let w_all = (rem - w_next).max(44.0);
+    let iw = (rect.w - 12.0).max(120.0);
+    let ultra_narrow = iw < 210.0;
+    let compact_bar = iw < 260.0;
+    let r2_gap = if ultra_narrow {
+        2.0
+    } else if compact_bar {
+        2.5
+    } else {
+        gap
+    };
+    let (w_next, w_back, w_skip, w_all, w_sep, w_clear) = if ultra_narrow {
+        // Proportionally share tight 140-209 DIP width (e.g. 300px Minimal @ 140% scale) with zero right-edge overflow!
+        let avail = (iw - r2_gap * 5.0).max(108.0);
+        let w_sep = (avail * 0.12).round().clamp(16.0, 22.0);
+        let w_clr = (avail * 0.145).round().clamp(20.0, 32.0);
+        let w_bk = (avail * 0.145).round().clamp(20.0, 32.0);
+        let w_sk = (avail * 0.145).round().clamp(20.0, 32.0);
+        let w_al = (avail * 0.155).round().clamp(20.0, 36.0);
+        let w_nx = (avail - w_sep - w_clr - w_bk - w_sk - w_al).max(24.0);
+        (w_nx, w_bk, w_sk, w_al, w_sep, w_clr)
+    } else {
+        let w_clear = if compact_bar { 35.0 } else { 38.0 };
+        let w_back = if compact_bar { 35.0 } else { 38.0 };
+        let w_sep = if compact_bar { 22.0 } else { 28.0 };
+        let w_skip = if compact_bar { 35.0 } else { 38.0 };
+        let fixed_w = w_clear + w_back + w_sep + w_skip + r2_gap * 5.0;
+        let rem = (iw - fixed_w).max(60.0);
+        let w_next = if compact_bar {
+            (rem * 0.52).round().max(32.0)
+        } else {
+            (rem * 0.48).round().max(30.0)
+        };
+        let w_all = (rem - w_next).max(30.0);
+        (w_next, w_back, w_skip, w_all, w_sep, w_clear)
+    };
 
     let next_r = RectF::new(rect.x + 6.0, r2_y, w_next, bh);
-    let back_r = RectF::new(next_r.x + w_next + gap, r2_y, w_back, bh);
-    let skip_r = RectF::new(back_r.x + w_back + gap, r2_y, w_skip, bh);
-    let all_r = RectF::new(skip_r.x + w_skip + gap, r2_y, w_all, bh);
-    let sep_r = RectF::new(all_r.x + w_all + gap, r2_y, w_sep, bh);
-    let clr_r = RectF::new(sep_r.x + w_sep + gap, r2_y, w_clear, bh);
+    let back_r = RectF::new(next_r.x + w_next + r2_gap, r2_y, w_back, bh);
+    let skip_r = RectF::new(back_r.x + w_back + r2_gap, r2_y, w_skip, bh);
+    let all_r = RectF::new(skip_r.x + w_skip + r2_gap, r2_y, w_all, bh);
+    let sep_r = RectF::new(all_r.x + w_all + r2_gap, r2_y, w_sep, bh);
+    let clr_r = RectF::new(sep_r.x + w_sep + r2_gap, r2_y, w_clear, bh);
 
+    let next_lbl = if ultra_narrow && w_next < 44.0 {
+        if lang == "en-US" { "Next" } else { "粘贴" }
+    } else {
+        tr(&lang, "QueuePasteNext")
+    };
     draw_pill_btn(
         c,
         st,
         th,
         next_r,
-        tr(&lang, "QueuePasteNext"),
+        next_lbl,
         false,
         true,
         false,
         hover_pt.map(|(x, y)| next_r.contains(x, y)).unwrap_or(false),
         UiAction::PasteNextQueue,
     );
+    let back_lbl = if ultra_narrow && w_back < 32.0 {
+        if lang == "en-US" { "Bk" } else { "退" }
+    } else if can_back {
+        tr(&lang, "QueueStepBack")
+    } else {
+        tr(&lang, "QueueUndo")
+    };
     draw_pill_btn(
         c,
         st,
         th,
         back_r,
-        if can_back {
-            tr(&lang, "QueueStepBack")
-        } else {
-            tr(&lang, "QueueUndo")
-        },
+        back_lbl,
         false,
         false,
         false,
@@ -2898,28 +2974,38 @@ pub fn draw_paste_queue_bar(
             UiAction::UndoLastQueue
         },
     );
+    let skip_lbl = if ultra_narrow && w_skip < 32.0 {
+        if lang == "en-US" { "Sk" } else { "跳" }
+    } else {
+        tr(&lang, "QueueSkip")
+    };
     draw_pill_btn(
         c,
         st,
         th,
         skip_r,
-        tr(&lang, "QueueSkip"),
+        skip_lbl,
         false,
         false,
         false,
         hover_pt.map(|(x, y)| skip_r.contains(x, y)).unwrap_or(false),
         UiAction::SkipNextQueue,
     );
+    let all_lbl = if ultra_narrow && w_all < 34.0 {
+        if lang == "en-US" { "All" } else { "连" }
+    } else if compact_bar && w_all < 58.0 {
+        if lang == "en-US" { "All" } else { "连贴" }
+    } else if use_enter {
+        tr(&lang, "QueuePasteAllEnter")
+    } else {
+        tr(&lang, "QueuePasteAllTab")
+    };
     draw_pill_btn(
         c,
         st,
         th,
         all_r,
-        if use_enter {
-            tr(&lang, "QueuePasteAllEnter")
-        } else {
-            tr(&lang, "QueuePasteAllTab")
-        },
+        all_lbl,
         false,
         false,
         false,
@@ -2938,12 +3024,17 @@ pub fn draw_paste_queue_bar(
         hover_pt.map(|(x, y)| sep_r.contains(x, y)).unwrap_or(false),
         UiAction::ToggleQueueBatchSep,
     );
+    let clr_lbl = if ultra_narrow && w_clear < 32.0 {
+        if lang == "en-US" { "×" } else { "清" }
+    } else {
+        tr(&lang, "QueueClear")
+    };
     draw_pill_btn(
         c,
         st,
         th,
         clr_r,
-        tr(&lang, "QueueClear"),
+        clr_lbl,
         false,
         false,
         true,
@@ -3611,15 +3702,18 @@ pub fn draw_app_logo_mark(c: &Canvas<'_>, lx: f32, ly: f32) {
 }
 
 pub fn draw_resize_badge(c: &Canvas<'_>, st: &mut AppState, th: &ThemeRuntime, bounds: RectF) {
-    let Some((dip_w, dip_h, cols)) = st.active_resize_badge() else {
+    let Some((dip_w, dip_h, cols, scale_pct)) = st.active_resize_badge() else {
         return;
     };
     let lang = st.lang();
-    let label = if let Some(n) = cols {
+    let mut label = if let Some(n) = cols {
         format!("{dip_w} × {dip_h} · {}", tr_fmt1(lang, "ResizeColsSuffix", n))
     } else {
         format!("{dip_w} × {dip_h}")
     };
+    if let Some(pct) = scale_pct {
+        label.push_str(&format!(" · UI {pct}%"));
+    }
     let tw = (c.gfx.measure_text_width(&label, FontRole::Mono10) + 18.0)
         .clamp(74.0, (bounds.w - 24.0).max(74.0));
     let bh = 22.0;
@@ -3976,6 +4070,20 @@ pub fn tooltip_for_action(st: &AppState, action: &UiAction, zone_rect: RectF) ->
                 "TipLayoutToCompact"
             }
         }
+        UiAction::ToggleMinimalUiMode => {
+            if st.settings_mgr.settings.minimal_ui_mode {
+                "TipExitMinimalMode"
+            } else {
+                "TipToggleMinimalMode"
+            }
+        }
+        UiAction::ToggleMinimalSearch => "TipMinimalSearch",
+        UiAction::OpenMinimalTagFilterMenu => "TipMinimalTagFilter",
+        UiAction::SwitchTab(crate::state::SidebarView::Snippets)
+            if st.settings_mgr.settings.minimal_ui_mode =>
+        {
+            "TipMinimalSnippets"
+        }
         UiAction::ToggleLanOverlay => {
             if st.lan_server.is_some() {
                 "TipLanSyncActive"
@@ -4001,6 +4109,7 @@ pub fn tooltip_for_action(st: &AppState, action: &UiAction, zone_rect: RectF) ->
             }
         }
         UiAction::OpenSettings => "TipOpenSettings",
+        UiAction::CloseSettings | UiAction::CloseHotkeysView => "TipBack",
         UiAction::MinimizeWindow => "TipMinimizeWindow",
         UiAction::CloseWindow => "TipCloseWindow",
         UiAction::ClearSearch | UiAction::ClearSnippetSearch | UiAction::ClearSettingsSearch => {
@@ -4052,6 +4161,18 @@ pub fn tooltip_for_action(st: &AppState, action: &UiAction, zone_rect: RectF) ->
         },
         UiAction::OpenAddTagOverlay => "TipAddTagGroup",
         UiAction::SelectCategory(cat) if cat.starts_with("tag:") => "TipCustomTagRightClick",
+        UiAction::SelectCategory(cat)
+            if st.settings_mgr.settings.minimal_ui_mode
+                && zone_rect.x + zone_rect.w <= crate::minimal_view::MINIMAL_RAIL_W + 1.0 =>
+        {
+            match cat.as_str() {
+                "all" => "TipMinimalFilterAll",
+                "text" => "TipMinimalFilterText",
+                "image" => "TipMinimalFilterImage",
+                "file" => "TipMinimalFilterFile",
+                _ => return None,
+            }
+        }
         UiAction::CycleMultiCopySeparator => "TipCycleSeparator",
         UiAction::ClearMultiSelect => "TipClearMultiSelect",
         UiAction::CardCopy(_) => "TipCardCopy",
@@ -4237,6 +4358,111 @@ pub fn draw_hover_tooltip(
         fg,
         TextAlign::Center,
         true,
+    );
+}
+
+pub fn draw_cursor_custom_pos_picker_overlay(
+    c: &Canvas<'_>,
+    st: &mut AppState,
+    th: &ThemeRuntime,
+    bounds: RectF,
+    corner_r: f32,
+    hover_pt: Option<(f32, f32)>,
+) {
+    if !st.picking_cursor_custom_pos {
+        return;
+    }
+    let lang = st.lang().to_string();
+    let scrim = if th.spec.is_light {
+        Rgba::new(0x0F, 0x17, 0x2A, 68)
+    } else {
+        Rgba::new(0x05, 0x07, 0x0C, 128)
+    };
+    if corner_r > 0.5 {
+        c.fill_rounded(bounds, corner_r, scrim);
+        c.stroke_rounded(bounds.inset(1.0), (corner_r - 1.0).max(1.0), 2.0, th.accent);
+    } else {
+        c.fill_rect(bounds, scrim);
+        c.stroke_rounded(bounds.inset(1.0), 2.0, 2.0, th.accent);
+    }
+    // Dragging anywhere on the picker backdrop repositions the real window smoothly!
+    st.push_hit(bounds, UiAction::DragWindowHeader, false);
+
+    let max_card_w = (bounds.w - 10.0).max(168.0);
+    let card_w = (bounds.w - 28.0).clamp(240.0_f32.min(max_card_w), 352.0_f32.min(max_card_w));
+    let card_h = 122.0_f32.min((bounds.h - 12.0).max(104.0));
+    let card_r = RectF::new(
+        bounds.x + (bounds.w - card_w) * 0.5,
+        bounds.y + (bounds.h - card_h) * 0.42,
+        card_w,
+        card_h,
+    );
+    let sh = Rgba::new(0, 0, 0, if th.spec.is_light { 42 } else { 115 });
+    c.fill_rounded(RectF::new(card_r.x, card_r.y + 4.0, card_r.w, card_r.h), 12.0, sh);
+    let card_solid_bg = if th.spec.is_light {
+        Rgba::new(255, 255, 255, 255)
+    } else {
+        Rgba::new(0x1B, 0x1E, 0x26, 255)
+    };
+    c.fill_rounded(card_r, 12.0, card_solid_bg);
+    c.stroke_rounded(card_r.inset(0.5), 11.5, 1.25, th.accent);
+    st.push_hit(card_r, UiAction::DragWindowHeader, false);
+
+    let (px, py) = st.picking_cursor_pos_live;
+    let title_r = RectF::new(card_r.x + 14.0, card_r.y + 14.0, card_r.w - 28.0, 20.0);
+    c.draw_text(
+        tr(&lang, "CursorCustomPickerTitle"),
+        title_r,
+        FontRole::Title13Semi,
+        th.text_primary,
+        TextAlign::Center,
+        true,
+    );
+
+    let coord_pill = RectF::new(card_r.x + 14.0, card_r.y + 41.0, card_r.w - 28.0, 28.0);
+    c.fill_rounded(coord_pill, 7.0, th.accent_soft);
+    let sub_txt = tr_fmt2(&lang, "CursorCustomPickerSub", px, py);
+    c.draw_text(
+        &sub_txt,
+        RectF::new(coord_pill.x + 8.0, coord_pill.y, (coord_pill.w - 16.0).max(40.0), coord_pill.h),
+        FontRole::Ui105,
+        th.accent,
+        TextAlign::Center,
+        true,
+    );
+
+    let btn_gap = 8.0;
+    let btn_y = card_r.y + card_r.h - 40.0;
+    let btn_h = 28.0;
+    let total_btn_w = card_r.w - 28.0;
+    let cancel_w = (total_btn_w * 0.36).clamp(72.0, 108.0);
+    let save_w = (total_btn_w - cancel_w - btn_gap).max(96.0);
+    let save_r = RectF::new(card_r.x + 14.0, btn_y, save_w, btn_h);
+    let cancel_r = RectF::new(save_r.x + save_w + btn_gap, btn_y, cancel_w, btn_h);
+
+    draw_pill_btn(
+        c,
+        st,
+        th,
+        save_r,
+        tr(&lang, "CursorCustomPickerSaveBtn"),
+        false,
+        true,
+        false,
+        hover_pt.map(|(x, y)| save_r.contains(x, y)).unwrap_or(false),
+        UiAction::ConfirmPickCursorCustomPos,
+    );
+    draw_pill_btn(
+        c,
+        st,
+        th,
+        cancel_r,
+        tr(&lang, "CursorCustomPickerCancelBtn"),
+        false,
+        false,
+        false,
+        hover_pt.map(|(x, y)| cancel_r.contains(x, y)).unwrap_or(false),
+        UiAction::CancelPickCursorCustomPos,
     );
 }
 

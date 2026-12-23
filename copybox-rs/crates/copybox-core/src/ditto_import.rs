@@ -78,6 +78,29 @@ impl Drop for TempDirGuard {
     }
 }
 
+/// Owns a snapshot SQLite connection and its temporary directory.
+/// Field order guarantees `conn` is ALWAYS closed BEFORE `_dir` removes the temp folder on Windows!
+struct TempSnapshot {
+    conn: Connection,
+    _dir: TempDirGuard,
+}
+
+fn copy_file_delete_safe(src: &Path, dst: &Path) -> std::io::Result<u64> {
+    #[cfg(windows)]
+    let mut reader = {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_ALL: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0004;
+        fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_ALL)
+            .open(src)?
+    };
+    #[cfg(not(windows))]
+    let mut reader = fs::File::open(src)?;
+    let mut writer = fs::File::create(dst)?;
+    std::io::copy(&mut reader, &mut writer)
+}
+
 /// Probes standard Windows locations for an existing `Ditto.db` (installer & portable).
 /// Returns `None` when none exist so the file picker opens cleanly without assuming a path.
 pub fn find_default_ditto_db_path() -> Option<PathBuf> {
@@ -370,28 +393,7 @@ struct MainClipRow {
     is_pinned: bool,
 }
 
-fn is_lock_error(err: &rusqlite::Error) -> bool {
-    matches!(
-        err,
-        rusqlite::Error::SqliteFailure(e, _)
-            if matches!(
-                e.code,
-                ErrorCode::DatabaseBusy
-                    | ErrorCode::DatabaseLocked
-                    | ErrorCode::CannotOpen
-                    | ErrorCode::ReadOnly
-                    | ErrorCode::PermissionDenied
-            )
-    )
-}
-
-fn has_sibling_wal(source_db: &Path) -> bool {
-    let mut os = source_db.as_os_str().to_os_string();
-    os.push("-wal");
-    Path::new(&os).is_file()
-}
-
-fn open_temp_snapshot(source_db: &Path) -> Result<(Connection, TempDirGuard), DittoImportError> {
+fn open_temp_snapshot(source_db: &Path) -> Result<TempSnapshot, DittoImportError> {
     let dir = std::env::temp_dir().join(format!(
         "copybox_ditto_import_{}",
         Uuid::new_v4().simple()
@@ -404,7 +406,8 @@ fn open_temp_snapshot(source_db: &Path) -> Result<(Connection, TempDirGuard), Di
         .map(|s| s.to_os_string())
         .unwrap_or_else(|| "Ditto.db".into());
     let dst_db = dir.join(&file_name);
-    fs::copy(source_db, &dst_db).map_err(|e| DittoImportError::OpenFailed(e.to_string()))?;
+    copy_file_delete_safe(source_db, &dst_db)
+        .map_err(|e| DittoImportError::OpenFailed(e.to_string()))?;
 
     // Copy sibling WAL/SHM if present so uncommitted transactions in a live Ditto instance are captured.
     for suffix in ["-wal", "-shm"] {
@@ -414,7 +417,7 @@ fn open_temp_snapshot(source_db: &Path) -> Result<(Connection, TempDirGuard), Di
         if src_side.is_file() {
             let mut dst_s = dst_db.as_os_str().to_os_string();
             dst_s.push(suffix);
-            let _ = fs::copy(src_side, Path::new(&dst_s));
+            let _ = copy_file_delete_safe(src_side, Path::new(&dst_s));
         }
     }
 
@@ -431,21 +434,7 @@ fn open_temp_snapshot(source_db: &Path) -> Result<(Connection, TempDirGuard), Di
     .map_err(|e| DittoImportError::OpenFailed(e.to_string()))?;
     let _ = conn.busy_timeout(Duration::from_millis(1000));
     let _ = conn.execute_batch("PRAGMA query_only = ON;");
-    Ok((conn, guard))
-}
-
-fn open_direct_readonly(source_db: &Path) -> Result<Connection, rusqlite::Error> {
-    let conn = Connection::open_with_flags(
-        source_db,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
-    let _ = conn.busy_timeout(Duration::from_millis(500));
-    let _ = conn.execute_batch("PRAGMA query_only = ON;");
-    // Probe sqlite_master immediately so locked/corrupt files surface here.
-    let _ = conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| {
-        r.get::<_, i64>(0)
-    })?;
-    Ok(conn)
+    Ok(TempSnapshot { conn, _dir: guard })
 }
 
 struct ParsedDittoData {
@@ -869,36 +858,15 @@ where
         return Err(DittoImportError::NotFound);
     }
 
-    let parsed = if has_sibling_wal(source_db) {
-        let (conn, _guard) = open_temp_snapshot(source_db)?;
-        read_ditto_from_conn(&conn, &dib_to_png).map_err(|e| match e {
+    // Always snapshot via FILE_SHARE_DELETE stream copy so CopyBox NEVER holds a non-delete-shared
+    // SQLite VFS handle on the user's original Ditto.db, and `TempSnapshot` closes `conn` BEFORE
+    // removing the temporary snapshot directory!
+    let parsed = {
+        let snap = open_temp_snapshot(source_db)?;
+        read_ditto_from_conn(&snap.conn, &dib_to_png).map_err(|e| match e {
             ReadError::InvalidSchema => DittoImportError::InvalidDatabase,
             ReadError::Sql(err) => classify_sql_error(err),
         })?
-    } else {
-        match open_direct_readonly(source_db) {
-            Ok(conn) => match read_ditto_from_conn(&conn, &dib_to_png) {
-                Ok(data) => data,
-                Err(ReadError::InvalidSchema) => return Err(DittoImportError::InvalidDatabase),
-                Err(ReadError::Sql(err)) if is_lock_error(&err) => {
-                    drop(conn);
-                    let (snap_conn, _guard) = open_temp_snapshot(source_db)?;
-                    read_ditto_from_conn(&snap_conn, &dib_to_png).map_err(|e| match e {
-                        ReadError::InvalidSchema => DittoImportError::InvalidDatabase,
-                        ReadError::Sql(err2) => classify_sql_error(err2),
-                    })?
-                }
-                Err(ReadError::Sql(err)) => return Err(classify_sql_error(err)),
-            },
-            Err(err) if is_lock_error(&err) => {
-                let (snap_conn, _guard) = open_temp_snapshot(source_db)?;
-                read_ditto_from_conn(&snap_conn, &dib_to_png).map_err(|e| match e {
-                    ReadError::InvalidSchema => DittoImportError::InvalidDatabase,
-                    ReadError::Sql(err2) => classify_sql_error(err2),
-                })?
-            }
-            Err(err) => return Err(classify_sql_error(err)),
-        }
     };
 
     // Persist new PNG files into `<storage_dir>/images/<64-hex-sha256>.png`.
@@ -1412,8 +1380,20 @@ mod tests {
             )
             .unwrap();
 
-        assert!(has_sibling_wal(&ditto_path));
+        assert!(ditto_path.with_extension("db-wal").exists());
         let before_wal = fs::read(ditto_path.with_extension("db-wal")).unwrap();
+
+        // Deterministically verify TempSnapshot drops `Connection` BEFORE `TempDirGuard` so ZERO
+        // temporary snapshot directories leak on Windows (safe under parallel test execution!).
+        let snap = open_temp_snapshot(&ditto_path).unwrap();
+        let snap_dir = snap._dir.0.clone();
+        assert!(snap_dir.exists());
+        drop(snap);
+        assert!(
+            !snap_dir.exists(),
+            "TempSnapshot drop must close SQLite handle first and remove {}",
+            snap_dir.display()
+        );
 
         let report = import_ditto_db(&ditto_path, &db, |_| None).unwrap();
         assert_eq!(report.imported, 1);

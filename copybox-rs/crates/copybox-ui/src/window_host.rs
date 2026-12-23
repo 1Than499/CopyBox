@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -26,7 +26,9 @@ use copybox_core::lan_sync::{
 use copybox_core::macros::{
     expand_macros, expand_macros_with_cursor, extract_input_prompts, has_input_prompts,
 };
-use copybox_core::models::{ClipboardItem, CustomActionItem, FileOutputMode, SnippetItem};
+use copybox_core::models::{
+    ClipboardItem, CustomActionItem, DoubleTapWakeMode, FileOutputMode, SnippetItem, UiScaleMode,
+};
 use copybox_core::profile_backup::{
     apply_backup_package, build_backup_package, import_package_with_password,
     is_encrypted_backup_file, read_and_decrypt_backup_package, write_backup_package_to_file,
@@ -35,15 +37,20 @@ use copybox_core::profile_backup::{
 use copybox_core::qrcode::{encode_to_matrix, encode_to_matrix_checked};
 use copybox_core::queue::format_queue_preview;
 use copybox_core::settings::SettingsManager;
-use copybox_core::text_transform::apply_text_transform;
+use copybox_core::text_transform::{
+    apply_text_transform, TextTransformKind, MAX_TABLE_TRANSFORM_BYTES, MAX_TEXT_TRANSFORM_BYTES,
+};
 use copybox_core::theme::{
     get_spec_with_system, is_light_theme_with_system, normalize_window_opacity,
 };
 use copybox_core::{GITHUB_RELEASES_URL, GITHUB_REPO_URL};
+use copybox_win::app_icon::{
+    acknowledge_icon_ready_notification, clear_icon_cache, register_icon_ready_notifier,
+};
 use copybox_win::clipboard::{
-    attach_clipboard_listener, capture_current_clipboard, clear_system_clipboard,
+    attach_clipboard_listener, capture_current_clipboard_ex, clear_system_clipboard,
     detach_clipboard_listener, dib_bytes_to_png, get_clipboard_text, is_process_blacklisted,
-    set_clipboard_text, ClipboardGuard,
+    set_clipboard_text, ClipboardCaptureResult, ClipboardGuard,
 };
 use copybox_win::hotkey::{
     register_hotkey, register_win_v_hotkey, try_parse_hotkey_gesture, unregister_hotkey,
@@ -59,7 +66,7 @@ use copybox_win::paste::{
     collect_multi_file_paths, copy_item_to_clipboard_with_mode, copy_multiple_items_to_clipboard,
     copy_multiple_items_to_clipboard_with_mode, drop_paste_at_cursor_with_followup_guarded,
     erase_trigger_text_at_caret, expand_text_inline_at_caret_for_hwnd, merge_items_text,
-    paste_item_to_target_with_mode, paste_multiple_items_to_target_with_mode,
+    paste_item_to_target_with_mode_ex, paste_multiple_items_to_target_with_mode,
     paste_plain_text_direct_to_target, paste_queue_all_sequentially, paste_queue_item_serial,
     prepare_queue_item_for_paste, record_foreground_window, send_win_menu_mask_key,
     BatchAbortReason, QueueAutoAdvance, QueueBatchSeparator,
@@ -75,40 +82,47 @@ use copybox_win::sys_ctrl::{
 };
 use copybox_win::tray::{
     TrayIcon, TRAY_CMD_CLEAR, TRAY_CMD_CLEAR_SYS_CLIP, TRAY_CMD_DND, TRAY_CMD_ELEVATE,
-    TRAY_CMD_EXIT, TRAY_CMD_EXT_BATCH, TRAY_CMD_GITHUB_RELEASES, TRAY_CMD_PAUSE, TRAY_CMD_SETTINGS,
-    TRAY_CMD_SHOW, WM_TRAY_ICON,
+    TRAY_CMD_EXIT, TRAY_CMD_EXT_BATCH, TRAY_CMD_GITHUB_RELEASES, TRAY_CMD_MINIMAL_MODE,
+    TRAY_CMD_PAUSE, TRAY_CMD_SETTINGS, TRAY_CMD_SHOW, WM_TRAY_ICON,
 };
 use copybox_win::window_fx::{
-    apply_window_backdrop, compute_cursor_popup_rect, compute_cursor_popup_rect_for_anchor,
-    compute_wheel_scroll_step_dip, does_rect_intersect_other_monitor, get_cursor_pos,
-    get_foreground_window_info, get_monitor_bounds_at_point, get_monitor_bounds_for_window,
-    get_system_wheel_scroll_lines, get_target_monitor_bounds, get_window_rect,
+    apply_window_backdrop, compute_cursor_custom_popup_rect, compute_cursor_popup_rect,
+    compute_cursor_popup_rect_for_anchor, compute_wheel_scroll_step_dip,
+    does_rect_intersect_other_monitor, get_cursor_pos, get_foreground_window_info,
+    get_monitor_bounds_at_point, get_monitor_bounds_for_window, get_system_wheel_scroll_lines,
+    get_target_monitor_bounds, get_window_class_ascii_stack, get_window_rect,
     is_foreground_explorer_inline_rename, is_foreground_fullscreen_or_game,
-    is_foreground_transient_popup, resolve_cursor_wakeup_anchor_ex,
-    supports_win11_system_backdrop, CursorAnchorMode, MonitorBounds,
+    is_foreground_transient_popup, is_vv_leading_backspace_safe_target,
+    resolve_cursor_wakeup_anchor_ex, supports_win11_system_backdrop, CursorAnchorMode,
+    MonitorBounds,
 };
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U;
 use windows::Win32::Graphics::Direct2D::ID2D1HwndRenderTarget;
-use windows::Win32::Graphics::Dwm::{DwmExtendFrameIntoClientArea, DwmFlush};
+use windows::Win32::Graphics::Dwm::{
+    DwmExtendFrameIntoClientArea, DwmFlush, DwmGetWindowAttribute, DWMWA_CLOAKED,
+};
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, ValidateRect, PAINTSTRUCT};
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator};
-use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoFreeUnusedLibraries, CoInitializeEx, CoUninitialize, CLSCTX_ALL,
+    COINIT_MULTITHREADED,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Controls::{MARGINS, WM_MOUSELEAVE};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent,
-    TME_LEAVE, TRACKMOUSEEVENT, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F2,
-    VK_HOME, VK_LBUTTON, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_NEXT,
-    VK_PRIOR, VK_RBUTTON, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_RWIN,
-    VK_SHIFT, VK_SPACE, VK_TAB, VK_UP, VK_V,
+    TME_LEAVE, TRACKMOUSEEVENT, VK_BACK, VK_CAPITAL, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END,
+    VK_ESCAPE, VK_F2, VK_HOME, VK_LBUTTON, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN,
+    VK_MENU, VK_NEXT, VK_PRIOR, VK_RBUTTON, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU, VK_RSHIFT,
+    VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP, VK_V,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetAncestor,
-    GetClassNameW, GetClientRect, GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindow,
+    GetClientRect, GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindow,
     GetWindowLongPtrW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, KillTimer,
     LoadCursorW, LoadImageW, PostMessageW, PostQuitMessage, RegisterClassW,
     RegisterWindowMessageW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer,
@@ -117,7 +131,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GWLP_USERDATA, GWL_EXSTYLE, GWL_STYLE, GW_HWNDPREV, HCURSOR, HHOOK, HICON, HTBOTTOM,
     HTBOTTOMLEFT,
     HTBOTTOMRIGHT, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT,
-    HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_CROSS, IDC_HAND,
+    HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_CROSS, IDC_HAND,
     IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IMAGE_ICON,
     KBDLLHOOKSTRUCT,
     LLKHF_ALTDOWN, LLKHF_INJECTED, LR_DEFAULTSIZE, LR_SHARED, MA_ACTIVATE, MA_NOACTIVATE,
@@ -139,12 +153,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::centered_view::render_centered;
 use crate::context_menu::{
     confirm_dialog, pick_folder, pick_open_file, pick_open_file_with_dir, pick_save_file,
-    show_card_context_menu,
-    show_snippet_context_menu, show_tag_assign_menu, show_tag_delete_menu, show_tray_context_menu,
-    CardMenuChoice, SnippetMenuChoice,
+    show_card_context_menu, show_minimal_tag_filter_menu, show_snippet_context_menu,
+    show_tag_assign_menu, show_tag_delete_menu, show_tray_context_menu, CardMenuChoice,
+    SnippetMenuChoice,
 };
 use crate::gfx::{FontRole, GfxContext, LayeredSurface, RectF, ThumbCache};
 use crate::hud_window::{HudTone, QueueHudWindow};
+use crate::minimal_view::render_minimal;
 use crate::popup_menu;
 use crate::pin_window::{
     build_pin_spec_from_card, build_pin_spec_from_snippet, close_all_pin_windows,
@@ -178,6 +193,9 @@ const WM_APP_QUEUE_NEXT_HOLD: u32 = WM_APP + 22;
 const WM_APP_TEXT_EXPAND: u32 = WM_APP + 23;
 const WM_APP_BACKUP_DONE: u32 = WM_APP + 24;
 const WM_APP_DITTO_IMPORT_DONE: u32 = WM_APP + 25;
+const WM_APP_APP_ICON_READY: u32 = WM_APP + 26;
+const WM_APP_DOUBLE_TAP_WAKE: u32 = WM_APP + 27;
+const WM_APP_DOUBLE_TAP_PRECHECK: u32 = WM_APP + 28;
 
 static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
@@ -198,6 +216,521 @@ struct ExpanderRuntime {
 static EXPANDER_ENABLED: AtomicBool = AtomicBool::new(false);
 static EXPANDER_RUNTIME: OnceLock<Mutex<ExpanderRuntime>> = OnceLock::new();
 
+static DOUBLE_TAP_MODE: AtomicU8 = AtomicU8::new(0);
+static DOUBLE_TAP_INTERVAL_MS: AtomicU32 = AtomicU32::new(300);
+static DOUBLE_TAP_DND_FULLSCREEN: AtomicBool = AtomicBool::new(true);
+static DOUBLE_TAP_DND_MANUAL: AtomicBool = AtomicBool::new(false);
+static DOUBLE_TAP_HIDING_ANIM: AtomicBool = AtomicBool::new(false);
+static DOUBLE_TAP_PRECHECK_HWND: AtomicIsize = AtomicIsize::new(0);
+static DOUBLE_TAP_PRECHECK_BLOCKED: AtomicBool = AtomicBool::new(false);
+static DOUBLE_TAP_EPOCH: OnceLock<Instant> = OnceLock::new();
+static DOUBLE_TAP_STATE: OnceLock<Mutex<DoubleTapState>> = OnceLock::new();
+
+fn double_tap_now_ms() -> u64 {
+    DOUBLE_TAP_EPOCH
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_millis() as u64
+}
+
+fn double_tap_state() -> &'static Mutex<DoubleTapState> {
+    DOUBLE_TAP_STATE.get_or_init(|| Mutex::new(DoubleTapState::new()))
+}
+
+fn reset_double_tap_state_nonblocking() {
+    if DOUBLE_TAP_MODE.load(Ordering::Relaxed) != 0 {
+        if let Ok(mut dt) = double_tap_state().try_lock() {
+            dt.stage = DoubleTapStage::Idle;
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DoubleTapDecision {
+    PassThrough,
+    /// DoubleV 1st V released cleanly: ask UI thread asynchronously to precheck fullscreen DND /
+    /// password-manager blacklist / modal dialog so the 2nd V can decide in O(1) with ZERO hook RPC!
+    PrecheckVv,
+    /// DoubleV 2nd V KeyDown matched: swallow 2nd V so target/IME only ever receives 1 'v', and wake CopyBox.
+    TriggerSwallow,
+    /// Paired KeyUp (or repeat KeyDown) of a swallowed 2nd V: swallow cleanly.
+    SwallowOnly,
+    /// DoubleAlt 2nd Alt KeyDown matched: inject `0xE8` menu mask BEFORE Alt release to prevent menu bar focus.
+    MaskAlt,
+    /// DoubleCtrl / DoubleAlt 2nd bare release matched: pass KeyUp normally and toggle CopyBox.
+    TriggerPass,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DoubleTapStage {
+    Idle,
+    FirstDown {
+        down_ms: u64,
+        fg_hwnd: isize,
+        vk: u16,
+        repeated: bool,
+    },
+    WaitingSecond {
+        up_ms: u64,
+        fg_hwnd: isize,
+        vk: u16,
+    },
+    SecondDown {
+        down_ms: u64,
+        fg_hwnd: isize,
+        vk: u16,
+        repeated: bool,
+    },
+}
+
+#[derive(Debug)]
+struct DoubleTapState {
+    stage: DoubleTapStage,
+    prev_was_word_char: bool,
+    last_word_ms: u64,
+    last_fg_hwnd: isize,
+    swallow_v_up: bool,
+    swallow_v_up_ms: u64,
+}
+
+impl DoubleTapState {
+    const MAX_TAP_HOLD_MS: u64 = 380;
+    const WORD_BOUNDARY_MS: u64 = 600;
+    const SWALLOW_UP_TIMEOUT_MS: u64 = 600;
+
+    fn new() -> Self {
+        Self {
+            stage: DoubleTapStage::Idle,
+            prev_was_word_char: false,
+            last_word_ms: 0,
+            last_fg_hwnd: 0,
+            swallow_v_up: false,
+            swallow_v_up_ms: 0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.stage = DoubleTapStage::Idle;
+        self.prev_was_word_char = false;
+        self.last_word_ms = 0;
+        self.swallow_v_up = false;
+        self.swallow_v_up_ms = 0;
+    }
+
+    fn reset_on_mouse_click(&mut self) {
+        self.stage = DoubleTapStage::Idle;
+        self.prev_was_word_char = false;
+        self.last_word_ms = 0;
+    }
+
+    fn cancel_vv_swallow(&mut self) {
+        self.swallow_v_up = false;
+        self.swallow_v_up_ms = 0;
+    }
+
+    /// Word-boundary character classifier for `DoubleV`.
+    /// Intentionally excludes main-row digits `0-9` so picking a Chinese IME candidate with `1..9`
+    /// allows immediate `vv` wakeup right after committing a phrase!
+    fn is_word_char_vk(vk: u16) -> bool {
+        (0x41..=0x5A).contains(&vk) || vk == 0xBD
+    }
+
+    fn is_modifier_only_vk(vk: u16) -> bool {
+        vk == VK_CONTROL.0
+            || vk == VK_LCONTROL.0
+            || vk == VK_RCONTROL.0
+            || vk == VK_MENU.0
+            || vk == VK_LMENU.0
+            || vk == VK_RMENU.0
+            || vk == VK_SHIFT.0
+            || vk == VK_LSHIFT.0
+            || vk == VK_RSHIFT.0
+            || vk == VK_LWIN.0
+            || vk == VK_RWIN.0
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn feed_key(
+        &mut self,
+        mode: DoubleTapWakeMode,
+        interval_ms: u64,
+        msg: u32,
+        vk: u16,
+        ctrl: bool,
+        alt: bool,
+        shift: bool,
+        win: bool,
+        caps_lock: bool,
+        fg_hwnd: isize,
+        copybox_visible: bool,
+        now_ms: u64,
+    ) -> DoubleTapDecision {
+        let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+        let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+        if !is_down && !is_up {
+            return DoubleTapDecision::PassThrough;
+        }
+
+        // Expire any orphaned swallow_v_up guard (e.g. UAC / lock screen lost the KeyUp)
+        if self.swallow_v_up
+            && now_ms.saturating_sub(self.swallow_v_up_ms) > Self::SWALLOW_UP_TIMEOUT_MS
+        {
+            self.swallow_v_up = false;
+            self.swallow_v_up_ms = 0;
+        }
+
+        // Always consume the paired KeyUp (and any held key-repeat) of a swallowed 2nd 'V'
+        if self.swallow_v_up && vk == VK_V.0 {
+            if is_up {
+                self.swallow_v_up = false;
+                self.swallow_v_up_ms = 0;
+            }
+            return DoubleTapDecision::SwallowOnly;
+        }
+
+        if fg_hwnd != self.last_fg_hwnd {
+            self.stage = DoubleTapStage::Idle;
+            self.prev_was_word_char = false;
+            self.last_word_ms = 0;
+            self.last_fg_hwnd = fg_hwnd;
+        }
+
+        match mode {
+            DoubleTapWakeMode::Off => {
+                self.stage = DoubleTapStage::Idle;
+                self.prev_was_word_char = false;
+                DoubleTapDecision::PassThrough
+            }
+            DoubleTapWakeMode::DoubleV => self.feed_double_v(
+                interval_ms,
+                is_down,
+                is_up,
+                vk,
+                ctrl,
+                alt,
+                shift,
+                win,
+                caps_lock,
+                fg_hwnd,
+                copybox_visible,
+                now_ms,
+            ),
+            DoubleTapWakeMode::DoubleCtrl => self.feed_double_modifier(
+                interval_ms,
+                is_down,
+                is_up,
+                vk,
+                vk == VK_CONTROL.0 || vk == VK_LCONTROL.0 || vk == VK_RCONTROL.0,
+                alt || shift || win,
+                false,
+                fg_hwnd,
+                now_ms,
+            ),
+            DoubleTapWakeMode::DoubleAlt => self.feed_double_modifier(
+                interval_ms,
+                is_down,
+                is_up,
+                vk,
+                vk == VK_MENU.0 || vk == VK_LMENU.0 || vk == VK_RMENU.0,
+                ctrl || shift || win,
+                true,
+                fg_hwnd,
+                now_ms,
+            ),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn feed_double_v(
+        &mut self,
+        interval_ms: u64,
+        is_down: bool,
+        is_up: bool,
+        vk: u16,
+        ctrl: bool,
+        alt: bool,
+        shift: bool,
+        win: bool,
+        caps_lock: bool,
+        fg_hwnd: isize,
+        copybox_visible: bool,
+        now_ms: u64,
+    ) -> DoubleTapDecision {
+        // Never intercept 'V' while CopyBox itself is open (searching "vv", editing cards, etc.)
+        if copybox_visible {
+            self.stage = DoubleTapStage::Idle;
+            self.prev_was_word_char = false;
+            return DoubleTapDecision::PassThrough;
+        }
+
+        let any_mod = ctrl || alt || shift || win;
+        if vk == VK_V.0 {
+            if is_down {
+                if any_mod || caps_lock {
+                    self.stage = DoubleTapStage::Idle;
+                    if (shift || caps_lock) && !ctrl && !alt && !win {
+                        // Uppercase 'V' typed (e.g. "VVIP" with CapsLock or Shift+V)
+                        self.prev_was_word_char = true;
+                        self.last_word_ms = now_ms;
+                    } else {
+                        // Ctrl+V / Alt+V / Win+V -> fresh boundary afterwards
+                        self.prev_was_word_char = false;
+                    }
+                    return DoubleTapDecision::PassThrough;
+                }
+
+                match self.stage {
+                    DoubleTapStage::Idle => {
+                        let in_word = self.prev_was_word_char
+                            && now_ms.saturating_sub(self.last_word_ms) < Self::WORD_BOUNDARY_MS;
+                        if in_word {
+                            // Mid-word 'v' (e.g. "savvy", pinyin "lv"/"nv"): stay Idle & keep word guard active!
+                            self.prev_was_word_char = true;
+                            self.last_word_ms = now_ms;
+                        } else {
+                            self.stage = DoubleTapStage::FirstDown {
+                                down_ms: now_ms,
+                                fg_hwnd,
+                                vk,
+                                repeated: false,
+                            };
+                        }
+                    }
+                    DoubleTapStage::FirstDown { .. } => {
+                        // Long-press hardware auto-repeat of 'V' is NEVER a double-tap!
+                        self.stage = DoubleTapStage::Idle;
+                        self.prev_was_word_char = true;
+                        self.last_word_ms = now_ms;
+                    }
+                    DoubleTapStage::WaitingSecond {
+                        up_ms,
+                        fg_hwnd: saved_fg,
+                        ..
+                    } => {
+                        let gap = now_ms.saturating_sub(up_ms);
+                        if fg_hwnd == saved_fg && gap <= interval_ms {
+                            self.stage = DoubleTapStage::Idle;
+                            self.prev_was_word_char = false;
+                            self.swallow_v_up = true;
+                            self.swallow_v_up_ms = now_ms;
+                            return DoubleTapDecision::TriggerSwallow;
+                        } else if gap >= Self::WORD_BOUNDARY_MS {
+                            self.stage = DoubleTapStage::FirstDown {
+                                down_ms: now_ms,
+                                fg_hwnd,
+                                vk,
+                                repeated: false,
+                            };
+                        } else {
+                            self.stage = DoubleTapStage::Idle;
+                            self.prev_was_word_char = true;
+                            self.last_word_ms = now_ms;
+                        }
+                    }
+                    DoubleTapStage::SecondDown { .. } => {
+                        self.stage = DoubleTapStage::Idle;
+                    }
+                }
+            } else if is_up {
+                if let DoubleTapStage::FirstDown {
+                    down_ms,
+                    fg_hwnd: saved_fg,
+                    repeated,
+                    ..
+                } = self.stage
+                {
+                    if !any_mod
+                        && !caps_lock
+                        && !repeated
+                        && fg_hwnd == saved_fg
+                        && now_ms.saturating_sub(down_ms) <= Self::MAX_TAP_HOLD_MS
+                    {
+                        self.stage = DoubleTapStage::WaitingSecond {
+                            up_ms: now_ms,
+                            fg_hwnd,
+                            vk,
+                        };
+                        return DoubleTapDecision::PrecheckVv;
+                    } else {
+                        self.stage = DoubleTapStage::Idle;
+                        self.prev_was_word_char = true;
+                        self.last_word_ms = now_ms;
+                    }
+                }
+            }
+            return DoubleTapDecision::PassThrough;
+        }
+
+        // Any other key cancels pending VV sequence and updates word-boundary context
+        if is_down {
+            self.stage = DoubleTapStage::Idle;
+            if Self::is_modifier_only_vk(vk) {
+                // Pressing standalone modifier does not start a word
+            } else if ctrl || alt || win {
+                // Shortcuts (Ctrl+C, Ctrl+A, etc.) clear word context
+                self.prev_was_word_char = false;
+            } else if Self::is_word_char_vk(vk) {
+                self.prev_was_word_char = true;
+                self.last_word_ms = now_ms;
+            } else {
+                // Space, Enter, Tab, Backspace, digits (IME candidate pick), arrows, punctuation -> clean boundary
+                self.prev_was_word_char = false;
+            }
+        }
+        DoubleTapDecision::PassThrough
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn feed_double_modifier(
+        &mut self,
+        interval_ms: u64,
+        is_down: bool,
+        is_up: bool,
+        vk: u16,
+        is_target_mod: bool,
+        other_mod_down: bool,
+        is_alt_mode: bool,
+        fg_hwnd: isize,
+        now_ms: u64,
+    ) -> DoubleTapDecision {
+        if !is_target_mod {
+            // Any non-target key (e.g. C/V/A/Tab/Shift) immediately aborts the double-tap sequence!
+            self.stage = DoubleTapStage::Idle;
+            return DoubleTapDecision::PassThrough;
+        }
+
+        if other_mod_down {
+            // Combinations like Ctrl+Shift (IME switch) or Ctrl+Alt never count as bare taps
+            self.stage = DoubleTapStage::Idle;
+            return DoubleTapDecision::PassThrough;
+        }
+
+        if is_down {
+            match self.stage {
+                DoubleTapStage::Idle => {
+                    self.stage = DoubleTapStage::FirstDown {
+                        down_ms: now_ms,
+                        fg_hwnd,
+                        vk,
+                        repeated: false,
+                    };
+                }
+                DoubleTapStage::FirstDown {
+                    down_ms,
+                    fg_hwnd: saved_fg,
+                    vk: first_vk,
+                    ..
+                } => {
+                    if vk == first_vk {
+                        // Long-press key repeat -> mark repeated so release will NOT advance to WaitingSecond
+                        self.stage = DoubleTapStage::FirstDown {
+                            down_ms,
+                            fg_hwnd: saved_fg,
+                            vk: first_vk,
+                            repeated: true,
+                        };
+                    } else {
+                        // Opposite side modifier pressed simultaneously -> abort cleanly
+                        self.stage = DoubleTapStage::Idle;
+                    }
+                }
+                DoubleTapStage::WaitingSecond {
+                    up_ms,
+                    fg_hwnd: saved_fg,
+                    vk: first_vk,
+                } => {
+                    if vk == first_vk
+                        && fg_hwnd == saved_fg
+                        && now_ms.saturating_sub(up_ms) <= interval_ms
+                    {
+                        self.stage = DoubleTapStage::SecondDown {
+                            down_ms: now_ms,
+                            fg_hwnd,
+                            vk,
+                            repeated: false,
+                        };
+                        if is_alt_mode {
+                            return DoubleTapDecision::MaskAlt;
+                        }
+                    } else {
+                        self.stage = DoubleTapStage::FirstDown {
+                            down_ms: now_ms,
+                            fg_hwnd,
+                            vk,
+                            repeated: false,
+                        };
+                    }
+                }
+                DoubleTapStage::SecondDown {
+                    down_ms,
+                    fg_hwnd: saved_fg,
+                    vk: second_vk,
+                    ..
+                } => {
+                    if vk == second_vk {
+                        self.stage = DoubleTapStage::SecondDown {
+                            down_ms,
+                            fg_hwnd: saved_fg,
+                            vk: second_vk,
+                            repeated: true,
+                        };
+                    } else {
+                        self.stage = DoubleTapStage::Idle;
+                    }
+                }
+            }
+        } else if is_up {
+            match self.stage {
+                DoubleTapStage::FirstDown {
+                    down_ms,
+                    fg_hwnd: saved_fg,
+                    vk: first_vk,
+                    repeated,
+                } => {
+                    if vk == first_vk
+                        && !repeated
+                        && fg_hwnd == saved_fg
+                        && now_ms.saturating_sub(down_ms) <= Self::MAX_TAP_HOLD_MS
+                    {
+                        self.stage = DoubleTapStage::WaitingSecond {
+                            up_ms: now_ms,
+                            fg_hwnd,
+                            vk: first_vk,
+                        };
+                    } else {
+                        self.stage = DoubleTapStage::Idle;
+                    }
+                }
+                DoubleTapStage::SecondDown {
+                    down_ms,
+                    fg_hwnd: saved_fg,
+                    vk: second_vk,
+                    repeated,
+                } => {
+                    self.stage = DoubleTapStage::Idle;
+                    if vk == second_vk
+                        && !repeated
+                        && fg_hwnd == saved_fg
+                        && now_ms.saturating_sub(down_ms) <= Self::MAX_TAP_HOLD_MS
+                    {
+                        return DoubleTapDecision::TriggerPass;
+                    }
+                }
+                _ => {
+                    self.stage = DoubleTapStage::Idle;
+                }
+            }
+        }
+        DoubleTapDecision::PassThrough
+    }
+}
+
+/// Checks whether sending 1 leading Backspace before Ctrl+V is safe for `fg` after a VV wake.
+/// Delegates to zero-heap-allocation shell/dialog focus inspection in `copybox_win::window_fx`.
+fn is_vv_erase_safe_target(fg: HWND) -> bool {
+    is_vv_leading_backspace_safe_target(fg)
+}
+
 fn expander_runtime() -> &'static Mutex<ExpanderRuntime> {
     EXPANDER_RUNTIME.get_or_init(|| {
         Mutex::new(ExpanderRuntime {
@@ -214,6 +747,35 @@ static KB_HOOK_ARMED: AtomicBool = AtomicBool::new(false);
 static KB_HOOK_STICKY: AtomicBool = AtomicBool::new(false);
 static KB_HOOK_MULTI_SELECT: AtomicBool = AtomicBool::new(false);
 static KB_HOOK_FROM_HOTKEY: AtomicBool = AtomicBool::new(false);
+static KB_HOOK_SEARCH_ACTIVE: AtomicBool = AtomicBool::new(false);
+// 256-bit lock-free bitmap of non-modifier VKs whose WM_KEYDOWN was swallowed by no-activate search,
+// so matching WM_KEYUP events are cleanly consumed without leaking stray KEYUPs into Explorer/IME.
+static KB_SEARCH_SWALLOWED_UP: [AtomicU64; 4] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
+const NOACT_MOD_CAPS: isize = 1 << 4;
+const NOACT_MOD_SEARCH: isize = 1 << 5;
+
+fn mark_search_swallowed_vk(vk: u16) {
+    if vk < 256 {
+        let word = (vk >> 6) as usize;
+        let bit = 1u64 << (vk & 63);
+        KB_SEARCH_SWALLOWED_UP[word].fetch_or(bit, Ordering::Relaxed);
+    }
+}
+
+fn take_search_swallowed_vk(vk: u16) -> bool {
+    if vk < 256 {
+        let word = (vk >> 6) as usize;
+        let bit = 1u64 << (vk & 63);
+        (KB_SEARCH_SWALLOWED_UP[word].fetch_and(!bit, Ordering::Relaxed) & bit) != 0
+    } else {
+        false
+    }
+}
 static WIN_V_HOOK_ARMED: AtomicBool = AtomicBool::new(false);
 static WIN_V_HELD: AtomicBool = AtomicBool::new(false);
 static WIN_V_SUPPRESS_START: AtomicBool = AtomicBool::new(false);
@@ -367,10 +929,17 @@ unsafe extern "system" fn low_level_mouse_proc(
             || msg == WM_NCLBUTTONDOWN
             || msg == WM_NCRBUTTONDOWN
         {
-            // Moving caret via mouse click resets Text Expander buffer so partial words never join into phantom triggers!
-            if msg == WM_LBUTTONDOWN && EXPANDER_ENABLED.load(Ordering::Relaxed) {
-                if let Ok(mut rt) = expander_runtime().try_lock() {
-                    rt.buffer.clear();
+            // Moving caret via mouse click resets Text Expander buffer and VV word-boundary guard!
+            if msg == WM_LBUTTONDOWN {
+                if EXPANDER_ENABLED.load(Ordering::Relaxed) {
+                    if let Ok(mut rt) = expander_runtime().try_lock() {
+                        rt.buffer.clear();
+                    }
+                }
+                if DOUBLE_TAP_MODE.load(Ordering::Relaxed) != 0 {
+                    if let Ok(mut dt) = double_tap_state().try_lock() {
+                        dt.reset_on_mouse_click();
+                    }
                 }
             }
             // While our own D2D popup menu is open (and possibly overhanging main_hwnd), NEVER post
@@ -554,8 +1123,8 @@ fn eval_noactivate_kb_capture(
         return false;
     }
     // While File Explorer / Desktop has an active inline file-rename Edit box and cursor is OUTSIDE CopyBox:
-    // NEVER steal typing/editing/focus-taking keys (F2, Ctrl+F, P, Ctrl+A, Delete, Ctrl+C, Ctrl+X, Ctrl+M)!
-    // Only allow pure keyboard pick/cancel (Esc, Up/Down, Enter, 1~9) if CopyBox was summoned by hotkey.
+    // NEVER steal typing/editing/focus-taking keys (F2, P, Ctrl+A, Delete, Ctrl+C, Ctrl+X, Ctrl+M)!
+    // Allow pure keyboard pick/cancel (Esc, Up/Down, Enter, 1~9) and focus-preserving Ctrl+F search if summoned by hotkey.
     if external_inline_edit && !cursor_inside && !multi_select {
         if !from_hotkey {
             return false;
@@ -563,7 +1132,8 @@ fn eval_noactivate_kb_capture(
         return (vk == VK_ESCAPE.0 && !ctrl && !alt && !shift && !win)
             || ((vk == VK_UP.0 || vk == VK_DOWN.0) && !ctrl && !alt && !win)
             || (vk == VK_RETURN.0 && !ctrl && !alt && !win)
-            || ((b'1' as u16..=b'9' as u16).contains(&vk) && !ctrl && !win);
+            || ((b'1' as u16..=b'9' as u16).contains(&vk) && !ctrl && !alt && !win)
+            || (vk == b'F' as u16 && ctrl && !alt && !shift && !win);
     }
     // F2 (opens CopyBox inline card editor & calls SetForegroundWindow!) MUST NEVER hijack File Explorer's
     // F2 rename shortcut when the mouse cursor is outside CopyBox!
@@ -572,15 +1142,118 @@ fn eval_noactivate_kb_capture(
     }
     (vk == VK_ESCAPE.0 && !ctrl && !alt && !shift && !win)
         || ((vk == VK_UP.0 || vk == VK_DOWN.0) && !ctrl && !alt && !win)
+        || ((vk == VK_PRIOR.0 || vk == VK_NEXT.0 || vk == VK_HOME.0 || vk == VK_END.0)
+            && !ctrl
+            && !alt
+            && !shift
+            && !win)
         || (vk == VK_RETURN.0 && !ctrl && !alt && !win)
-        || ((b'1' as u16..=b'9' as u16).contains(&vk) && !ctrl && !win)
+        || ((b'1' as u16..=b'9' as u16).contains(&vk) && !ctrl && !alt && !win)
         || (vk == b'F' as u16 && ctrl && !alt && !shift && !win)
         || (vk == b'A' as u16 && ctrl && !alt && !shift && !win)
         || (vk == VK_DELETE.0 && !ctrl && !alt && !win)
         || (vk == b'X' as u16 && ctrl && !alt && !shift && !win)
         || (vk == b'C' as u16 && ctrl && !alt && !shift && !win)
         || (vk == b'M' as u16 && ctrl && !alt && !shift && !win)
+        || (vk == b'Z' as u16 && ctrl && !alt && !shift && !win)
         || (vk == b'P' as u16 && !ctrl && !alt && !shift && !win)
+        || (vk == b'S' as u16 && !ctrl && !alt && !shift && !win)
+}
+
+/// Pure, side-effect-free US/ASCII virtual-key to character mapper for focus-preserving
+/// no-activate search (`WH_KEYBOARD_LL`). Supports Pinyin initials, English, digits,
+/// `@app`, `#tag`, `/regex/`, numpad keys, and exact `Shift ^ CapsLock` letter casing.
+fn vk_to_noactivate_search_char(vk: u16, shift: bool, caps_lock: bool) -> Option<char> {
+    match vk {
+        0x20 => Some(' '),
+        0x30 => Some(if shift { ')' } else { '0' }),
+        0x31 => Some(if shift { '!' } else { '1' }),
+        0x32 => Some(if shift { '@' } else { '2' }),
+        0x33 => Some(if shift { '#' } else { '3' }),
+        0x34 => Some(if shift { '$' } else { '4' }),
+        0x35 => Some(if shift { '%' } else { '5' }),
+        0x36 => Some(if shift { '^' } else { '6' }),
+        0x37 => Some(if shift { '&' } else { '7' }),
+        0x38 => Some(if shift { '*' } else { '8' }),
+        0x39 => Some(if shift { '(' } else { '9' }),
+        0x41..=0x5A => {
+            let base = if shift ^ caps_lock { b'A' } else { b'a' };
+            Some((base + (vk - 0x41) as u8) as char)
+        }
+        0x60..=0x69 => Some((b'0' + (vk - 0x60) as u8) as char),
+        0x6A => Some('*'),
+        0x6B => Some('+'),
+        0x6D => Some('-'),
+        0x6E => Some('.'),
+        0x6F => Some('/'),
+        0xBA => Some(if shift { ':' } else { ';' }),
+        0xBB => Some(if shift { '+' } else { '=' }),
+        0xBC => Some(if shift { '<' } else { ',' }),
+        0xBD => Some(if shift { '_' } else { '-' }),
+        0xBE => Some(if shift { '>' } else { '.' }),
+        0xBF => Some(if shift { '?' } else { '/' }),
+        0xC0 => Some(if shift { '~' } else { '`' }),
+        0xDB => Some(if shift { '{' } else { '[' }),
+        0xDC => Some(if shift { '|' } else { '\\' }),
+        0xDD => Some(if shift { '}' } else { ']' }),
+        0xDE => Some(if shift { '"' } else { '\'' }),
+        0xE2 => Some(if shift { '|' } else { '\\' }),
+        _ => None,
+    }
+}
+
+/// Pure decision gate for `WH_KEYBOARD_LL` while focus-preserving no-activate search is active
+/// (e.g. during Explorer `F2` inline rename or Excel/WPS AutoFilter popup).
+/// - NEVER intercepts modifier/lock keys, `Alt+*`, `Win+*`, `F1..F24`, or unrelated `Ctrl+*` combos,
+///   so global hotkeys (`Alt+V`, `Win+V`, `Ctrl+Alt+C/V`) and modifier releases stay 100% intact.
+/// - Captures printable search keys, editing keys (`Backspace/Delete/Left/Right/Home/End`),
+///   search clipboard shortcuts (`Ctrl+A/C/X/V/F`), list navigation (`Up/Down`), `Enter`/`Shift+Enter`,
+///   and `Esc`.
+fn eval_noactivate_search_key_capture(
+    vk: u16,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    win: bool,
+) -> bool {
+    if alt || win {
+        return false;
+    }
+    // Never capture pure modifier/lock keys or F1..F24 function keys
+    if matches!(
+        vk,
+        0x10..=0x14 | 0x5B..=0x5D | 0x70..=0x87 | 0x90..=0x91 | 0xA0..=0xA5
+    ) {
+        return false;
+    }
+    if ctrl {
+        return !shift
+            && matches!(
+                vk,
+                v if v == b'A' as u16
+                    || v == b'C' as u16
+                    || v == b'X' as u16
+                    || v == b'V' as u16
+                    || v == b'F' as u16
+            );
+    }
+    if vk == VK_ESCAPE.0 {
+        return !shift;
+    }
+    if vk == VK_UP.0 || vk == VK_DOWN.0 {
+        return !shift;
+    }
+    if vk == VK_RETURN.0
+        || vk == VK_BACK.0
+        || vk == VK_DELETE.0
+        || vk == VK_LEFT.0
+        || vk == VK_RIGHT.0
+        || vk == VK_HOME.0
+        || vk == VK_END.0
+    {
+        return true;
+    }
+    vk_to_noactivate_search_char(vk, shift, false).is_some()
 }
 
 unsafe extern "system" fn low_level_keyboard_proc(
@@ -612,6 +1285,35 @@ unsafe extern "system" fn low_level_keyboard_proc(
             }
         }
 
+        let vk = kb.vkCode as u16;
+        // Per-event lazy caches: eliminates 15-25 redundant GetAsyncKeyState / GetForegroundWindow syscalls per key!
+        let mut mods_cache: Option<(bool, bool, bool, bool)> = None;
+        let get_mods = |cache: &mut Option<(bool, bool, bool, bool)>| -> (bool, bool, bool, bool) {
+            if let Some(m) = *cache {
+                return m;
+            }
+            let ctrl = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+            let shift = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+            let alt = ((GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0)
+                || ((kb.flags.0 & LLKHF_ALTDOWN.0) != 0);
+            let win = ((GetAsyncKeyState(VK_LWIN.0 as i32) | GetAsyncKeyState(VK_RWIN.0 as i32))
+                as u16
+                & 0x8000)
+                != 0;
+            let m = (ctrl, alt, shift, win);
+            *cache = Some(m);
+            m
+        };
+        let mut fg_cache: Option<HWND> = None;
+        let get_fg = |cache: &mut Option<HWND>| -> HWND {
+            if let Some(h) = *cache {
+                return h;
+            }
+            let h = GetForegroundWindow();
+            *cache = Some(h);
+            h
+        };
+
         // Hold-Ctrl+Alt + rapid V-tap sequential paste catcher (fires ONLY when logical OS mods
         // were temporarily cleared by our own synthetic Ctrl+V while fingers are STILL holding mods!)
         if !injected
@@ -619,21 +1321,13 @@ unsafe extern "system" fn low_level_keyboard_proc(
             && QUEUE_NEXT_ACTIVE.load(Ordering::Relaxed)
         {
             let target_vk = QUEUE_NEXT_HK_VK.load(Ordering::Relaxed) as u16;
-            let vk = kb.vkCode as u16;
             if vk == target_vk {
                 let target_mods = QUEUE_NEXT_HK_MODS.load(Ordering::Relaxed);
                 let phys_mods = u32::from(PHYS_CTRL_DOWN.load(Ordering::Relaxed))
                     | (u32::from(PHYS_ALT_DOWN.load(Ordering::Relaxed)) << 1)
                     | (u32::from(PHYS_SHIFT_DOWN.load(Ordering::Relaxed)) << 2)
                     | (u32::from(PHYS_WIN_DOWN.load(Ordering::Relaxed)) << 3);
-                let os_ctrl = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
-                let os_shift = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
-                let os_alt = ((GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0)
-                    || ((kb.flags.0 & LLKHF_ALTDOWN.0) != 0);
-                let os_win = ((GetAsyncKeyState(VK_LWIN.0 as i32)
-                    | GetAsyncKeyState(VK_RWIN.0 as i32)) as u16
-                    & 0x8000)
-                    != 0;
+                let (os_ctrl, os_alt, os_shift, os_win) = get_mods(&mut mods_cache);
                 let os_mods = u32::from(os_ctrl)
                     | (u32::from(os_alt) << 1)
                     | (u32::from(os_shift) << 2)
@@ -650,6 +1344,7 @@ unsafe extern "system" fn low_level_keyboard_proc(
                     &QUEUE_NEXT_HOLD_SWALLOW_UP,
                 ) {
                     HoldQueueNextDecision::SwallowAndTrigger => {
+                        reset_double_tap_state_nonblocking();
                         let raw_hwnd = ACTIVE_KB_HOOK_HWND.load(Ordering::Relaxed);
                         if raw_hwnd != 0 {
                             let _ = PostMessageW(
@@ -662,6 +1357,7 @@ unsafe extern "system" fn low_level_keyboard_proc(
                         return LRESULT(1);
                     }
                     HoldQueueNextDecision::SwallowOnly => {
+                        reset_double_tap_state_nonblocking();
                         return LRESULT(1);
                     }
                     HoldQueueNextDecision::PassThrough => {}
@@ -671,19 +1367,10 @@ unsafe extern "system" fn low_level_keyboard_proc(
 
         // Track 2 of Scheme C: Optional Win + V takeover (works whether CopyBox has focus or not!)
         if !injected && WIN_V_HOOK_ARMED.load(Ordering::Relaxed) {
-            let vk = kb.vkCode as u16;
             if vk == b'V' as u16 || vk == VK_LWIN.0 || vk == VK_RWIN.0 {
                 let raw_hwnd = ACTIVE_KB_HOOK_HWND.load(Ordering::Relaxed);
                 if raw_hwnd != 0 {
-                    let ctrl = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
-                    let shift = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
-                    let alt = ((GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0)
-                        || ((kb.flags.0 & LLKHF_ALTDOWN.0) != 0);
-                    let win_down = ((GetAsyncKeyState(VK_LWIN.0 as i32)
-                        | GetAsyncKeyState(VK_RWIN.0 as i32))
-                        as u16
-                        & 0x8000)
-                        != 0;
+                    let (ctrl, alt, shift, win_down) = get_mods(&mut mods_cache);
                     match eval_win_v_hook_event(
                         msg,
                         vk,
@@ -696,11 +1383,13 @@ unsafe extern "system" fn low_level_keyboard_proc(
                         &WIN_V_SUPPRESS_START,
                     ) {
                         WinVAction::SwallowAndToggle => {
+                            reset_double_tap_state_nonblocking();
                             let hwnd = HWND(raw_hwnd as *mut _);
                             let _ = PostMessageW(hwnd, WM_APP_WIN_V_TOGGLE, WPARAM(0), LPARAM(0));
                             return LRESULT(1);
                         }
                         WinVAction::SwallowOnly => {
+                            reset_double_tap_state_nonblocking();
                             return LRESULT(1);
                         }
                         WinVAction::PassWithMaskKey => {
@@ -716,27 +1405,19 @@ unsafe extern "system" fn low_level_keyboard_proc(
         // RegisterHotKey failed because another app already claimed that combo.
         if !injected && MAIN_HK_HOOK_ARMED.load(Ordering::Relaxed) {
             let target_vk = MAIN_HK_VK.load(Ordering::Relaxed) as u16;
-            let vk = kb.vkCode as u16;
             if target_vk != 0 && vk == target_vk {
                 let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
                 let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
                 let raw_hwnd = ACTIVE_KB_HOOK_HWND.load(Ordering::Relaxed);
                 if raw_hwnd != 0 {
                     if is_down {
-                        let ctrl = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
-                        let shift = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
-                        let alt = ((GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0)
-                            || ((kb.flags.0 & LLKHF_ALTDOWN.0) != 0);
-                        let win_down = ((GetAsyncKeyState(VK_LWIN.0 as i32)
-                            | GetAsyncKeyState(VK_RWIN.0 as i32))
-                            as u16
-                            & 0x8000)
-                            != 0;
+                        let (ctrl, alt, shift, win_down) = get_mods(&mut mods_cache);
                         let cur_mods = u32::from(ctrl)
                             | (u32::from(alt) << 1)
                             | (u32::from(shift) << 2)
                             | (u32::from(win_down) << 3);
                         if cur_mods == MAIN_HK_MODS.load(Ordering::Relaxed) {
+                            reset_double_tap_state_nonblocking();
                             if !MAIN_HK_HELD.swap(true, Ordering::SeqCst) {
                                 let hwnd = HWND(raw_hwnd as *mut _);
                                 let _ = PostMessageW(
@@ -749,6 +1430,7 @@ unsafe extern "system" fn low_level_keyboard_proc(
                             return LRESULT(1);
                         }
                     } else if is_up && MAIN_HK_HELD.swap(false, Ordering::SeqCst) {
+                        reset_double_tap_state_nonblocking();
                         return LRESULT(1);
                     }
                 }
@@ -756,6 +1438,7 @@ unsafe extern "system" fn low_level_keyboard_proc(
                 && (msg == WM_KEYUP || msg == WM_SYSKEYUP)
             {
                 if MAIN_HK_HELD.swap(false, Ordering::SeqCst) {
+                    reset_double_tap_state_nonblocking();
                     send_win_menu_mask_key();
                 }
             }
@@ -767,7 +1450,6 @@ unsafe extern "system" fn low_level_keyboard_proc(
         if !injected && REG_ALT_MASK_ARMED.load(Ordering::Relaxed) {
             let target_vk = REG_ALT_MASK_VK.load(Ordering::Relaxed) as u16;
             let target_mods = REG_ALT_MASK_MODS.load(Ordering::Relaxed);
-            let vk = kb.vkCode as u16;
             let is_mod_up = (msg == WM_KEYUP || msg == WM_SYSKEYUP)
                 && (vk == VK_MENU.0
                     || vk == VK_LMENU.0
@@ -776,15 +1458,7 @@ unsafe extern "system" fn low_level_keyboard_proc(
                     || vk == VK_RWIN.0);
             if vk == target_vk || is_mod_up {
                 let cur_mods = if vk == target_vk && (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) {
-                    let ctrl = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
-                    let shift = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
-                    let alt = ((GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0)
-                        || ((kb.flags.0 & LLKHF_ALTDOWN.0) != 0);
-                    let win_down = ((GetAsyncKeyState(VK_LWIN.0 as i32)
-                        | GetAsyncKeyState(VK_RWIN.0 as i32))
-                        as u16
-                        & 0x8000)
-                        != 0;
+                    let (ctrl, alt, shift, win_down) = get_mods(&mut mods_cache);
                     u32::from(ctrl)
                         | (u32::from(alt) << 1)
                         | (u32::from(shift) << 2)
@@ -806,14 +1480,110 @@ unsafe extern "system" fn low_level_keyboard_proc(
             }
         }
 
+        // v5.1.1 Double-Tap Wakeup (VV mode / Double-Ctrl / Double-Alt) — STRICTLY ZERO cross-process RPC inside WH_KEYBOARD_LL!
+        let dt_mode_u8 = DOUBLE_TAP_MODE.load(Ordering::Relaxed);
+        if !injected
+            && dt_mode_u8 != 0
+            && !DOUBLE_TAP_DND_MANUAL.load(Ordering::Relaxed)
+            && !popup_menu::is_active()
+        {
+            let raw_hwnd = ACTIVE_KB_HOOK_HWND.load(Ordering::Relaxed);
+            if raw_hwnd != 0 {
+                let dt_mode = DoubleTapWakeMode::from_u8(dt_mode_u8);
+                let (ctrl, alt, shift, win) = get_mods(&mut mods_cache);
+                let hwnd = HWND(raw_hwnd as *mut _);
+                let fg = get_fg(&mut fg_cache);
+                let (copybox_visible, caps_lock) = if dt_mode == DoubleTapWakeMode::DoubleV {
+                    let vis = !DOUBLE_TAP_HIDING_ANIM.load(Ordering::Relaxed)
+                        && IsWindowVisible(hwnd).as_bool()
+                        && !IsIconic(hwnd).as_bool()
+                        && is_window_above_foreground(hwnd);
+                    let caps = (GetKeyState(VK_CAPITAL.0 as i32) & 1) != 0;
+                    (vis, caps)
+                } else {
+                    (false, false)
+                };
+                let interval_ms = DOUBLE_TAP_INTERVAL_MS.load(Ordering::Relaxed) as u64;
+                let now_ms = double_tap_now_ms();
+                let decision = if let Ok(mut st) = double_tap_state().try_lock() {
+                    st.feed_key(
+                        dt_mode,
+                        interval_ms,
+                        msg,
+                        vk,
+                        ctrl,
+                        alt,
+                        shift,
+                        win,
+                        caps_lock,
+                        fg.0 as isize,
+                        copybox_visible,
+                        now_ms,
+                    )
+                } else {
+                    DoubleTapDecision::PassThrough
+                };
+                match decision {
+                    DoubleTapDecision::PrecheckVv => {
+                        let _ = PostMessageW(
+                            hwnd,
+                            WM_APP_DOUBLE_TAP_PRECHECK,
+                            WPARAM(0),
+                            LPARAM(fg.0 as isize),
+                        );
+                    }
+                    DoubleTapDecision::TriggerSwallow => {
+                        // O(1) lock-free lookup of async precheck (fullscreen game / password manager / modal dialog)
+                        let blocked_by_precheck = DOUBLE_TAP_PRECHECK_HWND.load(Ordering::Relaxed)
+                            == fg.0 as isize
+                            && DOUBLE_TAP_PRECHECK_BLOCKED.load(Ordering::Relaxed);
+                        if blocked_by_precheck {
+                            if let Ok(mut st) = double_tap_state().try_lock() {
+                                st.cancel_vv_swallow();
+                            }
+                        } else {
+                            let _ = PostMessageW(
+                                hwnd,
+                                WM_APP_DOUBLE_TAP_WAKE,
+                                WPARAM(dt_mode_u8 as usize),
+                                LPARAM(fg.0 as isize),
+                            );
+                            return LRESULT(1);
+                        }
+                    }
+                    DoubleTapDecision::SwallowOnly => {
+                        return LRESULT(1);
+                    }
+                    DoubleTapDecision::MaskAlt => {
+                        // Inject 0xE8 while 2nd Alt is physically DOWN (BEFORE Alt release!) to suppress menu focus
+                        send_win_menu_mask_key();
+                    }
+                    DoubleTapDecision::TriggerPass => {
+                        let _ = PostMessageW(
+                            hwnd,
+                            WM_APP_DOUBLE_TAP_WAKE,
+                            WPARAM(dt_mode_u8 as usize),
+                            LPARAM(fg.0 as isize),
+                        );
+                    }
+                    DoubleTapDecision::PassThrough => {}
+                }
+            }
+        }
+
+        if !injected && (msg == WM_KEYUP || msg == WM_SYSKEYUP) {
+            if take_search_swallowed_vk(vk) {
+                return LRESULT(1);
+            }
+        }
+
         if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
             // If a CopyBox D2D popup menu is open while an elevated window holds foreground lock,
             // forward menu navigation keys directly to the popup so Esc / Arrows / Enter ALWAYS work!
             if !injected {
                 if let Some(popup_hwnd) = popup_menu::active_root_hwnd() {
-                    let fg = GetForegroundWindow();
+                    let fg = get_fg(&mut fg_cache);
                     if fg != popup_hwnd {
-                        let vk = kb.vkCode as u16;
                         if matches!(
                             vk,
                             v if v == VK_ESCAPE.0
@@ -845,64 +1615,81 @@ unsafe extern "system" fn low_level_keyboard_proc(
                     // belongs to ANOTHER process (when CopyBox or its own modal dialog is foreground,
                     // native WM_KEYDOWN handles everything cleanly!).
                     if IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() {
-                        let fg = GetForegroundWindow();
+                        let fg = get_fg(&mut fg_cache);
                         let mut fg_pid = 0u32;
                         if !fg.0.is_null() {
                             GetWindowThreadProcessId(fg, Some(&mut fg_pid));
                         }
                         if fg_pid != GetCurrentProcessId() {
-                            let vk = kb.vkCode as u16;
-                            let ctrl = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
-                            let shift = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
-                            let alt = ((GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0)
-                                || ((kb.flags.0 & LLKHF_ALTDOWN.0) != 0);
-                            let win = ((GetAsyncKeyState(VK_LWIN.0 as i32)
-                                | GetAsyncKeyState(VK_RWIN.0 as i32))
-                                as u16
-                                & 0x8000)
-                                != 0;
+                            let (ctrl, alt, shift, win) = get_mods(&mut mods_cache);
 
-                            let sticky = KB_HOOK_STICKY.load(Ordering::Relaxed);
-                            let multi = KB_HOOK_MULTI_SELECT.load(Ordering::Relaxed);
-                            let from_hotkey = KB_HOOK_FROM_HOTKEY.load(Ordering::Relaxed);
-                            let cursor_inside = get_cursor_pos()
-                                .zip(get_window_rect(hwnd))
-                                .map(|(pt, wr)| {
-                                    pt.x >= wr.left
-                                        && pt.x <= wr.right
-                                        && pt.y >= wr.top
-                                        && pt.y <= wr.bottom
-                                })
-                                .unwrap_or(false);
-                            let external_inline_edit = if !cursor_inside && !multi {
-                                is_foreground_explorer_inline_rename(fg)
+                            if KB_HOOK_SEARCH_ACTIVE.load(Ordering::Relaxed) {
+                                if eval_noactivate_search_key_capture(vk, ctrl, alt, shift, win) {
+                                    let caps = (GetKeyState(VK_CAPITAL.0 as i32) & 1) != 0;
+                                    mark_search_swallowed_vk(vk);
+                                    let mods: isize = (isize::from(ctrl))
+                                        | (isize::from(alt) << 1)
+                                        | (isize::from(shift) << 2)
+                                        | (isize::from(win) << 3)
+                                        | (if caps { NOACT_MOD_CAPS } else { 0 })
+                                        | NOACT_MOD_SEARCH;
+                                    let _ = PostMessageW(
+                                        hwnd,
+                                        WM_APP_NOACT_KEY,
+                                        WPARAM(vk as usize),
+                                        LPARAM(mods),
+                                    );
+                                    return LRESULT(1);
+                                }
                             } else {
-                                false
-                            };
+                                let sticky = KB_HOOK_STICKY.load(Ordering::Relaxed);
+                                let multi = KB_HOOK_MULTI_SELECT.load(Ordering::Relaxed);
+                                let from_hotkey = KB_HOOK_FROM_HOTKEY.load(Ordering::Relaxed);
+                                let cursor_inside = get_cursor_pos()
+                                    .zip(get_window_rect(hwnd))
+                                    .map(|(pt, wr)| {
+                                        pt.x >= wr.left
+                                            && pt.x <= wr.right
+                                            && pt.y >= wr.top
+                                            && pt.y <= wr.bottom
+                                    })
+                                    .unwrap_or(false);
+                                // Fast-path short-circuit: when pinned/sticky with cursor outside & no multi-select,
+                                // skip Explorer GUIThreadInfo probing completely!
+                                let skip_sticky = sticky && !cursor_inside && !multi;
+                                let external_inline_edit = if !skip_sticky && !cursor_inside && !multi {
+                                    is_foreground_explorer_inline_rename(fg)
+                                } else {
+                                    false
+                                };
 
-                            if eval_noactivate_kb_capture(
-                                vk,
-                                ctrl,
-                                alt,
-                                shift,
-                                win,
-                                sticky,
-                                cursor_inside,
-                                multi,
-                                external_inline_edit,
-                                from_hotkey,
-                            ) {
-                                let mods: isize = (isize::from(ctrl))
-                                    | (isize::from(alt) << 1)
-                                    | (isize::from(shift) << 2)
-                                    | (isize::from(win) << 3);
-                                let _ = PostMessageW(
-                                    hwnd,
-                                    WM_APP_NOACT_KEY,
-                                    WPARAM(vk as usize),
-                                    LPARAM(mods),
-                                );
-                                return LRESULT(1);
+                                if !skip_sticky
+                                    && eval_noactivate_kb_capture(
+                                        vk,
+                                        ctrl,
+                                        alt,
+                                        shift,
+                                        win,
+                                        sticky,
+                                        cursor_inside,
+                                        multi,
+                                        external_inline_edit,
+                                        from_hotkey,
+                                    )
+                                {
+                                    mark_search_swallowed_vk(vk);
+                                    let mods: isize = (isize::from(ctrl))
+                                        | (isize::from(alt) << 1)
+                                        | (isize::from(shift) << 2)
+                                        | (isize::from(win) << 3);
+                                    let _ = PostMessageW(
+                                        hwnd,
+                                        WM_APP_NOACT_KEY,
+                                        WPARAM(vk as usize),
+                                        LPARAM(mods),
+                                    );
+                                    return LRESULT(1);
+                                }
                             }
                         }
                     }
@@ -913,21 +1700,13 @@ unsafe extern "system" fn low_level_keyboard_proc(
             if !injected && EXPANDER_ENABLED.load(Ordering::Relaxed) {
                 let raw_hwnd = ACTIVE_KB_HOOK_HWND.load(Ordering::Relaxed);
                 if raw_hwnd != 0 {
-                    let fg = GetForegroundWindow();
+                    let fg = get_fg(&mut fg_cache);
                     let mut fg_pid = 0u32;
                     if !fg.0.is_null() {
                         GetWindowThreadProcessId(fg, Some(&mut fg_pid));
                     }
                     if fg_pid != 0 && fg_pid != GetCurrentProcessId() {
-                        let vk = kb.vkCode as u16;
-                        let ctrl = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
-                        let alt = ((GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0)
-                            || ((kb.flags.0 & LLKHF_ALTDOWN.0) != 0);
-                        let win = ((GetAsyncKeyState(VK_LWIN.0 as i32)
-                            | GetAsyncKeyState(VK_RWIN.0 as i32))
-                            as u16
-                            & 0x8000)
-                            != 0;
+                        let (ctrl, alt, shift, win) = get_mods(&mut mods_cache);
                         if let Ok(mut rt) = expander_runtime().try_lock() {
                             let ExpanderRuntime {
                                 prefix,
@@ -938,8 +1717,6 @@ unsafe extern "system" fn low_level_keyboard_proc(
                             if ctrl || alt || win {
                                 buffer.clear();
                             } else {
-                                let shift =
-                                    (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
                                 let key = vk_to_expander_key(vk as u32, shift);
                                 if key != ExpanderKey::Ignore {
                                     if let Some(trig) = buffer.feed_key(key, prefix, aliases) {
@@ -967,6 +1744,53 @@ fn is_window_above_foreground(hwnd: HWND) -> bool {
         if fg.0.is_null() || fg == hwnd {
             return true;
         }
+        // When the Taskbar, a minimized window, or a WS_EX_TOPMOST utility window (e.g. pinned card
+        // or always-on-top Task Manager) holds focus, comparing against `fg` via GW_HWNDPREV would
+        // falsely claim our non-topmost Centered window is buried beneath it. Instead, check whether
+        // any visible non-topmost normal app window actually sits above and overlaps `hwnd`!
+        let fg_is_topmost = (GetWindowLongPtrW(fg, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0;
+        if is_taskbar_window(fg) || IsIconic(fg).as_bool() || fg_is_topmost {
+            let Some(my_rect) = get_window_rect(hwnd) else {
+                return true;
+            };
+            let self_pid = GetCurrentProcessId();
+            let mut cur = GetWindow(hwnd, GW_HWNDPREV).unwrap_or_default();
+            let mut steps = 0u32;
+            while !cur.0.is_null() && steps < 512 {
+                if IsWindowVisible(cur).as_bool() && !IsIconic(cur).as_bool() {
+                    let ex = GetWindowLongPtrW(cur, GWL_EXSTYLE) as u32;
+                    let is_topmost_or_tool = (ex & (WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0)) != 0;
+                    if !is_topmost_or_tool && !is_taskbar_window(cur) {
+                        let mut pid = 0u32;
+                        GetWindowThreadProcessId(cur, Some(&mut pid));
+                        if pid != 0 && pid != self_pid {
+                            let mut cloaked = 0u32;
+                            let _ = DwmGetWindowAttribute(
+                                cur,
+                                DWMWA_CLOAKED,
+                                (&mut cloaked as *mut u32).cast(),
+                                std::mem::size_of::<u32>() as u32,
+                            );
+                            if cloaked == 0 {
+                                if let Some(r) = get_window_rect(cur) {
+                                    let non_empty = (r.right - r.left) >= 40 && (r.bottom - r.top) >= 40;
+                                    let overlaps = r.left < my_rect.right
+                                        && r.right > my_rect.left
+                                        && r.top < my_rect.bottom
+                                        && r.bottom > my_rect.top;
+                                    if non_empty && overlaps {
+                                        return false;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                cur = GetWindow(cur, GW_HWNDPREV).unwrap_or_default();
+                steps += 1;
+            }
+            return true;
+        }
         let mut cur = GetWindow(fg, GW_HWNDPREV).unwrap_or_default();
         let mut steps = 0u32;
         while !cur.0.is_null() && steps < 2048 {
@@ -978,6 +1802,27 @@ fn is_window_above_foreground(hwnd: HWND) -> bool {
         }
         false
     }
+}
+
+/// Pure decision helper for Centered mode's foreground-change watcher:
+/// returns `true` when the user switched foreground to a DIFFERENT non-taskbar external app
+/// (e.g. opened File Explorer via Taskbar / Win+E, Alt+Tab, or clicked an elevated UIPI app)
+/// so CopyBox auto-minimizes cleanly onto the Taskbar instead of lingering behind the new window.
+fn eval_centered_fg_switch_should_dismiss(
+    initial_fg: isize,
+    current_fg: isize,
+    self_hwnd: isize,
+    current_fg_is_taskbar: bool,
+    current_fg_is_self_pid: bool,
+) -> bool {
+    if current_fg == 0 || current_fg == self_hwnd || current_fg_is_self_pid || current_fg_is_taskbar
+    {
+        return false;
+    }
+    if initial_fg == 0 || initial_fg == self_hwnd {
+        return true;
+    }
+    current_fg != initial_fg
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1103,6 +1948,7 @@ const TIMER_HUD_HIDE: usize = 13;
 const TIMER_UNDO_EXPIRE: usize = 14;
 const TIMER_BURN_CHECK: usize = 15;
 const TIMER_TRAY_RETRY: usize = 16;
+const TIMER_DEEP_IDLE_RECLAIM: usize = 17;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HostWindowMode {
@@ -1129,6 +1975,33 @@ struct ActiveResize {
     pending_rect: Option<RECT>,
     last_paint: Instant,
     uipi_no_async_key: bool,
+    scale_ui: bool,
+    start_font_pct: i32,
+    start_scale_mode: UiScaleMode,
+}
+
+/// Computes the updated UI/font scale percentage (`85..=140`) when `resize_scales_ui` is enabled
+/// and the user drags a window border or corner from `start_rect` to `cur_rect`.
+fn compute_border_resize_scale_pct(
+    edge: u32,
+    start_rect: RECT,
+    cur_rect: RECT,
+    start_pct: i32,
+) -> i32 {
+    let sw = (start_rect.right - start_rect.left).max(1) as f32;
+    let sh = (start_rect.bottom - start_rect.top).max(1) as f32;
+    let cw = (cur_rect.right - cur_rect.left).max(1) as f32;
+    let ch = (cur_rect.bottom - cur_rect.top).max(1) as f32;
+    let rw = cw / sw;
+    let rh = ch / sh;
+    let ratio = match edge {
+        HTLEFT | HTRIGHT => rw,
+        HTTOP | HTBOTTOM => rh,
+        HTTOPLEFT | HTTOPRIGHT | HTBOTTOMLEFT | HTBOTTOMRIGHT => (rw * rh).sqrt(),
+        _ => (rw * rh).sqrt(),
+    };
+    let base = start_pct.clamp(85, 140) as f32;
+    (base * ratio).round().clamp(85.0, 140.0) as i32
 }
 
 #[derive(Clone, Copy)]
@@ -1312,14 +2185,16 @@ impl CachedCursors {
 
 /// Computes Sidebar `(y, height)` within `work_rect` so both geometry layout and edge-wake
 /// vertical hit-band stay 100% consistent (prevents waking outside a <100% height drawer).
-fn compute_sidebar_vertical_span(
+fn compute_sidebar_vertical_span_dpi(
     work_rect: RECT,
     height_percent: i32,
     vertical_align: &str,
+    dpi_scale: f32,
 ) -> (i32, i32) {
-    let work_h = (work_rect.bottom - work_rect.top).max(400);
+    let work_h = (work_rect.bottom - work_rect.top).max(240);
     let pct = height_percent.clamp(45, 100);
-    let h = ((work_h as f32 * pct as f32 / 100.0).round() as i32).clamp(320, work_h);
+    let min_h = ((320.0 * dpi_scale.max(0.85)).round() as i32).min(work_h);
+    let h = ((work_h as f32 * pct as f32 / 100.0).round() as i32).clamp(min_h, work_h);
     let y = if vertical_align.eq_ignore_ascii_case("Top") {
         work_rect.top
     } else if vertical_align.eq_ignore_ascii_case("Bottom") {
@@ -1328,6 +2203,15 @@ fn compute_sidebar_vertical_span(
         work_rect.top + (work_h - h) / 2
     };
     (y, h)
+}
+
+#[cfg(test)]
+fn compute_sidebar_vertical_span(
+    work_rect: RECT,
+    height_percent: i32,
+    vertical_align: &str,
+) -> (i32, i32) {
+    compute_sidebar_vertical_span_dpi(work_rect, height_percent, vertical_align, 1.0)
 }
 
 /// Hysteresis gate for Sidebar screen-edge re-arming after a hide.
@@ -1376,18 +2260,14 @@ fn is_taskbar_window(hwnd: HWND) -> bool {
     if hwnd.0.is_null() {
         return false;
     }
-    unsafe {
-        let mut buf = [0u16; 64];
-        let len = GetClassNameW(hwnd, &mut buf) as usize;
-        if len == 0 {
-            return false;
-        }
-        let cls = String::from_utf16_lossy(&buf[..len]);
-        cls.eq_ignore_ascii_case("Shell_TrayWnd")
+    let mut stack_buf = [0u8; 128];
+    if let Some(cls) = get_window_class_ascii_stack(hwnd, &mut stack_buf) {
+        return cls.eq_ignore_ascii_case("Shell_TrayWnd")
             || cls.eq_ignore_ascii_case("Shell_SecondaryTrayWnd")
             || cls.eq_ignore_ascii_case("NotifyIconOverflowWindow")
-            || cls.eq_ignore_ascii_case("TopLevelWindowForOverflowXamlIsland")
+            || cls.eq_ignore_ascii_case("TopLevelWindowForOverflowXamlIsland");
     }
+    false
 }
 
 /// Pure tray-icon visibility policy (#25):
@@ -1426,12 +2306,20 @@ struct WindowHost {
 
     visible: bool,
     in_modal_dialog: bool,
+    suppress_wm_size_paint: bool,
+    pending_icon_repaint: bool,
     sizemove_start_rect: Option<RECT>,
+    sizemove_start_font_pct: Option<i32>,
+    sizemove_start_scale_mode: Option<UiScaleMode>,
     active_resize: Option<ActiveResize>,
     active_window_move: Option<ActiveWindowMove>,
     active_scrollbar: Option<ActiveScrollbarDrag>,
     drag_restore_fg: Option<HWND>,
+    monitor_dpi_scale: f32,
     dpi_scale: f32,
+    slider_drag_px_track: Option<(f32, f32)>,
+    slider_drag_uipi: bool,
+    slider_drag_start_font_pct: Option<i32>,
     cursors: CachedCursors,
     hover_hand_cursor: bool,
     hover_ibeam_cursor: bool,
@@ -1449,6 +2337,7 @@ struct WindowHost {
     pending_multi_toggle: Option<usize>,
     pending_single_click_paste: Option<usize>,
     pending_dblclk_paste: Option<usize>,
+    pending_vv_erase: Option<(HWND, Instant)>,
     edge_hover_started_at: Option<(bool, Instant)>,
     suppress_edge_wake_until_exit: bool,
     outside_hover_ticks: u8,
@@ -1464,6 +2353,8 @@ struct WindowHost {
     db_dirty: bool,
     chrome_dirty: bool,
     shown_at: Instant,
+    centered_open_fg: HWND,
+    centered_was_minimized: bool,
     prev_mouse_down: bool,
     mouse_hook: Option<HHOOK>,
     kb_hook: Option<HHOOK>,
@@ -1508,16 +2399,85 @@ impl WindowHost {
         self.window_mode() == HostWindowMode::Cursor
     }
 
+    fn uses_minimal_layout(&self) -> bool {
+        self.state.settings_mgr.settings.uses_minimal_layout()
+    }
+
+    fn sync_effective_dpi_scale(&mut self) {
+        let zoom = self.state.settings_mgr.settings.effective_ui_zoom();
+        self.dpi_scale = (self.monitor_dpi_scale.max(1.0) * zoom).max(0.85);
+    }
+
+    fn compute_wide_cols_for_render_dip(&self, render_dip_w: f32) -> Option<usize> {
+        if !self.uses_wide_layout() {
+            return None;
+        }
+        let is_single_line = self.state.settings_mgr.settings.is_single_line_mode();
+        Some(if is_single_line {
+            if render_dip_w < 680.0 {
+                1
+            } else if render_dip_w >= 1100.0 {
+                3
+            } else {
+                2
+            }
+        } else if render_dip_w < 540.0 {
+            1
+        } else if render_dip_w >= 960.0 {
+            3
+        } else {
+            2
+        })
+    }
+
+    fn sync_border_resize_ui_scale(&mut self, rz: ActiveResize, next: RECT) -> Option<i32> {
+        if !rz.scale_ui {
+            return None;
+        }
+        let next_pct =
+            compute_border_resize_scale_pct(rz.edge, rz.start_rect, next, rz.start_font_pct);
+        let target_mode = if rz.start_scale_mode == UiScaleMode::UiOnly {
+            UiScaleMode::UiOnly
+        } else {
+            UiScaleMode::UiAndText
+        };
+        let s = &mut self.state.settings_mgr.settings;
+        if s.font_size_percent != next_pct || s.effective_scale_mode() != target_mode {
+            s.font_size_percent = next_pct;
+            s.set_scale_mode(target_mode);
+            self.sync_effective_dpi_scale();
+            if let Some(ref mut gfx) = self.gfx {
+                gfx.apply_scale_mode(next_pct, target_mode);
+            }
+            if let Some(ref rt) = self.rt {
+                let d = 96.0 * self.dpi_scale;
+                unsafe {
+                    rt.SetDpi(d, d);
+                }
+            }
+            self.state.sidebar_layout_ver = 0;
+            self.state.wide_layout_ver = 0;
+            self.state.invalidate_minimal_layout();
+        }
+        Some(next_pct)
+    }
+
     fn uses_compact_layout(&self) -> bool {
         self.state.settings_mgr.settings.uses_compact_layout()
     }
 
     fn uses_wide_layout(&self) -> bool {
-        self.state.settings_mgr.settings.uses_wide_layout()
+        !self.uses_minimal_layout() && self.state.settings_mgr.settings.uses_wide_layout()
     }
 
     /// Min/max resize DIP bounds `(min_w, max_w, min_h, max_h)` for the active mode & style.
     fn resize_dip_limits(&self) -> (i32, i32, i32, i32) {
+        if self.uses_minimal_layout() {
+            return match self.window_mode() {
+                HostWindowMode::Sidebar => (300, 560, 320, 4000),
+                HostWindowMode::Centered | HostWindowMode::Cursor => (300, 560, 360, 980),
+            };
+        }
         match self.window_mode() {
             HostWindowMode::Sidebar => (320, 560, 320, 4000),
             HostWindowMode::Centered => (420, 1400, 380, 1050),
@@ -1566,6 +2526,8 @@ impl WindowHost {
 
         self.window_anim = None;
         stop_vsync_anim_pacer(self.hwnd);
+        self.state.picking_cursor_return_settings = false;
+        self.cancel_pick_cursor_custom_pos();
 
         // Release render targets so bitmaps are cleanly created for the active surface pipeline
         self.thumbs.clear();
@@ -1654,13 +2616,9 @@ impl WindowHost {
             self.apply_visual_chrome();
             self.sync_edge_poll_timer();
 
-            if want_mode == HostWindowMode::Centered {
+            if want_mode == HostWindowMode::Centered && !keep_visible {
                 let _ = KillTimer(self.hwnd, TIMER_CLICK_OUTSIDE);
-                if self.state.settings_mgr.settings.hide_on_deactivate && keep_visible {
-                    self.install_outside_mouse_hook();
-                } else {
-                    self.uninstall_outside_mouse_hook();
-                }
+                self.uninstall_outside_mouse_hook();
             }
 
             if keep_visible {
@@ -1669,18 +2627,18 @@ impl WindowHost {
                 let exact_sz = Some((w.max(1) as u32, h.max(1) as u32));
                 match want_mode {
                     HostWindowMode::Centered => {
+                        self.centered_was_minimized = false;
+                        let fg = GetForegroundWindow();
+                        self.centered_open_fg = if !fg.0.is_null() && !is_taskbar_window(fg) {
+                            fg
+                        } else {
+                            HWND::default()
+                        };
                         self.paint_with_opts(exact_pos, exact_sz, 255, false);
                         let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
-                        let _ = SetWindowPos(
-                            self.hwnd,
-                            HWND_TOP,
-                            tx,
-                            y,
-                            w,
-                            h,
-                            SWP_NOACTIVATE,
-                        );
+                        self.raise_centered_above_foreground(tx, y, w, h);
                         let _ = ValidateRect(self.hwnd, None);
+                        self.sync_centered_dismiss_guards();
                     }
                     HostWindowMode::Cursor => {
                         self.paint_with_opts(exact_pos, exact_sz, 255, false);
@@ -1813,19 +2771,33 @@ impl WindowHost {
     fn sync_pin_window_theme(&self) {
         let s = &self.state.settings_mgr.settings;
         let spec = get_spec_with_system(&s.theme_mode, self.state.system_is_light_theme);
-        refresh_all_pin_window_themes(spec, s.font_size_percent, self.state.lang());
+        refresh_all_pin_window_themes(
+            spec,
+            s.font_size_percent,
+            s.effective_scale_mode(),
+            self.state.lang(),
+        );
     }
 
     fn pin_card_to_screen(&mut self, item: &ClipboardItem) -> bool {
         if item.is_file() {
             return false;
         }
+        // Only resolve full DB content for moderately sized truncated cards so pinning a massive
+        // legacy Excel row never duplicates tens of megabytes into a floating pin window.
+        let resolved = if item.content_truncated && item.char_count <= 262_144 {
+            self.resolve_full_item(item)
+        } else {
+            std::borrow::Cow::Borrowed(item)
+        };
+        let item = resolved.as_ref();
         let s = &self.state.settings_mgr.settings;
         let spec = get_spec_with_system(&s.theme_mode, self.state.system_is_light_theme);
         let lang = self.state.lang().to_string();
         let is_masked = s.auto_mask_sensitive_data && !self.state.revealed_masks.contains(&item.id);
         let Some(pin_spec) =
             build_pin_spec_from_card(item, is_masked, spec, &lang, s.font_size_percent)
+                .map(|p| p.with_scale_mode(s.effective_scale_mode()))
         else {
             return false;
         };
@@ -1854,6 +2826,7 @@ impl WindowHost {
         };
         let Some(pin_spec) =
             build_pin_spec_from_snippet(snip, expanded, spec, &lang, s.font_size_percent)
+                .map(|p| p.with_scale_mode(s.effective_scale_mode()))
         else {
             return false;
         };
@@ -1884,6 +2857,10 @@ impl WindowHost {
         QUEUE_NEXT_HK_MODS.store(0, Ordering::SeqCst);
         QUEUE_NEXT_HK_VK.store(0, Ordering::SeqCst);
         QUEUE_NEXT_HOLD_SWALLOW_UP.store(false, Ordering::SeqCst);
+        DOUBLE_TAP_MODE.store(0, Ordering::SeqCst);
+        if let Ok(mut dt) = double_tap_state().lock() {
+            dt.reset();
+        }
         for i in 0..HotkeyAction::ALL_GLOBAL.len() {
             unregister_hotkey(self.hwnd, BUILTIN_GLOBAL_HOTKEY_BASE + i as i32);
         }
@@ -1972,20 +2949,48 @@ impl WindowHost {
                 WIN_V_HOOK_ARMED.store(true, Ordering::SeqCst);
             }
         }
+        self.sync_double_tap_config();
         self.sync_kb_hook();
         self.sync_tray_icon_visibility(false);
         self.update_tray_tooltip();
+    }
+
+    fn sync_double_tap_config(&mut self) {
+        let s = &self.state.settings_mgr.settings;
+        let mode = if self.state.recording_hotkey.is_some() {
+            DoubleTapWakeMode::Off
+        } else {
+            s.effective_double_tap_wake_mode()
+        };
+        let prev = DOUBLE_TAP_MODE.swap(mode.as_u8(), Ordering::SeqCst);
+        DOUBLE_TAP_INTERVAL_MS.store(s.effective_double_tap_interval_ms() as u32, Ordering::SeqCst);
+        DOUBLE_TAP_DND_FULLSCREEN.store(s.enable_fullscreen_dnd, Ordering::SeqCst);
+        DOUBLE_TAP_DND_MANUAL.store(s.is_manual_dnd_mode, Ordering::SeqCst);
+        if prev != mode.as_u8() || mode == DoubleTapWakeMode::Off {
+            if let Ok(mut dt) = double_tap_state().lock() {
+                dt.reset();
+            }
+        }
     }
 
     fn has_active_wake_path(&self) -> bool {
         let hook_live = self.kb_hook.is_some();
         let main_hook_live = hook_live && MAIN_HK_HOOK_ARMED.load(Ordering::Relaxed);
         let win_v_hook_live = hook_live && WIN_V_HOOK_ARMED.load(Ordering::Relaxed);
+        let double_tap_hook_live = hook_live
+            && DOUBLE_TAP_MODE.load(Ordering::Relaxed) != 0
+            && !DOUBLE_TAP_DND_MANUAL.load(Ordering::Relaxed);
         self.main_hotkey_via_reg
             || self.win_v_via_reg
             || main_hook_live
             || win_v_hook_live
+            || double_tap_hook_live
             || self.is_sidebar_mode()
+    }
+
+    /// True ONLY when CopyBox is genuinely visible on screen (not hidden and not minimized to taskbar).
+    fn is_effectively_visible(&self) -> bool {
+        self.visible && unsafe { IsWindowVisible(self.hwnd).as_bool() && !IsIconic(self.hwnd).as_bool() }
     }
 
     /// Synchronizes system tray icon presence live according to `ShowTrayIcon` (#25),
@@ -2239,8 +3244,10 @@ impl WindowHost {
                 let next = !self.state.settings_mgr.settings.is_manual_dnd_mode;
                 self.state.settings_mgr.settings.is_manual_dnd_mode = next;
                 let _ = self.state.settings_mgr.save();
+                self.sync_double_tap_config();
+                self.sync_tray_icon_visibility(false);
                 play_pop_cue(&self.state.settings_mgr.settings);
-                if self.visible {
+                if self.is_effectively_visible() {
                     self.invalidate();
                 }
             }
@@ -2254,7 +3261,7 @@ impl WindowHost {
                 self.state.scratchpad_expanded = true;
                 self.state.sidebar_view = SidebarView::Clipboard;
                 self.state.overlay = ActiveOverlay::None;
-                if !self.visible {
+                if !self.is_effectively_visible() {
                     self.show_window(false);
                 }
                 self.state.focused = FocusedField::Scratchpad;
@@ -2262,7 +3269,7 @@ impl WindowHost {
                 self.invalidate();
             }
             HotkeyAction::OpenLanSync => {
-                if !self.visible {
+                if !self.is_effectively_visible() {
                     self.show_window(false);
                 }
                 self.toggle_lan_server();
@@ -2396,19 +3403,22 @@ impl WindowHost {
                 let in_settings = (self.uses_compact_layout()
                     && self.state.sidebar_view == SidebarView::Settings)
                     || self.state.overlay == ActiveOverlay::CenteredSettings;
-                if in_settings {
-                    self.state.focused = FocusedField::SettingsSearch;
+                let target_field = if in_settings {
+                    FocusedField::SettingsSearch
                 } else if self.state.sidebar_view == SidebarView::Snippets {
                     self.state.overlay = ActiveOverlay::None;
-                    self.state.focused = FocusedField::SnippetSearch;
+                    FocusedField::SnippetSearch
                 } else {
                     if self.uses_compact_layout() {
                         self.state.sidebar_view = SidebarView::Clipboard;
                     }
+                    if self.uses_minimal_layout() {
+                        self.state.minimal_search_open = true;
+                    }
                     self.state.overlay = ActiveOverlay::None;
-                    self.state.focused = FocusedField::Search;
-                }
-                self.activate_for_input();
+                    FocusedField::Search
+                };
+                self.focus_field_smart(target_field);
                 self.invalidate();
                 true
             }
@@ -2639,7 +3649,9 @@ impl WindowHost {
             return;
         };
         let mon = get_target_monitor_bounds(&self.state.settings_mgr.settings.monitor_strategy);
-        let dpi = (mon.dpi_scale_x as f32).max(1.0);
+        let dpi = ((mon.dpi_scale_x as f32).max(1.0)
+            * self.state.settings_mgr.settings.effective_ui_zoom())
+        .max(0.85);
         self.queue_hud
             .show(gfx, &self.state, tone, badge, title, subtitle, &mon, dpi);
         unsafe {
@@ -2688,7 +3700,7 @@ impl WindowHost {
         let lang = self.state.lang().to_string();
         let mask_sens = s.auto_mask_sensitive_data;
         let mon = get_target_monitor_bounds(&s.monitor_strategy);
-        let dpi = (mon.dpi_scale_x as f32).max(1.0);
+        let dpi = ((mon.dpi_scale_x as f32).max(1.0) * s.effective_ui_zoom()).max(0.85);
         if self.state.external_batch_active {
             let n = if s.external_batch_auto_queue() {
                 self.state.paste_queue.len()
@@ -2805,7 +3817,8 @@ impl WindowHost {
         if let Some(res) = self.state.paste_queue.take_display_slot(disp_idx) {
             let trim_nl = self.state.settings_mgr.settings.queue_trim_trailing_newline;
             let mask_sens = self.state.settings_mgr.settings.auto_mask_sensitive_data;
-            let cleaned = prepare_queue_item_for_paste(&res.item, trim_nl);
+            let full_item = self.resolve_full_item(&res.item);
+            let cleaned = prepare_queue_item_for_paste(full_item.as_ref(), trim_nl);
             self.dispatch_serial_queue_paste(&cleaned);
             self.sync_queue_runtime_state();
             if res.remaining == 0 {
@@ -2843,7 +3856,7 @@ impl WindowHost {
             }
             return;
         }
-        if !self.visible {
+        if !self.is_effectively_visible() {
             let fg = record_foreground_window();
             if !fg.0.is_null() && fg != self.hwnd {
                 self.state.target_hwnd = fg;
@@ -2852,7 +3865,8 @@ impl WindowHost {
         if let Some(res) = self.state.paste_queue.take_next() {
             let trim_nl = self.state.settings_mgr.settings.queue_trim_trailing_newline;
             let mask_sens = self.state.settings_mgr.settings.auto_mask_sensitive_data;
-            let cleaned = prepare_queue_item_for_paste(&res.item, trim_nl);
+            let full_item = self.resolve_full_item(&res.item);
+            let cleaned = prepare_queue_item_for_paste(full_item.as_ref(), trim_nl);
             self.dispatch_serial_queue_paste(&cleaned);
             self.sync_queue_runtime_state();
 
@@ -2900,13 +3914,19 @@ impl WindowHost {
             }
             return;
         }
-        if !self.visible {
+        if !self.is_effectively_visible() {
             let fg = record_foreground_window();
             if !fg.0.is_null() && fg != self.hwnd {
                 self.state.target_hwnd = fg;
             }
         }
-        let items = self.state.paste_queue.take_all_in_order();
+        let items: Vec<ClipboardItem> = self
+            .state
+            .paste_queue
+            .take_all_in_order()
+            .into_iter()
+            .map(|it| self.resolve_full_item(&it).into_owned())
+            .collect();
         let total = items.len();
         if self.state.paste_queue.is_empty() {
             self.state.queue_expanded = false;
@@ -3085,14 +4105,20 @@ impl WindowHost {
         match self.window_mode() {
             HostWindowMode::Sidebar => {
                 let mon = get_target_monitor_bounds(&s.monitor_strategy);
-                self.dpi_scale = mon.dpi_scale_x.max(1.0) as f32;
+                self.monitor_dpi_scale = mon.dpi_scale_x.max(1.0) as f32;
+                self.sync_effective_dpi_scale();
+                let mon_dpi = self.monitor_dpi_scale.max(1.0);
                 let wr = mon.work_rect;
-                let sb_w_dip = s.sidebar_width_dip.clamp(320, 560) as f32;
-                let w = (sb_w_dip * self.dpi_scale).round() as i32;
-                let (y, h) = compute_sidebar_vertical_span(
+                let work_w = (wr.right - wr.left).max(320);
+                let sb_min_w = if s.minimal_ui_mode { 300 } else { 320 };
+                let sb_w_dip = s.sidebar_width_dip.clamp(sb_min_w, 560) as f32;
+                let max_sb_px = ((work_w as f32) * 0.62).round().max(320.0) as i32;
+                let w = ((sb_w_dip * mon_dpi).round() as i32).min(max_sb_px);
+                let (y, h) = compute_sidebar_vertical_span_dpi(
                     wr,
                     s.sidebar_height_percent,
                     &s.sidebar_vertical_align,
+                    mon_dpi,
                 );
 
                 if s.dock_edge.eq_ignore_ascii_case("Left") {
@@ -3107,67 +4133,252 @@ impl WindowHost {
             }
             HostWindowMode::Centered => {
                 let mon = get_target_monitor_bounds(&s.monitor_strategy);
-                self.dpi_scale = mon.dpi_scale_x.max(1.0) as f32;
+                self.monitor_dpi_scale = mon.dpi_scale_x.max(1.0) as f32;
+                self.sync_effective_dpi_scale();
+                let mon_dpi = self.monitor_dpi_scale.max(1.0);
                 let wr = mon.work_rect;
                 let work_w = (wr.right - wr.left).max(420);
                 let work_h = (wr.bottom - wr.top).max(380);
-                let dip_w = s.centered_width_dip.clamp(420, 1400) as f32;
-                let dip_h = s.centered_height_dip.clamp(380, 1050) as f32;
-                let w = ((dip_w * self.dpi_scale).round() as i32).min((work_w - 16).max(320));
-                let h = ((dip_h * self.dpi_scale).round() as i32).min((work_h - 16).max(300));
+                let (dip_w, dip_h) = if s.minimal_ui_mode {
+                    (
+                        s.cursor_compact_width_dip.clamp(300, 560) as f32,
+                        s.cursor_compact_height_dip.clamp(360, 980) as f32,
+                    )
+                } else {
+                    (
+                        s.centered_width_dip.clamp(420, 1400) as f32,
+                        s.centered_height_dip.clamp(380, 1050) as f32,
+                    )
+                };
+                let w = ((dip_w * mon_dpi).round() as i32).min((work_w - 16).max(300));
+                let h = ((dip_h * mon_dpi).round() as i32).min((work_h - 16).max(300));
                 let x = wr.left + (work_w - w) / 2;
                 let y = wr.top + (work_h - h) / 2;
                 (mon, x, x, y, w, h)
             }
             HostWindowMode::Cursor => {
-                let (anchor, caret_h) = resolve_cursor_wakeup_anchor_ex(s.prefer_text_caret);
-                let (dip_w, dip_h) = if s.cursor_uses_wide() {
+                let (dip_w, dip_h) = if s.cursor_uses_wide() && !s.minimal_ui_mode {
                     (
-                        s.cursor_wide_width_dip.clamp(420, 1400),
-                        s.cursor_wide_height_dip.clamp(360, 1050),
+                        s.cursor_wide_width_dip.clamp(420, 1400) as f32,
+                        s.cursor_wide_height_dip.clamp(360, 1050) as f32,
                     )
                 } else {
+                    let min_w = if s.minimal_ui_mode { 300 } else { 320 };
                     (
-                        s.cursor_compact_width_dip.clamp(320, 560),
-                        s.cursor_compact_height_dip.clamp(360, 980),
+                        s.cursor_compact_width_dip.clamp(min_w, 560) as f32,
+                        s.cursor_compact_height_dip.clamp(360, 980) as f32,
                     )
                 };
                 let anchor_mode = CursorAnchorMode::from_setting(&s.cursor_anchor);
-                let (mon, x, y, w, h) = compute_cursor_popup_rect_for_anchor(
-                    anchor,
-                    caret_h,
-                    dip_w as f32,
-                    dip_h as f32,
-                    anchor_mode,
-                );
-                self.dpi_scale = mon.dpi_scale_x.max(1.0) as f32;
+                let (mon, x, y, w, h) = if anchor_mode == CursorAnchorMode::CustomPosition {
+                    if let Some((cx, cy)) = s.cursor_custom_pos() {
+                        compute_cursor_custom_popup_rect(POINT { x: cx, y: cy }, dip_w, dip_h)
+                    } else {
+                        let (anchor, caret_h) = resolve_cursor_wakeup_anchor_ex(s.prefer_text_caret);
+                        compute_cursor_popup_rect_for_anchor(
+                            anchor,
+                            caret_h,
+                            dip_w,
+                            dip_h,
+                            CursorAnchorMode::NearCursor,
+                        )
+                    }
+                } else {
+                    let (anchor, caret_h) = resolve_cursor_wakeup_anchor_ex(s.prefer_text_caret);
+                    compute_cursor_popup_rect_for_anchor(
+                        anchor,
+                        caret_h,
+                        dip_w,
+                        dip_h,
+                        anchor_mode,
+                    )
+                };
+                self.monitor_dpi_scale = mon.dpi_scale_x.max(1.0) as f32;
+                self.sync_effective_dpi_scale();
                 (mon, x, x, y, w, h)
             }
         }
     }
 
-    fn apply_sidebar_geometry_live(&mut self) {
-        if self.is_sidebar_mode() && self.visible {
-            self.cancel_hover_preview();
-            let (_, _, tx, y, w, h) = self.compute_target_geometry();
-            unsafe {
-                let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, tx, y, w, h, SWP_NOACTIVATE);
-            }
-            if self.uses_layered_surface() {
-                self.paint();
+    /// Repositions and resizes the currently visible window cleanly on its ACTUAL monitor,
+    /// preserving `CustomPosition` in Cursor mode, matching per-monitor DPI, and keeping
+    /// Centered mode cleanly above the active foreground window.
+    fn reposition_visible_window_live(&mut self) {
+        if !self.is_effectively_visible() {
+            return;
+        }
+        self.cancel_hover_preview();
+        self.snap_open_anim_if_active();
+        let s = self.state.settings_mgr.settings.clone();
+        match self.window_mode() {
+            HostWindowMode::Sidebar => {
+                let mon = get_monitor_bounds_for_window(self.hwnd);
+                self.monitor_dpi_scale = mon.dpi_scale_x.max(1.0) as f32;
+                self.sync_effective_dpi_scale();
+                if let Some(ref rt) = self.rt {
+                    let d = 96.0 * self.dpi_scale;
+                    unsafe {
+                        rt.SetDpi(d, d);
+                    }
+                }
+                let mon_dpi = self.monitor_dpi_scale.max(1.0);
+                let wr = mon.work_rect;
+                let work_w = (wr.right - wr.left).max(320);
+                let sb_min_w = if s.minimal_ui_mode { 300 } else { 320 };
+                let sb_w_dip = s.sidebar_width_dip.clamp(sb_min_w, 560) as f32;
+                let max_sb_px = ((work_w as f32) * 0.62).round().max(300.0) as i32;
+                let w = ((sb_w_dip * mon_dpi).round() as i32).min(max_sb_px);
+                let (y, h) = compute_sidebar_vertical_span_dpi(
+                    wr,
+                    s.sidebar_height_percent,
+                    &s.sidebar_vertical_align,
+                    mon_dpi,
+                );
+                if s.dock_edge.eq_ignore_ascii_case("Left") {
+                    self.active_dock_left = true;
+                } else if !s.dock_edge.eq_ignore_ascii_case("Auto") {
+                    self.active_dock_left = false;
+                }
+                let tx = if self.active_dock_left {
+                    wr.left
+                } else {
+                    wr.right - w
+                };
+                unsafe {
+                    let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, tx, y, w, h, SWP_NOACTIVATE);
+                }
+                self.paint_with_opts(
+                    Some(POINT { x: tx, y }),
+                    Some((w.max(1) as u32, h.max(1) as u32)),
+                    255,
+                    false,
+                );
                 unsafe {
                     let _ = ValidateRect(self.hwnd, None);
                 }
-            } else {
-                self.invalidate();
             }
+            HostWindowMode::Centered => {
+                let mon = get_monitor_bounds_for_window(self.hwnd);
+                self.monitor_dpi_scale = mon.dpi_scale_x.max(1.0) as f32;
+                self.sync_effective_dpi_scale();
+                if let Some(ref rt) = self.rt {
+                    let d = 96.0 * self.dpi_scale;
+                    unsafe {
+                        rt.SetDpi(d, d);
+                    }
+                }
+                let mon_dpi = self.monitor_dpi_scale.max(1.0);
+                let wr = mon.work_rect;
+                let work_w = (wr.right - wr.left).max(320);
+                let work_h = (wr.bottom - wr.top).max(300);
+                let (dip_w, dip_h) = if s.minimal_ui_mode {
+                    (
+                        s.cursor_compact_width_dip.clamp(300, 560) as f32,
+                        s.cursor_compact_height_dip.clamp(360, 980) as f32,
+                    )
+                } else {
+                    (
+                        s.centered_width_dip.clamp(420, 1400) as f32,
+                        s.centered_height_dip.clamp(380, 1050) as f32,
+                    )
+                };
+                let w = ((dip_w * mon_dpi).round() as i32).min((work_w - 16).max(260));
+                let h = ((dip_h * mon_dpi).round() as i32).min((work_h - 16).max(260));
+                let x = wr.left + (work_w - w) / 2;
+                let y = wr.top + (work_h - h) / 2;
+                self.paint_with_opts(
+                    Some(POINT { x, y }),
+                    Some((w.max(1) as u32, h.max(1) as u32)),
+                    255,
+                    false,
+                );
+                self.raise_centered_above_foreground(x, y, w, h);
+                unsafe {
+                    let _ = ValidateRect(self.hwnd, None);
+                }
+            }
+            HostWindowMode::Cursor => {
+                let (dip_w, dip_h) = if s.cursor_uses_wide() && !s.minimal_ui_mode {
+                    (
+                        s.cursor_wide_width_dip.clamp(420, 1400) as f32,
+                        s.cursor_wide_height_dip.clamp(360, 1050) as f32,
+                    )
+                } else {
+                    let min_w = if s.minimal_ui_mode { 300 } else { 320 };
+                    (
+                        s.cursor_compact_width_dip.clamp(min_w, 560) as f32,
+                        s.cursor_compact_height_dip.clamp(360, 980) as f32,
+                    )
+                };
+                let anchor_mode = CursorAnchorMode::from_setting(&s.cursor_anchor);
+                let (mon, fx, fy, fw, fh) = if anchor_mode == CursorAnchorMode::CustomPosition {
+                    if let Some((cx, cy)) = s.cursor_custom_pos() {
+                        compute_cursor_custom_popup_rect(POINT { x: cx, y: cy }, dip_w, dip_h)
+                    } else {
+                        let center = get_window_rect(self.hwnd)
+                            .map(|r| POINT {
+                                x: (r.left + r.right) / 2,
+                                y: (r.top + r.bottom) / 2,
+                            })
+                            .or_else(get_cursor_pos)
+                            .unwrap_or(POINT { x: 400, y: 300 });
+                        compute_cursor_popup_rect(center, dip_w, dip_h, true)
+                    }
+                } else {
+                    let center = get_window_rect(self.hwnd)
+                        .map(|r| POINT {
+                            x: (r.left + r.right) / 2,
+                            y: (r.top + r.bottom) / 2,
+                        })
+                        .or_else(get_cursor_pos)
+                        .unwrap_or(POINT { x: 400, y: 300 });
+                    compute_cursor_popup_rect(center, dip_w, dip_h, true)
+                };
+                self.monitor_dpi_scale = mon.dpi_scale_x.max(1.0) as f32;
+                self.sync_effective_dpi_scale();
+                if let Some(ref rt) = self.rt {
+                    let d = 96.0 * self.dpi_scale;
+                    unsafe {
+                        rt.SetDpi(d, d);
+                    }
+                }
+                unsafe {
+                    let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, fx, fy, fw, fh, SWP_NOACTIVATE);
+                }
+                self.paint_with_opts(
+                    Some(POINT { x: fx, y: fy }),
+                    Some((fw.max(1) as u32, fh.max(1) as u32)),
+                    255,
+                    false,
+                );
+                unsafe {
+                    let _ = ValidateRect(self.hwnd, None);
+                }
+            }
+        }
+        // Any live window morph/shrink (e.g. Normal Wide -> Minimal, Wide -> Compact, Reset Sizes)
+        // can move the window edge inward past the user's still-held click cursor:
+        // latch the held mouse button & refresh grace timers so `poll_click_outside` / `poll_edge_wake`
+        // NEVER misclassify the toggle click itself as an outside click and hide the window!
+        self.prev_mouse_down = unsafe { is_any_mouse_button_down() };
+        self.shown_at = Instant::now();
+        self.outside_hover_ticks = 0;
+        self.mouse_entered_after_show = false;
+    }
+
+    fn apply_sidebar_geometry_live(&mut self) {
+        if self.is_sidebar_mode() && self.visible {
+            self.reposition_visible_window_live();
         }
     }
 
     /// Smoothly morphs the live Cursor popover between Compact <-> Wide around its current center.
     fn apply_cursor_panel_style_live(&mut self, style: &str) {
-        let want_wide = style.eq_ignore_ascii_case("Wide");
         let was_wide = self.uses_wide_layout();
+        let want_wide = style.eq_ignore_ascii_case("Wide");
+        if want_wide && self.state.settings_mgr.settings.minimal_ui_mode {
+            self.state.settings_mgr.settings.minimal_ui_mode = false;
+        }
         self.state.settings_mgr.settings.cursor_panel_style = if want_wide {
             "Wide".to_string()
         } else {
@@ -3209,44 +4420,104 @@ impl WindowHost {
         self.sync_hw_timer();
 
         if self.is_cursor_mode() && self.visible {
-            self.cancel_hover_preview();
-            self.snap_open_anim_if_active();
-            let anchor = get_window_rect(self.hwnd)
-                .map(|r| POINT {
-                    x: (r.left + r.right) / 2,
-                    y: (r.top + r.bottom) / 2,
-                })
-                .or_else(get_cursor_pos)
-                .unwrap_or(POINT { x: 400, y: 300 });
-            let s = &self.state.settings_mgr.settings;
-            let (dip_w, dip_h) = if want_wide {
-                (
-                    s.cursor_wide_width_dip.clamp(420, 1400),
-                    s.cursor_wide_height_dip.clamp(360, 1050),
-                )
-            } else {
-                (
-                    s.cursor_compact_width_dip.clamp(320, 560),
-                    s.cursor_compact_height_dip.clamp(360, 980),
-                )
-            };
-            let (mon, x, y, w, h) = compute_cursor_popup_rect(anchor, dip_w as f32, dip_h as f32, true);
-            self.dpi_scale = mon.dpi_scale_x.max(1.0) as f32;
             self.state.pills_scroll_x = 0.0;
             self.state.tags_scroll_x = 0.0;
             self.hover_pt = None;
-            unsafe {
-                let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+            self.reposition_visible_window_live();
+        }
+    }
+
+    /// Toggles Minimal Stream Mode live across Sidebar / Centered / Cursor while preserving the
+    /// user's active Settings/Hotkeys view and restoring original wide window dimensions on exit.
+    fn toggle_minimal_ui_mode_live(&mut self) {
+        let was_wide = self.uses_wide_layout();
+        let next_minimal = !self.state.settings_mgr.settings.minimal_ui_mode;
+        self.state.settings_mgr.settings.minimal_ui_mode = next_minimal;
+        let _ = self.state.settings_mgr.save();
+
+        let now_wide = self.uses_wide_layout();
+        if next_minimal {
+            self.state.minimal_search_open = !self.state.search_input.text.is_empty();
+            if self.state.sidebar_view == SidebarView::Actions {
+                self.state.sidebar_view = SidebarView::Clipboard;
             }
-            self.paint_with_opts(
-                Some(POINT { x, y }),
-                Some((w.max(1) as u32, h.max(1) as u32)),
-                255,
-                false,
-            );
+            if was_wide {
+                match self.state.overlay {
+                    ActiveOverlay::CenteredSettings => {
+                        self.state.overlay = ActiveOverlay::None;
+                        self.state.sidebar_view = SidebarView::Settings;
+                    }
+                    ActiveOverlay::CenteredHotkeys => {
+                        self.state.overlay = ActiveOverlay::None;
+                        self.state.sidebar_view = SidebarView::Hotkeys;
+                    }
+                    _ => {}
+                }
+            }
+        } else if now_wide {
+            match self.state.sidebar_view {
+                SidebarView::Settings => {
+                    self.state.sidebar_view = SidebarView::Clipboard;
+                    self.state.overlay = ActiveOverlay::CenteredSettings;
+                }
+                SidebarView::Hotkeys => {
+                    self.state.sidebar_view = SidebarView::Clipboard;
+                    self.state.overlay = ActiveOverlay::CenteredHotkeys;
+                }
+                _ => {}
+            }
+        }
+
+        let lang = self.state.lang().to_string();
+        self.state.set_toast(tr(
+            &lang,
+            if next_minimal {
+                "ToastMinimalModeOn"
+            } else {
+                "ToastMinimalModeOff"
+            },
+        ));
+        self.state.invalidate_minimal_layout();
+        self.sync_hw_timer();
+
+        if self.visible {
+            self.hover_pt = None;
+            self.reposition_visible_window_live();
+        }
+    }
+
+    /// Applies changes to `font_size_percent` or `ui_scale_mode` live across Direct2D DPI
+    /// and DirectWrite font metrics while keeping the outer physical window frame size stationary!
+    fn apply_scale_change_live(&mut self) {
+        self.sync_effective_dpi_scale();
+        let font_pct = self.state.settings_mgr.settings.font_size_percent;
+        let scale_mode = self.state.settings_mgr.settings.effective_scale_mode();
+        if let Some(ref mut gfx) = self.gfx {
+            gfx.apply_scale_mode(font_pct, scale_mode);
+        }
+        if let Some(ref rt) = self.rt {
+            let d = 96.0 * self.dpi_scale;
+            unsafe {
+                rt.SetDpi(d, d);
+            }
+        }
+        self.state.sidebar_layout_ver = 0;
+        self.state.wide_layout_ver = 0;
+        self.state.invalidate_minimal_layout();
+
+        if !self.visible {
+            return;
+        }
+        self.cancel_hover_preview();
+        self.snap_open_anim_if_active();
+
+        if self.uses_layered_surface() {
+            self.paint();
             unsafe {
                 let _ = ValidateRect(self.hwnd, None);
             }
+        } else {
+            self.invalidate();
         }
     }
 
@@ -3257,92 +4528,75 @@ impl WindowHost {
         self.state.set_toast(tr(&lang, "ToastWindowSizesReset"));
 
         if self.visible {
-            self.cancel_hover_preview();
-            self.snap_open_anim_if_active();
-            match self.window_mode() {
-                HostWindowMode::Sidebar => {
-                    self.apply_sidebar_geometry_live();
-                }
-                HostWindowMode::Centered => {
-                    let (_, _, x, y, w, h) = self.compute_target_geometry();
-                    unsafe {
-                        let _ = SetWindowPos(self.hwnd, HWND_TOP, x, y, w, h, SWP_NOACTIVATE);
-                    }
-                    self.paint();
-                    unsafe {
-                        let _ = ValidateRect(self.hwnd, None);
-                    }
-                }
-                HostWindowMode::Cursor => {
-                    let anchor = get_window_rect(self.hwnd)
-                        .map(|r| POINT {
-                            x: (r.left + r.right) / 2,
-                            y: (r.top + r.bottom) / 2,
-                        })
-                        .or_else(get_cursor_pos)
-                        .unwrap_or(POINT { x: 400, y: 300 });
-                    let s = &self.state.settings_mgr.settings;
-                    let (dip_w, dip_h) = if s.cursor_uses_wide() {
-                        (s.cursor_wide_width_dip, s.cursor_wide_height_dip)
-                    } else {
-                        (s.cursor_compact_width_dip, s.cursor_compact_height_dip)
-                    };
-                    let (mon, x, y, w, h) = compute_cursor_popup_rect(anchor, dip_w as f32, dip_h as f32, true);
-                    self.dpi_scale = mon.dpi_scale_x.max(1.0) as f32;
-                    unsafe {
-                        let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
-                    }
-                    self.paint();
-                    unsafe {
-                        let _ = ValidateRect(self.hwnd, None);
-                    }
-                }
-            }
+            self.reposition_visible_window_live();
         }
     }
 
-    fn persist_current_window_size(&mut self) {
+    fn persist_current_window_size(&mut self, changed_w: bool, changed_h: bool) {
         let Some(wr) = get_window_rect(self.hwnd) else {
             return;
         };
         let px_w = (wr.right - wr.left).max(1);
         let px_h = (wr.bottom - wr.top).max(1);
-        let dip_w = (px_w as f32 / self.dpi_scale).round() as i32;
-        let dip_h = (px_h as f32 / self.dpi_scale).round() as i32;
+        let mon_dpi = self.monitor_dpi_scale.max(1.0);
+        let outer_dip_w = (px_w as f32 / mon_dpi).round() as i32;
+        let outer_dip_h = (px_h as f32 / mon_dpi).round() as i32;
+        let render_dip_w = px_w as f32 / self.dpi_scale.max(0.85);
         let mode = self.window_mode();
         let wide = self.uses_wide_layout();
+        let minimal = self.uses_minimal_layout();
+        let show_scale_pct = if self.state.settings_mgr.settings.resize_scales_ui {
+            Some(self.state.settings_mgr.settings.font_size_percent.clamp(85, 140))
+        } else {
+            None
+        };
         let s = &mut self.state.settings_mgr.settings;
         match mode {
             HostWindowMode::Sidebar => {
-                s.sidebar_width_dip = dip_w.clamp(320, 560);
+                if changed_w {
+                    s.sidebar_width_dip = outer_dip_w.clamp(if minimal { 300 } else { 320 }, 560);
+                }
             }
             HostWindowMode::Centered => {
-                s.centered_width_dip = dip_w.clamp(420, 1400);
-                s.centered_height_dip = dip_h.clamp(380, 1050);
+                if minimal {
+                    if changed_w {
+                        s.cursor_compact_width_dip = outer_dip_w.clamp(300, 560);
+                    }
+                    if changed_h {
+                        s.cursor_compact_height_dip = outer_dip_h.clamp(360, 980);
+                    }
+                } else {
+                    if changed_w {
+                        s.centered_width_dip = outer_dip_w.clamp(420, 1400);
+                    }
+                    if changed_h {
+                        s.centered_height_dip = outer_dip_h.clamp(380, 1050);
+                    }
+                }
             }
             HostWindowMode::Cursor => {
                 if wide {
-                    s.cursor_wide_width_dip = dip_w.clamp(420, 1400);
-                    s.cursor_wide_height_dip = dip_h.clamp(360, 1050);
+                    if changed_w {
+                        s.cursor_wide_width_dip = outer_dip_w.clamp(420, 1400);
+                    }
+                    if changed_h {
+                        s.cursor_wide_height_dip = outer_dip_h.clamp(360, 1050);
+                    }
                 } else {
-                    s.cursor_compact_width_dip = dip_w.clamp(320, 560);
-                    s.cursor_compact_height_dip = dip_h.clamp(360, 980);
+                    if changed_w {
+                        s.cursor_compact_width_dip =
+                            outer_dip_w.clamp(if minimal { 300 } else { 320 }, 560);
+                    }
+                    if changed_h {
+                        s.cursor_compact_height_dip = outer_dip_h.clamp(360, 980);
+                    }
                 }
             }
         }
         let _ = self.state.settings_mgr.save();
-        let cols = if wide {
-            Some(if dip_w < 540 {
-                1
-            } else if dip_w >= 960 {
-                3
-            } else {
-                2
-            })
-        } else {
-            None
-        };
-        self.state.set_resize_badge(dip_w, dip_h, cols);
+        let cols = self.compute_wide_cols_for_render_dip(render_dip_w);
+        self.state
+            .set_resize_badge_with_scale(outer_dip_w, outer_dip_h, cols, show_scale_pct);
         unsafe {
             let _ = SetTimer(self.hwnd, TIMER_RESIZE_BADGE, 960, None);
         }
@@ -3358,15 +4612,21 @@ impl WindowHost {
             x: (rz.start_rect.left + rz.start_rect.right) / 2,
             y: (rz.start_rect.top + rz.start_rect.bottom) / 2,
         });
-        let mon_w = (mon.work_rect.right - mon.work_rect.left).max(400);
-        let mon_h = (mon.work_rect.bottom - mon.work_rect.top).max(360);
+        let mon_w = (mon.work_rect.right - mon.work_rect.left).max(320);
+        let mon_h = (mon.work_rect.bottom - mon.work_rect.top).max(300);
+        let mon_dpi = (mon.dpi_scale_x as f32).max(1.0);
+        let eff_max_mon_w = if self.is_sidebar_mode() {
+            ((mon_w as f32) * 0.62).round().max(300.0) as i32
+        } else {
+            mon_w
+        };
 
-        let min_w = (min_dip_w as f32 * self.dpi_scale).round() as i32;
-        let max_w = ((max_dip_w as f32 * self.dpi_scale).round() as i32)
-            .min(mon_w)
+        let min_w = ((min_dip_w as f32 * mon_dpi).round() as i32).min(eff_max_mon_w);
+        let max_w = ((max_dip_w as f32 * mon_dpi).round() as i32)
+            .min(eff_max_mon_w)
             .max(min_w);
-        let min_h = (min_dip_h as f32 * self.dpi_scale).round() as i32;
-        let max_h = ((max_dip_h as f32 * self.dpi_scale).round() as i32)
+        let min_h = ((min_dip_h as f32 * mon_dpi).round() as i32).min(mon_h);
+        let max_h = ((max_dip_h as f32 * mon_dpi).round() as i32)
             .min(mon_h)
             .max(min_h);
 
@@ -3405,24 +4665,18 @@ impl WindowHost {
         }
     }
 
-    fn apply_resize_rect(&mut self, next: RECT, show_badge: bool) {
+    fn apply_resize_rect(&mut self, next: RECT, show_badge: bool, resize_ctx: Option<ActiveResize>) {
         let new_w = (next.right - next.left).max(1);
         let new_h = (next.bottom - next.top).max(1);
+        let scale_pct = resize_ctx.and_then(|rz| self.sync_border_resize_ui_scale(rz, next));
         if show_badge {
-            let dip_w = (new_w as f32 / self.dpi_scale).round() as i32;
-            let dip_h = (new_h as f32 / self.dpi_scale).round() as i32;
-            let cols = if self.uses_wide_layout() {
-                Some(if dip_w < 540 {
-                    1
-                } else if dip_w >= 960 {
-                    3
-                } else {
-                    2
-                })
-            } else {
-                None
-            };
-            self.state.set_resize_badge(dip_w, dip_h, cols);
+            let mon_dpi = self.monitor_dpi_scale.max(1.0);
+            let outer_dip_w = (new_w as f32 / mon_dpi).round() as i32;
+            let outer_dip_h = (new_h as f32 / mon_dpi).round() as i32;
+            let render_dip_w = new_w as f32 / self.dpi_scale.max(0.85);
+            let cols = self.compute_wide_cols_for_render_dip(render_dip_w);
+            self.state
+                .set_resize_badge_with_scale(outer_dip_w, outer_dip_h, cols, scale_pct);
         }
         unsafe {
             if self.uses_layered_surface() {
@@ -3483,26 +4737,57 @@ impl WindowHost {
             let _ = SetCursor(self.cursors.arrow);
         }
         if commit {
+            let mut final_rect = rz.last_rect;
             if let Some(pending) = rz.pending_rect {
                 if pending != rz.last_rect {
-                    self.apply_resize_rect(pending, true);
+                    self.apply_resize_rect(pending, true, Some(rz));
+                    final_rect = pending;
                 }
             }
-            self.persist_current_window_size();
-            self.reclaim_resize_surface_memory();
-            if self.uses_layered_surface() {
-                self.paint();
-                unsafe {
-                    let _ = ValidateRect(self.hwnd, None);
+            if final_rect != rz.start_rect {
+                let changed_w = (final_rect.right - final_rect.left)
+                    != (rz.start_rect.right - rz.start_rect.left);
+                let changed_h = !self.is_sidebar_mode()
+                    && (final_rect.bottom - final_rect.top)
+                        != (rz.start_rect.bottom - rz.start_rect.top);
+                if changed_w || changed_h {
+                    self.persist_current_window_size(changed_w, changed_h);
                 }
-                trim_working_set();
-            } else {
-                self.invalidate();
+                if rz.scale_ui {
+                    self.sync_pin_window_theme();
+                }
+                self.reclaim_resize_surface_memory();
+                if self.uses_layered_surface() {
+                    self.paint();
+                    unsafe {
+                        let _ = ValidateRect(self.hwnd, None);
+                    }
+                } else {
+                    self.invalidate();
+                }
             }
         } else {
             self.state.resize_badge = None;
+            if rz.scale_ui {
+                let s = &mut self.state.settings_mgr.settings;
+                s.font_size_percent = rz.start_font_pct;
+                s.set_scale_mode(rz.start_scale_mode);
+                self.sync_effective_dpi_scale();
+                if let Some(ref mut gfx) = self.gfx {
+                    gfx.apply_scale_mode(rz.start_font_pct, rz.start_scale_mode);
+                }
+                if let Some(ref rt) = self.rt {
+                    let d = 96.0 * self.dpi_scale;
+                    unsafe {
+                        rt.SetDpi(d, d);
+                    }
+                }
+                self.state.sidebar_layout_ver = 0;
+                self.state.wide_layout_ver = 0;
+                self.state.invalidate_minimal_layout();
+            }
             if get_window_rect(self.hwnd) != Some(rz.start_rect) {
-                self.apply_resize_rect(rz.start_rect, false);
+                self.apply_resize_rect(rz.start_rect, false, None);
             }
             self.reclaim_resize_surface_memory();
             if self.uses_layered_surface() {
@@ -3518,21 +4803,26 @@ impl WindowHost {
         self.restore_after_uipi_drag();
         self.in_modal_dialog = false;
         self.prev_mouse_down = unsafe { is_any_mouse_button_down() };
+        if self.state.picking_cursor_custom_pos {
+            if let Some(wr) = get_window_rect(self.hwnd) {
+                self.state.picking_cursor_pos_live = (wr.left, wr.top);
+            }
+            self.invalidate();
+        }
     }
 
-    fn is_cursor_on_text_input(&self) -> bool {
-        let Some(pt) = get_cursor_pos() else {
-            return false;
-        };
-        let Some(wr) = get_window_rect(self.hwnd) else {
-            return false;
-        };
+    fn cursor_text_input_field(&self) -> Option<FocusedField> {
+        let pt = get_cursor_pos()?;
+        let wr = get_window_rect(self.hwnd)?;
         let dip_x = (pt.x - wr.left) as f32 / self.dpi_scale;
         let dip_y = (pt.y - wr.top) as f32 / self.dpi_scale;
-        matches!(
-            self.state.hit_test(dip_x, dip_y),
-            Some((_, z)) if matches!(z.action, UiAction::FocusField(f) if f != FocusedField::None)
-        )
+        match self.state.hit_test(dip_x, dip_y) {
+            Some((_, z)) => match z.action {
+                UiAction::FocusField(f) if f != FocusedField::None => Some(f),
+                _ => None,
+            },
+            None => None,
+        }
     }
 
     fn is_cursor_on_window_drag_or_slider_area(&self) -> bool {
@@ -3620,9 +4910,17 @@ impl WindowHost {
         };
         self.snap_open_anim_if_active();
         self.cancel_hover_preview();
-        self.in_modal_dialog = true;
+        let uipi_blocking = unsafe { is_foreground_uipi_blocking_input(self.hwnd) };
         self.activate_for_uipi_drag_if_needed();
-        let uipi_no_async_key = unsafe { !is_primary_mouse_down() };
+        let prim_down = unsafe { is_primary_mouse_down() };
+        let uipi_no_async_key = if prim_down {
+            false
+        } else if uipi_blocking {
+            true
+        } else {
+            return;
+        };
+        self.in_modal_dialog = true;
         self.active_window_move = Some(ActiveWindowMove {
             start_cursor,
             start_pos,
@@ -3669,6 +4967,20 @@ impl WindowHost {
                         SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
                     );
                 }
+                if self.state.picking_cursor_custom_pos {
+                    let prev = self.state.picking_cursor_pos_live;
+                    if (new_x - prev.0).abs() >= 4 || (new_y - prev.1).abs() >= 4 {
+                        self.state.picking_cursor_pos_live = (new_x, new_y);
+                        if self.uses_layered_surface() {
+                            self.paint();
+                            unsafe {
+                                let _ = ValidateRect(self.hwnd, None);
+                            }
+                        } else {
+                            self.invalidate();
+                        }
+                    }
+                }
             }
         }
     }
@@ -3696,6 +5008,109 @@ impl WindowHost {
         self.restore_after_uipi_drag();
         self.in_modal_dialog = false;
         self.prev_mouse_down = unsafe { is_any_mouse_button_down() };
+        if self.state.picking_cursor_custom_pos {
+            if let Some(wr) = get_window_rect(self.hwnd) {
+                self.state.picking_cursor_pos_live = (wr.left, wr.top);
+            }
+            self.invalidate();
+        }
+    }
+
+    fn start_pick_cursor_custom_pos(&mut self, prev_anchor: Option<String>) {
+        let from_settings = (self.uses_compact_layout()
+            && self.state.sidebar_view == SidebarView::Settings)
+            || self.state.overlay == ActiveOverlay::CenteredSettings;
+        if !self.is_cursor_mode() {
+            self.dispatch_action(UiAction::SetWindowMode("Cursor"), 0.0);
+        }
+        self.cancel_recording_hotkey();
+        self.cancel_hover_preview();
+        self.clear_noactivate_search_mode();
+        self.state.focused = FocusedField::None;
+        self.ensure_noactivate_style();
+        if self.uses_compact_layout() {
+            self.state.sidebar_view = SidebarView::Clipboard;
+        }
+        self.state.overlay = ActiveOverlay::None;
+
+        let pos = get_window_rect(self.hwnd)
+            .map(|r| (r.left, r.top))
+            .or_else(|| self.state.settings_mgr.settings.cursor_custom_pos())
+            .unwrap_or((120, 120));
+        self.state.picking_cursor_custom_pos = true;
+        self.state.picking_cursor_pos_live = pos;
+        self.state.picking_cursor_return_settings = from_settings;
+        self.state.picking_cursor_prev_anchor = prev_anchor.unwrap_or_default();
+        self.install_noactivate_kb_hook();
+        self.sync_noactivate_kb_flags();
+        self.invalidate();
+    }
+
+    fn save_current_as_cursor_custom_pos(&mut self) {
+        let Some(wr) = get_window_rect(self.hwnd) else {
+            return;
+        };
+        let w = (wr.right - wr.left).max(1);
+        let h = (wr.bottom - wr.top).max(1);
+        let center = POINT {
+            x: (wr.left + wr.right) / 2,
+            y: (wr.top + wr.bottom) / 2,
+        };
+        let mon = get_monitor_bounds_at_point(center);
+        let max_x = (mon.work_rect.right - w).max(mon.work_rect.left);
+        let max_y = (mon.work_rect.bottom - h).max(mon.work_rect.top);
+        let x = wr.left.clamp(mon.work_rect.left, max_x);
+        let y = wr.top.clamp(mon.work_rect.top, max_y);
+        let s = &mut self.state.settings_mgr.settings;
+        s.cursor_anchor = "CustomPosition".to_string();
+        s.cursor_custom_x = Some(x);
+        s.cursor_custom_y = Some(y);
+        let _ = self.state.settings_mgr.save();
+        let lang = self.state.lang().to_string();
+        self.state
+            .set_toast(tr_fmt2(&lang, "ToastCursorCustomPosSaved", x, y));
+    }
+
+    fn confirm_pick_cursor_custom_pos(&mut self) {
+        self.save_current_as_cursor_custom_pos();
+        let return_settings = self.state.picking_cursor_return_settings;
+        self.state.picking_cursor_custom_pos = false;
+        self.state.picking_cursor_return_settings = false;
+        self.state.picking_cursor_prev_anchor.clear();
+        self.sync_noactivate_kb_flags();
+        if return_settings {
+            if self.uses_compact_layout() {
+                self.state.sidebar_view = SidebarView::Settings;
+            } else {
+                self.state.overlay = ActiveOverlay::CenteredSettings;
+            }
+        }
+        self.invalidate();
+    }
+
+    fn cancel_pick_cursor_custom_pos(&mut self) {
+        if !self.state.picking_cursor_custom_pos {
+            return;
+        }
+        let return_settings = self.state.picking_cursor_return_settings;
+        let prev_anchor = std::mem::take(&mut self.state.picking_cursor_prev_anchor);
+        self.state.picking_cursor_custom_pos = false;
+        self.state.picking_cursor_return_settings = false;
+        self.sync_noactivate_kb_flags();
+        if self.state.settings_mgr.settings.cursor_custom_pos().is_none()
+            && !prev_anchor.is_empty()
+        {
+            self.state.settings_mgr.settings.cursor_anchor = prev_anchor;
+            let _ = self.state.settings_mgr.save();
+        }
+        if return_settings && self.visible {
+            if self.uses_compact_layout() {
+                self.state.sidebar_view = SidebarView::Settings;
+            } else {
+                self.state.overlay = ActiveOverlay::CenteredSettings;
+            }
+        }
+        self.invalidate();
     }
 
     fn update_active_resize_at(&mut self, pt: POINT) {
@@ -3715,7 +5130,7 @@ impl WindowHost {
                 unsafe {
                     let _ = KillTimer(self.hwnd, TIMER_RESIZE_FLUSH);
                 }
-                self.apply_resize_rect(next, true);
+                self.apply_resize_rect(next, true, Some(rz));
             } else {
                 rz.pending_rect = Some(next);
                 self.active_resize = Some(rz);
@@ -3732,11 +5147,24 @@ impl WindowHost {
         };
         self.snap_open_anim_if_active();
         self.cancel_hover_preview();
-        self.in_modal_dialog = true;
+        let uipi_blocking = unsafe { is_foreground_uipi_blocking_input(self.hwnd) };
         self.activate_for_uipi_drag_if_needed();
         let start_scroll_y = self.state.get_scroll_y(target);
         let (grab_offset_y, immediate_jump) = resolve_scrollbar_mousedown(&sb, dip_y);
-        let uipi_no_async_key = unsafe { !is_primary_mouse_down() };
+        if let Some(jump_y) = immediate_jump {
+            self.state.set_scroll_y(target, jump_y);
+        }
+        let prim_down = unsafe { is_primary_mouse_down() };
+        let uipi_no_async_key = if prim_down {
+            false
+        } else if uipi_blocking {
+            true
+        } else {
+            // Quick tap on scrollbar track: apply immediate jump without entering sticky drag!
+            self.invalidate();
+            return;
+        };
+        self.in_modal_dialog = true;
         self.active_scrollbar = Some(ActiveScrollbarDrag {
             target,
             track: sb.track,
@@ -3747,9 +5175,6 @@ impl WindowHost {
             uipi_no_async_key,
         });
         self.state.dragging_scrollbar = Some(target);
-        if let Some(jump_y) = immediate_jump {
-            self.state.set_scroll_y(target, jump_y);
-        }
         unsafe {
             let _ = SetCapture(self.hwnd);
             let _ = SetTimer(self.hwnd, TIMER_DRAG_TRACK, 8, None);
@@ -3896,7 +5321,102 @@ impl WindowHost {
                 return;
             }
 
+            if let Some(sl) = self.state.dragging_slider.clone() {
+                let esc = (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000) != 0;
+                match eval_drag_track_tick(
+                    self.slider_drag_uipi,
+                    is_primary_mouse_down(),
+                    esc,
+                    is_secondary_mouse_down(),
+                ) {
+                    DragTickAction::Commit => {
+                        self.finish_slider_drag(true);
+                        return;
+                    }
+                    DragTickAction::Cancel => {
+                        self.finish_slider_drag(false);
+                        return;
+                    }
+                    DragTickAction::Continue => {}
+                }
+                if let (Some(pt), Some(wr)) = (get_cursor_pos(), get_window_rect(self.hwnd)) {
+                    let dip_x = (pt.x - wr.left) as f32 / self.dpi_scale;
+                    self.handle_slider_at(&sl, dip_x);
+                }
+                return;
+            }
+
             let _ = KillTimer(self.hwnd, TIMER_DRAG_TRACK);
+        }
+    }
+
+    fn finish_slider_drag(&mut self, commit: bool) {
+        let Some(sl) = self.state.dragging_slider.take() else {
+            return;
+        };
+        self.slider_drag_px_track = None;
+        self.slider_drag_uipi = false;
+        let orig_font = self.slider_drag_start_font_pct.take();
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_DRAG_TRACK);
+            let _ = ReleaseCapture();
+        }
+        if !commit {
+            if sl == UiAction::SliderFontSize {
+                if let Some(prev_pct) = orig_font {
+                    self.state.settings_mgr.settings.font_size_percent = prev_pct;
+                    self.apply_scale_change_live();
+                }
+            }
+        } else {
+            if sl == UiAction::SliderOpacity
+                || sl == UiAction::SliderSidebarEdgeDelay
+                || sl == UiAction::SliderSidebarHeight
+                || sl == UiAction::SliderFontSize
+            {
+                let _ = self.state.settings_mgr.save();
+            }
+            if sl == UiAction::SliderFontSize {
+                let pct = self.state.settings_mgr.settings.font_size_percent.clamp(85, 140);
+                let lang = self.state.lang().to_string();
+                let toast_key = match self.state.settings_mgr.settings.effective_scale_mode() {
+                    UiScaleMode::UiAndText => "UiScaleToast",
+                    UiScaleMode::UiOnly => "UiOnlyScaleToast",
+                    UiScaleMode::TextOnly => "FontSizeToast",
+                };
+                self.state.set_toast(tr_fmt1(&lang, toast_key, pct));
+                self.apply_scale_change_live();
+                self.sync_pin_window_theme();
+            }
+        }
+        self.restore_after_uipi_drag();
+        self.prev_mouse_down = unsafe { is_any_mouse_button_down() };
+    }
+
+    fn finish_modal_popup_guard(&mut self) {
+        self.in_modal_dialog = false;
+        self.ensure_noactivate_style();
+        self.prev_mouse_down = unsafe { is_any_mouse_button_down() };
+        self.shown_at = Instant::now();
+        if self.is_centered_mode() && self.visible {
+            let fg = unsafe { GetForegroundWindow() };
+            self.centered_open_fg = if !fg.0.is_null() && !is_taskbar_window(fg) {
+                fg
+            } else {
+                HWND::default()
+            };
+        }
+    }
+
+    fn exit_search_and_focus(&mut self) {
+        self.clear_noactivate_search_mode();
+        self.state.focused = FocusedField::None;
+        self.ensure_noactivate_style();
+        if self.uses_minimal_layout()
+            && self.state.minimal_search_open
+            && self.state.search_input.text.is_empty()
+        {
+            self.state.minimal_search_open = false;
         }
     }
 
@@ -3913,6 +5433,7 @@ impl WindowHost {
         self.visible
             && self.window_anim.is_none()
             && !self.in_modal_dialog
+            && !self.state.picking_cursor_custom_pos
             && self.state.settings_mgr.settings.enable_hover_preview
             && self.state.overlay == ActiveOverlay::None
             && !(self.uses_compact_layout() && self.state.sidebar_view != SidebarView::Clipboard)
@@ -3925,9 +5446,10 @@ impl WindowHost {
     }
 
     fn run_ole_drag_for_idx(&mut self, idx: usize) {
-        let Some(item) = self.state.cards.get(idx).cloned() else {
+        let Some(card) = self.state.cards.get(idx).cloned() else {
             return;
         };
+        let item = self.resolve_full_item(&card).into_owned();
         self.in_modal_dialog = true;
         unsafe {
             // Temporarily lift WS_EX_NOACTIVATE (without activating) so OLE DoDragDrop
@@ -4043,6 +5565,7 @@ impl WindowHost {
     fn run_ole_drag_for_snippet_or_fav(&mut self, id: i64, is_pinned_fav: bool) {
         let item = if is_pinned_fav {
             self.find_pinned_fav_by_id(id)
+                .map(|c| self.resolve_full_item(&c).into_owned())
         } else {
             self.find_snippet_by_id(id).map(|s| {
                 let mut synth = s.to_clipboard_item();
@@ -4265,6 +5788,7 @@ impl WindowHost {
         }
 
         let mut swapped = false;
+        let is_compact_layout = self.uses_compact_layout();
         let card_center = |idx: usize| -> Option<(f32, f32)> {
             self.state
                 .card_rects
@@ -4303,7 +5827,25 @@ impl WindowHost {
                 drag.blocked_cross_pin = hi < group_lo || hi > group_hi;
                 if !suppressed {
                     let target_idx = hi.clamp(group_lo, group_hi);
-                    if target_idx != drag.current_index && drag.current_index < self.state.cards.len()
+                    let crossed_midline = if is_compact_layout && target_idx != drag.current_index {
+                        self.state
+                            .card_rects
+                            .iter()
+                            .find(|(i, _)| *i == target_idx)
+                            .map(|(_, r)| {
+                                if target_idx > drag.current_index {
+                                    dip_y >= r.y + r.h * 0.45
+                                } else {
+                                    dip_y <= r.y + r.h * 0.55
+                                }
+                            })
+                            .unwrap_or(true)
+                    } else {
+                        true
+                    };
+                    if crossed_midline
+                        && target_idx != drag.current_index
+                        && drag.current_index < self.state.cards.len()
                     {
                         let move_dir = match (card_center(drag.current_index), card_center(target_idx)) {
                             (Some((x0, y0)), Some((x1, y1))) => {
@@ -4574,15 +6116,20 @@ impl WindowHost {
             self.invalidate();
             return;
         }
-        let Some(item) = self.state.cards.get(idx).cloned() else {
+        let Some(card) = self.state.cards.get(idx).cloned() else {
             return;
         };
         let multi_items = if self.state.selected_card_ids.len() >= 2
-            && self.state.selected_card_ids.contains(&item.id)
+            && self.state.selected_card_ids.contains(&card.id)
         {
             self.state.selected_multi_items()
         } else {
             Vec::new()
+        };
+        let item = if multi_items.len() >= 2 {
+            card
+        } else {
+            self.resolve_full_item(&card).into_owned()
         };
 
         let mut seq_followup: Option<String> = None;
@@ -4763,8 +6310,9 @@ impl WindowHost {
             self.gfx = GfxContext::new().ok();
         }
         let font_pct = self.state.settings_mgr.settings.font_size_percent;
+        let scale_mode = self.state.settings_mgr.settings.effective_scale_mode();
         if let Some(ref mut gfx) = self.gfx {
-            gfx.set_font_size_percent(font_pct);
+            gfx.apply_scale_mode(font_pct, scale_mode);
         }
         let Some(ref gfx) = self.gfx else { return };
         let mon = get_monitor_bounds_at_point(POINT {
@@ -4813,8 +6361,9 @@ impl WindowHost {
             self.gfx = GfxContext::new().ok();
         }
         let font_pct = self.state.settings_mgr.settings.font_size_percent;
+        let scale_mode = self.state.settings_mgr.settings.effective_scale_mode();
         if let Some(ref mut gfx) = self.gfx {
-            gfx.set_font_size_percent(font_pct);
+            gfx.apply_scale_mode(font_pct, scale_mode);
             true
         } else {
             false
@@ -4837,6 +6386,7 @@ impl WindowHost {
     /// Explicitly activates CopyBox ONLY when the user intentionally focuses a text input
     /// (Search, Scratchpad, AddTag, AddAction, Blacklist) or records a Hotkey, enabling full IME.
     fn activate_for_input(&mut self) {
+        self.clear_noactivate_search_mode();
         self.uninstall_noactivate_kb_hook();
         unsafe {
             let cur_ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
@@ -4854,13 +6404,150 @@ impl WindowHost {
         }
     }
 
+    /// Returns true when focusing `field` should stay in `WS_EX_NOACTIVATE` focus-preserving search
+    /// mode so an external fragile inline editor (File Explorer `F2` rename, Excel/WPS AutoFilter,
+    /// Win32 dropdown/popup) is NEVER dismissed by foreground stealing.
+    fn should_use_noactivate_search(&self, field: FocusedField) -> bool {
+        if !matches!(field, FocusedField::Search | FocusedField::SnippetSearch) {
+            return false;
+        }
+        let fg = unsafe { GetForegroundWindow() };
+        if fg.0.is_null() || fg == self.hwnd {
+            return false;
+        }
+        is_foreground_transient_popup(fg)
+    }
+
+    fn enter_noactivate_search(&mut self, field: FocusedField) {
+        self.state.focused = field;
+        self.state.noactivate_search_mode = true;
+        self.ensure_noactivate_style();
+        self.install_noactivate_kb_hook();
+        // In Centered mode with hide_on_deactivate=false, temporarily arm TIMER_CLICK_OUTSIDE so
+        // clicking anywhere outside CopyBox immediately releases hook search capture!
+        if self.is_centered_mode() && !self.state.settings_mgr.settings.hide_on_deactivate {
+            self.prev_mouse_down = unsafe {
+                ((GetAsyncKeyState(VK_LBUTTON.0 as i32) | GetAsyncKeyState(VK_RBUTTON.0 as i32))
+                    as u16
+                    & 0x8000)
+                    != 0
+            };
+            unsafe {
+                let _ = SetTimer(self.hwnd, TIMER_CLICK_OUTSIDE, 25, None);
+            }
+        }
+    }
+
+    fn clear_noactivate_search_mode(&mut self) {
+        let was = self.state.noactivate_search_mode;
+        self.state.noactivate_search_mode = false;
+        KB_HOOK_SEARCH_ACTIVE.store(false, Ordering::SeqCst);
+        if was && self.is_centered_mode() && !self.state.settings_mgr.settings.hide_on_deactivate {
+            unsafe {
+                let _ = KillTimer(self.hwnd, TIMER_CLICK_OUTSIDE);
+            }
+        }
+    }
+
+    /// Reliably lifts the non-topmost, `WS_EX_NOACTIVATE` Centered window above the active
+    /// foreground application (e.g. File Explorer / Browser / Excel) without stealing focus.
+    /// Plain `SetWindowPos(HWND_TOP, SWP_NOACTIVATE)` is silently placed *behind* the active
+    /// foreground window on Windows 10/11; promoting momentarily via `HWND_TOPMOST` then
+    /// immediately restoring `HWND_NOTOPMOST` lands strictly above all non-topmost windows while
+    /// keeping `WS_EX_TOPMOST` cleared so later foreground apps can naturally cover CopyBox.
+    fn raise_centered_above_foreground(&self, x: i32, y: i32, w: i32, h: i32) {
+        unsafe {
+            let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+            let _ = SetWindowPos(
+                self.hwnd,
+                HWND_NOTOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    /// Synchronizes Centered mode's dual external-dismiss guards (`WH_MOUSE_LL` + 25ms
+    /// `TIMER_CLICK_OUTSIDE` for UIPI clicks, hook-timeout fallback, and foreground app switches).
+    fn sync_centered_dismiss_guards(&mut self) {
+        if !self.is_centered_mode() {
+            return;
+        }
+        let active_visible = self.visible && !unsafe { IsIconic(self.hwnd).as_bool() };
+        let want_hide = active_visible && self.state.settings_mgr.settings.hide_on_deactivate;
+        let want_timer = want_hide || (active_visible && self.state.noactivate_search_mode);
+        if want_hide {
+            self.install_outside_mouse_hook();
+        } else {
+            self.uninstall_outside_mouse_hook();
+        }
+        unsafe {
+            if want_timer {
+                self.prev_mouse_down = ((GetAsyncKeyState(VK_LBUTTON.0 as i32)
+                    | GetAsyncKeyState(VK_RBUTTON.0 as i32))
+                    as u16
+                    & 0x8000)
+                    != 0;
+                let _ = SetTimer(self.hwnd, TIMER_CLICK_OUTSIDE, 25, None);
+            } else {
+                let _ = KillTimer(self.hwnd, TIMER_CLICK_OUTSIDE);
+            }
+        }
+    }
+
+    /// Re-arms Centered mode's timers, hooks, and foreground tracker when restored from the
+    /// Windows Taskbar icon (bypassing `show_window_ex`).
+    fn on_centered_restored_from_taskbar(&mut self) {
+        self.centered_was_minimized = false;
+        self.shown_at = Instant::now();
+        let fg = unsafe { GetForegroundWindow() };
+        self.centered_open_fg = if !fg.0.is_null() && !is_taskbar_window(fg) {
+            fg
+        } else {
+            HWND::default()
+        };
+        self.state.memory_text = get_formatted_memory_usage();
+        if self.db_dirty {
+            self.state.reload_all();
+            self.db_dirty = false;
+        }
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_IDLE_TRIM);
+            let _ = KillTimer(self.hwnd, TIMER_DEEP_IDLE_RECLAIM);
+            let _ = SetTimer(self.hwnd, TIMER_MEM_REFRESH, 2000, None);
+        }
+        self.sync_centered_dismiss_guards();
+        if fg != self.hwnd {
+            self.install_noactivate_kb_hook();
+        }
+        self.sync_hw_timer();
+    }
+
+    fn focus_field_smart(&mut self, field: FocusedField) {
+        if field == FocusedField::None {
+            self.clear_noactivate_search_mode();
+            self.state.focused = FocusedField::None;
+            self.ensure_noactivate_style();
+        } else if self.should_use_noactivate_search(field) {
+            self.enter_noactivate_search(field);
+        } else {
+            self.clear_noactivate_search_mode();
+            self.state.focused = field;
+            self.activate_for_input();
+        }
+    }
+
     fn sync_kb_hook(&mut self) {
         let need_hook = KB_HOOK_ARMED.load(Ordering::SeqCst)
             || WIN_V_HOOK_ARMED.load(Ordering::SeqCst)
             || MAIN_HK_HOOK_ARMED.load(Ordering::SeqCst)
             || REG_ALT_MASK_ARMED.load(Ordering::SeqCst)
             || QUEUE_NEXT_HK_ARMED.load(Ordering::SeqCst)
-            || EXPANDER_ENABLED.load(Ordering::SeqCst);
+            || EXPANDER_ENABLED.load(Ordering::SeqCst)
+            || DOUBLE_TAP_MODE.load(Ordering::SeqCst) != 0;
         if need_hook {
             ACTIVE_KB_HOOK_HWND.store(self.hwnd.0 as isize, Ordering::SeqCst);
             if self.kb_hook.is_some() {
@@ -5083,11 +6770,22 @@ impl WindowHost {
     }
 
     fn sync_noactivate_kb_flags(&self) {
-        let sticky = self.state.is_pinned
-            || (self.is_centered_mode() && !self.state.settings_mgr.settings.hide_on_deactivate);
+        let sticky = !self.state.picking_cursor_custom_pos
+            && (self.state.is_pinned
+                || (self.is_centered_mode()
+                    && !self.state.settings_mgr.settings.hide_on_deactivate));
         let multi = self.state.multi_select_mode || !self.state.selected_card_ids.is_empty();
+        let search_active = self.state.noactivate_search_mode
+            && self.visible
+            && !self.in_modal_dialog
+            && self.state.overlay == ActiveOverlay::None
+            && matches!(
+                self.state.focused,
+                FocusedField::Search | FocusedField::SnippetSearch
+            );
         KB_HOOK_STICKY.store(sticky, Ordering::Relaxed);
         KB_HOOK_MULTI_SELECT.store(multi, Ordering::Relaxed);
+        KB_HOOK_SEARCH_ACTIVE.store(search_active, Ordering::SeqCst);
     }
 
     fn install_noactivate_kb_hook(&mut self) {
@@ -5098,18 +6796,22 @@ impl WindowHost {
     }
 
     fn uninstall_noactivate_kb_hook(&mut self) {
+        self.state.noactivate_search_mode = false;
         KB_HOOK_ARMED.store(false, Ordering::SeqCst);
         KB_HOOK_MULTI_SELECT.store(false, Ordering::Relaxed);
         KB_HOOK_FROM_HOTKEY.store(false, Ordering::Relaxed);
+        KB_HOOK_SEARCH_ACTIVE.store(false, Ordering::SeqCst);
         self.sync_kb_hook();
         self.update_tray_tooltip();
     }
 
     fn uninstall_all_kb_hooks(&mut self) {
+        self.state.noactivate_search_mode = false;
         KB_HOOK_ARMED.store(false, Ordering::SeqCst);
         KB_HOOK_STICKY.store(false, Ordering::Relaxed);
         KB_HOOK_MULTI_SELECT.store(false, Ordering::Relaxed);
         KB_HOOK_FROM_HOTKEY.store(false, Ordering::Relaxed);
+        KB_HOOK_SEARCH_ACTIVE.store(false, Ordering::SeqCst);
         WIN_V_HOOK_ARMED.store(false, Ordering::SeqCst);
         WIN_V_HELD.store(false, Ordering::SeqCst);
         WIN_V_SUPPRESS_START.store(false, Ordering::SeqCst);
@@ -5121,8 +6823,167 @@ impl WindowHost {
         QUEUE_NEXT_ACTIVE.store(false, Ordering::SeqCst);
         QUEUE_NEXT_HOLD_SWALLOW_UP.store(false, Ordering::SeqCst);
         EXPANDER_ENABLED.store(false, Ordering::SeqCst);
+        DOUBLE_TAP_MODE.store(0, Ordering::SeqCst);
+        if let Ok(mut dt) = double_tap_state().lock() {
+            dt.reset();
+        }
         self.sync_kb_hook();
         self.update_tray_tooltip();
+    }
+
+    fn handle_noactivate_search_key(&mut self, vk: u16, ctrl: bool, shift: bool, caps: bool) {
+        if !self.state.noactivate_search_mode
+            || !matches!(
+                self.state.focused,
+                FocusedField::Search | FocusedField::SnippetSearch
+            )
+            || self.state.overlay != ActiveOverlay::None
+        {
+            self.clear_noactivate_search_mode();
+            return;
+        }
+
+        if vk == VK_ESCAPE.0 && !ctrl {
+            self.cancel_hover_preview();
+            if self.state.focused == FocusedField::SnippetSearch
+                && !self.state.snippet_search_input.text.is_empty()
+            {
+                self.dispatch_action(UiAction::ClearSnippetSearch, 0.0);
+            } else if self.state.focused == FocusedField::Search
+                && !self.state.search_input.text.is_empty()
+            {
+                self.dispatch_action(UiAction::ClearSearch, 0.0);
+            } else if self.uses_minimal_layout() && self.state.minimal_search_open {
+                self.state.minimal_search_open = false;
+                self.state.focused = FocusedField::None;
+                self.clear_noactivate_search_mode();
+                self.invalidate();
+            } else {
+                self.dismiss_window(true);
+            }
+            return;
+        }
+
+        if ctrl {
+            if vk == b'F' as u16 || vk == b'A' as u16 {
+                if let Some(f) = self.state.active_text_field_mut() {
+                    f.select_all();
+                    self.invalidate();
+                }
+                return;
+            }
+            if vk == b'C' as u16 {
+                let to_copy = self.state.active_text_field_mut().and_then(|f| {
+                    let s = f.selected_text().unwrap_or(f.text.as_str());
+                    if s.is_empty() {
+                        None
+                    } else {
+                        Some(s.to_string())
+                    }
+                });
+                if let Some(text) = to_copy {
+                    self.state.clip_guard.suppress_internal(800);
+                    if set_clipboard_text(&text) {
+                        play_copy_cue(&self.state.settings_mgr.settings);
+                        let lang = self.state.lang().to_string();
+                        self.state.set_toast(tr(&lang, "ToastCopied"));
+                        self.invalidate();
+                    }
+                }
+                return;
+            }
+            if vk == b'X' as u16 {
+                let cut_text = self.state.active_text_field_mut().and_then(|f| {
+                    let sel = f.selected_text()?.to_string();
+                    f.delete_selection();
+                    Some(sel)
+                });
+                if let Some(text) = cut_text {
+                    self.state.clip_guard.suppress_internal(800);
+                    let _ = set_clipboard_text(&text);
+                    play_copy_cue(&self.state.settings_mgr.settings);
+                    self.on_text_changed();
+                }
+                return;
+            }
+            if vk == VK_V.0 {
+                if let Some(clip) = get_clipboard_text() {
+                    let ins = clip.replace(['\r', '\n'], " ");
+                    if let Some(f) = self.state.active_text_field_mut() {
+                        f.insert_str(&ins);
+                    }
+                    self.on_text_changed();
+                }
+                return;
+            }
+            return;
+        }
+
+        if vk == VK_RETURN.0 {
+            let field = self.state.focused;
+            self.clear_noactivate_search_mode();
+            self.state.focused = FocusedField::None;
+            match field {
+                FocusedField::Search => {
+                    if let Some(it) = self.state.cards.get(self.state.selected_index).cloned() {
+                        self.paste_item(&it, shift);
+                    }
+                }
+                FocusedField::SnippetSearch => {
+                    self.paste_snippets_nav_idx(self.state.snippet_selected_idx, shift);
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        if vk == VK_UP.0 || vk == VK_DOWN.0 {
+            if self.state.focused == FocusedField::SnippetSearch {
+                let _ = self.move_snippets_nav_selection(vk);
+            } else if self.state.focused == FocusedField::Search {
+                let n = self.state.cards.len();
+                if n > 0 {
+                    let cols = if self.uses_compact_layout() {
+                        1
+                    } else {
+                        self.state.wide_cols.max(1)
+                    };
+                    if vk == VK_DOWN.0 {
+                        self.state.selected_index = (self.state.selected_index + cols).min(n - 1);
+                    } else {
+                        self.state.selected_index = self.state.selected_index.saturating_sub(cols);
+                    }
+                    self.scroll_selected_card_into_view(cols);
+                    self.invalidate();
+                }
+            }
+            return;
+        }
+
+        if let Some(f) = self.state.active_text_field_mut() {
+            let mut edited = false;
+            if vk == VK_BACK.0 {
+                edited = f.backspace();
+            } else if vk == VK_DELETE.0 {
+                edited = f.delete();
+            } else if vk == VK_LEFT.0 {
+                f.move_left_ext(shift);
+            } else if vk == VK_RIGHT.0 {
+                f.move_right_ext(shift);
+            } else if vk == VK_HOME.0 {
+                f.move_home_ext(shift);
+            } else if vk == VK_END.0 {
+                f.move_end_ext(shift);
+            } else if let Some(ch) = vk_to_noactivate_search_char(vk, shift, caps) {
+                f.insert_char(ch);
+                edited = true;
+            }
+            if edited {
+                self.on_text_changed();
+            } else {
+                self.invalidate();
+            }
+        }
     }
 
     fn handle_noactivate_key(&mut self, vk: u16, mods: isize) {
@@ -5132,6 +6993,19 @@ impl WindowHost {
         self.snap_open_anim_if_active();
         let ctrl = (mods & 1) != 0;
         let shift = (mods & 4) != 0;
+        let caps = (mods & NOACT_MOD_CAPS) != 0;
+        if self.state.picking_cursor_custom_pos {
+            if vk == VK_RETURN.0 && !ctrl {
+                self.confirm_pick_cursor_custom_pos();
+            } else if vk == VK_ESCAPE.0 && !ctrl {
+                self.cancel_pick_cursor_custom_pos();
+            }
+            return;
+        }
+        if (mods & NOACT_MOD_SEARCH) != 0 {
+            self.handle_noactivate_search_key(vk, ctrl, shift, caps);
+            return;
+        }
 
         if vk == VK_ESCAPE.0 {
             if self.alt_drag_paste.is_some() {
@@ -5166,6 +7040,11 @@ impl WindowHost {
                 && !self.state.search_input.text.is_empty()
             {
                 self.dispatch_action(UiAction::ClearSearch, 0.0);
+            } else if self.uses_minimal_layout() && self.state.minimal_search_open {
+                self.state.minimal_search_open = false;
+                self.state.focused = FocusedField::None;
+                self.clear_noactivate_search_mode();
+                self.invalidate();
             } else {
                 self.dismiss_window(true);
             }
@@ -5176,20 +7055,23 @@ impl WindowHost {
             let in_settings = (self.uses_compact_layout()
                 && self.state.sidebar_view == SidebarView::Settings)
                 || self.state.overlay == ActiveOverlay::CenteredSettings;
-            if in_settings {
-                self.state.focused = FocusedField::SettingsSearch;
+            let target_field = if in_settings {
+                FocusedField::SettingsSearch
             } else if self.state.sidebar_view == SidebarView::Snippets
                 && self.state.overlay == ActiveOverlay::None
             {
-                self.state.focused = FocusedField::SnippetSearch;
+                FocusedField::SnippetSearch
             } else {
                 if self.state.sidebar_view != SidebarView::Clipboard {
                     self.state.sidebar_view = SidebarView::Clipboard;
                 }
+                if self.uses_minimal_layout() {
+                    self.state.minimal_search_open = true;
+                }
                 self.state.overlay = ActiveOverlay::None;
-                self.state.focused = FocusedField::Search;
-            }
-            self.activate_for_input();
+                FocusedField::Search
+            };
+            self.focus_field_smart(target_field);
             self.invalidate();
             return;
         }
@@ -5215,6 +7097,10 @@ impl WindowHost {
             }
             if !ctrl && !shift && vk == b'P' as u16 {
                 let _ = self.execute_in_app_hotkey(HotkeyAction::InAppPin);
+                return;
+            }
+            if !ctrl && !shift && vk == b'S' as u16 {
+                let _ = self.execute_in_app_hotkey(HotkeyAction::InAppPinScreen);
                 return;
             }
             if vk == VK_F2.0 {
@@ -5268,6 +7154,16 @@ impl WindowHost {
             let _ = self.execute_in_app_hotkey(HotkeyAction::InAppPin);
             return;
         }
+        if !ctrl && !shift && vk == b'S' as u16 {
+            let _ = self.execute_in_app_hotkey(HotkeyAction::InAppPinScreen);
+            return;
+        }
+        if ctrl && !shift && vk == b'Z' as u16 {
+            if self.state.undo_delete.is_some() {
+                self.undo_last_delete();
+            }
+            return;
+        }
 
         let n = self.state.cards.len();
         if n == 0 {
@@ -5278,12 +7174,29 @@ impl WindowHost {
         } else {
             self.state.wide_cols.max(1)
         };
+        let page_items = ((self.state.list_viewport.h / 56.0).round().max(3.0) as usize) * cols;
         if vk == VK_DOWN.0 {
             self.state.selected_index = (self.state.selected_index + cols).min(n - 1);
             self.scroll_selected_card_into_view(cols);
             self.invalidate();
         } else if vk == VK_UP.0 {
             self.state.selected_index = self.state.selected_index.saturating_sub(cols);
+            self.scroll_selected_card_into_view(cols);
+            self.invalidate();
+        } else if vk == VK_NEXT.0 && !ctrl && !shift {
+            self.state.selected_index = (self.state.selected_index + page_items).min(n - 1);
+            self.scroll_selected_card_into_view(cols);
+            self.invalidate();
+        } else if vk == VK_PRIOR.0 && !ctrl && !shift {
+            self.state.selected_index = self.state.selected_index.saturating_sub(page_items);
+            self.scroll_selected_card_into_view(cols);
+            self.invalidate();
+        } else if vk == VK_HOME.0 && !ctrl && !shift {
+            self.state.selected_index = 0;
+            self.scroll_selected_card_into_view(cols);
+            self.invalidate();
+        } else if vk == VK_END.0 && !ctrl && !shift {
+            self.state.selected_index = n - 1;
             self.scroll_selected_card_into_view(cols);
             self.invalidate();
         } else if vk == VK_RETURN.0 {
@@ -5311,7 +7224,17 @@ impl WindowHost {
     fn scroll_selected_card_into_view(&mut self, cols: usize) {
         let idx = self.state.selected_index;
         let vp_h = self.state.list_viewport.h.max(120.0);
-        let (item_top, item_h) = if self.uses_compact_layout() {
+        let (item_top, item_h) = if self.uses_minimal_layout() {
+            if let (Some(&t), Some(&h)) = (
+                self.state.minimal_row_offsets.get(idx),
+                self.state.minimal_row_heights.get(idx),
+            ) {
+                (t, h)
+            } else {
+                let pitch = 52.0;
+                (idx as f32 * pitch, pitch)
+            }
+        } else if self.uses_compact_layout() {
             if let (Some(&t), Some(&h)) = (
                 self.state.sidebar_card_offsets.get(idx),
                 self.state.sidebar_card_heights.get(idx),
@@ -5358,6 +7281,8 @@ impl WindowHost {
         // Always cancel any stale drag/resize/close animation before presenting so show NEVER stalls!
         self.window_anim = None;
         stop_vsync_anim_pacer(self.hwnd);
+        self.state.picking_cursor_return_settings = false;
+        self.cancel_pick_cursor_custom_pos();
         self.finish_active_resize(false);
         self.finish_window_move(true);
         self.finish_scrollbar_drag(true);
@@ -5368,7 +7293,9 @@ impl WindowHost {
         self.pending_multi_toggle = None;
         self.pending_single_click_paste = None;
         self.pending_dblclk_paste = None;
+        self.pending_vv_erase = None;
         self.in_modal_dialog = false;
+        DOUBLE_TAP_HIDING_ANIM.store(false, Ordering::SeqCst);
 
         let fg = record_foreground_window();
         if !fg.0.is_null() && fg != self.hwnd {
@@ -5407,22 +7334,35 @@ impl WindowHost {
             self.sync_edge_poll_timer();
         }
         let fg_is_transient_popup = is_foreground_transient_popup(fg);
-        // Keep WS_EX_NOACTIVATE active unless user explicitly opted into auto-focusing Search on open
-        // AND the foreground app does NOT have a light-dismiss transient popup open (e.g. Excel AutoFilter)!
-        let want_auto_focus = !open_settings
-            && !fg_is_transient_popup
+        self.clear_noactivate_search_mode();
+        let auto_search_eligible = !open_settings
             && self.state.settings_mgr.settings.auto_focus_search_on_open
             && self.state.overlay == ActiveOverlay::None
             && matches!(
                 self.state.sidebar_view,
                 SidebarView::Clipboard | SidebarView::Snippets
             );
+        let auto_search_field = if self.state.sidebar_view == SidebarView::Snippets {
+            FocusedField::SnippetSearch
+        } else {
+            FocusedField::Search
+        };
+        // Normal foreground -> full activation with Chinese IME;
+        // Fragile transient popup (Explorer F2 rename / Excel AutoFilter) -> stay WS_EX_NOACTIVATE
+        // and arm focus-preserving keyboard-hook search so the external popup NEVER closes!
+        let want_auto_focus = auto_search_eligible && !fg_is_transient_popup;
+        let want_noactivate_auto_search = auto_search_eligible && fg_is_transient_popup;
         if want_auto_focus {
-            self.state.focused = if self.state.sidebar_view == SidebarView::Snippets {
-                FocusedField::SnippetSearch
-            } else {
-                FocusedField::Search
-            };
+            if self.uses_minimal_layout() && auto_search_field == FocusedField::Search {
+                self.state.minimal_search_open = true;
+            }
+            self.state.focused = auto_search_field;
+        } else if want_noactivate_auto_search {
+            if self.uses_minimal_layout() && auto_search_field == FocusedField::Search {
+                self.state.minimal_search_open = true;
+            }
+            self.state.focused = auto_search_field;
+            self.state.noactivate_search_mode = true;
         }
         self.ensure_noactivate_style();
 
@@ -5433,6 +7373,7 @@ impl WindowHost {
 
         unsafe {
             let _ = KillTimer(self.hwnd, TIMER_IDLE_TRIM);
+            let _ = KillTimer(self.hwnd, TIMER_DEEP_IDLE_RECLAIM);
             match want_mode {
                 HostWindowMode::Sidebar => {
                     let off_rect = RECT {
@@ -5549,17 +7490,19 @@ impl WindowHost {
                 HostWindowMode::Centered => {
                     self.window_anim = None;
                     stop_vsync_anim_pacer(self.hwnd);
+                    self.centered_was_minimized = false;
                     let was_iconic = IsIconic(self.hwnd).as_bool();
                     if was_iconic {
+                        self.suppress_wm_size_paint = true;
                         let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                        self.suppress_wm_size_paint = false;
                     }
                     let lift_px = (12.0 * self.dpi_scale).round() as i32;
                     if !was_visible && anim_enabled {
                         let start_y = y + lift_px;
-                        let _ = SetWindowPos(self.hwnd, HWND_TOP, target_x, start_y, w, h, SWP_NOACTIVATE);
                         self.paint_with_opts(Some(POINT { x: target_x, y: start_y }), exact_sz, 24, false);
                         let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
-                        let _ = SetWindowPos(self.hwnd, HWND_TOP, target_x, start_y, w, h, SWP_NOACTIVATE);
+                        self.raise_centered_above_foreground(target_x, start_y, w, h);
                         let _ = ValidateRect(self.hwnd, None);
                         if self.last_layered_ok && self.layered.is_some() {
                             self.window_anim = Some(WindowAnim::PopoverFade {
@@ -5574,21 +7517,28 @@ impl WindowHost {
                             });
                             self.anim_gen = start_vsync_anim_pacer(self.hwnd);
                         } else {
-                            let _ = SetWindowPos(self.hwnd, HWND_TOP, target_x, y, w, h, SWP_NOACTIVATE);
                             self.paint_with_opts(Some(POINT { x: target_x, y }), exact_sz, 255, false);
+                            self.raise_centered_above_foreground(target_x, y, w, h);
                         }
                     } else {
-                        let _ = SetWindowPos(self.hwnd, HWND_TOP, target_x, y, w, h, SWP_NOACTIVATE);
                         self.paint_with_opts(Some(POINT { x: target_x, y }), exact_sz, 255, false);
                         let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
-                        let _ = SetWindowPos(self.hwnd, HWND_TOP, target_x, y, w, h, SWP_NOACTIVATE);
+                        self.raise_centered_above_foreground(target_x, y, w, h);
                         let _ = ValidateRect(self.hwnd, None);
                     }
                 }
             }
 
             self.visible = true;
+            self.centered_was_minimized = false;
             self.shown_at = Instant::now();
+            self.centered_open_fg = if want_auto_focus {
+                self.hwnd
+            } else if !fg.0.is_null() && fg != self.hwnd && !is_taskbar_window(fg) {
+                fg
+            } else {
+                HWND::default()
+            };
             self.outside_hover_ticks = 0;
             self.mouse_entered_after_show = false;
             self.prev_mouse_down = ((GetAsyncKeyState(VK_LBUTTON.0 as i32)
@@ -5609,17 +7559,14 @@ impl WindowHost {
                     self.install_outside_mouse_hook();
                 }
                 HostWindowMode::Centered => {
-                    let _ = KillTimer(self.hwnd, TIMER_CLICK_OUTSIDE);
-                    if self.state.settings_mgr.settings.hide_on_deactivate {
-                        self.install_outside_mouse_hook();
-                    } else {
-                        self.uninstall_outside_mouse_hook();
-                    }
+                    self.sync_centered_dismiss_guards();
                 }
             }
             KB_HOOK_FROM_HOTKEY.store(arm_kb_nav, Ordering::SeqCst);
             if want_auto_focus {
                 self.activate_for_input();
+            } else if want_noactivate_auto_search {
+                self.enter_noactivate_search(auto_search_field);
             } else if !open_settings {
                 // ALWAYS arm the smart no-activate keyboard guard whenever CopyBox is shown
                 // (including mouse edge-hover AND pinned modes — sticky mode only intercepts
@@ -5664,6 +7611,7 @@ impl WindowHost {
         stop_vsync_anim_pacer(self.hwnd);
 
         self.cancel_recording_hotkey();
+        self.cancel_pick_cursor_custom_pos();
         self.cancel_hover_preview();
         self.finish_active_resize(false);
         self.finish_card_reorder(false);
@@ -5676,7 +7624,13 @@ impl WindowHost {
         self.pending_multi_toggle = None;
         self.in_modal_dialog = false;
         self.state.focused = FocusedField::None;
+        if self.state.search_input.text.is_empty() {
+            self.state.minimal_search_open = false;
+        }
         self.state.dragging_slider = None;
+        self.slider_drag_px_track = None;
+        self.slider_drag_uipi = false;
+        self.slider_drag_start_font_pct = None;
         self.state.dragging_text_field = None;
         self.hover_pt = None;
         self.hover_hand_cursor = false;
@@ -5688,6 +7642,8 @@ impl WindowHost {
         self.drag_restore_fg = None;
         self.pending_single_click_paste = None;
         self.pending_dblclk_paste = None;
+        self.pending_vv_erase = None;
+        self.centered_was_minimized = true;
         self.ensure_noactivate_style();
         unsafe {
             let _ = KillTimer(self.hwnd, TIMER_MEM_REFRESH);
@@ -5731,6 +7687,7 @@ impl WindowHost {
                             duration_ms: 95.0,
                             hide_on_finish: true,
                         });
+                        DOUBLE_TAP_HIDING_ANIM.store(true, Ordering::SeqCst);
                         self.anim_gen = start_vsync_anim_pacer(self.hwnd);
                         self.visible = false;
                     } else {
@@ -5745,6 +7702,7 @@ impl WindowHost {
                         duration_ms: 115.0,
                         hide_on_finish: true,
                     });
+                    DOUBLE_TAP_HIDING_ANIM.store(true, Ordering::SeqCst);
                     self.anim_gen = start_vsync_anim_pacer(self.hwnd);
                     self.visible = false;
                 }
@@ -5769,6 +7727,7 @@ impl WindowHost {
                     duration_ms: 80.0,
                     hide_on_finish: true,
                 });
+                DOUBLE_TAP_HIDING_ANIM.store(true, Ordering::SeqCst);
                 self.anim_gen = start_vsync_anim_pacer(self.hwnd);
                 self.visible = false;
             } else {
@@ -5780,14 +7739,17 @@ impl WindowHost {
     }
 
     fn finish_hide_cleanup(&mut self) {
+        DOUBLE_TAP_HIDING_ANIM.store(false, Ordering::SeqCst);
         self.cancel_hover_preview();
         self.window_anim = None;
         stop_vsync_anim_pacer(self.hwnd);
+        self.state.picking_cursor_custom_pos = false;
         self.uninstall_outside_mouse_hook();
         self.uninstall_noactivate_kb_hook();
         self.drag_restore_fg = None;
         self.pending_single_click_paste = None;
         self.pending_dblclk_paste = None;
+        self.pending_vv_erase = None;
         self.in_modal_dialog = false;
         self.ensure_noactivate_style();
         self.visible = false;
@@ -5846,8 +7808,16 @@ impl WindowHost {
                 } else {
                     self.paint();
                 }
+                if self.pending_icon_repaint {
+                    self.pending_icon_repaint = false;
+                    self.invalidate();
+                }
             }
             _ => {}
+        }
+        if self.pending_icon_repaint && self.window_anim.is_none() {
+            self.pending_icon_repaint = false;
+            self.invalidate();
         }
     }
 
@@ -5862,6 +7832,7 @@ impl WindowHost {
         self.window_anim = None;
         stop_vsync_anim_pacer(self.hwnd);
         self.cancel_recording_hotkey();
+        self.cancel_pick_cursor_custom_pos();
         self.cancel_hover_preview();
         self.finish_active_resize(false);
         self.finish_window_move(true);
@@ -5869,7 +7840,13 @@ impl WindowHost {
         self.finish_card_reorder(false);
         self.cancel_alt_drag_paste(false);
         self.state.focused = FocusedField::None;
+        if self.state.search_input.text.is_empty() {
+            self.state.minimal_search_open = false;
+        }
         self.state.dragging_slider = None;
+        self.slider_drag_px_track = None;
+        self.slider_drag_uipi = false;
+        self.slider_drag_start_font_pct = None;
         self.state.dragging_text_field = None;
         self.state.edit_body_input.dragging_selection = false;
         self.hover_pt = None;
@@ -5878,6 +7855,8 @@ impl WindowHost {
         self.drag_restore_fg = None;
         self.pending_single_click_paste = None;
         self.pending_dblclk_paste = None;
+        self.pending_vv_erase = None;
+        self.centered_was_minimized = true;
         self.ensure_noactivate_style();
         unsafe {
             let _ = KillTimer(self.hwnd, TIMER_MEM_REFRESH);
@@ -6031,6 +8010,10 @@ impl WindowHost {
                     } else {
                         self.window_anim = None;
                         stop_vsync_anim_pacer(self.hwnd);
+                        if self.pending_icon_repaint {
+                            self.pending_icon_repaint = false;
+                            self.invalidate();
+                        }
                     }
                 }
             }
@@ -6066,6 +8049,7 @@ impl WindowHost {
                         } else {
                             self.window_anim = None;
                             stop_vsync_anim_pacer(self.hwnd);
+                            self.pending_icon_repaint = false;
                             self.paint();
                         }
                         return;
@@ -6076,6 +8060,7 @@ impl WindowHost {
                     } else {
                         self.window_anim = None;
                         stop_vsync_anim_pacer(self.hwnd);
+                        self.pending_icon_repaint = false;
                         self.paint();
                     }
                     return;
@@ -6086,6 +8071,10 @@ impl WindowHost {
                     } else {
                         self.window_anim = None;
                         stop_vsync_anim_pacer(self.hwnd);
+                        if self.pending_icon_repaint {
+                            self.pending_icon_repaint = false;
+                            self.invalidate();
+                        }
                     }
                 }
             }
@@ -6095,37 +8084,100 @@ impl WindowHost {
     fn poll_click_outside(&mut self) {
         if !self.visible
             || self.in_modal_dialog
+            || self.state.picking_cursor_custom_pos
+            || popup_menu::is_active()
             || self.state.dragging_slider.is_some()
             || self.active_scrollbar.is_some()
+            || self.active_window_move.is_some()
+            || self.active_resize.is_some()
             || self.drag_candidate.is_some()
             || self.state.dragging_text_field.is_some()
             || self.state.edit_body_input.dragging_selection
+            || unsafe { IsIconic(self.hwnd).as_bool() }
         {
             return;
         }
-        let should_auto_hide = if self.is_centered_mode() {
+        let is_centered = self.is_centered_mode();
+        let should_auto_hide = if is_centered {
             self.state.settings_mgr.settings.hide_on_deactivate
+                && self.state.overlay == ActiveOverlay::None
         } else {
             !self.state.is_pinned && self.state.overlay == ActiveOverlay::None
         };
-        if !should_auto_hide {
+        if !should_auto_hide && !self.state.noactivate_search_mode {
             return;
         }
+
+        // Centered mode foreground-switch watcher: catches Taskbar launches (e.g. clicking File Explorer
+        // on Taskbar), Win+E, Alt+Tab, and clicks onto elevated (UIPI) windows that mask WH_MOUSE_LL!
+        if is_centered && should_auto_hide && !self.is_self_test {
+            let cur_fg = unsafe { GetForegroundWindow() };
+            let mut fg_pid = 0u32;
+            if !cur_fg.0.is_null() {
+                unsafe {
+                    GetWindowThreadProcessId(cur_fg, Some(&mut fg_pid));
+                }
+            }
+            let cur_is_self_pid = fg_pid != 0 && fg_pid == unsafe { GetCurrentProcessId() };
+            let cur_is_taskbar = is_taskbar_window(cur_fg);
+            if self.shown_at.elapsed().as_millis() < 180 {
+                // While settling immediately after Tray/Popup close, if OS restores focus to an
+                // ambient background app while `centered_open_fg` was NULL/Taskbar, latch it cleanly
+                // so CopyBox doesn't self-dismiss at t=180ms without a user switch!
+                if self.centered_open_fg.0.is_null()
+                    && !cur_fg.0.is_null()
+                    && !cur_is_taskbar
+                    && !cur_is_self_pid
+                {
+                    self.centered_open_fg = cur_fg;
+                }
+            } else if eval_centered_fg_switch_should_dismiss(
+                self.centered_open_fg.0 as isize,
+                cur_fg.0 as isize,
+                self.hwnd.0 as isize,
+                cur_is_taskbar,
+                cur_is_self_pid,
+            ) {
+                self.dismiss_window(true);
+                return;
+            }
+        }
+
         let down = unsafe {
             ((GetAsyncKeyState(VK_LBUTTON.0 as i32) | GetAsyncKeyState(VK_RBUTTON.0 as i32)) as u16
                 & 0x8000)
                 != 0
         };
-        let just_pressed = down && !self.prev_mouse_down;
-        self.prev_mouse_down = down;
-
-        if !just_pressed || self.shown_at.elapsed().as_millis() < 160 {
+        if !eval_outside_click_poll_trigger(
+            down,
+            &mut self.prev_mouse_down,
+            self.shown_at.elapsed().as_millis(),
+        ) {
             return;
         }
         if let (Some(pt), Some(wr)) = (get_cursor_pos(), get_window_rect(self.hwnd)) {
             let inside = pt.x >= wr.left && pt.x <= wr.right && pt.y >= wr.top && pt.y <= wr.bottom;
             if !inside {
-                self.dismiss_window(true);
+                if is_centered {
+                    let clicked = unsafe { WindowFromPoint(pt) };
+                    let root = if clicked.0.is_null() {
+                        clicked
+                    } else {
+                        unsafe { GetAncestor(clicked, GA_ROOT) }
+                    };
+                    if is_taskbar_window(clicked) || is_taskbar_window(root) {
+                        // Let Taskbar clicks run undisturbed (avoids flicker on CopyBox's own Taskbar icon);
+                        // if the user launched another app from Taskbar, the foreground watcher above
+                        // dismisses CopyBox the instant that app becomes foreground (~25ms)!
+                        return;
+                    }
+                }
+                if should_auto_hide {
+                    self.dismiss_window(true);
+                } else if self.state.noactivate_search_mode {
+                    self.exit_search_and_focus();
+                    self.invalidate();
+                }
             }
         }
     }
@@ -6216,10 +8268,12 @@ impl WindowHost {
                 self.edge_hover_started_at = None;
                 return;
             }
-            let (sb_y, sb_h) = compute_sidebar_vertical_span(
+            let sb_dpi = mon.dpi_scale_x.max(1.0) as f32;
+            let (sb_y, sb_h) = compute_sidebar_vertical_span_dpi(
                 mon.work_rect,
                 sb_height_pct,
                 &self.state.settings_mgr.settings.sidebar_vertical_align,
+                sb_dpi,
             );
             let y_min = (sb_y - 16).max(mon.work_rect.top + 24);
             let y_max = (sb_y + sb_h + 16).min(mon.work_rect.bottom - 24);
@@ -6310,12 +8364,27 @@ impl WindowHost {
     }
 
     fn on_clipboard_update(&mut self) {
-        let Some(mut item) = capture_current_clipboard(
+        let mut item = match capture_current_clipboard_ex(
             &self.state.settings_mgr.settings,
             &self.state.clip_guard,
-        ) else {
-            return;
+        ) {
+            ClipboardCaptureResult::Captured(it) => it,
+            ClipboardCaptureResult::SkippedTooLarge { .. } => {
+                let actively_shown = self.visible
+                    && !self.in_modal_dialog
+                    && unsafe { !IsIconic(self.hwnd).as_bool() };
+                if actively_shown {
+                    let lang = self.state.lang().to_string();
+                    self.state
+                        .set_toast(tr(&lang, "ToastClipboardTooLargeSkipped"));
+                    self.invalidate();
+                }
+                return;
+            }
+            ClipboardCaptureResult::None => return,
         };
+        let storage_dir = self.state.settings_mgr.storage_dir();
+        copybox_win::app_icon::warm_app_icon_async(&storage_dir, &item.source_process);
 
         // v5.0.0 Smart Auto-Rules Engine (auto-clean URLs, merge PDF lines, auto-tag, auto-pin, burn-after-reading)
         let rule_out = evaluate_auto_rules(&self.state.settings_mgr.settings, &item);
@@ -6567,7 +8636,55 @@ impl WindowHost {
         }
     }
 
+    /// Resolves full untruncated `ClipboardItem` content on-demand from SQLite when a list
+    /// card holds a lightweight truncated preview, keeping normal list RAM tiny while ensuring
+    /// copy/paste/drag/transform operations stay 100% lossless.
+    fn resolve_full_item<'a>(&self, item: &'a ClipboardItem) -> std::borrow::Cow<'a, ClipboardItem> {
+        if item.content_truncated && item.id > 0 {
+            if let Ok(Some(full)) = self.state.db.get_item_by_id(item.id) {
+                return std::borrow::Cow::Owned(full);
+            }
+        }
+        std::borrow::Cow::Borrowed(item)
+    }
+
+    fn compact_preview_snippet(text: &str, max_chars: usize) -> String {
+        let mut out = String::with_capacity(max_chars.saturating_mul(3).min(256));
+        let mut count = 0usize;
+        let mut prev_ws = true;
+        let mut truncated = false;
+        for ch in text.chars() {
+            if ch.is_whitespace() {
+                if !prev_ws {
+                    if count >= max_chars {
+                        truncated = true;
+                        break;
+                    }
+                    out.push(' ');
+                    count += 1;
+                    prev_ws = true;
+                }
+            } else {
+                if count >= max_chars {
+                    truncated = true;
+                    break;
+                }
+                out.push(ch);
+                count += 1;
+                prev_ws = false;
+            }
+        }
+        let trimmed_len = out.trim_end().len();
+        out.truncate(trimmed_len);
+        if truncated {
+            out.push('…');
+        }
+        out
+    }
+
     fn copy_item(&mut self, item: &ClipboardItem, plain: bool) {
+        let resolved = self.resolve_full_item(item);
+        let item = resolved.as_ref();
         let Some(inputs) = self.resolve_template_inputs(item) else {
             return;
         };
@@ -6605,7 +8722,47 @@ impl WindowHost {
         }
     }
 
+    fn peek_pending_vv_erase(&self, live_target: HWND, can_erase: bool) -> usize {
+        const VV_ERASE_TTL_SECS: u64 = 15;
+        let Some((vv_hwnd, armed_at)) = self.pending_vv_erase else {
+            return 0;
+        };
+        if !can_erase
+            || !self.state.settings_mgr.settings.vv_auto_erase_char
+            || armed_at.elapsed().as_secs() > VV_ERASE_TTL_SECS
+        {
+            return 0;
+        }
+        // Strictly match the LIVE paste destination window/process (NEVER match stale `target_hwnd`
+        // when the user switched to a different external app in Pinned or Centered mode!).
+        if live_target.0.is_null() {
+            return 0;
+        }
+        if vv_hwnd == live_target {
+            return 1;
+        }
+        unsafe {
+            let mut vv_pid = 0u32;
+            let mut cur_pid = 0u32;
+            GetWindowThreadProcessId(vv_hwnd, Some(&mut vv_pid));
+            GetWindowThreadProcessId(live_target, Some(&mut cur_pid));
+            if vv_pid != 0 && vv_pid == cur_pid {
+                1
+            } else {
+                0
+            }
+        }
+    }
+
     fn paste_item(&mut self, item: &ClipboardItem, plain: bool) {
+        let resolved = self.resolve_full_item(item);
+        let item = resolved.as_ref();
+        if self.state.noactivate_search_mode {
+            // Release focus-preserving keyboard hook immediately so user's next Enter/typing
+            // goes straight back into Explorer rename / Excel filter even when CopyBox is pinned!
+            self.clear_noactivate_search_mode();
+            self.state.focused = FocusedField::None;
+        }
         let Some(inputs) = self.resolve_template_inputs(item) else {
             return;
         };
@@ -6635,6 +8792,8 @@ impl WindowHost {
         } else {
             file_mode
         };
+        let can_erase_v = !uipi_higher && !(item.is_file() && eff_mode == FileOutputMode::File);
+        let leading_backspaces = self.peek_pending_vv_erase(live_uipi_target, can_erase_v);
 
         let ok = if uipi_higher {
             // Windows UIPI blocks SendInput into an elevated target from a medium-integrity process;
@@ -6648,24 +8807,30 @@ impl WindowHost {
                 file_mode,
             );
             if copied {
+                self.pending_vv_erase = None;
                 play_copy_cue(&settings);
             }
             copied
         } else {
-            paste_item_to_target_with_mode(
+            let pasted = paste_item_to_target_with_mode_ex(
                 item,
-                target,
+                live_uipi_target,
                 &settings,
                 &guard,
                 inputs.as_ref(),
                 plain,
                 file_mode,
+                leading_backspaces,
                 || {
                     if !keep_open {
                         self.dismiss_window(false);
                     }
                 },
-            )
+            );
+            if pasted {
+                self.pending_vv_erase = None;
+            }
+            pasted
         };
         if ok && uipi_higher {
             let msg = tr(self.state.lang(), "ToastPasteBlockedByUipi").to_string();
@@ -6702,7 +8867,16 @@ impl WindowHost {
     }
 
     fn open_card_editor(&mut self, item: &ClipboardItem) {
+        const MAX_INLINE_EDITOR_BYTES: usize = 256 * 1024;
         if item.is_image() || item.is_file() {
+            return;
+        }
+        let resolved = self.resolve_full_item(item);
+        let item = resolved.as_ref();
+        if item.content.len() > MAX_INLINE_EDITOR_BYTES {
+            let lang = self.state.lang().to_string();
+            self.state.set_toast(tr(&lang, "ToastCardTooLargeToEdit"));
+            self.invalidate();
             return;
         }
         self.cancel_hover_preview();
@@ -6733,10 +8907,7 @@ impl WindowHost {
         let summary = if !custom_sum.is_empty() {
             custom_sum
         } else {
-            let mut s: String = content.split_whitespace().collect::<Vec<_>>().join(" ");
-            if s.chars().count() > 80 {
-                s = s.chars().take(80).collect::<String>() + "...";
-            }
+            let s = Self::compact_preview_snippet(&content, 80).replace('…', "...");
             if is_code {
                 format!("[代码] {s}")
             } else {
@@ -6789,7 +8960,7 @@ impl WindowHost {
         self.state.overlay = ActiveOverlay::None;
         self.state.focused = FocusedField::None;
         self.state.edit_card_id = None;
-        self.state.edit_body_input.dragging_selection = false;
+        self.state.clear_editor_buffers();
         self.state.reload_all();
         self.db_dirty = false;
         if saved_item.is_some() {
@@ -6872,6 +9043,7 @@ impl WindowHost {
     fn open_snippet_editor(&mut self, existing: Option<&SnippetItem>) {
         self.cancel_hover_preview();
         self.cancel_recording_hotkey();
+        self.state.refresh_snippet_alias_index();
         self.state.edit_card_is_code = false;
         if let Some(s) = existing {
             self.state.edit_snippet_id = Some(s.id);
@@ -6900,6 +9072,9 @@ impl WindowHost {
     }
 
     fn open_snippet_editor_from_card(&mut self, item: &ClipboardItem) {
+        const MAX_INLINE_EDITOR_BYTES: usize = 256 * 1024;
+        let resolved = self.resolve_full_item(item);
+        let item = resolved.as_ref();
         if item.is_image() || item.is_file() {
             let lang = self.state.lang().to_string();
             let title = custom_card_title(item)
@@ -6922,23 +9097,23 @@ impl WindowHost {
             }
             return;
         }
+        if item.content.len() > MAX_INLINE_EDITOR_BYTES {
+            let lang = self.state.lang().to_string();
+            self.state.set_toast(tr(&lang, "ToastCardTooLargeToEdit"));
+            self.invalidate();
+            return;
+        }
         self.cancel_hover_preview();
         self.cancel_recording_hotkey();
+        self.state.refresh_snippet_alias_index();
         self.state.edit_card_is_code = false;
         self.state.edit_snippet_id = None;
         let prefill_title = custom_card_title(item)
             .map(str::to_string)
             .unwrap_or_else(|| {
-                let clean: String = item
-                    .content
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                if clean.chars().count() > 28 {
-                    clean.chars().take(28).collect::<String>()
-                } else {
-                    clean
-                }
+                Self::compact_preview_snippet(&item.content, 28)
+                    .trim_end_matches('…')
+                    .to_string()
             });
         self.state.edit_snippet_title.set_text(prefill_title);
         self.state
@@ -7004,6 +9179,7 @@ impl WindowHost {
         self.state.overlay = ActiveOverlay::None;
         self.state.focused = FocusedField::None;
         self.state.edit_snippet_id = None;
+        self.state.clear_editor_buffers();
         self.state.refresh_snippets();
         self.sync_text_expander_cache();
         play_copy_cue(&self.state.settings_mgr.settings);
@@ -7056,18 +9232,14 @@ impl WindowHost {
             .items()
             .iter()
             .filter(|it| !it.is_image())
-            .map(|it| it.content.clone())
+            .map(|it| self.resolve_full_item(it).content.clone())
             .collect();
         if steps.len() < 2 {
             return;
         }
-        let first_preview: String = steps[0]
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .chars()
-            .take(14)
-            .collect();
+        let first_preview = Self::compact_preview_snippet(&steps[0], 14)
+            .trim_end_matches('…')
+            .to_string();
         let title = if lang == "en-US" {
             format!("Form Group: {} ({} steps)", first_preview, steps.len())
         } else {
@@ -7257,6 +9429,70 @@ impl WindowHost {
         self.invalidate();
     }
 
+    fn apply_imported_backup_settings_live(&mut self, prev_minimal: bool) {
+        self.state.reload_all();
+        self.sync_text_expander_cache();
+        self.register_all_hotkeys();
+        self.update_tray_tooltip();
+        self.sync_tray_icon_visibility(false);
+        self.has_pending_burns = self.state.db.has_pending_burn_items();
+        self.sync_burn_timer();
+        if !self.state.settings_mgr.settings.lan_fixed_token.is_empty() {
+            let tok = self.state.settings_mgr.settings.lan_fixed_token.clone();
+            let needs_sync = self
+                .state
+                .lan_server
+                .as_ref()
+                .is_some_and(|s| s.session_token != tok);
+            if needs_sync {
+                self.apply_lan_session_token(&tok);
+            }
+        }
+        let now_minimal = self.state.settings_mgr.settings.minimal_ui_mode;
+        if prev_minimal != now_minimal {
+            if now_minimal {
+                self.state.minimal_search_open = !self.state.search_input.text.is_empty();
+                match self.state.overlay {
+                    ActiveOverlay::CenteredSettings => {
+                        self.state.overlay = ActiveOverlay::None;
+                        self.state.sidebar_view = SidebarView::Settings;
+                    }
+                    ActiveOverlay::CenteredHotkeys => {
+                        self.state.overlay = ActiveOverlay::None;
+                        self.state.sidebar_view = SidebarView::Hotkeys;
+                    }
+                    _ => {}
+                }
+            } else if self.uses_wide_layout() {
+                match self.state.sidebar_view {
+                    SidebarView::Settings => {
+                        self.state.sidebar_view = SidebarView::Clipboard;
+                        self.state.overlay = ActiveOverlay::CenteredSettings;
+                    }
+                    SidebarView::Hotkeys => {
+                        self.state.sidebar_view = SidebarView::Clipboard;
+                        self.state.overlay = ActiveOverlay::CenteredHotkeys;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.state.sidebar_layout_ver = 0;
+        self.state.wide_layout_ver = 0;
+        self.state.invalidate_minimal_layout();
+        if self.styled_mode != self.window_mode() {
+            self.sync_window_mode_styles(self.is_effectively_visible());
+        } else {
+            self.apply_visual_chrome();
+            self.sync_edge_poll_timer();
+            self.apply_scale_change_live();
+            if self.is_effectively_visible() {
+                self.reposition_visible_window_live();
+            }
+        }
+        self.sync_pin_window_theme();
+    }
+
     fn handle_backup_job_done(&mut self) {
         self.state.backup_pwd_busy = false;
         let Some(rx) = self.pending_backup_rx.take() else {
@@ -7289,6 +9525,7 @@ impl WindowHost {
                 self.state.set_toast(tr(&lang, "ToastBackupExportFailed"));
             }
             BackupJobResult::ImportOk(pkg) => {
+                let prev_minimal = self.state.settings_mgr.settings.minimal_ui_mode;
                 match apply_backup_package(pkg, &mut self.state.settings_mgr, &self.state.db) {
                     Ok((tags, snips, _acts)) => {
                         self.state.overlay = ActiveOverlay::None;
@@ -7296,24 +9533,7 @@ impl WindowHost {
                         self.state.backup_pwd_input.clear();
                         self.state.backup_pwd_target_path.clear();
                         self.ensure_noactivate_style();
-                        self.state.reload_all();
-                        self.sync_text_expander_cache();
-                        self.register_all_hotkeys();
-                        self.apply_visual_chrome();
-            self.sync_edge_poll_timer();
-                        self.has_pending_burns = self.state.db.has_pending_burn_items();
-                        self.sync_burn_timer();
-                        if !self.state.settings_mgr.settings.lan_fixed_token.is_empty() {
-                            let tok = self.state.settings_mgr.settings.lan_fixed_token.clone();
-                            let needs_sync = self
-                                .state
-                                .lan_server
-                                .as_ref()
-                                .is_some_and(|s| s.session_token != tok);
-                            if needs_sync {
-                                self.apply_lan_session_token(&tok);
-                            }
-                        }
+                        self.apply_imported_backup_settings_live(prev_minimal);
                         self.state
                             .set_toast(tr_fmt2(&lang, "BackupImportDone", tags, snips));
                     }
@@ -7648,11 +9868,24 @@ impl WindowHost {
     }
 
     fn handle_slider_at(&mut self, action: &UiAction, px_dip: f32) {
-        let track = self.state.slider_track_rect;
-        if track.w <= 1.0 {
-            return;
-        }
-        let ratio = ((px_dip - track.x) / track.w).clamp(0.0, 1.0);
+        let ratio = if *action == UiAction::SliderFontSize {
+            if let Some((px_l, px_w)) = self.slider_drag_px_track {
+                let raw_x = px_dip * self.dpi_scale;
+                ((raw_x - px_l) / px_w.max(1.0)).clamp(0.0, 1.0)
+            } else {
+                let track = self.state.slider_track_rect;
+                if track.w <= 1.0 {
+                    return;
+                }
+                ((px_dip - track.x) / track.w).clamp(0.0, 1.0)
+            }
+        } else {
+            let track = self.state.slider_track_rect;
+            if track.w <= 1.0 {
+                return;
+            }
+            ((px_dip - track.x) / track.w).clamp(0.0, 1.0)
+        };
         match action {
             UiAction::SliderBrightness => {
                 let val = (ratio * 100.0).round() as i32;
@@ -7711,10 +9944,8 @@ impl WindowHost {
                 let pct = (85.0 + ratio * 55.0).round().clamp(85.0, 140.0) as i32;
                 if pct != self.state.settings_mgr.settings.font_size_percent {
                     self.state.settings_mgr.settings.font_size_percent = pct;
-                    if let Some(ref mut gfx) = self.gfx {
-                        gfx.set_font_size_percent(pct);
-                    }
-                    self.invalidate();
+                    // Outer window stays stationary while internal UI & layout reflow smoothly in real time!
+                    self.apply_scale_change_live();
                 }
             }
             _ => {}
@@ -7810,7 +10041,10 @@ impl WindowHost {
                 return;
             }
             CardMenuChoice::FormatJson => {
-                if let Some(pretty) = try_format_json(&item.content) {
+                let full = self.resolve_full_item(item);
+                if full.content.len() > MAX_TEXT_TRANSFORM_BYTES {
+                    self.state.set_toast(tr(&lang, "ToastTransformTooLarge"));
+                } else if let Some(pretty) = try_format_json(&full.content) {
                     self.state.clip_guard.suppress_internal(1200);
                     if set_clipboard_text(&pretty) {
                         play_copy_cue(&self.state.settings_mgr.settings);
@@ -7819,19 +10053,18 @@ impl WindowHost {
                 }
             }
             CardMenuChoice::Transform(kind) => {
-                if let Some(transformed) = apply_text_transform(&item.content, kind) {
+                let full = self.resolve_full_item(item);
+                let max_bytes = match kind {
+                    TextTransformKind::MarkdownExcelTable => MAX_TABLE_TRANSFORM_BYTES,
+                    _ => MAX_TEXT_TRANSFORM_BYTES,
+                };
+                if full.content.len() > max_bytes {
+                    self.state.set_toast(tr(&lang, "ToastTransformTooLarge"));
+                } else if let Some(transformed) = apply_text_transform(&full.content, kind) {
                     self.state.clip_guard.suppress_internal(1200);
                     if set_clipboard_text(&transformed) {
                         play_copy_cue(&self.state.settings_mgr.settings);
-                        let collapsed: String = transformed
-                            .split_whitespace()
-                            .collect::<Vec<_>>()
-                            .join(" ");
-                        let preview: String = if collapsed.chars().count() > 28 {
-                            format!("{}…", collapsed.chars().take(28).collect::<String>())
-                        } else {
-                            collapsed
-                        };
+                        let preview = Self::compact_preview_snippet(&transformed, 28);
                         self.state
                             .set_toast(tr_fmt1(&lang, "ToastTransformedCopied", preview));
                     }
@@ -7847,6 +10080,7 @@ impl WindowHost {
                 if !self.state.revealed_masks.remove(&item.id) {
                     self.state.revealed_masks.insert(item.id);
                 }
+                self.state.invalidate_minimal_layout();
             }
             CardMenuChoice::ToggleQueue => {
                 self.state.paste_queue.toggle_card_by_id(item.clone());
@@ -7928,17 +10162,20 @@ impl WindowHost {
                     return;
                 }
                 self.cancel_recording_hotkey();
+                self.clear_noactivate_search_mode();
                 self.state.sidebar_view = view;
                 self.state.focused = FocusedField::None;
                 if view == SidebarView::Snippets {
                     self.state.refresh_snippets();
+                } else {
+                    self.state.release_snippets_cache();
                 }
                 self.sync_hw_timer();
             }
             UiAction::OpenSettings => {
                 self.cancel_recording_hotkey();
+                self.exit_search_and_focus();
                 self.state.settings_scroll_y = 0.0;
-                self.state.focused = FocusedField::None;
                 self.state.refresh_storage_usage();
                 self.state.refresh_startup_diagnostics();
                 if self.uses_compact_layout() {
@@ -7956,6 +10193,7 @@ impl WindowHost {
             }
             UiAction::CloseSettings => {
                 self.cancel_recording_hotkey();
+                self.exit_search_and_focus();
                 self.state.settings_search_input.clear();
                 self.state.settings_scroll_y = 0.0;
                 if self.uses_compact_layout() {
@@ -7965,12 +10203,11 @@ impl WindowHost {
                 {
                     self.state.overlay = ActiveOverlay::None;
                 }
-                self.state.focused = FocusedField::None;
             }
             UiAction::OpenHotkeysView => {
                 self.cancel_recording_hotkey();
+                self.exit_search_and_focus();
                 self.state.hotkeys_scroll_y = 0.0;
-                self.state.focused = FocusedField::None;
                 if self.uses_compact_layout() {
                     self.state.sidebar_view = SidebarView::Hotkeys;
                 } else {
@@ -7979,7 +10216,7 @@ impl WindowHost {
             }
             UiAction::CloseHotkeysView => {
                 self.cancel_recording_hotkey();
-                self.state.focused = FocusedField::None;
+                self.exit_search_and_focus();
                 if self.uses_compact_layout() {
                     self.state.sidebar_view = SidebarView::Settings;
                 } else {
@@ -8007,8 +10244,9 @@ impl WindowHost {
             }
             UiAction::TogglePinWindow => {
                 self.state.is_pinned = !self.state.is_pinned;
-                if self.state.is_pinned {
-                    self.uninstall_noactivate_kb_hook();
+                self.sync_noactivate_kb_flags();
+                if self.visible && unsafe { GetForegroundWindow() != self.hwnd } {
+                    self.install_noactivate_kb_hook();
                 }
             }
             UiAction::ToggleLanOverlay => self.toggle_lan_server(),
@@ -8049,14 +10287,11 @@ impl WindowHost {
                 return;
             }
             UiAction::FocusField(f) => {
-                self.state.focused = f;
+                self.focus_field_smart(f);
                 if f != FocusedField::None {
                     if let Some(tf) = self.state.active_text_field_mut() {
                         tf.clear_selection();
                     }
-                    self.activate_for_input();
-                } else {
-                    self.ensure_noactivate_style();
                 }
             }
             UiAction::ClearSearch => {
@@ -8065,6 +10300,10 @@ impl WindowHost {
                 self.state.refresh_cards();
             }
             UiAction::SelectCategory(cat) => {
+                if self.uses_minimal_layout() && self.state.sidebar_view != SidebarView::Clipboard {
+                    self.state.sidebar_view = SidebarView::Clipboard;
+                    self.sync_hw_timer();
+                }
                 self.state.active_category = cat;
                 self.state.list_scroll_y = 0.0;
                 self.state.selected_index = 0;
@@ -8176,6 +10415,10 @@ impl WindowHost {
                 }
             }
             UiAction::MultiPasteMerged => {
+                if self.state.noactivate_search_mode {
+                    self.clear_noactivate_search_mode();
+                    self.state.focused = FocusedField::None;
+                }
                 let items = self.state.selected_multi_items();
                 if !items.is_empty() {
                     let count = items.len();
@@ -8426,12 +10669,13 @@ impl WindowHost {
             }
             UiAction::SelectCard(idx) => {
                 self.state.selected_index = idx;
-                self.state.focused = FocusedField::None;
+                self.exit_search_and_focus();
             }
             UiAction::CardToggleMask(id) => {
                 if !self.state.revealed_masks.remove(&id) {
                     self.state.revealed_masks.insert(id);
                 }
+                self.state.invalidate_minimal_layout();
             }
             UiAction::CardExtractOcr(id) => {
                 if let Some(it) = self.find_card_by_id(id) {
@@ -8528,8 +10772,7 @@ impl WindowHost {
                                 &self.state.custom_tags,
                             )
                         });
-                        self.in_modal_dialog = false;
-                        self.ensure_noactivate_style();
+                        self.finish_modal_popup_guard();
                         if let Some(ch) = choice {
                             self.handle_card_menu_choice(&it, ch);
                         }
@@ -8556,8 +10799,7 @@ impl WindowHost {
                                 rev,
                             )
                         });
-                        self.in_modal_dialog = false;
-                        self.ensure_noactivate_style();
+                        self.finish_modal_popup_guard();
                         if let Some(ch) = choice {
                             self.handle_card_menu_choice(&it, ch);
                         }
@@ -8641,8 +10883,7 @@ impl WindowHost {
                         let choice = self.gfx.as_ref().and_then(|gfx| {
                             show_snippet_context_menu(gfx, &self.state, &lang, &snip)
                         });
-                        self.in_modal_dialog = false;
-                        self.ensure_noactivate_style();
+                        self.finish_modal_popup_guard();
                         if let Some(ch) = choice {
                             self.handle_snippet_menu_choice(&snip, ch);
                             return;
@@ -8717,8 +10958,7 @@ impl WindowHost {
                                 rev,
                             )
                         });
-                        self.in_modal_dialog = false;
-                        self.ensure_noactivate_style();
+                        self.finish_modal_popup_guard();
                         if let Some(ch) = choice {
                             self.handle_card_menu_choice(&it, ch);
                         }
@@ -8857,6 +11097,12 @@ impl WindowHost {
                     }
                     self.sync_hw_timer();
                     self.sync_window_mode_styles(true);
+                    if self.is_effectively_visible()
+                        && self.state.overlay == ActiveOverlay::None
+                        && self.state.sidebar_view == SidebarView::Clipboard
+                    {
+                        self.install_noactivate_kb_hook();
+                    }
                     self.sync_tray_icon_visibility(false);
                     return;
                 }
@@ -8882,9 +11128,79 @@ impl WindowHost {
                 self.apply_cursor_panel_style_live(next);
                 return;
             }
+            UiAction::ToggleMinimalUiMode => {
+                self.toggle_minimal_ui_mode_live();
+                return;
+            }
+            UiAction::ToggleMinimalSearch => {
+                if self.state.sidebar_view != SidebarView::Clipboard {
+                    self.state.sidebar_view = SidebarView::Clipboard;
+                    self.state.minimal_search_open = true;
+                    self.focus_field_smart(FocusedField::Search);
+                } else if self.state.minimal_search_open
+                    || !self.state.search_input.text.is_empty()
+                    || self.state.focused == FocusedField::Search
+                {
+                    self.state.minimal_search_open = false;
+                    if !self.state.search_input.text.is_empty() {
+                        self.state.search_input.clear();
+                        self.state.list_scroll_y = 0.0;
+                        self.state.refresh_cards();
+                    }
+                    self.state.focused = FocusedField::None;
+                    self.clear_noactivate_search_mode();
+                } else {
+                    self.state.minimal_search_open = true;
+                    self.focus_field_smart(FocusedField::Search);
+                }
+            }
+            UiAction::OpenMinimalTagFilterMenu => {
+                if self.ensure_gfx_ready() {
+                    let tags = self.state.custom_tags.clone();
+                    let active_cat = self.state.active_category.clone();
+                    self.cancel_hover_preview();
+                    self.in_modal_dialog = true;
+                    let picked = self.gfx.as_ref().and_then(|gfx| {
+                        show_minimal_tag_filter_menu(gfx, &self.state, &lang, &active_cat, &tags)
+                    });
+                    self.finish_modal_popup_guard();
+                    if let Some(cat) = picked {
+                        self.dispatch_action(UiAction::SelectCategory(cat), 0.0);
+                        return;
+                    }
+                }
+            }
             UiAction::SetCursorAnchor(anchor) => {
-                self.state.settings_mgr.settings.cursor_anchor = anchor.to_string();
-                let _ = self.state.settings_mgr.save();
+                if anchor.eq_ignore_ascii_case("CustomPosition") {
+                    let prev = self.state.settings_mgr.settings.cursor_anchor.clone();
+                    self.state.settings_mgr.settings.cursor_anchor = "CustomPosition".to_string();
+                    if let Some((cx, cy)) = self.state.settings_mgr.settings.cursor_custom_pos() {
+                        let _ = self.state.settings_mgr.save();
+                        self.state
+                            .set_toast(tr_fmt2(&lang, "CursorCustomPosSaved", cx, cy));
+                    } else {
+                        self.start_pick_cursor_custom_pos(Some(prev));
+                        return;
+                    }
+                } else {
+                    self.state.settings_mgr.settings.cursor_anchor = anchor.to_string();
+                    let _ = self.state.settings_mgr.save();
+                }
+            }
+            UiAction::StartPickCursorCustomPos => {
+                self.start_pick_cursor_custom_pos(None);
+                return;
+            }
+            UiAction::SaveCurrentAsCursorCustomPos => {
+                self.save_current_as_cursor_custom_pos();
+            }
+            UiAction::ConfirmPickCursorCustomPos => {
+                self.confirm_pick_cursor_custom_pos();
+                return;
+            }
+            UiAction::CancelPickCursorCustomPos => {
+                self.cancel_pick_cursor_custom_pos();
+                return;
             }
             UiAction::TogglePreferTextCaret => {
                 let s = &mut self.state.settings_mgr.settings;
@@ -8941,9 +11257,36 @@ impl WindowHost {
                     },
                 ));
             }
+            UiAction::SetDoubleTapWakeMode(mode) => {
+                self.cancel_recording_hotkey();
+                self.state.settings_mgr.settings.double_tap_wake_mode = mode.as_str().to_string();
+                let _ = self.state.settings_mgr.save();
+                self.sync_double_tap_config();
+                self.sync_kb_hook();
+                self.sync_tray_icon_visibility(false);
+                self.update_tray_tooltip();
+                let toast_key = match mode {
+                    DoubleTapWakeMode::Off => "ToastDoubleTapOff",
+                    DoubleTapWakeMode::DoubleV => "ToastDoubleTapV",
+                    DoubleTapWakeMode::DoubleCtrl => "ToastDoubleTapCtrl",
+                    DoubleTapWakeMode::DoubleAlt => "ToastDoubleTapAlt",
+                };
+                self.state.set_toast(tr(&lang, toast_key));
+            }
+            UiAction::SetDoubleTapIntervalMs(ms) => {
+                self.state.settings_mgr.settings.double_tap_interval_ms = ms.clamp(150, 550);
+                let _ = self.state.settings_mgr.save();
+                self.sync_double_tap_config();
+            }
+            UiAction::ToggleVvAutoEraseChar => {
+                let s = &mut self.state.settings_mgr.settings;
+                s.vv_auto_erase_char = !s.vv_auto_erase_char;
+                let _ = self.state.settings_mgr.save();
+            }
             UiAction::SetLanguage(l) => {
                 self.state.settings_mgr.settings.language = l.to_string();
                 let _ = self.state.settings_mgr.save();
+                self.state.invalidate_minimal_layout();
                 self.update_tray_tooltip();
                 self.sync_pin_window_theme();
             }
@@ -8977,12 +11320,61 @@ impl WindowHost {
                 let clamped = pct.clamp(85, 140);
                 self.state.settings_mgr.settings.font_size_percent = clamped;
                 let _ = self.state.settings_mgr.save();
-                if let Some(ref mut gfx) = self.gfx {
-                    gfx.set_font_size_percent(clamped);
-                }
+                let toast_key = match self.state.settings_mgr.settings.effective_scale_mode() {
+                    UiScaleMode::UiAndText => "UiScaleToast",
+                    UiScaleMode::UiOnly => "UiOnlyScaleToast",
+                    UiScaleMode::TextOnly => "FontSizeToast",
+                };
+                self.state.set_toast(tr_fmt1(&lang, toast_key, clamped));
+                self.apply_scale_change_live();
                 self.sync_pin_window_theme();
-                self.state
-                    .set_toast(tr_fmt1(&lang, "FontSizeToast", clamped));
+                return;
+            }
+            UiAction::SetUiScaleMode(mode) => {
+                if self.state.settings_mgr.settings.effective_scale_mode() != mode {
+                    self.state.settings_mgr.settings.set_scale_mode(mode);
+                    let _ = self.state.settings_mgr.save();
+                    self.state.set_toast(tr(
+                        &lang,
+                        match mode {
+                            UiScaleMode::UiAndText => "ScaleModeUiAndTextToast",
+                            UiScaleMode::UiOnly => "ScaleModeUiOnlyToast",
+                            UiScaleMode::TextOnly => "ScaleModeTextOnlyToast",
+                        },
+                    ));
+                    self.apply_scale_change_live();
+                    self.sync_pin_window_theme();
+                    return;
+                }
+            }
+            UiAction::SetResizeScalesUi(enabled) => {
+                let prev = self.state.settings_mgr.settings.resize_scales_ui;
+                let cur_mode = self.state.settings_mgr.settings.effective_scale_mode();
+                let mut need_scale_refresh = false;
+                if prev != enabled || (enabled && !cur_mode.scales_ui()) {
+                    self.state.settings_mgr.settings.resize_scales_ui = enabled;
+                    if enabled && !cur_mode.scales_ui() {
+                        self.state
+                            .settings_mgr
+                            .settings
+                            .set_scale_mode(UiScaleMode::UiAndText);
+                        need_scale_refresh = true;
+                    }
+                    let _ = self.state.settings_mgr.save();
+                    self.state.set_toast(tr(
+                        &lang,
+                        if enabled {
+                            "ResizeScaleUiToast"
+                        } else {
+                            "ResizeKeepUiFixedToast"
+                        },
+                    ));
+                    if need_scale_refresh {
+                        self.apply_scale_change_live();
+                        self.sync_pin_window_theme();
+                        return;
+                    }
+                }
             }
             UiAction::ToggleHoverPreview => {
                 let s = &mut self.state.settings_mgr.settings;
@@ -9228,16 +11620,20 @@ impl WindowHost {
                 let s = &mut self.state.settings_mgr.settings;
                 s.enable_fullscreen_dnd = !s.enable_fullscreen_dnd;
                 let _ = self.state.settings_mgr.save();
+                self.sync_double_tap_config();
             }
             UiAction::ToggleManualDnd => {
                 let s = &mut self.state.settings_mgr.settings;
                 s.is_manual_dnd_mode = !s.is_manual_dnd_mode;
                 let _ = self.state.settings_mgr.save();
+                self.sync_double_tap_config();
+                self.sync_tray_icon_visibility(false);
             }
             UiAction::ToggleAutoMask => {
                 let s = &mut self.state.settings_mgr.settings;
                 s.auto_mask_sensitive_data = !s.auto_mask_sensitive_data;
                 let _ = self.state.settings_mgr.save();
+                self.state.invalidate_minimal_layout();
             }
             UiAction::ToggleIgnorePwdManagers => {
                 let s = &mut self.state.settings_mgr.settings;
@@ -9346,11 +11742,7 @@ impl WindowHost {
                 self.state.settings_mgr.settings.hide_on_deactivate = next;
                 let _ = self.state.settings_mgr.save();
                 if self.is_centered_mode() && self.visible {
-                    if next {
-                        self.install_outside_mouse_hook();
-                    } else {
-                        self.uninstall_outside_mouse_hook();
-                    }
+                    self.sync_centered_dismiss_guards();
                 }
             }
             UiAction::ToggleFollowAppDir => {
@@ -9360,19 +11752,25 @@ impl WindowHost {
                 if self.state.settings_mgr.set_follow_app_directory(next, true) {
                     let dir = self.state.settings_mgr.storage_dir();
                     let _ = self.state.db.switch_storage_directory(dir);
+                    clear_icon_cache();
+                    self.state.clear_local_app_icon_cache();
+                    self.thumbs.clear();
                     self.state.reload_all();
                 }
             }
             UiAction::BrowseStorageDir => {
                 self.in_modal_dialog = true;
                 let picked = pick_folder(self.hwnd);
-                self.in_modal_dialog = false;
+                self.finish_modal_popup_guard();
                 if let Some(folder) = picked {
                     self.state.settings_mgr.settings.follow_app_directory = false;
                     let s_path = folder.to_string_lossy().into_owned();
                     self.state.db.checkpoint_wal();
                     if self.state.settings_mgr.update_storage_directory(&s_path, true) {
                         let _ = self.state.db.switch_storage_directory(&folder);
+                        clear_icon_cache();
+                        self.state.clear_local_app_icon_cache();
+                        self.thumbs.clear();
                         self.state.reload_all();
                     }
                 }
@@ -9419,7 +11817,7 @@ impl WindowHost {
                     "CopyBox Backup",
                     "*.copybox.json;*.json",
                 );
-                self.in_modal_dialog = false;
+                self.finish_modal_popup_guard();
                 if let Some(p) = picked {
                     self.state.backup_pwd_mode_export = true;
                     self.state.backup_pwd_target_path = p.to_string_lossy().into_owned();
@@ -9433,7 +11831,7 @@ impl WindowHost {
                 self.in_modal_dialog = true;
                 let picked =
                     pick_open_file(self.hwnd, "CopyBox Backup", "*.copybox.json;*.json");
-                self.in_modal_dialog = false;
+                self.finish_modal_popup_guard();
                 if let Some(p) = picked {
                     if is_encrypted_backup_file(&p) {
                         self.state.backup_pwd_mode_export = false;
@@ -9443,6 +11841,7 @@ impl WindowHost {
                         self.state.focused = FocusedField::BackupPassword;
                         self.activate_for_input();
                     } else {
+                        let prev_minimal = self.state.settings_mgr.settings.minimal_ui_mode;
                         match import_package_with_password(
                             &p,
                             &mut self.state.settings_mgr,
@@ -9450,13 +11849,7 @@ impl WindowHost {
                             None,
                         ) {
                             Ok((tags, snips, _acts)) => {
-                                self.state.reload_all();
-                                self.sync_text_expander_cache();
-                                self.register_all_hotkeys();
-                                self.apply_visual_chrome();
-            self.sync_edge_poll_timer();
-                                self.has_pending_burns = self.state.db.has_pending_burn_items();
-                                self.sync_burn_timer();
+                                self.apply_imported_backup_settings_live(prev_minimal);
                                 self.state
                                     .set_toast(tr_fmt2(&lang, "BackupImportDone", tags, snips));
                             }
@@ -9481,7 +11874,7 @@ impl WindowHost {
                     "*.db",
                     default_dir.as_deref(),
                 );
-                self.in_modal_dialog = false;
+                self.finish_modal_popup_guard();
                 if let Some(path) = picked {
                     let (tx, rx) = std::sync::mpsc::channel();
                     self.pending_ditto_rx = Some(rx);
@@ -9636,8 +12029,11 @@ impl WindowHost {
             }
             UiAction::LanHideOverlay | UiAction::OverlayCancel => {
                 self.state.overlay = ActiveOverlay::None;
-                self.state.focused = FocusedField::None;
+                self.exit_search_and_focus();
                 self.state.dragging_text_field = None;
+                self.state.edit_card_id = None;
+                self.state.edit_snippet_id = None;
+                self.state.clear_editor_buffers();
                 self.state.rename_card_id = None;
                 self.state.edit_auto_rule_idx = None;
                 self.state.backup_pwd_input.clear();
@@ -9646,7 +12042,6 @@ impl WindowHost {
                 self.state.qr_source_card_id = None;
                 self.state.qr_matrix = None;
                 self.state.qr_text.clear();
-                self.ensure_noactivate_style();
             }
             UiAction::LanStopService => {
                 if let Some(mut srv) = self.state.lan_server.take() {
@@ -9760,8 +12155,14 @@ impl WindowHost {
                 return;
             }
             UiAction::TrimMemoryNow => {
-                self.thumbs.clear();
-                self.preview_popup.clear_cache();
+                self.thumbs.clear_and_shrink();
+                self.preview_popup.reclaim_resources();
+                self.queue_hud.reclaim_resources();
+                self.state.reclaim_light_idle_caches();
+                self.state.db.shrink_memory();
+                unsafe {
+                    CoFreeUnusedLibraries();
+                }
                 trim_working_set();
                 self.state.memory_text = get_formatted_memory_usage();
                 self.state.set_toast(self.state.memory_text.clone());
@@ -9844,13 +12245,15 @@ impl WindowHost {
             self.gfx = GfxContext::new().ok();
         }
         let font_pct = self.state.settings_mgr.settings.font_size_percent;
+        let scale_mode = self.state.settings_mgr.settings.effective_scale_mode();
         if let Some(ref mut gfx) = self.gfx {
-            gfx.set_font_size_percent(font_pct);
+            gfx.apply_scale_mode(font_pct, scale_mode);
         }
         let Some(ref gfx) = self.gfx else { return };
 
         let dip_w = px_w as f32 / self.dpi_scale;
         let dip_h = px_h as f32 / self.dpi_scale;
+        let use_minimal = self.uses_minimal_layout();
         let use_compact = self.uses_compact_layout();
         let use_layered = self.uses_layered_surface();
         self.state.has_right_resize_edge = !self.is_sidebar_mode() || self.active_dock_left;
@@ -9874,7 +12277,9 @@ impl WindowHost {
                     let state = &mut self.state;
                     let res = surf
                         .render_only(gfx, &mut self.thumbs, self.dpi_scale, |canvas| {
-                            if use_compact {
+                            if use_minimal {
+                                render_minimal(canvas, state, dip_w, dip_h, hover);
+                            } else if use_compact {
                                 render_sidebar(canvas, state, dip_w, dip_h, hover);
                             } else {
                                 render_centered(canvas, state, dip_w, dip_h, hover);
@@ -9920,13 +12325,23 @@ impl WindowHost {
             {
                 let base: &windows::Win32::Graphics::Direct2D::ID2D1RenderTarget = &rt;
                 let mut canvas = crate::gfx::Canvas::new(gfx, base, &mut self.thumbs);
-                render_sidebar(
-                    &mut canvas,
-                    &mut self.state,
-                    rt_dip.width,
-                    rt_dip.height,
-                    self.hover_pt,
-                );
+                if use_minimal {
+                    render_minimal(
+                        &mut canvas,
+                        &mut self.state,
+                        rt_dip.width,
+                        rt_dip.height,
+                        self.hover_pt,
+                    );
+                } else {
+                    render_sidebar(
+                        &mut canvas,
+                        &mut self.state,
+                        rt_dip.width,
+                        rt_dip.height,
+                        self.hover_pt,
+                    );
+                }
             }
             if rt.EndDraw(None, None).is_err() {
                 self.thumbs.clear();
@@ -9978,7 +12393,7 @@ unsafe extern "system" fn main_wnd_proc(
                         wr,
                         sx,
                         sy,
-                        h.dpi_scale,
+                        h.monitor_dpi_scale.max(1.0),
                         h.is_sidebar_mode(),
                         h.active_dock_left,
                         on_scrollbar,
@@ -10035,6 +12450,7 @@ unsafe extern "system" fn main_wnd_proc(
         }
         WM_NCLBUTTONDOWN => {
             if let Some(h) = get_host(hwnd) {
+                h.prev_mouse_down = true;
                 let ht = wparam.0 as u32;
                 if is_resize_ht(ht) {
                     if let Some(wr) = get_window_rect(hwnd) {
@@ -10045,9 +12461,23 @@ unsafe extern "system" fn main_wnd_proc(
                         let pt = get_cursor_pos().unwrap_or(lparam_pt);
                         h.snap_open_anim_if_active();
                         h.cancel_hover_preview();
-                        h.in_modal_dialog = true;
+                        let uipi_blocking = is_foreground_uipi_blocking_input(hwnd);
                         h.activate_for_uipi_drag_if_needed();
-                        let uipi_no_async_key = !is_primary_mouse_down();
+                        let prim_down = is_primary_mouse_down();
+                        let uipi_no_async_key = if prim_down {
+                            false
+                        } else if uipi_blocking {
+                            true
+                        } else {
+                            // Touchpad tap or ultra-fast click on border: never enter sticky resize!
+                            return LRESULT(0);
+                        };
+                        h.in_modal_dialog = true;
+                        let scale_ui = h.state.settings_mgr.settings.resize_scales_ui;
+                        let start_font_pct =
+                            h.state.settings_mgr.settings.font_size_percent.clamp(85, 140);
+                        let start_scale_mode =
+                            h.state.settings_mgr.settings.effective_scale_mode();
                         h.active_resize = Some(ActiveResize {
                             edge: ht,
                             start_cursor: pt,
@@ -10056,6 +12486,9 @@ unsafe extern "system" fn main_wnd_proc(
                             pending_rect: None,
                             last_paint: Instant::now() - Duration::from_millis(20),
                             uipi_no_async_key,
+                            scale_ui,
+                            start_font_pct,
+                            start_scale_mode,
                         });
                         let _ = SetCapture(hwnd);
                         let _ = SetTimer(hwnd, TIMER_DRAG_TRACK, 8, None);
@@ -10071,10 +12504,27 @@ unsafe extern "system" fn main_wnd_proc(
                 if lparam.0 != 0 {
                     let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
                     let (min_w, max_w, min_h, max_h) = h.resize_dip_limits();
-                    mmi.ptMinTrackSize.x = (min_w as f32 * h.dpi_scale).round() as i32;
-                    mmi.ptMinTrackSize.y = (min_h as f32 * h.dpi_scale).round() as i32;
-                    mmi.ptMaxTrackSize.x = (max_w as f32 * h.dpi_scale).round() as i32;
-                    mmi.ptMaxTrackSize.y = (max_h as f32 * h.dpi_scale).round() as i32;
+                    let mon = get_monitor_bounds_for_window(hwnd);
+                    let mon_w = (mon.work_rect.right - mon.work_rect.left).max(320);
+                    let mon_h = (mon.work_rect.bottom - mon.work_rect.top).max(300);
+                    let cap_w = if h.is_sidebar_mode() {
+                        ((mon_w as f32) * 0.62).round().max(300.0) as i32
+                    } else {
+                        mon_w
+                    };
+                    let mon_dpi = h.monitor_dpi_scale.max(1.0);
+                    let min_px_w = ((min_w as f32 * mon_dpi).round() as i32).min(cap_w);
+                    let max_px_w = ((max_w as f32 * mon_dpi).round() as i32)
+                        .min(cap_w)
+                        .max(min_px_w);
+                    let min_px_h = ((min_h as f32 * mon_dpi).round() as i32).min(mon_h);
+                    let max_px_h = ((max_h as f32 * mon_dpi).round() as i32)
+                        .min(mon_h)
+                        .max(min_px_h);
+                    mmi.ptMinTrackSize.x = min_px_w;
+                    mmi.ptMinTrackSize.y = min_px_h;
+                    mmi.ptMaxTrackSize.x = max_px_w;
+                    mmi.ptMaxTrackSize.y = max_px_h;
                     return LRESULT(0);
                 }
             }
@@ -10085,6 +12535,11 @@ unsafe extern "system" fn main_wnd_proc(
                 h.snap_open_anim_if_active();
                 h.cancel_hover_preview();
                 h.sizemove_start_rect = get_window_rect(hwnd);
+                h.sizemove_start_font_pct = Some(
+                    h.state.settings_mgr.settings.font_size_percent.clamp(85, 140),
+                );
+                h.sizemove_start_scale_mode =
+                    Some(h.state.settings_mgr.settings.effective_scale_mode());
                 h.in_modal_dialog = true;
             }
             LRESULT(0)
@@ -10094,10 +12549,16 @@ unsafe extern "system" fn main_wnd_proc(
                 if lparam.0 != 0 {
                     let rect = &mut *(lparam.0 as *mut RECT);
                     let (min_w, max_w, _min_h, _max_h) = h.resize_dip_limits();
+                    let mon = get_monitor_bounds_for_window(hwnd);
+                    let mon_dpi = (mon.dpi_scale_x as f32).max(1.0);
                     if h.is_sidebar_mode() {
                         if let Some(start) = h.sizemove_start_rect {
-                            let min_px_w = (min_w as f32 * h.dpi_scale).round() as i32;
-                            let max_px_w = (max_w as f32 * h.dpi_scale).round() as i32;
+                            let mon_w = (mon.work_rect.right - mon.work_rect.left).max(320);
+                            let cap_w = ((mon_w as f32) * 0.62).round().max(300.0) as i32;
+                            let min_px_w = ((min_w as f32 * mon_dpi).round() as i32).min(cap_w);
+                            let max_px_w = ((max_w as f32 * mon_dpi).round() as i32)
+                                .min(cap_w)
+                                .max(min_px_w);
                             rect.top = start.top;
                             rect.bottom = start.bottom;
                             if h.active_dock_left {
@@ -10111,20 +12572,59 @@ unsafe extern "system" fn main_wnd_proc(
                             }
                         }
                     }
-                    let dip_w = ((rect.right - rect.left) as f32 / h.dpi_scale).round() as i32;
-                    let dip_h = ((rect.bottom - rect.top) as f32 / h.dpi_scale).round() as i32;
-                    let cols = if h.uses_wide_layout() {
-                        Some(if dip_w < 540 {
-                            1
-                        } else if dip_w >= 960 {
-                            3
-                        } else {
-                            2
-                        })
-                    } else {
-                        None
-                    };
-                    h.state.set_resize_badge(dip_w, dip_h, cols);
+                    let mut scale_pct = None;
+                    if h.state.settings_mgr.settings.resize_scales_ui {
+                        if let (Some(start), Some(start_pct)) =
+                            (h.sizemove_start_rect, h.sizemove_start_font_pct)
+                        {
+                            let edge_ht = match wparam.0 as u32 {
+                                1 => HTLEFT,
+                                2 => HTRIGHT,
+                                3 => HTTOP,
+                                4 => HTTOPLEFT,
+                                5 => HTTOPRIGHT,
+                                6 => HTBOTTOM,
+                                7 => HTBOTTOMLEFT,
+                                8 => HTBOTTOMRIGHT,
+                                _ => HTBOTTOMRIGHT,
+                            };
+                            let next_pct =
+                                compute_border_resize_scale_pct(edge_ht, start, *rect, start_pct);
+                            scale_pct = Some(next_pct);
+                            let start_mode = h
+                                .sizemove_start_scale_mode
+                                .unwrap_or_else(|| h.state.settings_mgr.settings.effective_scale_mode());
+                            let target_mode = if start_mode == UiScaleMode::UiOnly {
+                                UiScaleMode::UiOnly
+                            } else {
+                                UiScaleMode::UiAndText
+                            };
+                            let s = &mut h.state.settings_mgr.settings;
+                            if s.font_size_percent != next_pct
+                                || s.effective_scale_mode() != target_mode
+                            {
+                                s.font_size_percent = next_pct;
+                                s.set_scale_mode(target_mode);
+                                h.sync_effective_dpi_scale();
+                                if let Some(ref mut gfx) = h.gfx {
+                                    gfx.apply_scale_mode(next_pct, target_mode);
+                                }
+                                if let Some(ref rt) = h.rt {
+                                    let d = 96.0 * h.dpi_scale;
+                                    rt.SetDpi(d, d);
+                                }
+                                h.state.sidebar_layout_ver = 0;
+                                h.state.wide_layout_ver = 0;
+                                h.state.invalidate_minimal_layout();
+                            }
+                        }
+                    }
+                    let outer_dip_w = ((rect.right - rect.left) as f32 / mon_dpi).round() as i32;
+                    let outer_dip_h = ((rect.bottom - rect.top) as f32 / mon_dpi).round() as i32;
+                    let render_dip_w = (rect.right - rect.left) as f32 / h.dpi_scale.max(0.85);
+                    let cols = h.compute_wide_cols_for_render_dip(render_dip_w);
+                    h.state
+                        .set_resize_badge_with_scale(outer_dip_w, outer_dip_h, cols, scale_pct);
                     return LRESULT(1);
                 }
             }
@@ -10134,26 +12634,44 @@ unsafe extern "system" fn main_wnd_proc(
             if let Some(h) = get_host(hwnd) {
                 h.in_modal_dialog = false;
                 if let Some(wr) = get_window_rect(hwnd) {
-                    let resized = h
+                    let (changed_w, changed_h) = h
                         .sizemove_start_rect
                         .map(|s| {
-                            (s.right - s.left) != (wr.right - wr.left)
-                                || (s.bottom - s.top) != (wr.bottom - wr.top)
+                            (
+                                (s.right - s.left) != (wr.right - wr.left),
+                                (s.bottom - s.top) != (wr.bottom - wr.top),
+                            )
                         })
-                        .unwrap_or(false);
-                    if resized {
-                        h.persist_current_window_size();
+                        .unwrap_or((false, false));
+                    if changed_w || changed_h {
+                        h.persist_current_window_size(changed_w, changed_h);
+                        if h.state.settings_mgr.settings.resize_scales_ui {
+                            h.sync_pin_window_theme();
+                        }
                         h.reclaim_resize_surface_memory();
                         if h.uses_layered_surface() {
                             h.paint();
                             let _ = ValidateRect(hwnd, None);
-                            trim_working_set();
                         } else {
                             h.invalidate();
                         }
+                    } else if let (Some(orig_pct), Some(orig_mode)) =
+                        (h.sizemove_start_font_pct, h.sizemove_start_scale_mode)
+                    {
+                        // Cancelled WM_SIZING (e.g. Esc) — cleanly roll back any live scale preview!
+                        let s = &mut h.state.settings_mgr.settings;
+                        if s.font_size_percent != orig_pct || s.effective_scale_mode() != orig_mode
+                        {
+                            s.font_size_percent = orig_pct;
+                            s.set_scale_mode(orig_mode);
+                            h.apply_scale_change_live();
+                        }
+                        h.state.resize_badge = None;
                     }
                 }
                 h.sizemove_start_rect = None;
+                h.sizemove_start_font_pct = None;
+                h.sizemove_start_scale_mode = None;
             }
             LRESULT(0)
         }
@@ -10169,16 +12687,21 @@ unsafe extern "system" fn main_wnd_proc(
                     let ht = (lparam.0 & 0xFFFF) as u32;
                     let mouse_msg = ((lparam.0 >> 16) & 0xFFFF) as u32;
                     let is_lbtn_click = mouse_msg == WM_LBUTTONDOWN || mouse_msg == WM_NCLBUTTONDOWN;
-                    if is_lbtn_click && ht == HTCLIENT && h.is_cursor_on_text_input() {
-                        let cur_ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-                        if (cur_ex & (WS_EX_NOACTIVATE.0 as isize)) != 0 {
-                            SetWindowLongPtrW(
-                                hwnd,
-                                GWL_EXSTYLE,
-                                cur_ex & !(WS_EX_NOACTIVATE.0 as isize),
-                            );
+                    if is_lbtn_click && ht == HTCLIENT {
+                        if let Some(field) = h.cursor_text_input_field() {
+                            if !h.should_use_noactivate_search(field) {
+                                let cur_ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                                if (cur_ex & (WS_EX_NOACTIVATE.0 as isize)) != 0 {
+                                    SetWindowLongPtrW(
+                                        hwnd,
+                                        GWL_EXSTYLE,
+                                        cur_ex & !(WS_EX_NOACTIVATE.0 as isize),
+                                    );
+                                }
+                                return LRESULT(MA_ACTIVATE as isize);
+                            }
+                            return LRESULT(MA_NOACTIVATE as isize);
                         }
-                        return LRESULT(MA_ACTIVATE as isize);
                     }
                     if is_lbtn_click
                         && is_foreground_uipi_blocking_input(hwnd)
@@ -10241,39 +12764,55 @@ unsafe extern "system" fn main_wnd_proc(
             if let Some(h) = get_host(hwnd) {
                 let new_dpi = (wparam.0 & 0xFFFF) as u32;
                 if new_dpi >= 96 {
-                    h.dpi_scale = (new_dpi as f32 / 96.0).max(1.0);
+                    h.monitor_dpi_scale = (new_dpi as f32 / 96.0).max(1.0);
+                    h.sync_effective_dpi_scale();
                     if let Some(ref rt) = h.rt {
                         let d = 96.0 * h.dpi_scale;
                         rt.SetDpi(d, d);
                     }
+                    h.state.sidebar_layout_ver = 0;
+                    h.state.wide_layout_ver = 0;
+                    h.state.invalidate_minimal_layout();
                     if h.visible && h.window_anim.is_none() {
-                        let z = if h.is_centered_mode() {
-                            HWND_NOTOPMOST
-                        } else {
-                            HWND_TOPMOST
-                        };
-                        if (h.sizemove_start_rect.is_some() || h.active_window_move.is_some())
+                        if h.active_resize.is_some() {
+                            if h.uses_layered_surface() {
+                                h.paint();
+                                let _ = ValidateRect(hwnd, None);
+                            } else {
+                                h.invalidate();
+                            }
+                        } else if (h.sizemove_start_rect.is_some()
+                            || h.active_window_move.is_some())
                             && lparam.0 != 0
                         {
+                            let z = if h.is_centered_mode() {
+                                HWND_NOTOPMOST
+                            } else {
+                                HWND_TOPMOST
+                            };
                             let sr = *(lparam.0 as *const RECT);
-                            let _ = SetWindowPos(
-                                hwnd,
-                                z,
-                                sr.left,
-                                sr.top,
-                                (sr.right - sr.left).max(200),
-                                (sr.bottom - sr.top).max(200),
-                                SWP_NOACTIVATE,
+                            let nw = (sr.right - sr.left).max(200);
+                            let nh = (sr.bottom - sr.top).max(200);
+                            let _ = SetWindowPos(hwnd, z, sr.left, sr.top, nw, nh, SWP_NOACTIVATE);
+                            if let Some(ref mut mv) = h.active_window_move {
+                                mv.start_pos = POINT { x: sr.left, y: sr.top };
+                                mv.last_pos = mv.start_pos;
+                                if let Some(cur) = get_cursor_pos() {
+                                    mv.start_cursor = cur;
+                                }
+                            }
+                            if h.state.picking_cursor_custom_pos {
+                                h.state.picking_cursor_pos_live = (sr.left, sr.top);
+                            }
+                            h.paint_with_opts(
+                                Some(POINT { x: sr.left, y: sr.top }),
+                                Some((nw as u32, nh as u32)),
+                                255,
+                                false,
                             );
-                        } else {
-                            let (_, _, tx, y, w, hpx) = h.compute_target_geometry();
-                            let _ = SetWindowPos(hwnd, z, tx, y, w, hpx, SWP_NOACTIVATE);
-                        }
-                        if h.uses_layered_surface() {
-                            h.paint();
                             let _ = ValidateRect(hwnd, None);
                         } else {
-                            h.invalidate();
+                            h.reposition_visible_window_live();
                         }
                     }
                 }
@@ -10288,16 +12827,31 @@ unsafe extern "system" fn main_wnd_proc(
                     h.finish_card_reorder(false);
                     h.finish_window_move(true);
                     h.finish_scrollbar_drag(true);
+                    h.clear_noactivate_search_mode();
+                    h.uninstall_outside_mouse_hook();
+                    h.uninstall_noactivate_kb_hook();
+                    h.centered_was_minimized = true;
                     h.state.focused = FocusedField::None;
                     h.state.dragging_slider = None;
+                    h.slider_drag_px_track = None;
+                    h.slider_drag_uipi = false;
+                    h.slider_drag_start_font_pct = None;
                     h.hover_pt = None;
                     let _ = KillTimer(hwnd, TIMER_MEM_REFRESH);
                     let _ = KillTimer(hwnd, TIMER_HW_SYNC);
+                    let _ = KillTimer(hwnd, TIMER_CLICK_OUTSIDE);
                     let _ = SetTimer(hwnd, TIMER_IDLE_TRIM, 5000, None);
                 }
                 return LRESULT(0);
             }
             if let Some(h) = get_host(hwnd) {
+                if h.is_centered_mode()
+                    && h.visible
+                    && h.centered_was_minimized
+                    && !IsIconic(hwnd).as_bool()
+                {
+                    h.on_centered_restored_from_taskbar();
+                }
                 let mut rc = RECT::default();
                 if GetClientRect(hwnd, &mut rc).is_ok() {
                     let w = (rc.right - rc.left).max(1) as u32;
@@ -10309,6 +12863,7 @@ unsafe extern "system" fn main_wnd_proc(
                         });
                     }
                     if h.visible
+                        && !h.suppress_wm_size_paint
                         && h.uses_layered_surface()
                         && h.active_resize.is_none()
                         && !matches!(h.window_anim, Some(WindowAnim::PopoverFade { .. }))
@@ -10416,8 +12971,15 @@ unsafe extern "system" fn main_wnd_proc(
                             .unwrap_or(0)
                     };
                     h.in_modal_dialog = false;
+                    h.prev_mouse_down = is_any_mouse_button_down();
+                    if h.visible {
+                        h.shown_at = Instant::now();
+                    }
                     match cmd {
                         TRAY_CMD_SHOW => h.show_window(false),
+                        TRAY_CMD_MINIMAL_MODE => {
+                            h.dispatch_action(UiAction::ToggleMinimalUiMode, 0.0);
+                        }
                         TRAY_CMD_EXT_BATCH => h.toggle_external_batch(),
                         TRAY_CMD_PAUSE => {
                             h.state.clip_guard.is_paused.store(!paused, Ordering::SeqCst);
@@ -10426,7 +12988,9 @@ unsafe extern "system" fn main_wnd_proc(
                         TRAY_CMD_DND => {
                             h.state.settings_mgr.settings.is_manual_dnd_mode = !dnd;
                             let _ = h.state.settings_mgr.save();
-                            if h.visible {
+                            h.sync_double_tap_config();
+                            h.sync_tray_icon_visibility(false);
+                            if h.is_effectively_visible() {
                                 h.invalidate();
                             }
                         }
@@ -10480,9 +13044,40 @@ unsafe extern "system" fn main_wnd_proc(
                     TIMER_IDLE_TRIM => {
                         let _ = KillTimer(hwnd, TIMER_IDLE_TRIM);
                         if !h.visible || IsIconic(hwnd).as_bool() {
-                            // Keep D2D render surface warm so next reopen is instant; clear BOTH main & preview decoded thumbnails and trim cold RAM pages!
-                            h.thumbs.clear();
-                            h.preview_popup.clear_cache();
+                            // Stage-1 idle reclaim (5s hidden): drop decoded thumbnails, hidden
+                            // popup/HUD DIB surfaces, cold visual/file-meta caches, and SQLite idle pages,
+                            // while keeping main `LayeredSurface` & `cards` warm for rapid reopen.
+                            h.thumbs.clear_and_shrink();
+                            h.preview_popup.reclaim_resources();
+                            h.queue_hud.reclaim_resources();
+                            h.state.reclaim_light_idle_caches();
+                            h.state.db.shrink_memory();
+                            CoFreeUnusedLibraries();
+                            trim_working_set();
+                            // Arm Stage-2 deep idle reclaim (25s later = 30s total hidden)
+                            let _ = SetTimer(hwnd, TIMER_DEEP_IDLE_RECLAIM, 25_000, None);
+                        }
+                    }
+                    TIMER_DEEP_IDLE_RECLAIM => {
+                        let _ = KillTimer(hwnd, TIMER_DEEP_IDLE_RECLAIM);
+                        if (!h.visible || IsIconic(hwnd).as_bool())
+                            && !h.in_modal_dialog
+                            && h.window_anim.is_none()
+                            && h.state.card_reorder.is_none()
+                            && h.state.overlay == ActiveOverlay::None
+                        {
+                            // Stage-2 deep idle reclaim (30s hidden): release main offscreen DIB +
+                            // Software/Hwnd D2D render targets and cached list rows; next open
+                            // recreates the surface (~1.5ms) and reloads truncated cards (~2ms).
+                            h.layered = None;
+                            h.rt = None;
+                            h.thumbs.clear_and_shrink();
+                            h.preview_popup.reclaim_resources();
+                            h.queue_hud.reclaim_resources();
+                            h.state.reclaim_deep_idle_memory();
+                            h.db_dirty = true;
+                            h.state.db.shrink_memory();
+                            CoFreeUnusedLibraries();
                             trim_working_set();
                         }
                     }
@@ -10511,7 +13106,7 @@ unsafe extern "system" fn main_wnd_proc(
                                     rz.last_rect = pending;
                                     rz.last_paint = Instant::now();
                                     h.active_resize = Some(rz);
-                                    h.apply_resize_rect(pending, true);
+                                    h.apply_resize_rect(pending, true, Some(rz));
                                 } else {
                                     h.active_resize = Some(rz);
                                 }
@@ -10536,18 +13131,15 @@ unsafe extern "system" fn main_wnd_proc(
                 let active_state = (wparam.0 & 0xFFFF) as u32;
                 if active_state != WA_INACTIVE {
                     if h.is_centered_mode() && h.visible {
-                        let _ = KillTimer(hwnd, TIMER_IDLE_TRIM);
-                        let _ = SetTimer(hwnd, TIMER_MEM_REFRESH, 2000, None);
-                        if h.state.settings_mgr.settings.hide_on_deactivate {
-                            h.install_outside_mouse_hook();
+                        if h.centered_was_minimized {
+                            h.on_centered_restored_from_taskbar();
+                        } else {
+                            // User activated CopyBox (e.g. clicked Search) while already visible:
+                            // do NOT reset `shown_at` so clicking outside immediately afterwards
+                            // still dismisses cleanly without hitting a stale cooldown!
+                            h.centered_open_fg = hwnd;
+                            h.sync_centered_dismiss_guards();
                         }
-                        h.shown_at = Instant::now();
-                        h.state.memory_text = get_formatted_memory_usage();
-                        if h.db_dirty {
-                            h.state.reload_all();
-                            h.db_dirty = false;
-                        }
-                        h.sync_hw_timer();
                         h.invalidate();
                     }
                 } else {
@@ -10555,11 +13147,11 @@ unsafe extern "system" fn main_wnd_proc(
                     // whenever CopyBox loses focus so WS_EX_NOACTIVATE can NEVER leak cleared!
                     h.cancel_recording_hotkey();
                     h.ensure_noactivate_style();
-                    if h.visible && !h.in_modal_dialog {
+                    if h.visible && !h.in_modal_dialog && !h.state.picking_cursor_custom_pos {
                         if !h.is_centered_mode() {
                             if !h.state.is_pinned
                                 && h.state.overlay == ActiveOverlay::None
-                                && h.shown_at.elapsed().as_millis() >= 180
+                                && h.shown_at.elapsed().as_millis() >= 120
                             {
                                 h.hide_window(true);
                             }
@@ -10580,7 +13172,7 @@ unsafe extern "system" fn main_wnd_proc(
                                 && !iconic
                                 && !has_overlay
                                 && !is_taskbar_window(fg_hwnd)
-                                && h.shown_at.elapsed().as_millis() >= 350
+                                && h.shown_at.elapsed().as_millis() >= 120
                             {
                                 h.minimize_centered_to_taskbar(false);
                             }
@@ -10657,6 +13249,11 @@ unsafe extern "system" fn main_wnd_proc(
                         h.finish_active_resize(true);
                         return LRESULT(0);
                     }
+                    let esc = (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000) != 0;
+                    if esc {
+                        h.finish_active_resize(false);
+                        return LRESULT(0);
+                    }
                     if let Some(pt) = get_cursor_pos() {
                         h.update_active_resize_at(pt);
                     }
@@ -10666,16 +13263,7 @@ unsafe extern "system" fn main_wnd_proc(
                 if let Some(sl) = h.state.dragging_slider.clone() {
                     let mk_lbtn = (wparam.0 & 0x0001) != 0;
                     if !mk_lbtn {
-                        h.state.dragging_slider = None;
-                        let _ = ReleaseCapture();
-                        if sl == UiAction::SliderOpacity
-                            || sl == UiAction::SliderSidebarEdgeDelay
-                            || sl == UiAction::SliderSidebarHeight
-                            || sl == UiAction::SliderFontSize
-                        {
-                            let _ = h.state.settings_mgr.save();
-                        }
-                        h.restore_after_uipi_drag();
+                        h.finish_slider_drag(true);
                     } else {
                         h.handle_slider_at(&sl, dip_x);
                     }
@@ -10878,6 +13466,7 @@ unsafe extern "system" fn main_wnd_proc(
         }
         WM_LBUTTONDOWN => {
             if let Some(h) = get_host(hwnd) {
+                h.prev_mouse_down = true;
                 if popup_menu::is_active() || h.in_modal_dialog {
                     return LRESULT(0);
                 }
@@ -10915,20 +13504,57 @@ unsafe extern "system" fn main_wnd_proc(
                         | UiAction::SliderSidebarEdgeDelay
                         | UiAction::SliderSidebarHeight
                         | UiAction::SliderFontSize => {
+                            let uipi_blocking = is_foreground_uipi_blocking_input(hwnd);
                             h.activate_for_uipi_drag_if_needed();
-                            h.state.dragging_slider = Some(act.clone());
+                            let prim_down = is_primary_mouse_down();
                             h.state.slider_track_rect = zrect;
+                            // Freeze physical pixel track ONLY when the track spans a fixed outer frame
+                            // (not inside CenteredSettings drawer, whose right-docked 386 DIP width shifts!).
+                            let freeze_px_track = act == UiAction::SliderFontSize
+                                && h.state.overlay != ActiveOverlay::CenteredSettings;
+                            h.slider_drag_px_track = if freeze_px_track {
+                                Some((zrect.x * h.dpi_scale, zrect.w * h.dpi_scale))
+                            } else {
+                                None
+                            };
+                            if !prim_down && !uipi_blocking {
+                                // Quick tap on slider track: jump immediately & commit without entering sticky drag!
+                                h.handle_slider_at(&act, dip_x);
+                                h.slider_drag_px_track = None;
+                                if matches!(
+                                    act,
+                                    UiAction::SliderOpacity
+                                        | UiAction::SliderSidebarEdgeDelay
+                                        | UiAction::SliderSidebarHeight
+                                        | UiAction::SliderFontSize
+                                ) {
+                                    let _ = h.state.settings_mgr.save();
+                                    if act == UiAction::SliderFontSize {
+                                        h.sync_pin_window_theme();
+                                    }
+                                }
+                                return LRESULT(0);
+                            }
+                            let uipi_no_async_key = !prim_down;
+                            h.state.dragging_slider = Some(act.clone());
+                            h.slider_drag_uipi = uipi_no_async_key;
+                            h.slider_drag_start_font_pct = if act == UiAction::SliderFontSize {
+                                Some(h.state.settings_mgr.settings.font_size_percent)
+                            } else {
+                                None
+                            };
                             let _ = SetCapture(hwnd);
+                            let _ = SetTimer(hwnd, TIMER_DRAG_TRACK, 8, None);
                             h.handle_slider_at(&act, dip_x);
                             return LRESULT(0);
                         }
                         UiAction::SelectCard(ci) if shift => {
-                            h.state.focused = FocusedField::None;
+                            h.exit_search_and_focus();
                             h.state.range_multi_select_cards(ci);
                             h.invalidate();
                         }
                         UiAction::SelectCard(ci) if ctrl || h.state.multi_select_mode => {
-                            h.state.focused = FocusedField::None;
+                            h.exit_search_and_focus();
                             let already_sel = h
                                 .state
                                 .cards
@@ -10953,7 +13579,14 @@ unsafe extern "system" fn main_wnd_proc(
                             }
                         }
                         UiAction::DragWindowHeader => {
+                            h.clear_noactivate_search_mode();
                             h.state.focused = FocusedField::None;
+                            if h.uses_minimal_layout()
+                                && h.state.minimal_search_open
+                                && h.state.search_input.text.is_empty()
+                            {
+                                h.state.minimal_search_open = false;
+                            }
                             if h.drag_restore_fg.is_none() {
                                 h.ensure_noactivate_style();
                             }
@@ -10962,7 +13595,14 @@ unsafe extern "system" fn main_wnd_proc(
                             return LRESULT(0);
                         }
                         UiAction::FocusField(FocusedField::None) => {
+                            h.clear_noactivate_search_mode();
                             h.state.focused = FocusedField::None;
+                            if h.uses_minimal_layout()
+                                && h.state.minimal_search_open
+                                && h.state.search_input.text.is_empty()
+                            {
+                                h.state.minimal_search_open = false;
+                            }
                             if !h.is_sidebar_mode() {
                                 if h.drag_restore_fg.is_none() {
                                     h.ensure_noactivate_style();
@@ -10975,6 +13615,7 @@ unsafe extern "system" fn main_wnd_proc(
                             return LRESULT(0);
                         }
                         UiAction::FocusField(FocusedField::EditCardBody) => {
+                            h.clear_noactivate_search_mode();
                             h.state.focused = FocusedField::EditCardBody;
                             h.activate_for_input();
                             let role = h.edit_body_font_role();
@@ -10990,8 +13631,7 @@ unsafe extern "system" fn main_wnd_proc(
                         }
                         UiAction::FocusField(f) => {
                             let same_field = h.state.focused == f;
-                            h.state.focused = f;
-                            h.activate_for_input();
+                            h.focus_field_smart(f);
                             let ci_opt = h.hit_test_single_text_field(f, dip_x, dip_y);
                             if let Some(tf) = h.state.active_text_field_mut() {
                                 if let Some(ci) = ci_opt {
@@ -11008,6 +13648,7 @@ unsafe extern "system" fn main_wnd_proc(
                         }
                         UiAction::SnippetActivate(sid) => {
                             if h.state.focused != FocusedField::None {
+                                h.clear_noactivate_search_mode();
                                 h.state.focused = FocusedField::None;
                                 h.ensure_noactivate_style();
                             }
@@ -11022,6 +13663,7 @@ unsafe extern "system" fn main_wnd_proc(
                         }
                         UiAction::PinnedFavActivate(pid) => {
                             if h.state.focused != FocusedField::None {
+                                h.clear_noactivate_search_mode();
                                 h.state.focused = FocusedField::None;
                                 h.ensure_noactivate_style();
                             }
@@ -11069,7 +13711,14 @@ unsafe extern "system" fn main_wnd_proc(
                     }
                 } else {
                     h.cancel_recording_hotkey();
+                    h.clear_noactivate_search_mode();
                     h.state.focused = FocusedField::None;
+                    if h.uses_minimal_layout()
+                        && h.state.minimal_search_open
+                        && h.state.search_input.text.is_empty()
+                    {
+                        h.state.minimal_search_open = false;
+                    }
                     if !h.is_sidebar_mode() {
                         if h.drag_restore_fg.is_none() {
                             h.ensure_noactivate_style();
@@ -11123,15 +13772,8 @@ unsafe extern "system" fn main_wnd_proc(
                     h.state.toggle_multi_select_card(ci);
                     h.invalidate();
                 }
-                if let Some(sl) = h.state.dragging_slider.take() {
-                    let _ = ReleaseCapture();
-                    if sl == UiAction::SliderOpacity
-                        || sl == UiAction::SliderSidebarEdgeDelay
-                        || sl == UiAction::SliderSidebarHeight
-                        || sl == UiAction::SliderFontSize
-                    {
-                        let _ = h.state.settings_mgr.save();
-                    }
+                if h.state.dragging_slider.is_some() {
+                    h.finish_slider_drag(true);
                 } else if had_drag_cap
                     || had_edit_sel
                     || had_text_sel
@@ -11200,6 +13842,7 @@ unsafe extern "system" fn main_wnd_proc(
         }
         WM_RBUTTONDOWN => {
             if let Some(h) = get_host(hwnd) {
+                h.prev_mouse_down = true;
                 h.pending_single_click_paste = None;
                 h.pending_dblclk_paste = None;
                 h.snippet_drag_candidate = None;
@@ -11214,6 +13857,10 @@ unsafe extern "system" fn main_wnd_proc(
                 }
                 if h.active_resize.is_some() {
                     h.finish_active_resize(false);
+                    return LRESULT(0);
+                }
+                if h.state.dragging_slider.is_some() {
+                    h.finish_slider_drag(false);
                     return LRESULT(0);
                 }
                 if h.state.card_reorder.is_some() {
@@ -11258,8 +13905,8 @@ unsafe extern "system" fn main_wnd_proc(
                 h.pending_snippet_dblclk = None;
                 h.pending_multi_toggle = None;
                 h.pending_dblclk_paste = None;
-                if h.state.dragging_slider.take().is_some() {
-                    h.restore_after_uipi_drag();
+                if h.state.dragging_slider.is_some() && !h.slider_drag_uipi && !lbtn {
+                    h.finish_slider_drag(true);
                 }
                 h.state.edit_body_input.dragging_selection = false;
                 if h.state.dragging_text_field.take().is_some() && h.state.card_reorder.is_none() {
@@ -11273,6 +13920,7 @@ unsafe extern "system" fn main_wnd_proc(
         }
         WM_LBUTTONDBLCLK => {
             if let Some(h) = get_host(hwnd) {
+                h.prev_mouse_down = true;
                 h.cancel_hover_preview();
                 let raw_x = (lparam.0 & 0xFFFF) as i16 as i32;
                 let raw_y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
@@ -11297,6 +13945,9 @@ unsafe extern "system" fn main_wnd_proc(
                     let card_idx = zone.card_idx;
                     if let UiAction::FocusField(f) = act {
                         if f != FocusedField::None && f != FocusedField::EditCardBody {
+                            // Double-clicking a no-activate search box intentionally switches back to
+                            // normal foreground activation so the user can type full Chinese IME text!
+                            h.clear_noactivate_search_mode();
                             h.state.focused = f;
                             h.state.dragging_text_field = None;
                             h.activate_for_input();
@@ -11392,8 +14043,7 @@ unsafe extern "system" fn main_wnd_proc(
                                     .as_ref()
                                     .map(|gfx| show_tag_delete_menu(gfx, &h.state, &lang, tag))
                                     .unwrap_or(false);
-                                h.in_modal_dialog = false;
-                                h.ensure_noactivate_style();
+                                h.finish_modal_popup_guard();
                                 if del {
                                     h.dispatch_action(
                                         UiAction::DeleteCustomTag(tag.to_string()),
@@ -11419,6 +14069,9 @@ unsafe extern "system" fn main_wnd_proc(
             if let Some(h) = get_host(hwnd) {
                 h.last_hover_sig = None;
                 h.cancel_hover_preview();
+                if h.state.picking_cursor_custom_pos {
+                    return LRESULT(0);
+                }
                 let delta = ((wparam.0 >> 16) as i16) as f32 / 120.0;
                 let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
                 if ctrl {
@@ -11530,6 +14183,15 @@ unsafe extern "system" fn main_wnd_proc(
                     return LRESULT(0);
                 }
 
+                if h.state.picking_cursor_custom_pos {
+                    if vk == VK_RETURN.0 && !ctrl && !alt && !win {
+                        h.confirm_pick_cursor_custom_pos();
+                    } else if vk == VK_ESCAPE.0 {
+                        h.cancel_pick_cursor_custom_pos();
+                    }
+                    return LRESULT(0);
+                }
+
                 if vk == VK_ESCAPE.0 {
                     if h.active_scrollbar.is_some() {
                         h.finish_scrollbar_drag(false);
@@ -11541,6 +14203,10 @@ unsafe extern "system" fn main_wnd_proc(
                     }
                     if h.active_resize.is_some() {
                         h.finish_active_resize(false);
+                        return LRESULT(0);
+                    }
+                    if h.state.dragging_slider.is_some() {
+                        h.finish_slider_drag(false);
                         return LRESULT(0);
                     }
                     if h.state.card_reorder.is_some() {
@@ -11586,6 +14252,11 @@ unsafe extern "system" fn main_wnd_proc(
                         && !h.state.search_input.text.is_empty()
                     {
                         h.dispatch_action(UiAction::ClearSearch, 0.0);
+                    } else if h.uses_minimal_layout() && h.state.minimal_search_open {
+                        h.state.minimal_search_open = false;
+                        h.state.focused = FocusedField::None;
+                        h.clear_noactivate_search_mode();
+                        h.invalidate();
                     } else {
                         h.dismiss_window(true);
                     }
@@ -12017,12 +14688,13 @@ unsafe extern "system" fn main_wnd_proc(
 
                 // Quick font-size zoom via Ctrl + '=' / '-' / '0' (when not overridden by custom hotkey)
                 if ctrl && !alt && !win {
+                    let cur = h.state.settings_mgr.settings.font_size_percent.clamp(85, 140);
                     if vk == 0xBB || vk == 0x6B {
-                        let next = (h.state.settings_mgr.settings.font_size_percent + 5).clamp(85, 140);
+                        let next = (cur + 5).clamp(85, 140);
                         h.dispatch_action(UiAction::SetFontSizePercent(next), 0.0);
                         return LRESULT(0);
                     } else if vk == 0xBD || vk == 0x6D {
-                        let next = (h.state.settings_mgr.settings.font_size_percent - 5).clamp(85, 140);
+                        let next = (cur - 5).clamp(85, 140);
                         h.dispatch_action(UiAction::SetFontSizePercent(next), 0.0);
                         return LRESULT(0);
                     } else if vk == b'0' as u16 || vk == 0x60 {
@@ -12096,6 +14768,8 @@ unsafe extern "system" fn main_wnd_proc(
                     } else {
                         h.state.wide_cols.max(1)
                     };
+                    let page_items =
+                        ((h.state.list_viewport.h / 56.0).round().max(3.0) as usize) * cols;
                     if vk == VK_DOWN.0 {
                         h.state.selected_index = (h.state.selected_index + cols).min(n - 1);
                         h.scroll_selected_card_into_view(cols);
@@ -12104,12 +14778,29 @@ unsafe extern "system" fn main_wnd_proc(
                         h.state.selected_index = h.state.selected_index.saturating_sub(cols);
                         h.scroll_selected_card_into_view(cols);
                         h.invalidate();
+                    } else if vk == VK_NEXT.0 && !ctrl && !alt && !win {
+                        h.state.selected_index = (h.state.selected_index + page_items).min(n - 1);
+                        h.scroll_selected_card_into_view(cols);
+                        h.invalidate();
+                    } else if vk == VK_PRIOR.0 && !ctrl && !alt && !win {
+                        h.state.selected_index = h.state.selected_index.saturating_sub(page_items);
+                        h.scroll_selected_card_into_view(cols);
+                        h.invalidate();
+                    } else if vk == VK_HOME.0 && !ctrl && !alt && !win {
+                        h.state.selected_index = 0;
+                        h.scroll_selected_card_into_view(cols);
+                        h.invalidate();
+                    } else if vk == VK_END.0 && !ctrl && !alt && !win {
+                        h.state.selected_index = n - 1;
+                        h.scroll_selected_card_into_view(cols);
+                        h.invalidate();
                     } else if vk == VK_RIGHT.0 && cols > 1 {
                         h.state.selected_index = (h.state.selected_index + 1).min(n - 1);
                         h.scroll_selected_card_into_view(cols);
                         h.invalidate();
                     } else if vk == VK_LEFT.0 && cols > 1 {
                         h.state.selected_index = h.state.selected_index.saturating_sub(1);
+                        h.scroll_selected_card_into_view(cols);
                         h.invalidate();
                     } else if (b'1' as u16..=b'9' as u16).contains(&vk) && !ctrl && !alt && !win {
                         let idx = (vk - b'1' as u16) as usize;
@@ -12141,6 +14832,15 @@ unsafe extern "system" fn main_wnd_proc(
                     != 0;
 
                 if h.handle_record_key_event(vk, ctrl, alt, shift, win) {
+                    return LRESULT(0);
+                }
+
+                if h.state.picking_cursor_custom_pos {
+                    if vk == VK_RETURN.0 && !ctrl && !alt && !win {
+                        h.confirm_pick_cursor_custom_pos();
+                    } else if vk == VK_ESCAPE.0 {
+                        h.cancel_pick_cursor_custom_pos();
+                    }
                     return LRESULT(0);
                 }
 
@@ -12352,11 +15052,12 @@ unsafe extern "system" fn main_wnd_proc(
                 if h.visible
                     && !IsIconic(hwnd).as_bool()
                     && !h.in_modal_dialog
+                    && !h.state.picking_cursor_custom_pos
                     && h.state.dragging_slider.is_none()
                     && h.active_scrollbar.is_none()
                     && h.state.dragging_text_field.is_none()
                     && !h.state.edit_body_input.dragging_selection
-                    && h.shown_at.elapsed().as_millis() >= 180
+                    && h.shown_at.elapsed().as_millis() >= 120
                 {
                     let should_hide = if !h.is_centered_mode() {
                         !h.state.is_pinned && h.state.overlay == ActiveOverlay::None
@@ -12367,6 +15068,9 @@ unsafe extern "system" fn main_wnd_proc(
                     };
                     if should_hide {
                         h.dismiss_window(true);
+                    } else if h.state.noactivate_search_mode {
+                        h.exit_search_and_focus();
+                        h.invalidate();
                     }
                 }
             }
@@ -12480,6 +15184,91 @@ unsafe extern "system" fn main_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_APP_APP_ICON_READY => {
+            acknowledge_icon_ready_notification();
+            if let Some(h) = get_host(hwnd) {
+                h.state.clear_local_app_icon_cache();
+                if h.is_effectively_visible() && h.uses_minimal_layout() {
+                    if h.window_anim.is_none() {
+                        h.pending_icon_repaint = false;
+                        h.invalidate();
+                    } else {
+                        // Defer repaint until open animation finishes so freshly cached icons NEVER stay stuck on placeholders!
+                        h.pending_icon_repaint = true;
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_APP_DOUBLE_TAP_PRECHECK => {
+            if let Some(h) = get_host(hwnd) {
+                let s = &h.state.settings_mgr.settings;
+                let mut blocked = h.state.recording_hotkey.is_some()
+                    || h.in_modal_dialog
+                    || s.is_manual_dnd_mode
+                    || (s.enable_fullscreen_dnd && is_foreground_fullscreen_or_game());
+                if !blocked {
+                    let (_app, proc_name) = get_foreground_window_info();
+                    if is_process_blacklisted(&proc_name, s) {
+                        blocked = true;
+                    }
+                }
+                DOUBLE_TAP_PRECHECK_HWND.store(lparam.0, Ordering::Relaxed);
+                DOUBLE_TAP_PRECHECK_BLOCKED.store(blocked, Ordering::Release);
+            }
+            LRESULT(0)
+        }
+        WM_APP_DOUBLE_TAP_WAKE => {
+            if let Some(h) = get_host(hwnd) {
+                if popup_menu::is_active() {
+                    popup_menu::dismiss_active_popup_menu();
+                    return LRESULT(0);
+                }
+                if h.state.recording_hotkey.is_some() || h.in_modal_dialog {
+                    return LRESULT(0);
+                }
+                let s = &h.state.settings_mgr.settings;
+                if s.is_manual_dnd_mode
+                    || (s.enable_fullscreen_dnd && is_foreground_fullscreen_or_game())
+                {
+                    return LRESULT(0);
+                }
+                let mode = DoubleTapWakeMode::from_u8(wparam.0 as u8);
+                match mode {
+                    DoubleTapWakeMode::DoubleV => {
+                        let (_app, proc_name) = get_foreground_window_info();
+                        if is_process_blacklisted(&proc_name, s) {
+                            return LRESULT(0);
+                        }
+                        let already_front = h.is_effectively_visible()
+                            && !DOUBLE_TAP_HIDING_ANIM.load(Ordering::Relaxed)
+                            && is_window_above_foreground(h.hwnd);
+                        if already_front {
+                            return LRESULT(0);
+                        }
+                        let want_erase = s.vv_auto_erase_char;
+                        let orig_fg = HWND(lparam.0 as *mut _);
+                        let safe_erase = want_erase && is_vv_erase_safe_target(orig_fg);
+                        h.show_window_ex(false, true);
+                        if safe_erase {
+                            let erase_target = if !orig_fg.0.is_null() && orig_fg != h.hwnd {
+                                orig_fg
+                            } else {
+                                h.state.target_hwnd
+                            };
+                            if !erase_target.0.is_null() && erase_target != h.hwnd {
+                                h.pending_vv_erase = Some((erase_target, Instant::now()));
+                            }
+                        }
+                    }
+                    DoubleTapWakeMode::DoubleCtrl | DoubleTapWakeMode::DoubleAlt => {
+                        h.toggle_window(true);
+                    }
+                    DoubleTapWakeMode::Off => {}
+                }
+            }
+            LRESULT(0)
+        }
         WM_APP_DROP_EVENT => {
             if let Some(h) = get_host(hwnd) {
                 let events: Vec<DropTargetEvent> = {
@@ -12519,6 +15308,7 @@ unsafe extern "system" fn main_wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            register_icon_ready_notifier(0, 0);
             popup_menu::dismiss_active_popup_menu();
             close_all_pin_windows();
             detach_clipboard_listener(hwnd);
@@ -12540,6 +15330,7 @@ unsafe extern "system" fn main_wnd_proc(
                 let _ = KillTimer(hwnd, TIMER_UNDO_EXPIRE);
                 let _ = KillTimer(hwnd, TIMER_BURN_CHECK);
                 let _ = KillTimer(hwnd, TIMER_TRAY_RETRY);
+                let _ = KillTimer(hwnd, TIMER_DEEP_IDLE_RECLAIM);
                 stop_vsync_anim_pacer(hwnd);
                 h.uninstall_outside_mouse_hook();
                 h.uninstall_all_kb_hooks();
@@ -12621,7 +15412,12 @@ pub fn run_app(
 ) -> Result<(), String> {
     let t0 = Instant::now();
     let guard = Arc::new(ClipboardGuard::new());
-    let state = AppState::new(settings_mgr, db, guard);
+    let defer_initial_load = start_silent && !self_test;
+    let state = if defer_initial_load {
+        AppState::new_deferred(settings_mgr, db, guard)
+    } else {
+        AppState::new(settings_mgr, db, guard)
+    };
 
     unsafe {
         let hinst = GetModuleHandleW(None).map_err(|e| e.to_string())?;
@@ -12679,9 +15475,11 @@ pub fn run_app(
             Some(TrayIcon::add(hwnd, tray_icon_handle, &tooltip))
         };
 
-        let init_dpi_scale = get_target_monitor_bounds(&state.settings_mgr.settings.monitor_strategy)
+        let init_mon_dpi = get_target_monitor_bounds(&state.settings_mgr.settings.monitor_strategy)
             .dpi_scale_x
             .max(1.0) as f32;
+        let init_dpi_scale =
+            (init_mon_dpi * state.settings_mgr.settings.effective_ui_zoom()).max(0.85);
         let init_dock_left = state
             .settings_mgr
             .settings
@@ -12704,12 +15502,20 @@ pub fn run_app(
             last_layered_ok: false,
             visible: false,
             in_modal_dialog: false,
+            suppress_wm_size_paint: false,
+            pending_icon_repaint: false,
             sizemove_start_rect: None,
+            sizemove_start_font_pct: None,
+            sizemove_start_scale_mode: None,
             active_resize: None,
             active_window_move: None,
             active_scrollbar: None,
             drag_restore_fg: None,
+            monitor_dpi_scale: init_mon_dpi,
             dpi_scale: init_dpi_scale,
+            slider_drag_px_track: None,
+            slider_drag_uipi: false,
+            slider_drag_start_font_pct: None,
             cursors: CachedCursors::load(),
             hover_hand_cursor: false,
             hover_ibeam_cursor: false,
@@ -12727,6 +15533,7 @@ pub fn run_app(
             pending_multi_toggle: None,
             pending_single_click_paste: None,
             pending_dblclk_paste: None,
+            pending_vv_erase: None,
             edge_hover_started_at: None,
             suppress_edge_wake_until_exit: false,
             outside_hover_ticks: 0,
@@ -12743,9 +15550,11 @@ pub fn run_app(
             registered_custom_hotkeys: 0,
             main_hotkey_via_reg: false,
             win_v_via_reg: false,
-            db_dirty: false,
+            db_dirty: defer_initial_load,
             chrome_dirty: true,
             shown_at: Instant::now(),
+            centered_open_fg: HWND::default(),
+            centered_was_minimized: false,
             prev_mouse_down: false,
             mouse_hook: None,
             kb_hook: None,
@@ -12768,6 +15577,7 @@ pub fn run_app(
         let raw = &mut *host as *mut WindowHost;
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
         popup_menu::set_host_main_hwnd(hwnd);
+        register_icon_ready_notifier(hwnd.0 as isize, WM_APP_APP_ICON_READY);
 
         let dq = host.drop_queue.clone();
         let hwnd_raw = hwnd.0 as isize;
@@ -12886,10 +15696,38 @@ pub fn run_app(
                 IsIconic(hwnd).as_bool() && IsWindowVisible(hwnd).as_bool() && host.visible;
             host.show_window(false);
             host.snap_open_anim_if_active();
+            let ex_after_restore = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            let restored_above_fg = is_window_above_foreground(hwnd);
+            // Simulate another app (e.g. File Explorer) covering Centered CopyBox, then toggle via hotkey
+            let fg_live = GetForegroundWindow();
+            let buried_raise_ok = if !fg_live.0.is_null() && fg_live != hwnd && !is_taskbar_window(fg_live) {
+                let _ = SetWindowPos(
+                    hwnd,
+                    fg_live,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+                let was_buried = !is_window_above_foreground(hwnd);
+                host.last_toggle_at = Instant::now() - Duration::from_secs(1);
+                host.toggle_window(true);
+                host.snap_open_anim_if_active();
+                was_buried
+                    && is_window_above_foreground(hwnd)
+                    && ((GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32) & WS_EX_TOPMOST.0) == 0
+                    && GetForegroundWindow() != hwnd
+            } else {
+                true
+            };
             let centered_restore_ok = !IsIconic(hwnd).as_bool()
                 && IsWindowVisible(hwnd).as_bool()
                 && host.visible
-                && GetForegroundWindow() != hwnd;
+                && GetForegroundWindow() != hwnd
+                && restored_above_fg
+                && (ex_after_restore & WS_EX_TOPMOST.0) == 0
+                && buried_raise_ok;
 
             // Live verification of Centered mode borderless edge-drag resize + 80-step memory stress test!
             let orig_cw = host.state.settings_mgr.settings.centered_width_dip;
@@ -12918,7 +15756,7 @@ pub fn run_app(
                                 y: rz.start_cursor.y + dy,
                             },
                         );
-                        host.apply_resize_rect(next_rc, true);
+                        host.apply_resize_rect(next_rc, true, Some(rz));
                         if step == 40 {
                             let wr_mid = get_window_rect(hwnd).unwrap_or(wr0);
                             grew_ok = (wr_mid.right - wr_mid.left) > (wr0.right - wr0.left)
@@ -12982,6 +15820,26 @@ pub fn run_app(
             let cursor_wide_ulw_ok = host.last_layered_ok && host.visible && host.uses_wide_layout();
             let (w_min_w, w_max_w, _, _) = host.resize_dip_limits();
             let resize_limits_ok = c_min_w == 320 && c_max_w == 560 && w_min_w == 420 && w_max_w == 1400;
+            // Live verification of Normal Wide -> Minimal -> Normal toggle (must NEVER vanish under poll_click_outside!)
+            let orig_minimal = host.state.settings_mgr.settings.minimal_ui_mode;
+            host.state.settings_mgr.settings.minimal_ui_mode = false;
+            host.shown_at = Instant::now() - Duration::from_secs(2);
+            host.prev_mouse_down = false;
+            host.toggle_minimal_ui_mode_live();
+            host.poll_click_outside();
+            let entered_minimal_visible = host.visible
+                && IsWindowVisible(hwnd).as_bool()
+                && host.last_layered_ok
+                && host.uses_minimal_layout()
+                && host.shown_at.elapsed().as_millis() < 120;
+            host.toggle_minimal_ui_mode_live();
+            host.poll_click_outside();
+            let exited_minimal_visible = host.visible
+                && IsWindowVisible(hwnd).as_bool()
+                && host.last_layered_ok
+                && !host.uses_minimal_layout();
+            host.state.settings_mgr.settings.minimal_ui_mode = orig_minimal;
+            let minimal_toggle_stays_visible = entered_minimal_visible && exited_minimal_visible;
             // Live verification of Cursor Follow blank-area drag move (WS_EX_NOACTIVATE background window!)
             let cursor_blank_drag_move_ok = if let Some(wr0) = get_window_rect(hwnd) {
                 host.start_window_move(false, (14, 14));
@@ -13049,7 +15907,7 @@ pub fn run_app(
                 copybox_win::memory::get_private_working_set_bytes() as f64 / (1024.0 * 1024.0);
 
             let report = format!(
-                "SELF_TEST_OK|cold_start_ms={cold_ms}|idle_mb={idle_mb:.2}|expanded_mb={expanded_mb:.2}|post_hide_mb={post_hide_mb:.2}|clip_listener={clip_ok}|drop_target_ok={drop_target_ok}|cards={}|tags={}|dpi_scale={:.2}|sb_dpi={sb_dpi_x:.1}|sb_px_w={sb_px_w}|sb_dip_w={sb_dip_w:.1}|sb_ulw_ok={sb_ulw_ok}|sb_transp_ulw_ok={sb_transp_ulw_ok}|sb_no_focus_steal={sb_no_focus_steal}|sb_h100={h100}|sb_h75={h75}|sb_height_custom_ok={sb_height_custom_ok}|centered_appwindow={centered_appwindow}|centered_toolwindow={centered_toolwindow}|centered_ulw_ok={centered_layered_ok}|centered_visible={centered_stayed_visible}|centered_no_focus_steal={centered_no_focus_steal}|centered_blur_taskbar_kept={centered_blur_taskbar_kept}|centered_restore_ok={centered_restore_ok}|centered_resize_ok={centered_resize_ok}|blank_drag_move_ok={blank_drag_move_ok}|resize_mem_before_mb={resize_mem_before_mb:.2}|resize_mem_peak_mb={resize_mem_peak_mb:.2}|resize_mem_after_mb={resize_mem_after_mb:.2}|resize_mem_ok={resize_mem_ok}|cursor_toolwindow={cursor_toolwindow}|cursor_topmost={cursor_topmost}|cursor_compact_ulw_ok={cursor_compact_ulw_ok}|cursor_wide_ulw_ok={cursor_wide_ulw_ok}|cursor_no_focus_steal={cursor_no_focus_steal}|resize_limits_ok={resize_limits_ok}|cursor_blank_drag_move_ok={cursor_blank_drag_move_ok}|win_v_takeover_ok={win_v_takeover_ok}|toggle_cycle_ok={toggle_cycle_ok}",
+                "SELF_TEST_OK|cold_start_ms={cold_ms}|idle_mb={idle_mb:.2}|expanded_mb={expanded_mb:.2}|post_hide_mb={post_hide_mb:.2}|clip_listener={clip_ok}|drop_target_ok={drop_target_ok}|cards={}|tags={}|dpi_scale={:.2}|sb_dpi={sb_dpi_x:.1}|sb_px_w={sb_px_w}|sb_dip_w={sb_dip_w:.1}|sb_ulw_ok={sb_ulw_ok}|sb_transp_ulw_ok={sb_transp_ulw_ok}|sb_no_focus_steal={sb_no_focus_steal}|sb_h100={h100}|sb_h75={h75}|sb_height_custom_ok={sb_height_custom_ok}|centered_appwindow={centered_appwindow}|centered_toolwindow={centered_toolwindow}|centered_ulw_ok={centered_layered_ok}|centered_visible={centered_stayed_visible}|centered_no_focus_steal={centered_no_focus_steal}|centered_blur_taskbar_kept={centered_blur_taskbar_kept}|centered_restore_ok={centered_restore_ok}|centered_resize_ok={centered_resize_ok}|blank_drag_move_ok={blank_drag_move_ok}|resize_mem_before_mb={resize_mem_before_mb:.2}|resize_mem_peak_mb={resize_mem_peak_mb:.2}|resize_mem_after_mb={resize_mem_after_mb:.2}|resize_mem_ok={resize_mem_ok}|cursor_toolwindow={cursor_toolwindow}|cursor_topmost={cursor_topmost}|cursor_compact_ulw_ok={cursor_compact_ulw_ok}|cursor_wide_ulw_ok={cursor_wide_ulw_ok}|cursor_no_focus_steal={cursor_no_focus_steal}|resize_limits_ok={resize_limits_ok}|minimal_toggle_stays_visible={minimal_toggle_stays_visible}|cursor_blank_drag_move_ok={cursor_blank_drag_move_ok}|win_v_takeover_ok={win_v_takeover_ok}|toggle_cycle_ok={toggle_cycle_ok}",
                 host.state.cards.len(),
                 host.state.custom_tags.len(),
                 host.dpi_scale
@@ -13088,6 +15946,16 @@ pub fn run_app(
     }
 
     Ok(())
+}
+
+fn eval_outside_click_poll_trigger(
+    down: bool,
+    prev_mouse_down: &mut bool,
+    elapsed_ms: u128,
+) -> bool {
+    let just_pressed = down && !*prev_mouse_down;
+    *prev_mouse_down = down;
+    just_pressed && elapsed_ms >= 120
 }
 
 fn check_edge_dwell_ready(
@@ -13469,11 +16337,12 @@ mod edge_dwell_tests {
         assert!(eval_noactivate_kb_capture(VK_F2.0, false, false, false, false, false, true, false, false, true));
 
         // 6. Active Explorer inline file-rename with cursor outside CopyBox:
-        //    - Editing/focus keys (F2, Ctrl+F, P, Ctrl+A, Delete, Ctrl+C, Ctrl+X) ALWAYS pass to Explorer!
-        //    - When opened by mouse hover (from_hotkey=false), Enter & 1~9 also pass to Explorer!
-        //    - When opened by Alt+V hotkey (from_hotkey=true), Enter / 1~9 / Esc / Up-Down still pick a card!
+        //    - Destructive/focus-stealing keys (F2, P, Ctrl+A, Delete, Ctrl+C, Ctrl+X) ALWAYS pass to Explorer!
+        //    - When opened by mouse hover (from_hotkey=false), Enter, 1~9 & Ctrl+F also pass to Explorer!
+        //    - When opened by Alt+V hotkey (from_hotkey=true), Enter / 1~9 / Esc / Up-Down / Ctrl+F (focus-preserving search!) work safely!
         assert!(!eval_noactivate_kb_capture(VK_F2.0, false, false, false, false, false, false, false, true, true));
-        assert!(!eval_noactivate_kb_capture(b'F' as u16, true, false, false, false, false, false, false, true, true));
+        assert!(!eval_noactivate_kb_capture(b'F' as u16, true, false, false, false, false, false, false, true, false));
+        assert!(eval_noactivate_kb_capture(b'F' as u16, true, false, false, false, false, false, false, true, true));
         assert!(!eval_noactivate_kb_capture(b'P' as u16, false, false, false, false, false, false, false, true, true));
         assert!(!eval_noactivate_kb_capture(b'A' as u16, true, false, false, false, false, false, false, true, true));
         assert!(!eval_noactivate_kb_capture(VK_DELETE.0, false, false, false, false, false, false, false, true, true));
@@ -13676,5 +16545,430 @@ mod edge_dwell_tests {
         assert_eq!(resolve_tray_icon_visibility(false, true), (false, false));
         // Anti-lockout safety: if user hid tray icon but NO wake path is active, auto-restore!
         assert_eq!(resolve_tray_icon_visibility(false, false), (true, true));
+    }
+
+    #[test]
+    fn test_noactivate_search_capture_and_vk_char_mapping() {
+        // 1. Letter casing honors Shift ^ CapsLock
+        assert_eq!(vk_to_noactivate_search_char(b'A' as u16, false, false), Some('a'));
+        assert_eq!(vk_to_noactivate_search_char(b'A' as u16, true, false), Some('A'));
+        assert_eq!(vk_to_noactivate_search_char(b'A' as u16, false, true), Some('A'));
+        assert_eq!(vk_to_noactivate_search_char(b'A' as u16, true, true), Some('a'));
+
+        // 2. Digits & search-syntax symbols (@app, #tag, /regex/, -_.:) ignore CapsLock
+        assert_eq!(vk_to_noactivate_search_char(b'2' as u16, false, true), Some('2'));
+        assert_eq!(vk_to_noactivate_search_char(b'2' as u16, true, false), Some('@'));
+        assert_eq!(vk_to_noactivate_search_char(b'3' as u16, true, false), Some('#'));
+        assert_eq!(vk_to_noactivate_search_char(0xBF, false, false), Some('/'));
+        assert_eq!(vk_to_noactivate_search_char(0xBD, false, false), Some('-'));
+        assert_eq!(vk_to_noactivate_search_char(0xBD, true, false), Some('_'));
+        assert_eq!(vk_to_noactivate_search_char(0xBA, true, false), Some(':'));
+        assert_eq!(vk_to_noactivate_search_char(0x20, false, false), Some(' '));
+        assert_eq!(vk_to_noactivate_search_char(0x65, false, false), Some('5'));
+
+        // 3. Printable typing, editing, navigation, Enter/Shift+Enter, Esc, Ctrl+A/C/X/V/F MUST be captured
+        assert!(eval_noactivate_search_key_capture(b'H' as u16, false, false, false, false));
+        assert!(eval_noactivate_search_key_capture(b'2' as u16, false, false, true, false)); // '@'
+        assert!(eval_noactivate_search_key_capture(b'3' as u16, false, false, true, false)); // '#'
+        assert!(eval_noactivate_search_key_capture(0xBF, false, false, false, false)); // '/'
+        assert!(eval_noactivate_search_key_capture(VK_BACK.0, false, false, false, false));
+        assert!(eval_noactivate_search_key_capture(VK_DELETE.0, false, false, false, false));
+        assert!(eval_noactivate_search_key_capture(VK_LEFT.0, false, false, true, false));
+        assert!(eval_noactivate_search_key_capture(VK_RIGHT.0, false, false, false, false));
+        assert!(eval_noactivate_search_key_capture(VK_HOME.0, false, false, true, false));
+        assert!(eval_noactivate_search_key_capture(VK_END.0, false, false, false, false));
+        assert!(eval_noactivate_search_key_capture(VK_UP.0, false, false, false, false));
+        assert!(eval_noactivate_search_key_capture(VK_DOWN.0, false, false, false, false));
+        assert!(eval_noactivate_search_key_capture(VK_RETURN.0, false, false, false, false));
+        assert!(eval_noactivate_search_key_capture(VK_RETURN.0, false, false, true, false)); // Shift+Enter plain paste
+        assert!(eval_noactivate_search_key_capture(VK_ESCAPE.0, false, false, false, false));
+        assert!(eval_noactivate_search_key_capture(b'A' as u16, true, false, false, false));
+        assert!(eval_noactivate_search_key_capture(b'C' as u16, true, false, false, false));
+        assert!(eval_noactivate_search_key_capture(b'X' as u16, true, false, false, false));
+        assert!(eval_noactivate_search_key_capture(b'V' as u16, true, false, false, false));
+        assert!(eval_noactivate_search_key_capture(b'F' as u16, true, false, false, false));
+
+        // 4. Modifier/lock keys, F1..F24, Alt+*, Win+*, Ctrl+Alt+*, Ctrl+Shift+* MUST NEVER be captured!
+        assert!(!eval_noactivate_search_key_capture(VK_LSHIFT.0, false, false, true, false));
+        assert!(!eval_noactivate_search_key_capture(VK_LCONTROL.0, true, false, false, false));
+        assert!(!eval_noactivate_search_key_capture(VK_LMENU.0, false, true, false, false));
+        assert!(!eval_noactivate_search_key_capture(VK_LWIN.0, false, false, false, true));
+        assert!(!eval_noactivate_search_key_capture(VK_CAPITAL.0, false, false, false, false));
+        assert!(!eval_noactivate_search_key_capture(VK_F2.0, false, false, false, false));
+        assert!(!eval_noactivate_search_key_capture(b'V' as u16, false, true, false, false)); // Alt+V
+        assert!(!eval_noactivate_search_key_capture(b'V' as u16, false, false, false, true)); // Win+V
+        assert!(!eval_noactivate_search_key_capture(b'C' as u16, true, true, false, false)); // Ctrl+Alt+C
+        assert!(!eval_noactivate_search_key_capture(b'V' as u16, true, true, false, false)); // Ctrl+Alt+V
+        assert!(!eval_noactivate_search_key_capture(b'V' as u16, true, false, true, false)); // Ctrl+Shift+V
+        assert!(!eval_noactivate_search_key_capture(VK_TAB.0, false, true, false, false)); // Alt+Tab
+
+        // 5. Paired KEYUP swallow bitmap records and consumes each VK cleanly once
+        assert!(!take_search_swallowed_vk(b'Q' as u16));
+        mark_search_swallowed_vk(b'Q' as u16);
+        assert!(take_search_swallowed_vk(b'Q' as u16));
+        assert!(!take_search_swallowed_vk(b'Q' as u16));
+        assert!(!take_search_swallowed_vk(300));
+    }
+
+    #[test]
+    fn test_centered_fg_switch_dismiss_state_machine() {
+        let self_h = 0x1000isize;
+        let app_a = 0x2000isize;
+        let explorer_b = 0x3000isize;
+        let taskbar = 0x4000isize;
+
+        // 1. Opened over App A (WS_EX_NOACTIVATE): staying on App A, activating self, or clicking Taskbar NEVER dismisses!
+        assert!(!eval_centered_fg_switch_should_dismiss(app_a, app_a, self_h, false, false));
+        assert!(!eval_centered_fg_switch_should_dismiss(app_a, self_h, self_h, false, true));
+        assert!(!eval_centered_fg_switch_should_dismiss(app_a, taskbar, self_h, true, false));
+        assert!(!eval_centered_fg_switch_should_dismiss(app_a, 0, self_h, false, false));
+
+        // 2. Switching to a different external app (e.g. File Explorer launched via Taskbar / Win+E / Alt+Tab) -> MUST dismiss!
+        assert!(eval_centered_fg_switch_should_dismiss(app_a, explorer_b, self_h, false, false));
+
+        // 3. CopyBox itself was activated (e.g. user focused Search or restored from Taskbar), then switched to ANY external app -> MUST dismiss!
+        assert!(eval_centered_fg_switch_should_dismiss(self_h, app_a, self_h, false, false));
+        assert!(eval_centered_fg_switch_should_dismiss(self_h, explorer_b, self_h, false, false));
+        assert!(!eval_centered_fg_switch_should_dismiss(self_h, self_h, self_h, false, true));
+        assert!(!eval_centered_fg_switch_should_dismiss(self_h, taskbar, self_h, true, false));
+
+        // 4. Opened while Taskbar held focus (initial_fg == 0), then a real external app opens -> MUST dismiss!
+        assert!(eval_centered_fg_switch_should_dismiss(0, explorer_b, self_h, false, false));
+        assert!(!eval_centered_fg_switch_should_dismiss(0, taskbar, self_h, true, false));
+    }
+
+    #[test]
+    fn test_v511_noactivate_extended_keys_and_hidpi_sidebar_span() {
+        // S (PinScreen), Ctrl+Z (Undo), PageUp/PageDown/Home/End work in unpinned no-activate mode
+        assert!(eval_noactivate_kb_capture(b'S' as u16, false, false, false, false, false, false, false, false, true));
+        assert!(eval_noactivate_kb_capture(b'Z' as u16, true, false, false, false, false, false, false, false, true));
+        assert!(eval_noactivate_kb_capture(VK_NEXT.0, false, false, false, false, false, false, false, false, true));
+        assert!(eval_noactivate_kb_capture(VK_PRIOR.0, false, false, false, false, false, false, false, false, true));
+        assert!(eval_noactivate_kb_capture(VK_HOME.0, false, false, false, false, false, false, false, false, true));
+        assert!(eval_noactivate_kb_capture(VK_END.0, false, false, false, false, false, false, false, false, true));
+
+        // Still NEVER hijacked when pinned with cursor outside, OR during external Explorer F2 rename
+        assert!(!eval_noactivate_kb_capture(b'S' as u16, false, false, false, false, true, false, false, false, false));
+        assert!(!eval_noactivate_kb_capture(b'Z' as u16, true, false, false, false, true, false, false, false, false));
+        assert!(!eval_noactivate_kb_capture(b'S' as u16, false, false, false, false, false, false, false, true, true));
+        assert!(!eval_noactivate_kb_capture(b'Z' as u16, true, false, false, false, false, false, false, true, true));
+
+        // HiDPI sidebar vertical span scales minimum height (320 * dpi_scale) and clamps safely to work_h
+        let wr_1080 = RECT { left: 0, top: 0, right: 1920, bottom: 1040 };
+        let (_, h_2x) = compute_sidebar_vertical_span_dpi(wr_1080, 45, "Center", 2.0);
+        assert_eq!(h_2x, 640);
+        let wr_small = RECT { left: 0, top: 0, right: 1024, bottom: 500 };
+        let (y_sm, h_sm) = compute_sidebar_vertical_span_dpi(wr_small, 45, "Top", 2.0);
+        assert_eq!(y_sm, 0);
+        assert_eq!(h_sm, 500);
+    }
+
+    #[test]
+    fn test_border_resize_scale_pct_edges_corners_and_clamping() {
+        let base = RECT {
+            left: 100,
+            top: 100,
+            right: 500, // 400px wide
+            bottom: 600, // 500px tall
+        };
+        // Zero movement -> identical percentage
+        assert_eq!(compute_border_resize_scale_pct(HTRIGHT, base, base, 100), 100);
+        assert_eq!(compute_border_resize_scale_pct(HTBOTTOMRIGHT, base, base, 115), 115);
+
+        // Horizontal edge grow +25% (400 -> 500px) => 100% -> 125%
+        let wider = RECT { right: 600, ..base };
+        assert_eq!(compute_border_resize_scale_pct(HTRIGHT, base, wider, 100), 125);
+        assert_eq!(compute_border_resize_scale_pct(HTLEFT, base, wider, 100), 125);
+
+        // Vertical edge shrink -10% (500 -> 450px) => 100% -> 90%
+        let shorter = RECT { bottom: 550, ..base };
+        assert_eq!(compute_border_resize_scale_pct(HTBOTTOM, base, shorter, 100), 90);
+        assert_eq!(compute_border_resize_scale_pct(HTTOP, base, shorter, 100), 90);
+
+        // Corner drag uses geometric mean: +21% both axes => 121%
+        let corner_grow = RECT {
+            left: 100,
+            top: 100,
+            right: 584,  // 484 = 400 * 1.21
+            bottom: 705, // 605 = 500 * 1.21
+        };
+        assert_eq!(
+            compute_border_resize_scale_pct(HTBOTTOMRIGHT, base, corner_grow, 100),
+            121
+        );
+
+        // Hard clamp to 85..=140
+        let huge = RECT {
+            left: 100,
+            top: 100,
+            right: 1100,
+            bottom: 1200,
+        };
+        assert_eq!(compute_border_resize_scale_pct(HTBOTTOMRIGHT, base, huge, 100), 140);
+        let tiny = RECT {
+            left: 100,
+            top: 100,
+            right: 260,
+            bottom: 300,
+        };
+        assert_eq!(compute_border_resize_scale_pct(HTBOTTOMRIGHT, base, tiny, 100), 85);
+    }
+
+    #[test]
+    fn test_in_window_shrink_click_latched_never_triggers_outside_dismiss() {
+        // 1. User clicks Normal->Minimal inside wide window: WM_LBUTTONDOWN + reposition_visible_window_live
+        //    latch prev_mouse_down = true and refresh shown_at (elapsed = 15ms).
+        //    Even while the mouse button stays held down and cursor is now outside the shrunken window,
+        //    poll_click_outside MUST NOT fire (even after >120ms if button is still held)!
+        let mut prev_down = true;
+        assert!(!eval_outside_click_poll_trigger(true, &mut prev_down, 15));
+        assert!(prev_down);
+        assert!(!eval_outside_click_poll_trigger(true, &mut prev_down, 300));
+        assert!(prev_down);
+
+        // 2. User releases mouse button -> prev_down clears to false without triggering dismiss.
+        assert!(!eval_outside_click_poll_trigger(false, &mut prev_down, 350));
+        assert!(!prev_down);
+
+        // 3. Subsequent deliberate new click outside after grace period -> cleanly triggers dismiss!
+        assert!(eval_outside_click_poll_trigger(true, &mut prev_down, 500));
+        assert!(prev_down);
+
+        // 4. Fresh press during <120ms morph/open grace period is also ignored cleanly.
+        prev_down = false;
+        assert!(!eval_outside_click_poll_trigger(true, &mut prev_down, 40));
+        assert!(prev_down);
+    }
+
+    #[test]
+    fn test_double_tap_wake_state_machine_vv_ctrl_alt_and_guards() {
+        let fg_a: isize = 0x1001;
+        let fg_b: isize = 0x2002;
+
+        // --- 1. DoubleV normal tap: 1st V release triggers async PrecheckVv, 2nd V swallows Down + paired Up ---
+        let mut st = DoubleTapState::new();
+        assert_eq!(
+            st.feed_key(DoubleTapWakeMode::DoubleV, 300, WM_KEYDOWN, VK_V.0, false, false, false, false, false, fg_a, false, 100),
+            DoubleTapDecision::PassThrough
+        );
+        assert_eq!(
+            st.feed_key(DoubleTapWakeMode::DoubleV, 300, WM_KEYUP, VK_V.0, false, false, false, false, false, fg_a, false, 160),
+            DoubleTapDecision::PrecheckVv
+        );
+        assert_eq!(
+            st.feed_key(DoubleTapWakeMode::DoubleV, 300, WM_KEYDOWN, VK_V.0, false, false, false, false, false, fg_a, false, 290),
+            DoubleTapDecision::TriggerSwallow
+        );
+        // Hardware repeat on held 2nd V & paired KeyUp are cleanly swallowed
+        assert_eq!(
+            st.feed_key(DoubleTapWakeMode::DoubleV, 300, WM_KEYDOWN, VK_V.0, false, false, false, false, false, fg_a, false, 310),
+            DoubleTapDecision::SwallowOnly
+        );
+        assert_eq!(
+            st.feed_key(DoubleTapWakeMode::DoubleV, 300, WM_KEYUP, VK_V.0, false, false, false, false, false, fg_a, false, 340),
+            DoubleTapDecision::SwallowOnly
+        );
+
+        // --- 2. DoubleV mid-word protection: typing "savvy" NEVER false-triggers! ---
+        st.reset();
+        for (i, vk) in [b'S' as u16, b'A' as u16, VK_V.0, VK_V.0, b'Y' as u16]
+            .into_iter()
+            .enumerate()
+        {
+            let t = 1000 + (i as u64) * 90;
+            assert_eq!(
+                st.feed_key(DoubleTapWakeMode::DoubleV, 300, WM_KEYDOWN, vk, false, false, false, false, false, fg_a, false, t),
+                DoubleTapDecision::PassThrough,
+                "mid-word 'savvy' must never trigger at idx {i}"
+            );
+            assert_eq!(
+                st.feed_key(DoubleTapWakeMode::DoubleV, 300, WM_KEYUP, vk, false, false, false, false, false, fg_a, false, t + 40),
+                DoubleTapDecision::PassThrough
+            );
+        }
+
+        // After Chinese IME candidate selection via digit '1' (or Space), VV immediately works!
+        assert_eq!(
+            st.feed_key(DoubleTapWakeMode::DoubleV, 300, WM_KEYDOWN, b'1' as u16, false, false, false, false, false, fg_a, false, 1520),
+            DoubleTapDecision::PassThrough
+        );
+        assert_eq!(
+            st.feed_key(DoubleTapWakeMode::DoubleV, 300, WM_KEYDOWN, VK_V.0, false, false, false, false, false, fg_a, false, 1580),
+            DoubleTapDecision::PassThrough
+        );
+        assert_eq!(
+            st.feed_key(DoubleTapWakeMode::DoubleV, 300, WM_KEYUP, VK_V.0, false, false, false, false, false, fg_a, false, 1630),
+            DoubleTapDecision::PrecheckVv
+        );
+        assert_eq!(
+            st.feed_key(DoubleTapWakeMode::DoubleV, 300, WM_KEYDOWN, VK_V.0, false, false, false, false, false, fg_a, false, 1750),
+            DoubleTapDecision::TriggerSwallow
+        );
+        // Orphaned swallow_v_up expires safely after 600ms even if KeyUp was lost (UAC/lock screen)!
+        assert_eq!(
+            st.feed_key(DoubleTapWakeMode::DoubleV, 300, WM_KEYDOWN, VK_V.0, false, false, false, false, false, fg_a, false, 2450),
+            DoubleTapDecision::PassThrough
+        );
+
+        // --- 3. DoubleV CapsLock ("VVIP"), long-press auto-repeat, visible CopyBox NEVER trigger ---
+        st.reset();
+        assert_eq!(
+            st.feed_key(DoubleTapWakeMode::DoubleV, 300, WM_KEYDOWN, VK_V.0, false, false, false, false, true, fg_a, false, 2600),
+            DoubleTapDecision::PassThrough
+        );
+        assert_eq!(
+            st.feed_key(DoubleTapWakeMode::DoubleV, 300, WM_KEYUP, VK_V.0, false, false, false, false, true, fg_a, false, 2650),
+            DoubleTapDecision::PassThrough
+        );
+        assert_eq!(
+            st.feed_key(DoubleTapWakeMode::DoubleV, 300, WM_KEYDOWN, VK_V.0, false, false, false, false, true, fg_a, false, 2740),
+            DoubleTapDecision::PassThrough
+        );
+
+        st.reset();
+        assert_eq!(
+            st.feed_key(DoubleTapWakeMode::DoubleV, 300, WM_KEYDOWN, VK_V.0, false, false, false, false, false, fg_a, false, 3000),
+            DoubleTapDecision::PassThrough
+        );
+        assert_eq!(
+            st.feed_key(DoubleTapWakeMode::DoubleV, 300, WM_KEYDOWN, VK_V.0, false, false, false, false, false, fg_a, false, 3260),
+            DoubleTapDecision::PassThrough
+        );
+        assert_eq!(
+            st.feed_key(DoubleTapWakeMode::DoubleV, 300, WM_KEYUP, VK_V.0, false, false, false, false, false, fg_a, false, 3320),
+            DoubleTapDecision::PassThrough
+        );
+
+        // CopyBox visible -> typing VV in search bar NEVER triggers
+        st.reset();
+        assert_eq!(
+            st.feed_key(DoubleTapWakeMode::DoubleV, 300, WM_KEYDOWN, VK_V.0, false, false, false, false, false, fg_a, true, 3500),
+            DoubleTapDecision::PassThrough
+        );
+        assert_eq!(
+            st.feed_key(DoubleTapWakeMode::DoubleV, 300, WM_KEYUP, VK_V.0, false, false, false, false, false, fg_a, true, 3540),
+            DoubleTapDecision::PassThrough
+        );
+        assert_eq!(
+            st.feed_key(DoubleTapWakeMode::DoubleV, 300, WM_KEYDOWN, VK_V.0, false, false, false, false, false, fg_a, true, 3620),
+            DoubleTapDecision::PassThrough
+        );
+
+        // --- 4. DoubleCtrl pure same-side double-tap triggers; Ctrl+C/V and Left+Right mismatch NEVER trigger ---
+        st.reset();
+        assert_eq!(
+            st.feed_key(DoubleTapWakeMode::DoubleCtrl, 300, WM_KEYDOWN, VK_LCONTROL.0, true, false, false, false, false, fg_a, false, 4000),
+            DoubleTapDecision::PassThrough
+        );
+        assert_eq!(
+            st.feed_key(DoubleTapWakeMode::DoubleCtrl, 300, WM_KEYUP, VK_LCONTROL.0, false, false, false, false, false, fg_a, false, 4060),
+            DoubleTapDecision::PassThrough
+        );
+        assert_eq!(
+            st.feed_key(DoubleTapWakeMode::DoubleCtrl, 300, WM_KEYDOWN, VK_LCONTROL.0, true, false, false, false, false, fg_a, false, 4180),
+            DoubleTapDecision::PassThrough
+        );
+        assert_eq!(
+            st.feed_key(DoubleTapWakeMode::DoubleCtrl, 300, WM_KEYUP, VK_LCONTROL.0, false, false, false, false, false, fg_a, false, 4240),
+            DoubleTapDecision::TriggerPass
+        );
+
+        // Left Ctrl then Right Ctrl -> NOT a same-side double-tap
+        assert_eq!(
+            st.feed_key(DoubleTapWakeMode::DoubleCtrl, 300, WM_KEYDOWN, VK_LCONTROL.0, true, false, false, false, false, fg_a, false, 4500),
+            DoubleTapDecision::PassThrough
+        );
+        assert_eq!(
+            st.feed_key(DoubleTapWakeMode::DoubleCtrl, 300, WM_KEYUP, VK_LCONTROL.0, false, false, false, false, false, fg_a, false, 4550),
+            DoubleTapDecision::PassThrough
+        );
+        assert_eq!(
+            st.feed_key(DoubleTapWakeMode::DoubleCtrl, 300, WM_KEYDOWN, VK_RCONTROL.0, true, false, false, false, false, fg_a, false, 4630),
+            DoubleTapDecision::PassThrough
+        );
+        assert_eq!(
+            st.feed_key(DoubleTapWakeMode::DoubleCtrl, 300, WM_KEYUP, VK_RCONTROL.0, false, false, false, false, false, fg_a, false, 4680),
+            DoubleTapDecision::PassThrough
+        );
+
+        // Ctrl+C then Ctrl+V rapidly -> MUST NOT trigger DoubleCtrl!
+        assert_eq!(
+            st.feed_key(DoubleTapWakeMode::DoubleCtrl, 300, WM_KEYDOWN, VK_LCONTROL.0, true, false, false, false, false, fg_a, false, 5000),
+            DoubleTapDecision::PassThrough
+        );
+        assert_eq!(
+            st.feed_key(DoubleTapWakeMode::DoubleCtrl, 300, WM_KEYDOWN, b'C' as u16, true, false, false, false, false, fg_a, false, 5030),
+            DoubleTapDecision::PassThrough
+        );
+        assert_eq!(
+            st.feed_key(DoubleTapWakeMode::DoubleCtrl, 300, WM_KEYUP, b'C' as u16, true, false, false, false, false, fg_a, false, 5060),
+            DoubleTapDecision::PassThrough
+        );
+        assert_eq!(
+            st.feed_key(DoubleTapWakeMode::DoubleCtrl, 300, WM_KEYUP, VK_LCONTROL.0, false, false, false, false, false, fg_a, false, 5080),
+            DoubleTapDecision::PassThrough
+        );
+        assert_eq!(
+            st.feed_key(DoubleTapWakeMode::DoubleCtrl, 300, WM_KEYDOWN, VK_LCONTROL.0, true, false, false, false, false, fg_a, false, 5150),
+            DoubleTapDecision::PassThrough
+        );
+        assert_eq!(
+            st.feed_key(DoubleTapWakeMode::DoubleCtrl, 300, WM_KEYDOWN, VK_V.0, true, false, false, false, false, fg_a, false, 5180),
+            DoubleTapDecision::PassThrough
+        );
+        assert_eq!(
+            st.feed_key(DoubleTapWakeMode::DoubleCtrl, 300, WM_KEYUP, VK_V.0, true, false, false, false, false, fg_a, false, 5210),
+            DoubleTapDecision::PassThrough
+        );
+        assert_eq!(
+            st.feed_key(DoubleTapWakeMode::DoubleCtrl, 300, WM_KEYUP, VK_LCONTROL.0, false, false, false, false, false, fg_a, false, 5230),
+            DoubleTapDecision::PassThrough
+        );
+
+        // --- 5. DoubleAlt emits MaskAlt on 2nd Alt DOWN (before release!) and TriggerPass on 2nd Up ---
+        st.reset();
+        assert_eq!(
+            st.feed_key(DoubleTapWakeMode::DoubleAlt, 300, WM_SYSKEYDOWN, VK_LMENU.0, false, true, false, false, false, fg_a, false, 6000),
+            DoubleTapDecision::PassThrough
+        );
+        assert_eq!(
+            st.feed_key(DoubleTapWakeMode::DoubleAlt, 300, WM_KEYUP, VK_LMENU.0, false, false, false, false, false, fg_a, false, 6070),
+            DoubleTapDecision::PassThrough
+        );
+        assert_eq!(
+            st.feed_key(DoubleTapWakeMode::DoubleAlt, 300, WM_SYSKEYDOWN, VK_LMENU.0, false, true, false, false, false, fg_a, false, 6220),
+            DoubleTapDecision::MaskAlt
+        );
+        assert_eq!(
+            st.feed_key(DoubleTapWakeMode::DoubleAlt, 300, WM_KEYUP, VK_LMENU.0, false, false, false, false, false, fg_a, false, 6290),
+            DoubleTapDecision::TriggerPass
+        );
+
+        // Window switch (fg_a -> fg_b) does NOT trigger!
+        assert_eq!(
+            st.feed_key(DoubleTapWakeMode::DoubleAlt, 300, WM_SYSKEYDOWN, VK_LMENU.0, false, true, false, false, false, fg_a, false, 7000),
+            DoubleTapDecision::PassThrough
+        );
+        assert_eq!(
+            st.feed_key(DoubleTapWakeMode::DoubleAlt, 300, WM_KEYUP, VK_LMENU.0, false, false, false, false, false, fg_a, false, 7050),
+            DoubleTapDecision::PassThrough
+        );
+        assert_eq!(
+            st.feed_key(DoubleTapWakeMode::DoubleAlt, 300, WM_SYSKEYDOWN, VK_LMENU.0, false, true, false, false, false, fg_b, false, 7150),
+            DoubleTapDecision::PassThrough
+        );
+        assert_eq!(
+            st.feed_key(DoubleTapWakeMode::DoubleAlt, 300, WM_KEYUP, VK_LMENU.0, false, false, false, false, false, fg_b, false, 7200),
+            DoubleTapDecision::PassThrough
+        );
+
+        // --- 6. Shell / File Dialog VV leading-Backspace safety classifier ---
+        use copybox_win::window_fx::is_shell_or_dialog_text_input_chain;
+        assert!(is_shell_or_dialog_text_input_chain("CabinetWClass", "Edit", &["Address Band Root"]));
+        assert!(is_shell_or_dialog_text_input_chain("CabinetWClass", "Windows.UI.Input.InputSite.WindowClass", &["Microsoft.UI.Content.DesktopChildSiteBridge"]));
+        assert!(is_shell_or_dialog_text_input_chain("#32770", "Edit", &["ComboBox", "ComboBoxEx32"]));
+        assert!(!is_shell_or_dialog_text_input_chain("CabinetWClass", "DirectUIHWND", &["SHELLDLL_DefView"]));
+        assert!(!is_shell_or_dialog_text_input_chain("#32770", "DirectUIHWND", &["SHELLDLL_DefView"]));
+        assert!(!is_shell_or_dialog_text_input_chain("Progman", "SysListView32", &["SHELLDLL_DefView"]));
     }
 }

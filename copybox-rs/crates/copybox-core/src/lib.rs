@@ -1,4 +1,4 @@
-pub const APP_VERSION: &str = "5.0.0";
+pub const APP_VERSION: &str = "5.1.1";
 pub const GITHUB_REPO_URL: &str = "https://github.com/1Than499/CopyBox";
 pub const GITHUB_RELEASES_URL: &str = "https://github.com/1Than499/CopyBox/releases";
 
@@ -1543,5 +1543,116 @@ mod tests {
         drop(db);
         let _ = fs::remove_dir_all(&old_dir);
         let _ = fs::remove_dir_all(&new_dir);
+    }
+
+    #[test]
+    fn test_mega_excel_db_list_truncation_auto_rules_search_and_delete() {
+        let dir = temp_dir("mega_excel_stress");
+        let db = DatabaseService::open(&dir).expect("open db");
+
+        // Build a ~10 MiB legacy Excel TSV payload (150,000+ rows with CJK, URLs, phones & tabs)
+        let row = "财务预算表\t华东大区\t2026Q4\t13812345678\thttps://example.com/r?utm_source=x\t99887.65\r\n";
+        let mega_excel = row.repeat(120_000);
+        assert!(mega_excel.len() > 9 * 1024 * 1024);
+        let mega_chars = mega_excel.chars().count() as i64;
+
+        let mut mega_item = ClipboardItem {
+            item_type: "Text".to_string(),
+            content: mega_excel.clone(),
+            summary: "财务预算表 华东大区 2026Q4...".to_string(),
+            source_app: "Microsoft Excel".to_string(),
+            source_process: "EXCEL".to_string(),
+            char_count: mega_chars,
+            sha256: lan_crypto::sha256_hex(mega_excel.as_bytes()),
+            ..Default::default()
+        };
+        let mega_id = db.insert_item(&mut mega_item).expect("insert 10 MiB row");
+
+        // 1. List query MUST project only LIST_PREVIEW_CONTENT_MAX_CHARS with content_truncated=true
+        let t0 = std::time::Instant::now();
+        let list = db.get_recent_items("", "all", 50).expect("list query");
+        assert!(
+            t0.elapsed().as_millis() < 2_000,
+            "list query on 10 MiB row took too long: {:?}",
+            t0.elapsed()
+        );
+        let listed = list.iter().find(|it| it.id == mega_id).expect("mega row listed");
+        assert!(listed.content_truncated, "list row MUST be marked content_truncated");
+        assert_eq!(
+            listed.content.chars().count(),
+            models::LIST_PREVIEW_CONTENT_MAX_CHARS
+        );
+        assert_eq!(listed.char_count, mega_chars);
+
+        // 2. On-demand get_item_by_id MUST return 100% lossless full content
+        let full = db
+            .get_item_by_id(mega_id)
+            .expect("get_item_by_id")
+            .expect("mega row exists");
+        assert!(!full.content_truncated);
+        assert_eq!(full.content.len(), mega_excel.len());
+        assert_eq!(full.content, mega_excel);
+
+        // 3. Auto-rules on 10 MiB text must run in milliseconds, skip >256KB rewrite, still match prefix
+        let mut settings = models::AppSettings::default();
+        settings.auto_clean_url_tracking = true;
+        settings.auto_merge_pdf_lines = true;
+        settings.sensitive_burn_after_mins = 5;
+        settings.custom_auto_rules.push(auto_rules::AutoRuleItem {
+            id: "r_excel".to_string(),
+            name: "Excel Rule".to_string(),
+            enabled: true,
+            match_process: "excel".to_string(),
+            match_keyword: "财务预算".to_string(),
+            is_regex: false,
+            action_clean_url: true,
+            action_tag: "报表".to_string(),
+            action_pin: false,
+            action_burn_mins: 0,
+        });
+        let t_rules = std::time::Instant::now();
+        let out = auto_rules::evaluate_auto_rules(&settings, &mega_item);
+        assert!(
+            t_rules.elapsed().as_millis() < 500,
+            "auto_rules stalled on 10 MiB payload: {:?}",
+            t_rules.elapsed()
+        );
+        assert!(
+            out.cleaned_content.is_none(),
+            "oversized >256KB payload must NOT trigger auto-rewrite"
+        );
+        assert_eq!(out.auto_tag.as_deref(), Some("报表"));
+        assert_eq!(out.burn_after_mins, 5);
+
+        // 4. Table detector must be O(1) while full table conversion rejects >512KB payloads safely
+        let t_tbl = std::time::Instant::now();
+        assert!(text_transform::looks_like_markdown_or_excel_table(&mega_excel));
+        assert!(
+            t_tbl.elapsed().as_millis() < 50,
+            "table detector must be O(1), took {:?}",
+            t_tbl.elapsed()
+        );
+        assert!(text_transform::convert_markdown_excel_table(&mega_excel).is_none());
+
+        // 5. Pinyin / regex / Chinese search against the 10 MiB DB stays bounded & fast
+        let t_search = std::time::Instant::now();
+        let hits_py = db.get_recent_items("cwys", "all", 20).expect("pinyin search");
+        let hits_re = db.get_recent_items("/138\\d{8}/", "all", 20).expect("regex search");
+        let hits_cn = db.get_recent_items("华东大区", "all", 20).expect("cn search");
+        assert!(t_search.elapsed().as_millis() < 2_000);
+        assert!(hits_py.iter().any(|it| it.id == mega_id));
+        assert!(hits_re.iter().any(|it| it.id == mega_id));
+        assert!(hits_cn.iter().any(|it| it.id == mega_id));
+
+        // 6. Deleting an oversized legacy row removes it from SQLite WITHOUT buffering 10 MiB for undo
+        let backups = db.delete_items_with_backup(&[mega_id]).expect("delete mega row");
+        assert!(
+            backups.is_empty(),
+            "oversized >2M-char legacy row must skip in-memory undo snapshot"
+        );
+        assert!(db.get_item_by_id(mega_id).unwrap().is_none());
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

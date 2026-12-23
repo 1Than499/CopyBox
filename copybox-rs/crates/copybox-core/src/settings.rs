@@ -21,7 +21,7 @@ pub fn get_local_app_data_dir() -> PathBuf {
 }
 
 pub fn get_default_storage_path_for(app_root: &Path) -> PathBuf {
-    let test_file = app_root.join(".write_test.tmp");
+    let test_file = app_root.join(format!(".write_test_{}.tmp", std::process::id()));
     if fs::write(&test_file, b"ok").is_ok() {
         let _ = fs::remove_file(&test_file);
         return app_root.to_path_buf();

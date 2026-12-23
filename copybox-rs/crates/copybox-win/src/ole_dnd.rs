@@ -12,8 +12,9 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Globalization::{WideCharToMultiByte, CP_ACP};
 use windows::Win32::System::Com::{
-    IAdviseSink, IDataObject, IDataObject_Impl, IEnumFORMATETC, IEnumFORMATETC_Impl, IEnumSTATDATA,
-    DATADIR_GET, DVASPECT_CONTENT, FORMATETC, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
+    CoFreeUnusedLibraries, IAdviseSink, IDataObject, IDataObject_Impl, IEnumFORMATETC,
+    IEnumFORMATETC_Impl, IEnumSTATDATA, DATADIR_GET, DVASPECT_CONTENT, FORMATETC, STGMEDIUM,
+    STGMEDIUM_0, TYMED_HGLOBAL,
 };
 use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
 use windows::Win32::System::Memory::{
@@ -724,6 +725,9 @@ pub fn start_ole_drag_ex(
     let ok_effects = allowed_drag_effects(file_paths.is_some());
     unsafe {
         let hr = DoDragDrop(&data, &src, ok_effects, &mut effect);
+        drop(data);
+        drop(src);
+        CoFreeUnusedLibraries();
         let dropped = hr == DRAGDROP_S_DROP && effect != DROPEFFECT_NONE;
         let mut uipi_mismatch = UipiMismatch::None;
         if !dropped && hr != DRAGDROP_S_CANCEL {

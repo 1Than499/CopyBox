@@ -243,6 +243,22 @@ fn cached_regex_is_match(pattern: &str, text: &str) -> bool {
     re_opt.as_ref().is_some_and(|re| re.is_match(text))
 }
 
+/// Maximum text size eligible for automatic background rewrite rules (URL clean / PDF line merge).
+const AUTO_RULE_TRANSFORM_MAX_BYTES: usize = 256 * 1024;
+/// Maximum prefix bytes scanned by keyword/regex/sensitive/URL auto-rule matchers.
+const AUTO_RULE_MATCH_SCAN_BYTES: usize = 32 * 1024;
+
+fn utf8_prefix_bounded(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 /// Evaluates all built-in + custom automation rules for a newly captured clipboard item.
 pub fn evaluate_auto_rules(settings: &AppSettings, item: &ClipboardItem) -> AutoRuleOutcome {
     let mut out = AutoRuleOutcome::default();
@@ -265,9 +281,10 @@ pub fn evaluate_auto_rules(settings: &AppSettings, item: &ClipboardItem) -> Auto
     let mut current_text: std::borrow::Cow<'_, str> = std::borrow::Cow::Borrowed(&item.content);
     let is_code_item = item.is_code();
 
-    // 1. Built-in: auto-strip URL tracking params (skip code blocks so curl/JSON/HTML stay intact!)
+    // 1. Built-in: auto-strip URL tracking params (skip code blocks & huge payloads!)
     if settings.auto_clean_url_tracking
         && !is_code_item
+        && current_text.len() <= AUTO_RULE_TRANSFORM_MAX_BYTES
         && text_contains_http_url(&current_text)
     {
         if let Some(cleaned) =
@@ -283,6 +300,7 @@ pub fn evaluate_auto_rules(settings: &AppSettings, item: &ClipboardItem) -> Auto
 
     // 2. Built-in: auto-merge broken PDF lines when copying from PDF readers (strictly process stem!)
     if settings.auto_merge_pdf_lines
+        && current_text.len() <= AUTO_RULE_TRANSFORM_MAX_BYTES
         && current_text.contains('\n')
         && matches_process_stem(&proc_stem, PDF_READER_STEMS)
     {
@@ -306,7 +324,7 @@ pub fn evaluate_auto_rules(settings: &AppSettings, item: &ClipboardItem) -> Auto
             out.auto_tag = Some(if is_en { "Terminal" } else { "终端" }.to_string());
             out.matched_rule_names.push("AutoTagApp".to_string());
         } else if matches_process_stem(&proc_stem, BROWSER_PROCESS_STEMS)
-            && text_contains_http_url(&current_text)
+            && text_contains_http_url(utf8_prefix_bounded(&current_text, AUTO_RULE_MATCH_SCAN_BYTES))
         {
             out.auto_tag = Some(if is_en { "Web" } else { "网页" }.to_string());
             out.matched_rule_names.push("AutoTagApp".to_string());
@@ -340,10 +358,11 @@ pub fn evaluate_auto_rules(settings: &AppSettings, item: &ClipboardItem) -> Auto
             }
         }
         if !want_kw.is_empty() {
+            let scan_window = utf8_prefix_bounded(&current_text, AUTO_RULE_MATCH_SCAN_BYTES);
             let k_match = if rule.is_regex {
-                cached_regex_is_match(want_kw, &current_text)
+                cached_regex_is_match(want_kw, scan_window)
             } else {
-                let low = text_lower_cache.get_or_insert_with(|| current_text.to_lowercase());
+                let low = text_lower_cache.get_or_insert_with(|| scan_window.to_lowercase());
                 low.contains(&want_kw.to_lowercase())
             };
             if !k_match {
@@ -351,7 +370,10 @@ pub fn evaluate_auto_rules(settings: &AppSettings, item: &ClipboardItem) -> Auto
             }
         }
 
-        if rule.action_clean_url && text_contains_http_url(&current_text) {
+        if rule.action_clean_url
+            && current_text.len() <= AUTO_RULE_TRANSFORM_MAX_BYTES
+            && text_contains_http_url(&current_text)
+        {
             if let Some(cleaned) =
                 apply_text_transform(&current_text, TextTransformKind::CleanUrlTracking)
             {
@@ -381,8 +403,9 @@ pub fn evaluate_auto_rules(settings: &AppSettings, item: &ClipboardItem) -> Auto
 
     // 5. Built-in: sensitive burn-after-reading (never burns items explicitly marked to pin!)
     if settings.sensitive_burn_after_mins > 0 && !out.should_pin {
+        let sens_scan = utf8_prefix_bounded(&current_text, AUTO_RULE_MATCH_SCAN_BYTES);
         let sens =
-            contains_sensitive_data(&current_text) || looks_like_otp_verification_code(&current_text);
+            contains_sensitive_data(sens_scan) || looks_like_otp_verification_code(sens_scan);
         if sens {
             let mins = settings.sensitive_burn_after_mins.clamp(1, 1440);
             if out.burn_after_mins == 0 || mins < out.burn_after_mins {

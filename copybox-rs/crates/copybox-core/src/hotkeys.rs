@@ -624,13 +624,22 @@ pub fn match_in_app_hotkey(
 pub fn format_toggle_hotkey_display(settings: &AppSettings) -> String {
     let hk = effective_binding(settings, HotkeyAction::ToggleWindow);
     let win_v = settings.takeover_win_v;
-    match (win_v, hk.is_empty()) {
+    let mut base = match (win_v, hk.is_empty()) {
         (true, true) => "Win+V".to_string(),
         (true, false) if !hk.eq_ignore_ascii_case("Win+V") => format!("Win+V · {hk}"),
         (true, false) => "Win+V".to_string(),
         (false, true) => String::new(),
         (false, false) => hk,
+    };
+    if let Some(dt_badge) = settings.effective_double_tap_wake_mode().display_badge() {
+        if base.is_empty() {
+            base = dt_badge.to_string();
+        } else {
+            base.push_str(" · ");
+            base.push_str(dt_badge);
+        }
     }
+    base
 }
 
 /// Formats the live system-tray hover tooltip string so startup AND every hotkey/language/batch
