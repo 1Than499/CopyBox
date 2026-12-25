@@ -12,7 +12,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Offline First](https://img.shields.io/badge/Privacy-100%25%20Offline-success.svg)](#)
 
-[ **🎄 v5.2.1 圣诞特别版** ](#-v521-v52-圣诞特别版更新亮点-whats-new-in-v521) | [ **🚀 v5.1.1 更新亮点** ](#-v511-更新亮点-whats-new-in-v511) | [ **✨ v5.0.0 里程碑** ](#-v500-重大更新-whats-new-in-v500) | [ **🇨🇳 简体中文** ](#-简体中文) | [ **🇺🇸 English** ](#-english)
+[ **🎄 v5.2.1 圣诞特别版** ](#-v521-v52-圣诞特别版更新亮点-whats-new-in-v521) | [ **🇨🇳 简体中文** ](#-简体中文) | [ **🇺🇸 English** ](#-english)
 
 </div>
 
@@ -23,7 +23,7 @@
 **CopyBox v5.2.1（UI 圣诞彩蛋版本 `v5.2.🎄`）** 集中落地社区反馈的十大高频刚需进化，覆盖图像无损透明通道、富文本双态持久化、主界面直达自定义分类与 14 项快捷按钮、极简左轨焕新减负、KeePass 置顶窗口守卫、跨板块联搜与全量数据 ZIP 一键备份，并通过全仓 **152 项**自动化单测与深度渲染热路径优化：
 
 1. **🖼️ 透明圆角截图无损保真（粘贴 WPS / Office / 浏览器不再发白）**：
-   - 重构图像捕获与写回引擎：同步保留完整 Alpha 通道 `PNG` 与 `CF_DIBV5` 格式，内置 CRC-32 损坏防呆与超大位图安全回退；圆角截图或透明 PNG 粘贴至深色文档/画布边缘丝滑抗锯齿，彻底告别四季刺眼白底直角。
+   - 重构图像捕获与写回引擎：同步保留完整 Alpha 通道 `PNG` 与 `CF_DIBV5` 格式，内置 CRC-32 损坏防呆与超大位图安全回退；圆角截图或透明 PNG 粘贴至深色文档/画布边缘丝滑抗锯齿，彻底告别刺眼白底直角。
 2. **📝 富文本原格式持久化（HTML / RTF · LZ4 压缩）+ 卡片内「原格式 | 纯文本」一键切换**：
    - 支持保存 Office / 网页 / 飞书等富文本排版与着色（LZ4 高效压缩存储，可配单条上限与保留条数及一键清理缓存）；
    - 含富文本的卡片内直接提供紧凑 **`原格式 | 纯文本`** 切换胶囊（与文件四态体验统一），按需一键保留排版或剥离格式；同步新增独立 **「链接」** 分类（网址不再混杂纯文本列表），并补齐 `Ctrl+`` ` 快捷键码与「唤出自动恢复默认列表」开关。
@@ -84,77 +84,6 @@
 *(所有历史版本可在 [📦 GitHub Releases](https://github.com/1Than499/CopyBox/releases) 查阅与下载)*
 
 </div>
-
----
-
-## 🚀 v5.1.1 更新亮点 (What's New in v5.1.1)
-
-**CopyBox v5.1.1** 聚焦高频交互痛点根治、极简高效定制与超大剪贴板稳定性防线，带来九大核心进化：
-
-1. **🪶 全新「极简流式模式（Minimal Stream Mode）」+ 来源应用真实图标**：
-   - 侧边栏 / 居中 / 跟随鼠标全形态均支持一键切换（与完整视图无缝互切不隐窗）：隐藏厚重顶栏与底栏，改为 **40px 左侧极窄垂直图标轨**（设置、按需搜索、全部/文本/图片/文件、自绘标签筛选菜单、常用短语、钉住与一键还原完整视图）；
-   - 右侧 0px 起步呈现 **无边框 1px 分割线平铺流**——短文本极紧凑单行、图片保持真实纵横比左对齐留白、**文件与文件路径卡片继续保留紧凑「文件 | 路径 | 共存 | 连贴」四态切换条**；
-   - 全新零句柄占用 Win32 来源应用图标引擎，在每条记录右上角展示 **16×16 真实彩色应用图标**（如资源管理器、PowerShell、画图、浏览器、记事本等）与 `⋮` 极简菜单入口；搜索框平时隐藏零占位，`Ctrl+F` 或点击放大镜丝滑滑出、`Esc` 自动收起。
-2. **🔍 三模式定框缩放（`UI + 文字` / `仅布局 UI` / `仅文字`）+ 拖边可选联动**：
-   - 「设置 → 外观」支持 **`界面 + 文字`**、**`仅布局 UI`** 与 **`仅调节文字`** 三模式自由切换（配 85%–140% 无级滑块、4 档预设及 `Ctrl + +/-/0`、`Ctrl + 滚轮` 快捷缩放）；
-   - **保持当前窗口外框大小不变**，仅内部排版、按钮图标、卡片间距与字号随所选模式精准自适应缩放，彻底告别窗口越调越撑爆屏幕的困扰；
-   - 新增 **「拖动边框联动缩放 UI」** 独立开关，拖拽调节窗口大小时可按需选择常规重排或联动缩放 UI，并完整纳入配置备份。
-3. **⚡ 双击快唤模式（`双击 V (VV)` / `双击 Ctrl` / `双击 Alt` · 呼出/隐藏双向支持）**：
-   - 「设置 → 通用」新增可选双击快唤触发器（默认关闭），支持 **`双击 V (VV)`**、**`双击 Ctrl`**、**`双击 Alt`** 与 **灵敏 / 标准 / 宽松** 3 档判定速度；窗口隐藏时连按瞬间呼出、窗口已显示时再连按一键隐藏（在搜索框/编辑框内正常打字绝不误触）；
-   - `VV` 模式配套 **「选贴后自动清理前导 `v` 字符」** 开关，在任意外部输入框连按两次 `V` 选贴后自动退格清理残留字符，流畅替代传统快捷短语/快贴工具手感。
-4. **🛡️ 无焦点防断焦检索（重命名 / Excel 筛选框零失焦）**：
-   - 在资源管理器 `F2` 文件重命名框、Excel / WPS 筛选框等极易失焦的前台输入场景下，点击或使用 CopyBox 搜索框（剪贴板 & 常用页签）保持无焦点 `WS_EX_NOACTIVATE` 状态，并通过低级键盘直通引擎实现拼音首字母、英文与符号实时检索及 `Enter` 直贴，外部重命名框/筛选框全程不关闭、不断焦；
-   - 防断焦态下搜索框呈现翠绿保护提示色，双击搜索框可随时切回常规前景窗口启用系统中文输入法。
-5. **🪟 居中模式双料修复（唤醒置顶 + 点击外部/切窗秒隐藏）**：
-   - 修复打开文件管理器等其它窗口后，再按快捷键偶尔无法将居中窗口唤醒至最上层的问题，同时修复任务栏持有焦点时的误判；
-   - 为居中模式「点击外部自动隐藏」引入全局鼠标钩子 + 前台窗口切换监听双引擎，彻底解决点击任务栏、`Win+E`、`Alt+Tab` 或切换到管理员权限窗口时自动隐藏不灵的问题。
-6. **🔓 彻底根治删除文件 / 文件夹提示「文件已被 CopyBox 占用」**：
-   - 全仓清除全部基于文件路径直锁句柄的 WIC 图片解码调用，全面重构为显式带 `FILE_SHARE_DELETE` 的短命句柄一次性读入内存并即刻释放系统句柄，再经纯内存流解码（同步消灭临时 `.bmp` 文件落地）；
-   - 系统文件/文件夹选择框全面补充 `FOS_NOCHANGEDIR | FOS_DONTADDTORECENT` 与进程工作目录守卫，启动锚定程序根目录，并在 OLE 拖放结束后主动释放 COM 对象，随时删除/移动文件与文件夹零占用。
-7. **📍 跟随鼠标模式新增「自定义」固定呼出位置**：
-   - 设置页「唤出对齐位置」由 3 档升级为 4 档（`光标旁` / `居中靠右` / `居中对准` / `自定义`）；
-   - 选中「自定义」后可打开所见即所得拖动定位浮层，定位期间自动暂停失焦隐藏，支持整窗自由拖拽至主屏或副屏任意位置（实时显示 `(X, Y)` 坐标，`Enter` 保存 / `Esc` 取消），跨屏/混合 DPI 自动防出界钳制，并完整支持配置备份与恢复。
-8. **🧱 Excel / 超大数据量防卡死崩溃五道防线**：
-   - 针对复制巨型 Excel 表格（数万行 / 数十 MB）后打开主界面卡顿甚至崩溃的问题，建立全链路五道护栏：**4 MiB 捕获零放大上限**（超长纯文本安全截断且严禁 Excel 大表格回退抓取巨型 `CF_DIB` 位图）、**SQLite 列表 4,096 字符轻量投影**（点击粘贴/预览/导出时按需无损拉取完整内容）、**右键菜单 O(1) 表格结构快检**，以及 **256 KB 自动化规则/搜索/编辑防卡死阈值**，通过 10 MiB / 24 MiB 超大负载压测零崩溃秒开。
-9. **🪶 6 项零功能损失深度内存瘦身**：
-   - 引入 **5 秒轻休眠 / 30 秒深休眠** 两段式后台回收机制（自动释放 GPU 渲染面与内存列表，唤醒毫秒恢复）、缩略图缓存 **16 MiB / 4 MiB 像素字节预算 LRU**、SQLite `2 MB` 页缓存与闲时 `shrink_memory()`、静默开机延迟拉库 + 常用页签按需加载，以及关闭多行编辑器即刻释放 64 级撤销栈；实机静默后台工作集仅 **`~0.12 MB`**，私有内存压至 **`~2.3 MB`**。
-
----
-
-## ✨ v5.0.0 重大更新 (What's New in v5.0.0)
-
-**CopyBox v5.0.0** 是一次面向「高效剪贴管理 + 常用模板复用 + 主动隐私自动化」的里程碑级升级：在继续保持 **零外部运行库、`4.0 MB` 单文件、`~0.1 MB` 静默常驻内存与 100% 纯本地离线** 的同时，带来九大核心进化：
-
-1. **⭐ 全新「常用」短语工作台（Snippets Workbench）**：
-   - 顶栏统一升级为 `[ 剪贴板 | 常用 ]` 双页签（侧边栏 / 居中 / 跟随鼠标宽窄模式全同步；旧版快捷看板可通过设置开关随时回归）；
-   - 集中管理**常用片段、动态宏模板、连贴队列组（`QueueGroup`）与置顶历史收藏**，支持自定义分组文件夹、使用频次统计、拼音首字母搜索与卡片独立编排；
-   - 编辑器内置一键动态宏按钮（`{{date}}`、`{{time}}`、`{{clipboard}}`、`{{cursor}}` 粘贴后自动光标回退、`{{input:参数}}` 弹窗填参、`{{uuid}}`）与**跨目录触发词重复冲突实时校验**。
-2. **⚡ 全局缩写快输展开（Text Expander）**：
-   - 在任意软件输入框中键入 **`;;别名 + 空格`**（前缀可自定义），无需唤出 CopyBox 窗口即可原地擦除触发词并瞬间展开常用短语与动态宏，自动兼容 `{{cursor}}` 光标精准落位。
-3. **🤖 智能自动化规则引擎 + 敏感信息阅后即焚**：
-   - 内置三大一键开关：**自动清洗链接追踪参数（UTM/SPM/B站等）**、**PDF 阅读器复制自动合并断行**、**按来源应用自动归类标签（代码/终端/网页）**；
-   - 支持**自定义条件规则**（按进程名逗号分隔匹配 + 关键词/正则 → 自动打标签 / 洗链接 / 自动置顶），支持单条规则原位编辑与独立启停；
-   - 新增**敏感信息阅后即焚**（2 / 5 / 15 分钟倒计时自动销毁密码/Token/验证码，卡片实时显示红色倒计时徽章，置顶卡片自动受保护）。
-4. **🎨 卡片布局重塑 + 三档密度一键循环 + 行自适应宽屏网格**：
-   - 全新「内容优先」卡片排版：静态沉静底栏（来源应用、时间、字数/行数、标签、敏感/焚毁/队列徽章、速贴序号）搭配右上角悬浮操作条；
-   - 工具栏按钮一键循环切换 **「舒适 / 紧凑 / 单行」** 三档显示密度，居中与随鼠宽屏按每行卡片真实内容自适应行高（1/2/3 列），消除大片留白；空搜索/空分类提供一键重置引导页。
-5. **📌 全类型钉在屏幕（Pin to Screen · 真透明圆角 + 自由缩放 + 主题右键菜单）**：
-   - 除文件外，**文本、代码、链接、色值、图片及常用短语**均可一键钉在屏幕最前（快捷键 `S`）；
-   - 全面升级为 `UpdateLayeredWindow` 逐像素抗锯齿真圆角 + 柔和投影，支持 **8 方向自由拖拽缩放**（图片默认锁比例，`Shift` 自由变形；文本/代码实时重排与滚动条）、`Ctrl+滚轮` 调透明度、`Shift+滚轮` 调字号、`Ctrl+0` 重置、`Ctrl+C` 复制；
-   - 右键弹出统一的自绘主题菜单（复制、敏感明文切换、透明度快捷档、重置尺寸、关闭钉屏），杜绝误触关闭，并支持多显示器负坐标工作区防出界钳制。
-6. **🪟 全自绘统一风格右键菜单 + 托盘菜单**：
-   - 彻底告别割裂的 Win32 白底系统菜单，卡片右键、标签分组菜单、钉屏右键与系统托盘右键全部采用原生 Direct2D 自绘 Fluent 菜单（支持深浅主题、二级子菜单安全三角防误收、键盘方向键导航与自适应向上弹出）。
-7. **📥 Ditto 数据库（`Ditto.db`）100% 离线只读无缝迁移**：
-   - 「设置 → 存储」新增一键导入 Ditto 数据：严格只读不改动原库（运行中锁库/WAL 自动快照隔离并即时清理），自动识别并迁移文本/代码/PNG & DIB 图片/文件列表，**Ditto 分组自动映射为剪贴板标签分组**、置顶与 `QuickPasteText` 备注完整保留、自动去重，并在条数超限时自动平滑升档历史上限防止误清。
-8. **🔐 AES-256-GCM 加密配置备份 + 离线二维码与固定密钥局域网快传（#16）**：
-   - 支持明文或 **AES-256-GCM 口令加密**导入/导出全部标签、常用短语、自动化规则与偏好设置（后台异步加解密不卡顿）；
-   - 任意卡片支持离线生成二维码；局域网手机快传新增**固定 / 自定义访问密钥**（6–32 位字母数字，重启自动持久化、一键热生效无需重启服务、手机端自动检测失效并提示重扫），同步强化 HTTP 鉴权前置与并发防护。
-9. **🧭 设置页 6 分区快捷锚点条 + 任务计划双轨自启（#28）与稳定性深度加固**：
-   - 设置搜索栏下方新增 **「通用 / 外观 / 隐私 / 规则 / 存储 / 关于」** 快捷跳转锚点条，一键直达目标分区；
-   - 全面升级开机自启引擎：支持 **Windows 任务计划程序（`\CopyBoxAutoStart`）+ 注册表双轨自启**，自动修复任务管理器 `StartupApproved` 禁用位、智能识别管理员模式 / UAC 拆分令牌跳过问题、开机托盘竞态自动重试补挂，并在设置页提供实时健康诊断与一键切换/修复；
-   - 同步整合 v4.9.6 全部修复与全仓稳定性优化（全局搜索框与全部输入框完整支持 `Ctrl+A/C/X/V` 与鼠标拖选、托盘图标可隐藏且带防锁死保护、随鼠「右侧居中」锚点、Excel 筛选框/资源管理器重命名防抢焦点、PE 进程版本自动同步、粘贴引擎全局串行防卡键、真 LRU 缓存与 `VACUUM` 一键整理数据库）。
-
----
 
 ---
 
@@ -244,47 +173,6 @@ CopyBox/
 5. **🔐 Smart Topmost Guard for KeePass + Pinned Centered Mode & Safe Delete Guard**: Automatically rises cleanly above `WS_EX_TOPMOST` password dialogs (such as KeePass) with anti-fight hysteresis, adds a dedicated Pin button to Centered Mode's header, and protects pinned/snippet items with two-step delete confirmation (including select-all and "Delete Unpinned Only").
 6. **🔍 Cross-Tab Linked Search, Floating Back-to-Top `↑` & 1-Click Full-Data `.zip` Backup/Restore**: Search Clipboard & Snippets simultaneously with live cross-tab hits, jump back to top with a floating `↑` button, and export/import full archives (`clipboard.db`, original images, rich text, snippets, tags, readable CSV/JSON, and portable `settings.json`) with Zip-bomb/ZipSlip guards and local-path preservation.
 7. **⚡ Deep Stability & 60FPS Render Hot-Path Optimization**: Added DirectWrite width caching, stack-allocated UTF-16 buffers, eliminated idle 2s repaints in Minimal Mode, zero-work boundary wheel handling, reference-checked 1000Hz hover dedup, and O(1) single-row sensitive-mask invalidation — backed by **152 / 152** passing workspace tests (`4.54 MB` single EXE, `~0.12 MB` idle working set).
-
-## 🚀 What's New in v5.1.1
-
-1. **🪶 Minimal Stream Mode + Real Source-App Icons**: One-click switch (works seamlessly across Sidebar, Centered, and Follow-Cursor modes without hiding the window) replacing top/bottom chrome bars with a **40px left icon rail** and a **borderless 1px-divider flat feed** — ultra-compact single-line short text, aspect-preserving left-aligned image thumbs, **inline 4-way File output pills (`File | Path | Both | Seq`)** on file cards, zero-lock **16×16 real Win32 source-app icons** + `⋮` menu in the top-right corner, and an on-demand `Ctrl+F` search bar (`Esc` to collapse).
-2. **🔍 3-Mode Fixed-Frame Scaling (`UI + Text` / `UI Layout Only` / `Text Only`) + Optional Resize-Linked UI**: Keeps the outer window frame dimensions fixed while scaling internal layout, icons, spacing, and/or typography across `85%–140%` (`Ctrl + +/-/0` & `Ctrl + Wheel` supported), plus a dedicated **Resize-Border Scales UI** toggle in Settings — all persisted in profile backups.
-3. **⚡ Double-Tap Quick Wake (`Double V (VV)` / `Double Ctrl` / `Double Alt`)**: Optional toggleable double-tap trigger (off by default) with 3 sensitivity speeds (`Fast` / `Normal` / `Relaxed`) that both **summons and dismisses** CopyBox cleanly while ignoring typing inside search/editor fields; `VV` mode includes automatic cleanup of the leading `v` characters after pasting.
-4. **🛡️ Focus-Preserving No-Activate Search**: Search Clipboard & Snippets with Pinyin initials, ASCII, and instant `Enter` paste while keeping `WS_EX_NOACTIVATE` — zero focus loss in Windows Explorer `F2` rename boxes and Excel/WPS filter popups (emerald guard styling; double-click the search box anytime to switch into full foreground IME input).
-5. **🪟 Centered Mode Raise & Auto-Dismiss Overhaul**: Fixed Centered Mode occasionally failing to rise above newly opened windows (such as File Explorer) when summoned by hotkey, and upgraded Click-Outside Auto-Hide with a dual global mouse hook + foreground window-change observer so taskbar clicks, `Win+E`, `Alt+Tab`, and elevated windows dismiss reliably.
-6. **🔓 Zero File/Folder Handle Locks**: Eliminated all path-locking `IWICImagingFactory::CreateDecoderFromFilename` calls and temp `.bmp` writes across the entire codebase in favor of short-lived `FILE_SHARE_DELETE` reads + in-memory WIC decoding, added `FOS_NOCHANGEDIR` / CWD restoration guards on all file dialogs, pinned process CWD on startup, and explicitly released OLE drag-and-drop COM handles.
-7. **📍 Custom Fixed Popup Position in Follow-Cursor Mode**: Upgraded cursor popup alignment to 4 options (`Near Cursor` / `Center-Right` / `Center on Cursor` / `Custom`), with a WYSIWYG drag-to-place overlay (live `(X, Y)` readout, multi-monitor & negative-coordinate clamping, `Enter` to save / `Esc` to cancel) persisted across restarts and config backups.
-8. **🧱 Mega-Excel / Huge Payload 5-Layer Crash Guard**: Prevents freezes and crashes after copying massive Excel spreadsheets via a **4 MiB zero-amplification capture cap** (blocking huge `CF_DIB` fallbacks on large tables), **4,096-char lightweight SQLite list projections** with lossless on-demand full loading on paste/preview/export, **O(1) context-menu table detection**, and **256 KB** rule/search/editor safety limits — stress-tested with 10 MiB / 24 MiB payloads.
-9. **🪶 6-Point Zero-Compromise RAM Optimization**: Two-stage idle hibernation (**5s light / 30s deep** reclaiming GPU render targets and in-memory lists), byte-budgeted LRU thumbnail cache (`16 MiB` active / `4 MiB` idle), `2 MB` SQLite page cache + `shrink_memory()`, deferred `--silent` DB loading, lazy Snippets tab loading, and immediate 64-level undo-stack cleanup on editor close — holding idle working set at **`~0.12 MB`** and private bytes around **`~2.3 MB`**.
-
-## ✨ What's New in v5.0.0
-
-**CopyBox v5.0.0** is a major milestone built around **fast clipboard capture, reusable snippets & global text expansion, and offline privacy automation** — still packed into a **`4.0 MB`** zero-dependency single executable with **`~0.1 MB`** idle RAM and **100% offline local storage**:
-
-1. **⭐ Dedicated Snippets Workbench (`Clipboard | Snippets` Unified Tabs)**:
-   - Manage reusable text snippets, dynamic macro templates (`{{date}}`, `{{time}}`, `{{clipboard}}`, `{{cursor}}` caret placement, `{{input:Field}}` prompt dialogs, `{{uuid}}`), multi-step **Queue Groups**, and pinned favorites in one place — with folder organization, usage counts, Pinyin search, and live cross-folder alias conflict detection.
-2. **⚡ Global Text Expander (`;;alias + Space`)**:
-   - Type your configurable prefix + alias + Space in any Windows app to expand snippets and dynamic macros inline without even opening CopyBox.
-3. **🤖 Smart Auto-Rules Engine & Sensitive Burn-After-Reading**:
-   - One-click built-in automations: auto-strip URL tracking params (`utm_*`, `spm`, etc.), auto-merge PDF broken line wraps, and auto-tag by source app (IDE / Terminal / Browser);
-   - Add, edit, and toggle custom process/keyword/regex rules (tag, clean URL, or auto-pin);
-   - Auto-expire unpinned sensitive secrets (API keys, passwords, tokens) after 2 / 5 / 15 minutes with live countdown badges.
-4. **🎨 Redesigned Cards, 3-Tier Density Cycling & Row-Adaptive Wide Grid**:
-   - Content-first card layout with quiet stationary footers and floating hover toolbars;
-   - Cycle **Comfortable / Compact / Single-Line** densities from the toolbar, enjoy zero-wasted-space row-adaptive 1/2/3-column wide grids, and clean empty states with one-click filter reset.
-5. **📌 Universal Pin-to-Screen (True Alpha R-Corners, 8-Way Resize & Themed Context Menu)**:
-   - Pin any non-file card (Text, Code, Link, Color, Image, or Snippet) always-on-top (`S`) with `UpdateLayeredWindow` anti-aliased rounded corners, 8-edge free resizing, live text reflow & scrollbars, opacity/font wheel controls, multi-monitor work-area clamping, and a themed Direct2D right-click menu.
-6. **🪟 Unified Direct2D Themed Popup & Tray Menus**:
-   - Card, tag, pin-window, and system-tray context menus are all rendered natively in Direct2D matching your active Light/Dark theme, with safe-triangle submenus and keyboard navigation.
-7. **📥 100% Offline Read-Only Ditto (`Ditto.db`) Migration**:
-   - Import clipboard history, images (`PNG`/`CF_DIB`/`CF_DIBV5`), files (`CF_HDROP`), pinned items, quick-paste notes, and groups (mapped to CopyBox custom tag groups) directly from `Ditto.db` without ever modifying the source file — with WAL snapshot lock handling, automatic deduplication, and history-limit protection.
-8. **🔐 AES-256-GCM Encrypted Backups & Offline QR LAN Drop (Custom Fixed Token #16)**:
-   - Export/import tags, snippets, auto-rules, and settings in plaintext or password-protected AES-256-GCM archives on a background thread;
-   - Offline QR code generation plus zero-install Phone-to-PC LAN transfer now supporting optional persistent fixed/custom access tokens with instant hot-swap, auth-before-body DoS protection, and mobile 403 expiration alerts.
-9. **🧭 6-Section Settings Anchor Strip, Dual-Track Task Scheduler Autostart (#28) & Stability Overhaul**:
-   - Jump instantly between General / Appearance / Guard / Rules / Storage / About alongside live settings search;
-   - Bulletproof Windows autostart supporting **Task Scheduler (`\CopyBoxAutoStart`) + Registry dual-track**, auto-clearing `StartupApproved` disable bits, UAC Split-Token / `RUNASADMIN` detection, boot tray-icon retry, and live Settings diagnostics with one-click switch/repair;
-   - Full mouse drag-selection & `Ctrl+A/C/X/V` across all text inputs, optional hidden tray icon with anti-lockout fallback, Excel/Explorer non-focus-stealing fixes, serialized paste engine, true LRU caches, and one-click SQLite `VACUUM`.
 
 ---
 
