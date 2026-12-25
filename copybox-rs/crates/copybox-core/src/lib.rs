@@ -1,4 +1,6 @@
-pub const APP_VERSION: &str = "5.1.1";
+pub const APP_VERSION: &str = "5.2.1";
+/// User-facing festive display version shown in UI badges, Settings, and Tray header.
+pub const APP_DISPLAY_VERSION: &str = "5.2.🎄";
 pub const GITHUB_REPO_URL: &str = "https://github.com/1Than499/CopyBox";
 pub const GITHUB_RELEASES_URL: &str = "https://github.com/1Than499/CopyBox/releases";
 
@@ -7,6 +9,7 @@ pub mod card_meta;
 pub mod database;
 pub mod ditto_import;
 pub mod expander;
+pub mod full_data_backup;
 pub mod hotkeys;
 pub mod i18n;
 pub mod lan_crypto;
@@ -17,6 +20,7 @@ pub mod pinyin_search;
 pub mod profile_backup;
 pub mod qrcode;
 pub mod queue;
+pub mod rich_compress;
 pub mod sensitive;
 pub mod settings;
 pub mod text_transform;
@@ -1654,5 +1658,287 @@ mod tests {
 
         drop(db);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_v519_link_category_legacy_compat_text_separation_and_backup_roundtrip() {
+        let dir = std::env::temp_dir()
+            .join(format!("copybox_v519_link_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let db = DatabaseService::open(&dir).expect("open db");
+        db.clear_all().unwrap();
+
+        let mut new_link = ClipboardItem {
+            item_type: "Link".to_string(),
+            content: "https://github.com/1Than499/CopyBox".to_string(),
+            summary: "https://github.com/1Than499/CopyBox".to_string(),
+            sha256: "v519_new_link".to_string(),
+            ..Default::default()
+        };
+        let new_link_id = db.insert_item(&mut new_link).unwrap();
+
+        let mut legacy_link = ClipboardItem {
+            item_type: "Text".to_string(),
+            content: "http://localhost:8080/dashboard".to_string(),
+            summary: "http://localhost:8080/dashboard".to_string(),
+            sha256: "v519_legacy_link".to_string(),
+            is_pinned: true,
+            ..Default::default()
+        };
+        let legacy_link_id = db.insert_item(&mut legacy_link).unwrap();
+
+        let mut plain_text = ClipboardItem {
+            item_type: "Text".to_string(),
+            content: "普通工作备忘记录，不是网址".to_string(),
+            summary: "普通工作备忘记录，不是网址".to_string(),
+            sha256: "v519_plain_text".to_string(),
+            ..Default::default()
+        };
+        let plain_id = db.insert_item(&mut plain_text).unwrap();
+
+        let mut color_card = ClipboardItem {
+            item_type: "Text".to_string(),
+            content: "#0078D4".to_string(),
+            summary: "#0078D4".to_string(),
+            sha256: "v519_color_card".to_string(),
+            ..Default::default()
+        };
+        let color_id = db.insert_item(&mut color_card).unwrap();
+
+        // 1. Link category captures both new `ItemType=Link` and legacy `ItemType=Text` URLs
+        let links = db.get_recent_items("", "link", 50).unwrap();
+        let link_ids: Vec<i64> = links.iter().map(|i| i.id).collect();
+        assert!(link_ids.contains(&new_link_id));
+        assert!(link_ids.contains(&legacy_link_id));
+        assert!(!link_ids.contains(&plain_id));
+        assert!(!link_ids.contains(&color_id));
+
+        // 2. Text category excludes URLs (both new and legacy) so links never clutter Text
+        let texts = db.get_recent_items("", "text", 50).unwrap();
+        let text_ids: Vec<i64> = texts.iter().map(|i| i.id).collect();
+        assert!(text_ids.contains(&plain_id));
+        assert!(text_ids.contains(&color_id));
+        assert!(!text_ids.contains(&new_link_id));
+        assert!(!text_ids.contains(&legacy_link_id));
+
+        // 3. Pinned and Color categories coexist cleanly
+        let pinned = db.get_recent_items("", "pinned", 50).unwrap();
+        assert_eq!(pinned.len(), 1);
+        assert_eq!(pinned[0].id, legacy_link_id);
+
+        let colors = db.get_recent_items("", "color", 50).unwrap();
+        assert_eq!(colors.len(), 1);
+        assert_eq!(colors[0].id, color_id);
+
+        // 4. `reset_view_on_show` survives settings save & profile backup roundtrip
+        let mut sm = SettingsManager::load_with_root(dir.clone());
+        sm.settings.reset_view_on_show = true;
+        sm.save().unwrap();
+        let bak_path = dir.join("v519_backup.json");
+        profile_backup::export_package(&bak_path, &sm, &db).unwrap();
+
+        let dir2 = std::env::temp_dir()
+            .join(format!("copybox_v519_bak2_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir2).unwrap();
+        let db2 = DatabaseService::open(&dir2).unwrap();
+        let mut sm2 = SettingsManager::load_with_root(dir2.clone());
+        assert!(!sm2.settings.reset_view_on_show);
+        profile_backup::import_package(&bak_path, &mut sm2, &db2).unwrap();
+        assert!(sm2.settings.reset_view_on_show);
+
+        drop(db);
+        drop(db2);
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn test_v520_rich_text_persistence_prune_undo_edit_strip_and_wps_pict_safety() {
+        use crate::card_meta::{classify_text_item_type, detect_is_code, extract_single_line_url};
+        use crate::models::{
+            RichFormatPayload, RichOutputMode, RICH_FORMAT_NAME_HTML, RICH_FORMAT_NAME_RTF,
+            RICH_FMT_HTML, RICH_FMT_RTF,
+        };
+        use crate::sensitive::inspect_if_sensitive;
+
+        // Audit regression assertions for v5.1.9 URL/Code classifier fixes
+        let tech_url =
+            "https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Function";
+        assert!(!detect_is_code(tech_url));
+        assert_eq!(classify_text_item_type(tech_url), "Link");
+        assert!(extract_single_line_url("http://localhosting/test").is_none());
+        assert!(extract_single_line_url("https://example.com\t表头说明").is_none());
+        assert!(extract_single_line_url("http://localhost:8080/api").is_some());
+
+        let dir = std::env::temp_dir()
+            .join(format!("copybox_v520_rich_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        // Issue #33 comment guard: WPS RTF embeds image bytes as `\pict` hex digits that can contain
+        // 16-19 digit bank-card-like substrings. Scanning ONLY plain text prevents false-positive stripping!
+        let plain_body = "2026 Q4 产品发布汇总（含架构图）";
+        let wps_rtf = format!(
+            "{{\\rtf1\\ansi {{\\pict\\pngblip 89504e470d0a1a0a6222021234567890123{}}} {}}}",
+            "00ff".repeat(400),
+            plain_body
+        );
+        let html_payload =
+            "Version:0.9\r\n<html><body><h2 style=\"color:#2563EB\">2026 Q4 产品发布汇总</h2><table><tr><td>指标</td><td>达标</td></tr></table></body></html>";
+        assert!(
+            inspect_if_sensitive(plain_body).is_none(),
+            "plain text is non-sensitive and must preserve WPS RTF with \\pict hex"
+        );
+
+        let rich_id: i64;
+        let pinned_rich_id: i64;
+        let newer_rich_id: i64;
+        {
+            let db = DatabaseService::open(&dir).expect("open db");
+            db.clear_all().unwrap();
+
+            let mut item1 = ClipboardItem {
+                item_type: "Text".to_string(),
+                content: plain_body.to_string(),
+                summary: plain_body.to_string(),
+                sha256: "v520_rich_1".to_string(),
+                pending_rich_formats: vec![
+                    RichFormatPayload {
+                        format_name: RICH_FORMAT_NAME_HTML.to_string(),
+                        raw_bytes: html_payload.as_bytes().to_vec(),
+                    },
+                    RichFormatPayload {
+                        format_name: RICH_FORMAT_NAME_RTF.to_string(),
+                        raw_bytes: wps_rtf.as_bytes().to_vec(),
+                    },
+                ],
+                ..Default::default()
+            };
+            rich_id = db.insert_item(&mut item1).unwrap();
+            assert_eq!(item1.rich_format_mask, RICH_FMT_HTML | RICH_FMT_RTF);
+            assert!(item1.pending_rich_formats.is_empty());
+
+            let mut item_pin = ClipboardItem {
+                item_type: "Text".to_string(),
+                content: "置顶富文本表格".to_string(),
+                summary: "置顶富文本表格".to_string(),
+                sha256: "v520_rich_pin".to_string(),
+                is_pinned: true,
+                pending_rich_formats: vec![RichFormatPayload {
+                    format_name: RICH_FORMAT_NAME_HTML.to_string(),
+                    raw_bytes: b"<html><body><b>Pinned</b></body></html>".to_vec(),
+                }],
+                ..Default::default()
+            };
+            pinned_rich_id = db.insert_item(&mut item_pin).unwrap();
+
+            let mut item_new = ClipboardItem {
+                item_type: "Text".to_string(),
+                content: "最新富文本条目".to_string(),
+                summary: "最新富文本条目".to_string(),
+                sha256: "v520_rich_new".to_string(),
+                pending_rich_formats: vec![RichFormatPayload {
+                    format_name: RICH_FORMAT_NAME_HTML.to_string(),
+                    raw_bytes: b"<html><body><i>Newest</i></body></html>".to_vec(),
+                }],
+                ..Default::default()
+            };
+            newer_rich_id = db.insert_item(&mut item_new).unwrap();
+        }
+
+        // 1. Re-open database (simulates full app restart!) and verify lossless lazy retrieval + zero list bloat
+        let db = DatabaseService::open(&dir).expect("reopen db");
+        let list = db.get_recent_items("", "all", 20).unwrap();
+        let listed1 = list.iter().find(|i| i.id == rich_id).expect("listed1");
+        assert!(listed1.has_rich_formats());
+        assert_eq!(listed1.rich_format_badge(), Some("HTML+RTF"));
+        assert!(listed1.pending_rich_formats.is_empty(), "list rows must hold zero rich bytes in RAM");
+
+        let loaded = db.get_item_rich_formats(rich_id).unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(
+            loaded
+                .iter()
+                .find(|f| f.format_name == RICH_FORMAT_NAME_HTML)
+                .unwrap()
+                .raw_bytes,
+            html_payload.as_bytes()
+        );
+        assert_eq!(
+            loaded
+                .iter()
+                .find(|f| f.format_name == RICH_FORMAT_NAME_RTF)
+                .unwrap()
+                .raw_bytes,
+            wps_rtf.as_bytes()
+        );
+
+        let usage = db.get_storage_usage();
+        assert_eq!(usage.rich_item_count, 3);
+        assert!(usage.rich_bytes > 0);
+
+        // 2. Delete + 5-second Undo restores BOTH row AND compressed rich formats losslessly
+        let backups = db.delete_items_with_backup(&[rich_id]).unwrap();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(backups[0].rich_formats.len(), 2);
+        assert!(db.get_item_rich_formats(rich_id).unwrap().is_empty());
+        assert_eq!(db.restore_deleted_backups(&backups).unwrap(), 1);
+        let after_undo = db.get_item_rich_formats(rich_id).unwrap();
+        assert_eq!(after_undo.len(), 2);
+
+        // 3. Retention pruning keeps newest `1` unpinned rich item + protects pinned item, keeping plain text!
+        let pruned = db.prune_excess_rich_formats(1).unwrap();
+        assert_eq!(pruned, 1);
+        assert!(db.get_item_rich_formats(rich_id).unwrap().is_empty());
+        assert!(db.get_item_by_id(rich_id).unwrap().is_some(), "plain text must survive rich prune");
+        assert_eq!(db.get_item_rich_formats(newer_rich_id).unwrap().len(), 1);
+        assert_eq!(db.get_item_rich_formats(pinned_rich_id).unwrap().len(), 1);
+
+        // 4. Editing text content automatically clears stale rich formats
+        assert!(db
+            .update_item_content_and_summary(
+                newer_rich_id,
+                "Text",
+                "手动编辑后的新正文",
+                "手动编辑后的新正文",
+                "v520_edited_sha",
+            )
+            .unwrap());
+        let edited = db.get_item_by_id(newer_rich_id).unwrap().unwrap();
+        assert!(!edited.has_rich_formats());
+        assert!(db.get_item_rich_formats(newer_rich_id).unwrap().is_empty());
+
+        // 5. One-click Clear Rich Cache removes remaining rich blobs while keeping all plain rows
+        let (cleared_cnt, freed_bytes) = db.clear_all_rich_formats().unwrap();
+        assert_eq!(cleared_cnt, 1);
+        assert!(freed_bytes > 0);
+        assert_eq!(db.get_storage_usage().rich_item_count, 0);
+        assert!(db.get_item_by_id(pinned_rich_id).unwrap().is_some());
+
+        // 6. Rich settings survive profile backup export/import roundtrip
+        let mut sm = SettingsManager::load_with_root(dir.clone());
+        assert!(sm.settings.preserve_rich_text);
+        assert_eq!(sm.settings.effective_default_rich_output_mode(), RichOutputMode::Rich);
+        assert_eq!(sm.settings.rich_text_max_item_mb, 4);
+        assert_eq!(sm.settings.rich_text_max_items, 500);
+        sm.settings.default_rich_output_mode = "Plain".to_string();
+        sm.settings.rich_text_max_item_mb = 8;
+        sm.settings.rich_text_max_items = 1000;
+        let bak_path = dir.join("v520_bak.json");
+        profile_backup::export_package(&bak_path, &sm, &db).unwrap();
+
+        let dir2 = std::env::temp_dir()
+            .join(format!("copybox_v520_bak2_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir2).unwrap();
+        let db2 = DatabaseService::open(&dir2).unwrap();
+        let mut sm2 = SettingsManager::load_with_root(dir2.clone());
+        profile_backup::import_package(&bak_path, &mut sm2, &db2).unwrap();
+        assert_eq!(sm2.settings.effective_default_rich_output_mode(), RichOutputMode::Plain);
+        assert_eq!(sm2.settings.rich_text_max_item_mb, 8);
+        assert_eq!(sm2.settings.rich_text_max_items, 1000);
+
+        drop(db);
+        drop(db2);
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir2);
     }
 }

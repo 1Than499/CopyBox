@@ -3,7 +3,10 @@ use copybox_core::hotkeys::{
     count_bound_hotkeys, effective_binding, format_toggle_hotkey_display, HotkeyAction,
 };
 use copybox_core::i18n::{tr, tr_fmt1, tr_fmt2, tr_fmt3};
-use copybox_core::models::{ClipboardItem, DoubleTapWakeMode, FileOutputMode, SnippetItem};
+use copybox_core::models::{
+    ClipboardItem, DoubleTapWakeMode, FileOutputMode, RichOutputMode, SnippetItem,
+    ALL_CUSTOMIZABLE_CATEGORIES, ALL_SEARCH_TOOLBAR_BUTTONS,
+};
 use copybox_core::qrcode::truncate_utf8_bytes;
 use copybox_core::sensitive::inspect_if_sensitive;
 use copybox_core::theme::Rgba;
@@ -11,16 +14,19 @@ use copybox_win::sys_ctrl::StartupHealth;
 
 use crate::gfx::{Canvas, FontRole, RectF, TextAlign};
 use crate::icons::{draw_icon, IconKind};
-use crate::state::{ActiveOverlay, AppState, FocusedField, ScrollbarTarget, SidebarView, UiAction};
+use crate::state::{
+    ActiveOverlay, AppState, FocusedField, PendingDeleteConfirm, ScrollbarTarget, SidebarView,
+    UiAction,
+};
 use crate::widgets::{
     card_height_for_density, compact_row_height, custom_card_title, draw_card,
     draw_card_drag_ghost, draw_clipboard_empty_state, draw_compact_row,
-    draw_cursor_custom_pos_picker_overlay, draw_drop_hover_overlay,
-    draw_external_batch_bar,
-    draw_hover_tooltip, draw_icon_btn, draw_multi_select_bar, draw_multiline_editor,
-    draw_paste_queue_bar, draw_pill_btn, draw_resize_badge, draw_scrollbar, draw_segmented,
-    draw_slider_row, draw_text_input, draw_toast, draw_toggle_row, draw_toolbar_icon_btn,
-    draw_window_chrome, external_batch_bar_height, multi_select_bar_height,
+    draw_cursor_custom_pos_picker_overlay, draw_drop_hover_overlay, draw_external_batch_bar,
+    draw_hover_tooltip, draw_icon_btn, draw_linked_snippets_strip, draw_multi_select_bar,
+    draw_multiline_editor, draw_paste_queue_bar, draw_pill_btn, draw_resize_badge,
+    draw_scroll_to_top_btn, draw_scrollbar, draw_segmented, draw_slider_row, draw_text_input,
+    draw_toast, draw_toggle_row, draw_toolbar_icon_btn, draw_window_chrome,
+    external_batch_bar_height, linked_snippets_strip_height, multi_select_bar_height,
     paste_queue_bar_height, tag_chip_colors, RgbaAlphaExt, ThemeRuntime,
 };
 
@@ -55,7 +61,12 @@ fn ensure_sidebar_layout(st: &mut AppState, font_sc: f32, gap: f32, density_code
         let ch = if is_single {
             single_h
         } else {
-            card_height_for_density(it, st.file_meta_cache.get(&it.id), font_sc, is_compact)
+            card_height_for_density(
+                it,
+                st.file_meta_cache.get(&it.id).map(|m| m.as_ref()),
+                font_sc,
+                is_compact,
+            )
         };
         st.sidebar_card_offsets.push(y);
         st.sidebar_card_heights.push(ch);
@@ -91,9 +102,6 @@ pub fn render_sidebar(
     let is_cursor = st.settings_mgr.settings.is_cursor_mode();
     let corner_r = if is_cursor { 12.0 } else { 0.0 };
 
-    if is_cursor {
-        c.clear(Rgba::new(0, 0, 0, 0));
-    }
     draw_window_chrome(c, st, &th, bounds, corner_r);
 
     // Top bar (46px) — zero-layer top-rounded fill gives exact 12px R-corners with 0 D2D Layer RAM!
@@ -160,8 +168,8 @@ pub fn render_sidebar(
             );
             rst_r.x
         } else {
-            let ver_badge = format!("v{}", copybox_core::APP_VERSION);
-            let vw = (c.gfx.measure_text_width(&ver_badge, FontRole::Mono10) + 14.0).clamp(48.0, 68.0);
+            let ver_badge = format!("v{}", copybox_core::APP_DISPLAY_VERSION);
+            let vw = (c.gfx.measure_text_width(&ver_badge, FontRole::Mono10) + 14.0).clamp(52.0, 86.0);
             let ver_r = RectF::new(dip_w - 10.0 - vw, (header_h - 22.0) * 0.5, vw, 22.0);
             let ver_h = hover_pt.map(|(x, y)| ver_r.contains(x, y)).unwrap_or(false);
             c.fill_rounded(ver_r, 6.0, if ver_h { th.accent_soft } else { th.card_bg });
@@ -306,15 +314,20 @@ pub fn render_sidebar(
     let footer_r = RectF::new(0.0, dip_h - footer_h, dip_w, footer_h);
     let content_r = RectF::new(0.0, header_h, dip_w, (dip_h - header_h - footer_h).max(40.0));
 
+    let base_hover = if st.overlay != ActiveOverlay::None {
+        None
+    } else {
+        hover_pt
+    };
     match st.sidebar_view {
-        SidebarView::Clipboard => draw_sidebar_clipboard(c, st, &th, content_r, hover_pt),
-        SidebarView::Snippets => draw_snippets_view(c, st, &th, content_r, hover_pt, false),
+        SidebarView::Clipboard => draw_sidebar_clipboard(c, st, &th, content_r, base_hover),
+        SidebarView::Snippets => draw_snippets_view(c, st, &th, content_r, base_hover, false),
         SidebarView::Actions if st.settings_mgr.settings.enable_legacy_system_actions => {
-            draw_sidebar_actions(c, st, &th, content_r, hover_pt)
+            draw_sidebar_actions(c, st, &th, content_r, base_hover)
         }
-        SidebarView::Actions => draw_sidebar_clipboard(c, st, &th, content_r, hover_pt),
-        SidebarView::Settings => draw_settings_content(c, st, &th, content_r, hover_pt),
-        SidebarView::Hotkeys => draw_hotkeys_content(c, st, &th, content_r, hover_pt),
+        SidebarView::Actions => draw_sidebar_clipboard(c, st, &th, content_r, base_hover),
+        SidebarView::Settings => draw_settings_content(c, st, &th, content_r, base_hover),
+        SidebarView::Hotkeys => draw_hotkeys_content(c, st, &th, content_r, base_hover),
     }
 
     // Footer bar (zero-layer bottom-rounded fill)
@@ -421,16 +434,47 @@ fn draw_sidebar_clipboard(
     let pad = if area.w < 250.0 { 8.0 } else { 12.0 };
     let mut y = area.y + 10.0;
 
-    // Search row + [Compact List] + [In-app Multi-Select] + [External Batch Collect] + [Scratchpad]
+    // Search row + user-customized quick action buttons + inline right-end customize button (`✎`)
     let search_h = 32.0;
     let btn_w = if area.w < 260.0 { 22.0 } else { 26.0 };
+    let edit_btn_w = if area.w < 260.0 { 20.0 } else { 22.0 };
     let btn_gap = if area.w < 260.0 { 2.5 } else { 3.5 };
-    let tools_w = btn_w * 4.0 + btn_gap * 3.0;
+    let visible_btns: Vec<String> = st.settings_mgr.settings.search_toolbar_buttons.clone();
+    let btn_count = visible_btns.len();
+    let avail_w = (area.w - pad * 2.0).max(100.0);
     let tools_lead = if area.w < 260.0 { 4.5 } else { 6.0 };
+    // Smooth proportional minimum search width avoids abrupt 320px breakpoint jumps that kick
+    // a single trailing customize (`✎`) icon onto an orphan second row.
+    let min_search_w = (avail_w * 0.44).clamp(84.0, 156.0);
+    let inline_budget = (avail_w - min_search_w - tools_lead).max(0.0);
+    let all_inline_w = if btn_count == 0 {
+        edit_btn_w
+    } else {
+        btn_w * btn_count as f32 + btn_gap * btn_count as f32 + edit_btn_w
+    };
+    let (inline_cnt, edit_is_inline) = if all_inline_w <= inline_budget + 0.5 {
+        (btn_count, true)
+    } else {
+        let cap = ((inline_budget + btn_gap) / (btn_w + btn_gap))
+            .floor()
+            .max(0.0) as usize;
+        (btn_count.min(cap), false)
+    };
+    let tools_w = if edit_is_inline {
+        all_inline_w
+    } else if inline_cnt == 0 {
+        0.0
+    } else {
+        btn_w * inline_cnt as f32 + btn_gap * (inline_cnt - 1) as f32
+    };
     let search_r = RectF::new(
         area.x + pad,
         y,
-        (area.w - pad * 2.0 - tools_w - tools_lead).max(64.0),
+        if tools_w <= 0.5 {
+            avail_w
+        } else {
+            (avail_w - tools_w - tools_lead).max(64.0)
+        },
         search_h,
     );
     let search_state = st.search_input.clone();
@@ -451,58 +495,62 @@ fn draw_sidebar_clipboard(
         draw_icon_btn(c, st, th, clr_r, IconKind::Close, false, false, h, UiAction::ClearSearch);
     }
 
-    let compact_r = RectF::new(search_r.x + search_r.w + tools_lead, y, btn_w, search_h);
-    let multi_r = RectF::new(compact_r.x + btn_w + btn_gap, y, btn_w, search_h);
-    let ext_r = RectF::new(multi_r.x + btn_w + btn_gap, y, btn_w, search_h);
-    let note_r = RectF::new(ext_r.x + btn_w + btn_gap, y, btn_w, search_h);
+    let tools_start_x = search_r.x + search_r.w + tools_lead;
+    for (bi, btn_id) in visible_btns.iter().take(inline_cnt).enumerate() {
+        let br = RectF::new(
+            tools_start_x + bi as f32 * (btn_w + btn_gap),
+            y,
+            btn_w,
+            search_h,
+        );
+        draw_custom_search_toolbar_btn(c, st, th, br, btn_id, hover_pt);
+    }
+    if edit_is_inline {
+        let ex = if inline_cnt == 0 {
+            tools_start_x
+        } else {
+            tools_start_x + inline_cnt as f32 * (btn_w + btn_gap)
+        };
+        draw_inline_customize_btn(
+            c,
+            st,
+            th,
+            RectF::new(ex, y + 3.0, edit_btn_w, search_h - 6.0),
+            hover_pt,
+            UiAction::OpenManageToolbarButtonsOverlay,
+        );
+    }
+    y += search_h + 7.0;
 
-    let (density_icon, density_active) = match st.settings_mgr.settings.effective_card_density() {
-        "Compact" => (IconKind::DensityCompact, true),
-        "SingleLine" => (IconKind::CompactList, true),
-        _ => (IconKind::DensityComfortable, false),
-    };
-    draw_toolbar_icon_btn(
-        c,
-        st,
-        th,
-        compact_r,
-        density_icon,
-        density_active,
-        hover_pt.map(|(x, y)| compact_r.contains(x, y)).unwrap_or(false),
-        UiAction::ToggleCompactListMode,
-    );
-    let multi_active = st.multi_select_mode || !st.selected_card_ids.is_empty();
-    draw_toolbar_icon_btn(
-        c,
-        st,
-        th,
-        multi_r,
-        IconKind::CheckSquare,
-        multi_active,
-        hover_pt.map(|(x, y)| multi_r.contains(x, y)).unwrap_or(false),
-        UiAction::ToggleMultiSelectMode,
-    );
-    draw_toolbar_icon_btn(
-        c,
-        st,
-        th,
-        ext_r,
-        IconKind::LayersPlus,
-        st.external_batch_active,
-        hover_pt.map(|(x, y)| ext_r.contains(x, y)).unwrap_or(false),
-        UiAction::ToggleExternalBatch,
-    );
-    draw_toolbar_icon_btn(
-        c,
-        st,
-        th,
-        note_r,
-        IconKind::Note,
-        st.scratchpad_expanded,
-        hover_pt.map(|(x, y)| note_r.contains(x, y)).unwrap_or(false),
-        UiAction::ToggleScratchpad,
-    );
-    y += search_h + 8.0;
+    if !edit_is_inline {
+        let wrap_btn_w = if area.w < 260.0 { 22.0 } else { 26.0 };
+        let wrap_btn_h = 25.0;
+        let wrap_gap = if area.w < 260.0 { 3.0 } else { 4.0 };
+        let mut bx = area.x + pad;
+        let max_x = area.x + area.w - pad;
+        for btn_id in &visible_btns[inline_cnt..] {
+            if bx + wrap_btn_w > max_x + 0.5 && bx > area.x + pad {
+                bx = area.x + pad;
+                y += wrap_btn_h + 4.0;
+            }
+            let br = RectF::new(bx, y, wrap_btn_w, wrap_btn_h);
+            draw_custom_search_toolbar_btn(c, st, th, br, btn_id, hover_pt);
+            bx += wrap_btn_w + wrap_gap;
+        }
+        if bx + edit_btn_w > max_x + 0.5 && bx > area.x + pad {
+            bx = area.x + pad;
+            y += wrap_btn_h + 4.0;
+        }
+        draw_inline_customize_btn(
+            c,
+            st,
+            th,
+            RectF::new(bx, y + 1.0, edit_btn_w, wrap_btn_h - 2.0),
+            hover_pt,
+            UiAction::OpenManageToolbarButtonsOverlay,
+        );
+        y += wrap_btn_h + 7.0;
+    }
 
     // Row 1: Built-in type category filters (分类)
     let pills_r = RectF::new(area.x + pad, y, area.w - pad * 2.0, 24.0);
@@ -601,6 +649,14 @@ fn draw_sidebar_clipboard(
         }
     }
 
+    // Linked cross-search hits from Snippets ("来自常用")
+    let linked_h = linked_snippets_strip_height(st, 3);
+    if linked_h > 0.0 {
+        let lr = RectF::new(area.x + pad, y, area.w - pad * 2.0, linked_h);
+        draw_linked_snippets_strip(c, st, th, lr, hover_pt, 3);
+        y += linked_h + 8.0;
+    }
+
     // Virtualized Card List: O(1) cached prefix-sum layout + O(log N) binary-search viewport slice!
     let list_r = RectF::new(area.x, y, area.w, (area.y + area.h - y).max(40.0));
     st.list_viewport = list_r;
@@ -633,7 +689,7 @@ fn draw_sidebar_clipboard(
         }
     }
     let card_hover = hover_pt.filter(|&(hx, hy)| list_r.contains(hx, hy));
-    if count == 0 {
+    if count == 0 && st.linked_snippet_hits.is_empty() {
         draw_clipboard_empty_state(c, st, th, list_r, card_hover);
     }
     // Pass 1: lazily warm file/local-image metadata for visible cards BEFORE drawing so layout
@@ -683,10 +739,190 @@ fn draw_sidebar_clipboard(
         hover_pt,
         sb_reserve,
     );
+    draw_scroll_to_top_btn(
+        c,
+        st,
+        th,
+        ScrollbarTarget::CardList,
+        list_r,
+        sb_scroll,
+        sb_max,
+        hover_pt,
+        sb_reserve,
+    );
 }
 
-/// Row 1: Built-in system type filters (`全部 / 文本 / 图片 / 文件 / 代码 / 已置顶`),
-/// visually separated from user-created Tag Groups (`draw_tag_group_bar`).
+/// Localized label for any customizable quick action button ID (shared by Settings & Minimal menus).
+pub fn toolbar_button_label(lang: &str, id: &str) -> &'static str {
+    match id {
+        "density" => tr(lang, "ToolBtnDensity"),
+        "multi_select" => tr(lang, "ToolBtnMultiSelect"),
+        "external_batch" => tr(lang, "ToolBtnExternalBatch"),
+        "scratchpad" => tr(lang, "ToolBtnScratchpad"),
+        "pause_monitor" => tr(lang, "ToolBtnPauseMonitor"),
+        "rich_mode" => tr(lang, "ToolBtnRichMode"),
+        "auto_mask" => tr(lang, "ToolBtnAutoMask"),
+        "source_display" => tr(lang, "ToolBtnSourceDisplay"),
+        "window_mode" => tr(lang, "ToolBtnWindowMode"),
+        "hover_preview" => tr(lang, "ToolBtnHoverPreview"),
+        "dnd_mode" => tr(lang, "ToolBtnDndMode"),
+        "link_search" => tr(lang, "ToolBtnLinkSearch"),
+        "sound_effects" => tr(lang, "ToolBtnSoundEffects"),
+        "clear_clipboard" => tr(lang, "ToolBtnClearClipboard"),
+        _ => tr(lang, "ToolBtnDensity"),
+    }
+}
+
+/// Resolves `(icon, is_active, action)` for any customizable quick action button ID.
+/// Single source of truth reused identically across Sidebar, Centered, Cursor, and Minimal views!
+pub fn toolbar_button_meta(st: &AppState, btn_id: &str) -> Option<(IconKind, bool, UiAction)> {
+    let s = &st.settings_mgr.settings;
+    Some(match btn_id {
+        "density" => {
+            let (icon, active) = match s.effective_card_density() {
+                "Compact" => (IconKind::DensityCompact, true),
+                "SingleLine" => (IconKind::CompactList, true),
+                _ => (IconKind::DensityComfortable, false),
+            };
+            (icon, active, UiAction::ToggleCompactListMode)
+        }
+        "multi_select" => (
+            IconKind::CheckSquare,
+            st.multi_select_mode || !st.selected_card_ids.is_empty(),
+            UiAction::ToggleMultiSelectMode,
+        ),
+        "external_batch" => (
+            IconKind::LayersPlus,
+            st.external_batch_active,
+            UiAction::ToggleExternalBatch,
+        ),
+        "scratchpad" => (
+            IconKind::Note,
+            st.scratchpad_expanded,
+            UiAction::ToggleScratchpad,
+        ),
+        "pause_monitor" => {
+            let paused = st
+                .clip_guard
+                .is_paused
+                .load(std::sync::atomic::Ordering::Relaxed);
+            (
+                if paused { IconKind::Play } else { IconKind::Pause },
+                paused,
+                UiAction::TogglePauseMonitoring,
+            )
+        }
+        "rich_mode" => {
+            let is_rich = s.preserve_rich_text
+                && s.effective_default_rich_output_mode()
+                    == copybox_core::models::RichOutputMode::Rich;
+            (
+                IconKind::Sparkles,
+                is_rich,
+                UiAction::ToggleRichDefaultOutputMode,
+            )
+        }
+        "auto_mask" => (
+            IconKind::Shield,
+            s.auto_mask_sensitive_data,
+            UiAction::ToggleAutoMask,
+        ),
+        "source_display" => {
+            let active = if s.minimal_ui_mode {
+                s.minimal_show_source_icon
+            } else {
+                s.is_card_source_icon_mode()
+            };
+            (
+                IconKind::AppWindow,
+                active,
+                UiAction::ToggleCardSourceDisplayQuick,
+            )
+        }
+        "window_mode" => (IconKind::LayoutSwitch, false, UiAction::CycleWindowMode),
+        "hover_preview" => (
+            IconKind::Eye,
+            s.enable_hover_preview,
+            UiAction::ToggleHoverPreview,
+        ),
+        "dnd_mode" => (
+            IconKind::BellOff,
+            s.is_manual_dnd_mode,
+            UiAction::ToggleManualDnd,
+        ),
+        "link_search" => (
+            IconKind::Link,
+            s.link_clipboard_and_snippets_search,
+            UiAction::ToggleLinkClipboardSnippetsSearch,
+        ),
+        "sound_effects" => (
+            IconKind::Volume,
+            s.enable_sound_effects,
+            UiAction::ToggleSoundEffects,
+        ),
+        "clear_clipboard" => (IconKind::Broom, false, UiAction::SysClearClipboard),
+        _ => return None,
+    })
+}
+
+/// Subtle inline customize trigger (`✎`) pinned at the right end of main-view Category pills
+/// and Quick Action button bars so users can add/rename/toggle right from the main screen.
+pub fn draw_inline_customize_btn(
+    c: &Canvas<'_>,
+    st: &mut AppState,
+    th: &ThemeRuntime,
+    r: RectF,
+    hover_pt: Option<(f32, f32)>,
+    action: UiAction,
+) {
+    let hov = hover_pt.map(|(x, y)| r.contains(x, y)).unwrap_or(false);
+    let bg = if hov {
+        th.accent_soft
+    } else {
+        th.input_bg
+            .with_alpha_override(if th.spec.is_light { 160 } else { 145 })
+    };
+    let bd = if hov {
+        th.accent.with_alpha_override(190)
+    } else {
+        th.border.with_alpha_override(155)
+    };
+    let fg = if hov {
+        th.accent
+    } else {
+        th.text_secondary
+    };
+    c.fill_rounded(r, 6.0, bg);
+    c.stroke_rounded(r.inset(0.5), 5.5, 1.0, bd);
+    let icon_s = (r.w.min(r.h) * 0.54).clamp(10.5, 13.5);
+    let ir = RectF::new(
+        r.x + (r.w - icon_s) * 0.5,
+        r.y + (r.h - icon_s) * 0.5,
+        icon_s,
+        icon_s,
+    );
+    draw_icon(c, IconKind::Edit, ir, fg);
+    st.push_hit(r, action, true);
+}
+
+/// Shared renderer for a single customizable quick action button, reused identically across
+/// Sidebar, Cursor, Centered, and Minimal views.
+pub fn draw_custom_search_toolbar_btn(
+    c: &Canvas<'_>,
+    st: &mut AppState,
+    th: &ThemeRuntime,
+    r: RectF,
+    btn_id: &str,
+    hover_pt: Option<(f32, f32)>,
+) {
+    let hov = hover_pt.map(|(x, y)| r.contains(x, y)).unwrap_or(false);
+    if let Some((icon, active, action)) = toolbar_button_meta(st, btn_id) {
+        draw_toolbar_icon_btn(c, st, th, r, icon, active, hov, action);
+    }
+}
+
+/// Row 1: User-customizable category filters (`全部` pinned first + enabled built-in & custom
+/// categories in custom order, supporting user renames), visually separated from Tag Groups.
 pub fn draw_category_pills(
     c: &Canvas<'_>,
     st: &mut AppState,
@@ -695,14 +931,23 @@ pub fn draw_category_pills(
     hover_pt: Option<(f32, f32)>,
 ) {
     let lang = st.lang().to_string();
-    let built_ins = [
-        ("all", tr(&lang, "SidebarFilterAll").to_string()),
-        ("text", tr(&lang, "SidebarFilterText").to_string()),
-        ("image", tr(&lang, "SidebarFilterImage").to_string()),
-        ("file", tr(&lang, "SidebarFilterFile").to_string()),
-        ("code", tr(&lang, "SidebarFilterCode").to_string()),
-        ("pinned", tr(&lang, "SidebarFilterPinned").to_string()),
-    ];
+    let mut pills: Vec<(String, String)> =
+        Vec::with_capacity(1 + st.settings_mgr.settings.visible_categories.len());
+    let all_lbl = st
+        .settings_mgr
+        .settings
+        .resolve_category_label(&lang, "all")
+        .unwrap_or_else(|| tr(&lang, "SidebarFilterAll").to_string());
+    pills.push(("all".to_string(), all_lbl));
+    for cat_id in &st.settings_mgr.settings.visible_categories {
+        if let Some(label) = st
+            .settings_mgr
+            .settings
+            .resolve_category_label(&lang, cat_id)
+        {
+            pills.push((cat_id.clone(), label));
+        }
+    }
     let active_cat = st.active_category.clone();
     st.pills_rect = area;
 
@@ -727,21 +972,35 @@ pub fn draw_category_pills(
         th.border.with_alpha_override(170),
     );
 
+    let edit_s = 22.0;
+    let edit_r = RectF::new(
+        area.x + area.w - edit_s,
+        area.y + (area.h - edit_s) * 0.5,
+        edit_s,
+        edit_s,
+    );
     let clip_x = div_x + 6.0;
-    let clip_area = RectF::new(clip_x, area.y, (area.x + area.w - clip_x).max(40.0), area.h);
-    let total_w: f32 = built_ins
+    let clip_w = (edit_r.x - 4.0 - clip_x).max(32.0);
+    let clip_area = RectF::new(clip_x, area.y, clip_w, area.h);
+    let measured_pills: Vec<(String, String, f32)> = pills
+        .into_iter()
+        .map(|(cat_id, label)| {
+            let pw = (c.gfx.measure_text_width(&label, FontRole::Ui115) + 13.0).max(34.0);
+            (cat_id, label, pw)
+        })
+        .collect();
+    let total_w: f32 = measured_pills
         .iter()
-        .map(|(_, label)| (c.gfx.measure_text_width(label, FontRole::Ui115) + 16.0).max(38.0) + 5.0)
+        .map(|(_, _, pw)| *pw + 4.0)
         .sum::<f32>()
-        .saturating_sub_f32(5.0);
+        .saturating_sub_f32(4.0);
     st.pills_max_scroll = (total_w - clip_area.w).max(0.0);
     st.pills_scroll_x = st.pills_scroll_x.clamp(0.0, st.pills_max_scroll);
 
     c.push_clip(clip_area);
     st.push_hit_clip(clip_area);
     let mut x = clip_area.x - st.pills_scroll_x;
-    for (cat_id, label) in built_ins {
-        let pw = (c.gfx.measure_text_width(&label, FontRole::Ui115) + 16.0).max(38.0);
+    for (cat_id, label, pw) in measured_pills {
         let r = RectF::new(x, clip_area.y, pw, clip_area.h);
         if r.x + r.w >= clip_area.x && r.x <= clip_area.x + clip_area.w {
             let hov = hover_pt
@@ -758,13 +1017,23 @@ pub fn draw_category_pills(
                 false,
                 false,
                 hov,
-                UiAction::SelectCategory(cat_id.to_string()),
+                UiAction::SelectCategory(cat_id),
             );
         }
-        x += pw + 5.0;
+        x += pw + 4.0;
     }
     st.pop_hit_clip();
     c.pop_clip();
+
+    // Pinned right-end customize trigger (`✎`) — never scrolled off-screen!
+    draw_inline_customize_btn(
+        c,
+        st,
+        th,
+        edit_r,
+        hover_pt,
+        UiAction::OpenManageCategoriesOverlay,
+    );
 }
 
 /// Row 2: Dedicated custom Tag Groups row (`🏷 标签 | (# 工作) (★ 常用) [+]`),
@@ -858,12 +1127,17 @@ pub fn draw_tag_group_bar(
         (area.x + area.w - start_x - plus_w - 5.0).max(40.0),
         area.h,
     );
-    let total_w: f32 = tags
-        .iter()
+    let measured_tags: Vec<(String, String, f32)> = tags
+        .into_iter()
         .map(|(name, ic)| {
             let disp = format!("{ic} {name}");
-            (c.gfx.measure_text_width(&disp, FontRole::Ui115Med) + 18.0).clamp(48.0, 136.0) + 5.0
+            let pw = (c.gfx.measure_text_width(&disp, FontRole::Ui115Med) + 18.0).clamp(48.0, 136.0);
+            (name, disp, pw)
         })
+        .collect();
+    let total_w: f32 = measured_tags
+        .iter()
+        .map(|(_, _, pw)| *pw + 5.0)
         .sum::<f32>()
         .saturating_sub_f32(5.0);
     st.tags_max_scroll = (total_w - clip_area.w).max(0.0);
@@ -872,10 +1146,8 @@ pub fn draw_tag_group_bar(
     c.push_clip(clip_area);
     st.push_hit_clip(clip_area);
     let mut x = clip_area.x - st.tags_scroll_x;
-    for (tag_name, tag_icon) in tags {
+    for (tag_name, disp, pw) in measured_tags {
         let cat_key = format!("tag:{tag_name}");
-        let disp = format!("{tag_icon} {tag_name}");
-        let pw = (c.gfx.measure_text_width(&disp, FontRole::Ui115Med) + 18.0).clamp(48.0, 136.0);
         let r = RectF::new(x, clip_area.y, pw, clip_area.h);
         if r.x + r.w >= clip_area.x && r.x <= clip_area.x + clip_area.w {
             let active = active_cat == cat_key;
@@ -1396,9 +1668,42 @@ pub fn draw_snippets_view(
             cy += rows as f32 * (pin_card_h + grid_gap) + 8.0;
         }
 
+        // Section C: Linked cross-search matches from Clipboard History (when user enabled linked search!)
+        let linked_clips = std::mem::take(&mut st.linked_clipboard_hits);
+        let show_linked_clips = st.settings_mgr.settings.link_clipboard_and_snippets_search
+            && has_search
+            && !linked_clips.is_empty();
+        if show_linked_clips {
+            let sec_lbl = tr_fmt1(&lang, "LinkedClipboardHeading", linked_clips.len());
+            c.draw_text(
+                &sec_lbl,
+                RectF::new(area.x + pad + 2.0, cy, content_w, 18.0),
+                FontRole::Ui105,
+                th.accent,
+                TextAlign::Left,
+                true,
+            );
+            cy += 22.0;
+
+            for (idx, item) in linked_clips.iter().enumerate() {
+                let row = idx / cols;
+                let col = idx % cols;
+                let rx = area.x + pad + col as f32 * (col_w + grid_gap);
+                let ry = cy + row as f32 * (pin_card_h + grid_gap);
+                let cr = RectF::new(rx, ry, col_w, pin_card_h);
+                if cr.y + cr.h >= list_r.y - 16.0 && cr.y <= list_r.y + list_r.h + 16.0 {
+                    draw_linked_clipboard_card(c, st, th, cr, item, auto_mask, hover_in, &lang);
+                }
+            }
+            let rows = (linked_clips.len() + cols - 1) / cols;
+            cy += rows as f32 * (pin_card_h + grid_gap) + 8.0;
+        }
+
         // Filtered / Search empty message
         let nothing_shown = (!show_snippets || snippets.is_empty())
-            && (!show_pinned || pinned_items.is_empty());
+            && (!show_pinned || pinned_items.is_empty())
+            && !show_linked_clips;
+        st.linked_clipboard_hits = linked_clips;
         if nothing_shown {
             let msg = if filter.eq_ignore_ascii_case("pinned") && !has_search {
                 tr(&lang, "SnippetsPinnedEmptyDesc")
@@ -1441,6 +1746,102 @@ pub fn draw_snippets_view(
         hover_pt,
         sb_reserve,
     );
+    draw_scroll_to_top_btn(
+        c,
+        st,
+        th,
+        ScrollbarTarget::SnippetList,
+        list_r,
+        sb_scroll,
+        sb_max,
+        hover_pt,
+        sb_reserve,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_linked_clipboard_card(
+    c: &Canvas<'_>,
+    st: &mut AppState,
+    th: &ThemeRuntime,
+    r: RectF,
+    item: &ClipboardItem,
+    auto_mask: bool,
+    hover_pt: Option<(f32, f32)>,
+    lang: &str,
+) {
+    let hovered = hover_pt.map(|(x, y)| r.contains(x, y)).unwrap_or(false);
+    let bg = if hovered { th.card_hover } else { th.card_bg };
+    let border = if hovered { th.accent } else { th.border };
+    c.fill_rounded(r, 8.0, bg);
+    c.stroke_rounded(r.inset(0.5), 7.5, 1.0, border);
+    st.push_hit(r, UiAction::LinkedClipActivate(item.id), true);
+
+    draw_icon(
+        c,
+        IconKind::Clipboard,
+        RectF::new(r.x + 9.0, r.y + 8.0, 13.0, 13.0),
+        th.accent,
+    );
+    let hdr_txt = custom_card_title(item)
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| {
+            if item.source_app.trim().is_empty() {
+                tr(lang, "SidebarClipboard").to_string()
+            } else {
+                item.source_app.clone()
+            }
+        });
+    let actions_w = if hovered { 54.0 } else { 8.0 };
+    c.draw_text(
+        &hdr_txt,
+        RectF::new(r.x + 26.0, r.y + 5.0, (r.w - 34.0 - actions_w).max(32.0), 19.0),
+        FontRole::Ui105,
+        th.text_secondary,
+        TextAlign::Left,
+        true,
+    );
+
+    let body_text = if item.is_image() || item.is_file() {
+        item.summary.clone()
+    } else if auto_mask && !st.revealed_masks.contains(&item.id) {
+        if let Some(sens) = inspect_if_sensitive(&item.content) {
+            sens.masked_text
+        } else {
+            item.content
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(120)
+                .collect()
+        }
+    } else {
+        item.content
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(120)
+            .collect()
+    };
+    c.draw_text_wrapped(
+        &body_text,
+        RectF::new(r.x + 10.0, r.y + 25.0, (r.w - 20.0).max(40.0), (r.h - 30.0).max(18.0)),
+        FontRole::Ui115,
+        th.text_primary,
+        TextAlign::Left,
+        false,
+    );
+
+    if hovered {
+        let more_r = RectF::new(r.x + r.w - 26.0, r.y + 5.0, 20.0, 20.0);
+        let copy_r = RectF::new(more_r.x - 22.0, r.y + 5.0, 20.0, 20.0);
+        let ch = hover_pt.map(|(x, y)| copy_r.contains(x, y)).unwrap_or(false);
+        let mh = hover_pt.map(|(x, y)| more_r.contains(x, y)).unwrap_or(false);
+        draw_icon_btn(c, st, th, copy_r, IconKind::Copy, false, false, ch, UiAction::CardCopy(item.id));
+        draw_icon_btn(c, st, th, more_r, IconKind::More, false, false, mh, UiAction::CardContextMenu(item.id));
+    }
 }
 
 fn draw_snippet_filter_pills(
@@ -1811,6 +2212,8 @@ fn draw_pinned_fav_card(
         tr(lang, "SidebarFilterImage")
     } else if item.is_file() {
         tr(lang, "SidebarFilterFile")
+    } else if item.is_link() {
+        tr(lang, "SidebarFilterLink")
     } else if item.is_code() {
         tr(lang, "SidebarFilterCode")
     } else {
@@ -2286,10 +2689,12 @@ pub fn draw_settings_content(
     area: RectF,
     hover_pt: Option<(f32, f32)>,
 ) {
-    let lang = st.lang().to_string();
+    let lang = st.lang();
     let s = st.settings_mgr.settings.clone();
-    let pad = if area.w < 240.0 { 8.0 } else { 14.0 };
-    let w = (area.w - pad * 2.0).max(80.0);
+    let pad: f32 = if area.w < 240.0 { 8.0 } else { 14.0 };
+    // Always reserve >= 13 DIP on the right edge so the 12px scrollbar never overlaps trailing action icons
+    let pad_r = pad.max(13.0);
+    let w = (area.w - pad - pad_r).max(80.0);
 
     // Pinned top Settings Search Bar (always accessible without scrolling!)
     let search_bar_h = 44.0;
@@ -2446,7 +2851,8 @@ pub fn draw_settings_content(
         &[
             tr(&lang, "MinimalModeCheck"),
             tr(&lang, "MinimalModeHint"),
-            "极简 精简 流式 无框 左侧 图标轨 简洁 minimal stream rail compact flat clean",
+            tr(&lang, "MinimalShowSourceIconCheck"),
+            "极简 精简 流式 无框 左侧 图标轨 简洁 来源 图标 右边 右侧 应用 minimal stream rail compact flat clean source icon right",
         ],
     );
     let m_cursor_style = (s.is_cursor_mode() || searching)
@@ -2568,6 +2974,16 @@ pub fn draw_settings_content(
             "舒适 紧凑 单行 密度 列表 横条 高密度 视图 卡片 ditto comfortable compact single list row strip density view",
         ],
     );
+    let m_card_source = settings_match(
+        &q,
+        &[
+            tr(&lang, "CardSourceDisplayTitle"),
+            tr(&lang, "CardSourceDisplayText"),
+            tr(&lang, "CardSourceDisplayIcon"),
+            tr(&lang, "CardSourceDisplayHint"),
+            "来源 应用 图标 文字 下方 右侧 右边 卡片 常规 模式 source app icon text bottom right card display",
+        ],
+    );
     let m_show_actions = settings_match(
         &q,
         &[
@@ -2658,6 +3074,14 @@ pub fn draw_settings_content(
         &[
             tr(&lang, "AutoFocusSearchCheck"),
             "焦点 聚焦 搜索框 抢焦点 自动聚焦 盲打 focus search open noactivate",
+        ],
+    );
+    let m_reset_view = settings_match(
+        &q,
+        &[
+            tr(&lang, "ResetViewOnShowCheck"),
+            tr(&lang, "ResetViewOnShowHint"),
+            "唤出 恢复 默认 列表 重置 清空 搜索 筛选 顶部 reset default list open show clear",
         ],
     );
     let m_startup = settings_match(
@@ -2816,6 +3240,18 @@ pub fn draw_settings_content(
             "文件 路径 地址 识别 文件地址 文本路径 转文件 两者 共存 连贴 两次 双贴 双格式 输出 粘贴 默认 file path text detect both dual seq sequential output mode",
         ],
     );
+    let m_rich_text = settings_match(
+        &q,
+        &[
+            tr(&lang, "RichSettingsTitle"),
+            tr(&lang, "PreserveRichTextCheck"),
+            tr(&lang, "RichDefaultModeLabel"),
+            tr(&lang, "RichMaxSizeLabel"),
+            tr(&lang, "RichMaxItemsLabel"),
+            tr(&lang, "BtnCleanRichCache"),
+            "富文本 原格式 纯文本 html rtf word excel wps 表格 样式 图文 缓存 rich format preserve style table",
+        ],
+    );
     let m_dblclick = settings_match(
         &q,
         &[
@@ -2873,8 +3309,34 @@ pub fn draw_settings_content(
         &[
             tr(&lang, "BtnExportBackup"),
             tr(&lang, "BtnImportBackup"),
+            tr(&lang, "BtnExportFullData"),
+            tr(&lang, "BtnImportFullData"),
+            tr(&lang, "FullDataBackupHint"),
             tr(&lang, "BtnImportDitto"),
-            "导出 导入 备份 迁移 恢复 加密 密码 aes ditto sqlite backup export import migrate encrypt password",
+            "导出 导入 备份 迁移 恢复 加密 密码 数据 文件 zip csv json 图片 ditto sqlite backup export import migrate full data file encrypt password",
+        ],
+    );
+    let m_toolbar_custom = settings_match(
+        &q,
+        &[
+            tr(&lang, "ToolbarCustomizeTitle"),
+            "搜索栏 快捷按钮 功能按钮 工具栏 自定义 显隐 排序 排列 隐藏 toolbar quick button customize order",
+        ],
+    );
+    let m_cat_custom = settings_match(
+        &q,
+        &[
+            tr(&lang, "CategoryCustomizeTitle"),
+            tr(&lang, "BtnAddCategory"),
+            "分类 按钮 自定义 改名 编辑 添加 新建 显隐 排序 排列 隐藏 category filter customize rename add edit order",
+        ],
+    );
+    let m_link_search = settings_match(
+        &q,
+        &[
+            tr(&lang, "LinkSearchTitle"),
+            tr(&lang, "LinkSearchHint"),
+            "打通 搜索栏 常用 剪贴板 联合 搜索 同步 link search snippets clipboard sync cross",
         ],
     );
     let m_admin = settings_match(
@@ -2939,9 +3401,14 @@ pub fn draw_settings_content(
         || m_sb_height
         || m_hover_preview
         || m_compact_list
+        || m_card_source
+        || m_toolbar_custom
+        || m_cat_custom
         || m_hide_pinned
         || m_show_actions
         || m_auto_focus
+        || m_reset_view
+        || m_link_search
         || m_startup
         || m_reset_size;
     let any_appearance = m_theme || m_font || m_opacity || m_backdrop || m_sound || m_anim;
@@ -2950,6 +3417,7 @@ pub fn draw_settings_content(
         || m_max_hist
         || m_single_click
         || m_file_mode
+        || m_rich_text
         || m_queue
         || m_dblclick
         || m_close_act
@@ -3024,7 +3492,18 @@ pub fn draw_settings_content(
             TextAlign::Left,
             false,
         );
-        y += hint_h + 6.0;
+        y += hint_h + 4.0;
+        draw_toggle_row(
+            c,
+            st,
+            th,
+            RectF::new(scroll_area.x + pad + 10.0, y, (w - 10.0).max(80.0), 26.0),
+            tr(&lang, "MinimalShowSourceIconCheck"),
+            s.minimal_show_source_icon,
+            hover_in,
+            UiAction::ToggleMinimalShowSourceIcon,
+        );
+        y += 30.0;
     }
 
     if m_cursor_style {
@@ -3599,6 +4078,89 @@ pub fn draw_settings_content(
         y += 30.0;
     }
 
+    if m_card_source {
+        let is_icon_src = s.is_card_source_icon_mode();
+        c.draw_text(
+            tr(&lang, "CardSourceDisplayTitle"),
+            RectF::new(scroll_area.x + pad + 2.0, y, w, 16.0),
+            FontRole::Ui105,
+            th.text_secondary,
+            TextAlign::Left,
+            true,
+        );
+        y += 19.0;
+        draw_segmented(
+            c,
+            st,
+            th,
+            RectF::new(scroll_area.x + pad, y, w, 28.0),
+            &[
+                (
+                    tr(&lang, "CardSourceDisplayText"),
+                    !is_icon_src,
+                    UiAction::SetCardSourceDisplayMode("Text"),
+                ),
+                (
+                    tr(&lang, "CardSourceDisplayIcon"),
+                    is_icon_src,
+                    UiAction::SetCardSourceDisplayMode("Icon"),
+                ),
+            ],
+            hover_in,
+        );
+        y += 31.0;
+        let src_hint = tr(&lang, "CardSourceDisplayHint");
+        let src_hint_w = (w - 4.0).max(40.0);
+        let src_hint_h = c
+            .gfx
+            .measure_text_height(src_hint, FontRole::Ui10, src_hint_w)
+            .ceil()
+            .max(16.0);
+        c.draw_text_wrapped(
+            src_hint,
+            RectF::new(scroll_area.x + pad + 2.0, y, src_hint_w, src_hint_h),
+            FontRole::Ui10,
+            th.text_secondary,
+            TextAlign::Left,
+            false,
+        );
+        y += src_hint_h + 8.0;
+    }
+
+    if m_toolbar_custom {
+        y = draw_customizable_list_section(
+            c,
+            st,
+            th,
+            scroll_area.x + pad,
+            y,
+            w,
+            tr(&lang, "ToolbarCustomizeTitle"),
+            tr(&lang, "ToolbarCustomizeHint"),
+            tr(&lang, "BtnResetDefault"),
+            &s.search_toolbar_buttons,
+            ALL_SEARCH_TOOLBAR_BUTTONS,
+            |id| toolbar_button_label(&lang, id).to_string(),
+            UiAction::ToggleSearchToolbarButton,
+            UiAction::MoveSearchToolbarButton,
+            UiAction::ResetSearchToolbarButtons,
+            hover_in,
+        );
+    }
+
+    if m_cat_custom {
+        y = draw_customizable_categories_section(
+            c,
+            st,
+            th,
+            &lang,
+            scroll_area.x + pad,
+            y,
+            w,
+            hover_in,
+        );
+    }
+
     if m_hide_pinned {
         draw_toggle_row(
             c,
@@ -3657,6 +4219,59 @@ pub fn draw_settings_content(
             UiAction::ToggleAutoFocusSearch,
         );
         y += 30.0;
+    }
+
+    if m_reset_view {
+        draw_toggle_row(
+            c,
+            st,
+            th,
+            RectF::new(scroll_area.x + pad, y, w, 28.0),
+            tr(&lang, "ResetViewOnShowCheck"),
+            s.reset_view_on_show,
+            hover_in,
+            UiAction::ToggleResetViewOnShow,
+        );
+        y += 28.0;
+        c.draw_text_wrapped(
+            tr(&lang, "ResetViewOnShowHint"),
+            RectF::new(scroll_area.x + pad + 4.0, y, (w - 8.0).max(40.0), 30.0),
+            FontRole::Ui10,
+            th.text_secondary,
+            TextAlign::Left,
+            false,
+        );
+        y += 34.0;
+    }
+
+    if m_link_search {
+        draw_toggle_row(
+            c,
+            st,
+            th,
+            RectF::new(scroll_area.x + pad, y, w, 28.0),
+            tr(&lang, "LinkSearchTitle"),
+            s.link_clipboard_and_snippets_search,
+            hover_in,
+            UiAction::ToggleLinkClipboardSnippetsSearch,
+        );
+        y += 28.0;
+        let ls_hint = tr(&lang, "LinkSearchHint");
+        let ls_w = (w - 8.0).max(40.0);
+        let ls_h = c
+            .gfx
+            .measure_text_height(ls_hint, FontRole::Ui10, ls_w)
+            .ceil()
+            .max(16.0);
+        c.draw_text_wrapped(
+            ls_hint,
+            RectF::new(scroll_area.x + pad + 4.0, y, ls_w, ls_h),
+            FontRole::Ui10,
+            th.text_secondary,
+            TextAlign::Left,
+            false,
+        );
+        y += ls_h + 8.0;
     }
 
     if m_startup {
@@ -4495,6 +5110,125 @@ pub fn draw_settings_content(
         y += 22.0;
     }
 
+    if m_rich_text {
+        c.fill_rect(RectF::new(scroll_area.x + pad, y, w, 1.0), th.border);
+        y += 10.0;
+        c.draw_text(
+            tr(&lang, "RichSettingsTitle"),
+            RectF::new(scroll_area.x + pad + 2.0, y, w, 18.0),
+            FontRole::Ui115Med,
+            th.accent,
+            TextAlign::Left,
+            true,
+        );
+        y += 22.0;
+        draw_toggle_row(
+            c,
+            st,
+            th,
+            RectF::new(scroll_area.x + pad, y, w, 28.0),
+            tr(&lang, "PreserveRichTextCheck"),
+            s.preserve_rich_text,
+            hover_in,
+            UiAction::TogglePreserveRichText,
+        );
+        y += 28.0;
+        c.draw_text_wrapped(
+            tr(&lang, "PreserveRichTextHint"),
+            RectF::new(scroll_area.x + pad + 4.0, y, (w - 8.0).max(40.0), 30.0),
+            FontRole::Ui10,
+            th.text_secondary,
+            TextAlign::Left,
+            false,
+        );
+        y += 32.0;
+
+        c.draw_text(
+            tr(&lang, "RichDefaultModeLabel"),
+            RectF::new(scroll_area.x + pad + 2.0, y, w, 16.0),
+            FontRole::Ui10,
+            th.text_secondary,
+            TextAlign::Left,
+            true,
+        );
+        y += 18.0;
+        let cur_rm = s.effective_default_rich_output_mode();
+        draw_segmented(
+            c,
+            st,
+            th,
+            RectF::new(scroll_area.x + pad, y, w, 26.0),
+            &[
+                (
+                    tr(&lang, "RichModeRich"),
+                    cur_rm == RichOutputMode::Rich,
+                    UiAction::SetDefaultRichOutputMode("Rich"),
+                ),
+                (
+                    tr(&lang, "RichModePlain"),
+                    cur_rm == RichOutputMode::Plain,
+                    UiAction::SetDefaultRichOutputMode("Plain"),
+                ),
+            ],
+            hover_in,
+        );
+        y += 32.0;
+
+        c.draw_text(
+            tr(&lang, "RichMaxSizeLabel"),
+            RectF::new(scroll_area.x + pad + 2.0, y, w, 16.0),
+            FontRole::Ui10,
+            th.text_secondary,
+            TextAlign::Left,
+            true,
+        );
+        y += 18.0;
+        let cur_mb = s.rich_text_max_item_mb.clamp(1, 16);
+        draw_segmented(
+            c,
+            st,
+            th,
+            RectF::new(scroll_area.x + pad, y, w, 26.0),
+            &[
+                ("1 MB", cur_mb == 1, UiAction::SetRichMaxItemMb(1)),
+                ("4 MB", cur_mb == 4, UiAction::SetRichMaxItemMb(4)),
+                ("8 MB", cur_mb == 8, UiAction::SetRichMaxItemMb(8)),
+                ("16 MB", cur_mb == 16, UiAction::SetRichMaxItemMb(16)),
+            ],
+            hover_in,
+        );
+        y += 32.0;
+
+        c.draw_text(
+            tr(&lang, "RichMaxItemsLabel"),
+            RectF::new(scroll_area.x + pad + 2.0, y, w, 16.0),
+            FontRole::Ui10,
+            th.text_secondary,
+            TextAlign::Left,
+            true,
+        );
+        y += 18.0;
+        let cur_r_items = s.effective_rich_text_max_items();
+        draw_segmented(
+            c,
+            st,
+            th,
+            RectF::new(scroll_area.x + pad, y, w, 26.0),
+            &[
+                ("200", cur_r_items == 200, UiAction::SetRichMaxItems(200)),
+                ("500", cur_r_items == 500, UiAction::SetRichMaxItems(500)),
+                ("1000", cur_r_items == 1000, UiAction::SetRichMaxItems(1000)),
+                (
+                    tr(&lang, "RichMaxItemsUnlimited"),
+                    cur_r_items == 0,
+                    UiAction::SetRichMaxItems(0),
+                ),
+            ],
+            hover_in,
+        );
+        y += 32.0;
+    }
+
     if m_queue {
         c.fill_rect(RectF::new(scroll_area.x + pad, y, w, 1.0), th.border);
         y += 10.0;
@@ -4867,9 +5601,9 @@ pub fn draw_settings_content(
         );
         y += 34.0;
 
-        // Local Disk Usage breakdown card + 1-click expired image cache cleaner
+        // Local Disk Usage breakdown card + 1-click expired image / rich cache cleaner
         let usage = st.storage_usage;
-        let card_r = RectF::new(scroll_area.x + pad, y, w, 74.0);
+        let card_r = RectF::new(scroll_area.x + pad, y, w, 92.0);
         c.fill_rounded(card_r, 8.0, th.card_bg);
         c.stroke_rounded(card_r.inset(0.5), 7.5, 1.0, th.border);
 
@@ -4902,12 +5636,28 @@ pub fn draw_settings_content(
             TextAlign::Left,
             true,
         );
-        let btn_gap = 6.0;
-        let btn_iw = card_r.w - 20.0;
-        let cln_w = ((btn_iw - btn_gap) * 0.56).round();
-        let vac_w = (btn_iw - btn_gap - cln_w).max(64.0);
-        let cln_r = RectF::new(card_r.x + 10.0, card_r.y + 44.0, cln_w, 22.0);
-        let vac_r = RectF::new(cln_r.x + cln_w + btn_gap, card_r.y + 44.0, vac_w, 22.0);
+        let rich_detail = tr_fmt2(
+            &lang,
+            "StorageRichUsageFmt",
+            usage.rich_item_count,
+            format_file_size(usage.rich_bytes),
+        );
+        c.draw_text(
+            &rich_detail,
+            RectF::new(card_r.x + 10.0, card_r.y + 42.0, card_r.w - 20.0, 15.0),
+            FontRole::Ui10,
+            th.text_secondary,
+            TextAlign::Left,
+            true,
+        );
+        let btn_gap = 5.0;
+        let btn_iw = (card_r.w - 20.0).max(90.0);
+        let cln_w = ((btn_iw - btn_gap * 2.0) * 0.36).floor().max(26.0);
+        let rch_w = ((btn_iw - btn_gap * 2.0) * 0.36).floor().max(26.0);
+        let vac_w = (btn_iw - btn_gap * 2.0 - cln_w - rch_w).max(26.0);
+        let cln_r = RectF::new(card_r.x + 10.0, card_r.y + 62.0, cln_w, 22.0);
+        let rch_r = RectF::new(cln_r.x + cln_w + btn_gap, card_r.y + 62.0, rch_w, 22.0);
+        let vac_r = RectF::new(rch_r.x + rch_w + btn_gap, card_r.y + 62.0, vac_w, 22.0);
         draw_pill_btn(
             c,
             st,
@@ -4924,6 +5674,18 @@ pub fn draw_settings_content(
             c,
             st,
             th,
+            rch_r,
+            tr(&lang, "BtnCleanRichCache"),
+            false,
+            false,
+            false,
+            hover_in.map(|(x, y)| rch_r.contains(x, y)).unwrap_or(false),
+            UiAction::CleanRichCacheNow,
+        );
+        draw_pill_btn(
+            c,
+            st,
+            th,
             vac_r,
             tr(&lang, "BtnVacuumDb"),
             false,
@@ -4932,7 +5694,7 @@ pub fn draw_settings_content(
             hover_in.map(|(x, y)| vac_r.contains(x, y)).unwrap_or(false),
             UiAction::VacuumDatabaseNow,
         );
-        y += 82.0;
+        y += 100.0;
     }
 
     // 5. Tools: OCR Backfill, Backup Export/Import, Stats, Clear & Exit
@@ -4986,6 +5748,55 @@ pub fn draw_settings_content(
             UiAction::ImportBackup,
         );
         y += 34.0;
+
+        // Full Data Archive (.zip): SQLite snapshot + all images + rich formats + readable CSV/JSON
+        let exp_data_r = RectF::new(scroll_area.x + pad, y, half, 28.0);
+        let imp_data_r = RectF::new(scroll_area.x + pad + half + 8.0, y, half, 28.0);
+        let exp_data_lbl = if st.full_data_busy {
+            tr(&lang, "BtnFullDataWorking")
+        } else {
+            tr(&lang, "BtnExportFullData")
+        };
+        draw_pill_btn(
+            c,
+            st,
+            th,
+            exp_data_r,
+            exp_data_lbl,
+            st.full_data_busy,
+            !st.full_data_busy,
+            false,
+            hover_in.map(|(x, y)| exp_data_r.contains(x, y)).unwrap_or(false),
+            UiAction::ExportFullData,
+        );
+        draw_pill_btn(
+            c,
+            st,
+            th,
+            imp_data_r,
+            tr(&lang, "BtnImportFullData"),
+            false,
+            false,
+            false,
+            hover_in.map(|(x, y)| imp_data_r.contains(x, y)).unwrap_or(false),
+            UiAction::ImportFullData,
+        );
+        y += 31.0;
+        let fd_hint = tr(&lang, "FullDataBackupHint");
+        let fd_h = c
+            .gfx
+            .measure_text_height(fd_hint, FontRole::Ui10, w.max(60.0))
+            .ceil()
+            .max(16.0);
+        c.draw_text_wrapped(
+            fd_hint,
+            RectF::new(scroll_area.x + pad, y, w, fd_h),
+            FontRole::Ui10,
+            th.text_secondary,
+            TextAlign::Left,
+            false,
+        );
+        y += fd_h + 8.0;
 
         let ditto_r = RectF::new(scroll_area.x + pad, y, w, 28.0);
         let ditto_lbl = if st.ditto_import_busy {
@@ -5059,7 +5870,7 @@ pub fn draw_settings_content(
             true,
         );
 
-        let ver_title = format!("CopyBox v{}", copybox_core::APP_VERSION);
+        let ver_title = format!("CopyBox v{}", copybox_core::APP_DISPLAY_VERSION);
         c.draw_text(
             &ver_title,
             RectF::new(card_r.x + 10.0, card_r.y + 7.0, (badge_r.x - card_r.x - 16.0).max(80.0), 20.0),
@@ -5207,6 +6018,616 @@ pub fn draw_settings_content(
         hover_pt,
         sb_reserve,
     );
+    draw_scroll_to_top_btn(
+        c,
+        st,
+        th,
+        ScrollbarTarget::Settings,
+        scroll_area,
+        sb_scroll,
+        sb_max,
+        hover_pt,
+        sb_reserve,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_customizable_list_section<FLabel, FToggle, FMove>(
+    c: &Canvas<'_>,
+    st: &mut AppState,
+    th: &ThemeRuntime,
+    x: f32,
+    mut y: f32,
+    w: f32,
+    title: &str,
+    hint: &str,
+    reset_lbl: &str,
+    enabled_order: &[String],
+    all_ids: &[&'static str],
+    label_of: FLabel,
+    make_toggle: FToggle,
+    make_move: FMove,
+    reset_action: UiAction,
+    hover_in: Option<(f32, f32)>,
+) -> f32
+where
+    FLabel: Fn(&str) -> String,
+    FToggle: Fn(&'static str) -> UiAction,
+    FMove: Fn(&'static str, isize) -> UiAction,
+{
+    let rst_w = (c.gfx.measure_text_width(reset_lbl, FontRole::Ui115) + 18.0).clamp(58.0, 92.0);
+    let rst_r = RectF::new(x + w - rst_w, y, rst_w, 22.0);
+    c.draw_text(
+        title,
+        RectF::new(x, y, (w - rst_w - 6.0).max(60.0), 22.0),
+        FontRole::Ui105,
+        th.text_secondary,
+        TextAlign::Left,
+        true,
+    );
+    draw_pill_btn(
+        c,
+        st,
+        th,
+        rst_r,
+        reset_lbl,
+        false,
+        false,
+        false,
+        hover_in.map(|(hx, hy)| rst_r.contains(hx, hy)).unwrap_or(false),
+        reset_action,
+    );
+    y += 24.0;
+    if !hint.is_empty() {
+        let hw = (w - 2.0).max(40.0);
+        let hh = c
+            .gfx
+            .measure_text_height(hint, FontRole::Ui10, hw)
+            .ceil()
+            .max(14.0);
+        c.draw_text_wrapped(
+            hint,
+            RectF::new(x + 1.0, y, hw, hh),
+            FontRole::Ui10,
+            th.text_secondary,
+            TextAlign::Left,
+            false,
+        );
+        y += hh + 5.0;
+    } else {
+        y += 2.0;
+    }
+
+    let mut enabled_items: Vec<(&'static str, usize)> = Vec::with_capacity(enabled_order.len());
+    for (pos, eid) in enabled_order.iter().enumerate() {
+        if let Some(&canon) = all_ids.iter().find(|&&a| a == eid.as_str()) {
+            enabled_items.push((canon, pos));
+        }
+    }
+    let mut disabled_items: Vec<&'static str> = Vec::with_capacity(all_ids.len());
+    for &id in all_ids {
+        if !enabled_items.iter().any(|(c_id, _)| *c_id == id) {
+            disabled_items.push(id);
+        }
+    }
+
+    // Enabled items: full-width sortable rows (check + label + ↑/↓ reorder)
+    let enabled_len = enabled_items.len();
+    for (id, pos) in enabled_items {
+        let row_r = RectF::new(x, y, w, 23.0);
+        let row_h = hover_in.map(|(hx, hy)| row_r.contains(hx, hy)).unwrap_or(false);
+        c.fill_rounded(
+            row_r,
+            6.0,
+            if row_h { th.card_hover } else { th.card_bg },
+        );
+        c.stroke_rounded(row_r.inset(0.5), 5.5, 1.0, th.border);
+
+        let btn_area_w = if enabled_len > 1 { 46.0 } else { 6.0 };
+        let toggle_r = RectF::new(row_r.x, row_r.y, (row_r.w - btn_area_w).max(40.0), row_r.h);
+
+        let cb_r = RectF::new(row_r.x + 8.0, row_r.y + 4.5, 14.0, 14.0);
+        c.fill_rounded(cb_r, 3.5, th.accent);
+        draw_icon(c, IconKind::Check, cb_r.inset(2.0), Rgba::new(255, 255, 255, 255));
+
+        let lbl = label_of(id);
+        c.draw_text(
+            &lbl,
+            RectF::new(
+                cb_r.x + cb_r.w + 7.0,
+                row_r.y,
+                (toggle_r.x + toggle_r.w - (cb_r.x + cb_r.w + 9.0)).max(32.0),
+                row_r.h,
+            ),
+            FontRole::Ui105,
+            th.text_primary,
+            TextAlign::Left,
+            true,
+        );
+        st.push_hit(toggle_r, make_toggle(id), true);
+
+        if enabled_len > 1 {
+            let down_r = RectF::new(row_r.x + row_r.w - 22.0, row_r.y + 1.5, 19.0, 20.0);
+            let up_r = RectF::new(down_r.x - 21.0, row_r.y + 1.5, 19.0, 20.0);
+            if pos > 0 {
+                let uh = hover_in.map(|(hx, hy)| up_r.contains(hx, hy)).unwrap_or(false);
+                draw_icon_btn(c, st, th, up_r, IconKind::ArrowUp, false, false, uh, make_move(id, -1));
+            }
+            if pos + 1 < enabled_len {
+                let dh = hover_in.map(|(hx, hy)| down_r.contains(hx, hy)).unwrap_or(false);
+                draw_icon_btn(
+                    c,
+                    st,
+                    th,
+                    down_r,
+                    IconKind::ArrowDown,
+                    false,
+                    false,
+                    dh,
+                    make_move(id, 1),
+                );
+            }
+        }
+        y += 25.0;
+    }
+
+    // Disabled candidate items: ultra-compact 2-column grid (saves ~50% vertical space & easy to scan!)
+    if !disabled_items.is_empty() {
+        let cols = if w >= 240.0 { 2 } else { 1 };
+        let col_gap = 5.0;
+        let cell_w = if cols == 2 {
+            ((w - col_gap) * 0.5).max(80.0)
+        } else {
+            w
+        };
+        let cell_h = 22.0;
+        for chunk in disabled_items.chunks(cols) {
+            for (ci, &id) in chunk.iter().enumerate() {
+                let cx = x + ci as f32 * (cell_w + col_gap);
+                let cell_r = RectF::new(cx, y, cell_w, cell_h);
+                let ch = hover_in.map(|(hx, hy)| cell_r.contains(hx, hy)).unwrap_or(false);
+                c.fill_rounded(
+                    cell_r,
+                    5.5,
+                    if ch {
+                        th.card_hover
+                    } else {
+                        th.input_bg
+                            .with_alpha_override(if th.spec.is_light { 165 } else { 150 })
+                    },
+                );
+                c.stroke_rounded(
+                    cell_r.inset(0.5),
+                    5.0,
+                    1.0,
+                    if ch {
+                        th.accent.with_alpha_override(140)
+                    } else {
+                        th.border.with_alpha_override(115)
+                    },
+                );
+                let cb_r = RectF::new(cell_r.x + 6.0, cell_r.y + 4.5, 13.0, 13.0);
+                c.stroke_rounded(cb_r.inset(0.5), 3.0, 1.0, th.text_secondary);
+                let lbl = label_of(id);
+                c.draw_text(
+                    &lbl,
+                    RectF::new(
+                        cb_r.x + cb_r.w + 5.0,
+                        cell_r.y,
+                        (cell_r.w - 26.0).max(24.0),
+                        cell_r.h,
+                    ),
+                    FontRole::Ui10,
+                    if ch {
+                        th.text_primary
+                    } else {
+                        th.text_secondary
+                    },
+                    TextAlign::Left,
+                    true,
+                );
+                st.push_hit(cell_r, make_toggle(id), true);
+            }
+            y += cell_h + 3.0;
+        }
+    }
+    y + 6.0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_customizable_categories_section(
+    c: &Canvas<'_>,
+    st: &mut AppState,
+    th: &ThemeRuntime,
+    lang: &str,
+    x: f32,
+    mut y: f32,
+    w: f32,
+    hover_in: Option<(f32, f32)>,
+) -> f32 {
+    let title = tr(lang, "CategoryCustomizeTitle");
+    let hint = tr(lang, "CategoryCustomizeHint");
+    let add_lbl = tr(lang, "BtnAddCategory");
+    let reset_lbl = tr(lang, "BtnResetDefault");
+
+    let rst_w = (c.gfx.measure_text_width(reset_lbl, FontRole::Ui115) + 16.0).clamp(56.0, 88.0);
+    let add_w = (c.gfx.measure_text_width(add_lbl, FontRole::Ui115) + 16.0).clamp(50.0, 76.0);
+    let btns_total_w = add_w + 5.0 + rst_w;
+    let title_avail = w - btns_total_w - 6.0;
+    let (add_r, rst_r) = if title_avail >= 64.0 {
+        c.draw_text(
+            title,
+            RectF::new(x, y, title_avail, 22.0),
+            FontRole::Ui105,
+            th.text_secondary,
+            TextAlign::Left,
+            true,
+        );
+        let rr = RectF::new(x + w - rst_w, y, rst_w, 22.0);
+        let ar = RectF::new(rr.x - 5.0 - add_w, y, add_w, 22.0);
+        (ar, rr)
+    } else {
+        // Ultra-narrow panel: stack title above action pills so title never overlaps `+ 添加`
+        c.draw_text(
+            title,
+            RectF::new(x, y, w, 18.0),
+            FontRole::Ui105,
+            th.text_secondary,
+            TextAlign::Left,
+            true,
+        );
+        y += 20.0;
+        let rr = RectF::new(x + w - rst_w, y, rst_w, 22.0);
+        let ar = RectF::new((rr.x - 5.0 - add_w).max(x), y, add_w, 22.0);
+        (ar, rr)
+    };
+    draw_pill_btn(
+        c,
+        st,
+        th,
+        add_r,
+        add_lbl,
+        false,
+        true,
+        false,
+        hover_in.map(|(hx, hy)| add_r.contains(hx, hy)).unwrap_or(false),
+        UiAction::OpenAddCategoryOverlay,
+    );
+    draw_pill_btn(
+        c,
+        st,
+        th,
+        rst_r,
+        reset_lbl,
+        false,
+        false,
+        false,
+        hover_in.map(|(hx, hy)| rst_r.contains(hx, hy)).unwrap_or(false),
+        UiAction::ResetVisibleCategories,
+    );
+    y += 24.0;
+
+    let hw = (w - 2.0).max(40.0);
+    let hh = c
+        .gfx
+        .measure_text_height(hint, FontRole::Ui10, hw)
+        .ceil()
+        .max(14.0);
+    c.draw_text_wrapped(
+        hint,
+        RectF::new(x + 1.0, y, hw, hh),
+        FontRole::Ui10,
+        th.text_secondary,
+        TextAlign::Left,
+        false,
+    );
+    y += hh + 5.0;
+
+    // Row 0: Pinned "All" category (always visible, user can click ✎ to customize its display label!)
+    {
+        let all_lbl = st
+            .settings_mgr
+            .settings
+            .resolve_category_label(lang, "all")
+            .unwrap_or_else(|| tr(lang, "SidebarFilterAll").to_string());
+        let row_r = RectF::new(x, y, w, 24.0);
+        c.fill_rounded(row_r, 6.0, th.card_bg);
+        c.stroke_rounded(row_r.inset(0.5), 5.5, 1.0, th.border);
+
+        let cb_r = RectF::new(row_r.x + 8.0, row_r.y + 5.0, 14.0, 14.0);
+        c.fill_rounded(cb_r, 3.5, th.accent.with_alpha_override(160));
+        draw_icon(c, IconKind::Check, cb_r.inset(2.0), Rgba::new(255, 255, 255, 255));
+
+        let edit_r = RectF::new(row_r.x + row_r.w - 22.0, row_r.y + 2.0, 19.0, 20.0);
+        let eh = hover_in.map(|(hx, hy)| edit_r.contains(hx, hy)).unwrap_or(false);
+        draw_icon_btn(
+            c,
+            st,
+            th,
+            edit_r,
+            IconKind::Edit,
+            false,
+            false,
+            eh,
+            UiAction::OpenEditCategoryOverlay("all".to_string()),
+        );
+
+        let badge = tr(lang, "CatPinnedBadge");
+        let bw = (c.gfx.measure_text_width(badge, FontRole::Ui10) + 10.0).clamp(32.0, 52.0);
+        let br = RectF::new(edit_r.x - 4.0 - bw, row_r.y + 4.0, bw, 16.0);
+        c.fill_rounded(br, 4.0, th.accent_soft);
+        c.draw_text(badge, br, FontRole::Ui10, th.accent, TextAlign::Center, true);
+
+        c.draw_text(
+            &all_lbl,
+            RectF::new(
+                cb_r.x + cb_r.w + 7.0,
+                row_r.y,
+                (br.x - (cb_r.x + cb_r.w + 11.0)).max(30.0),
+                row_r.h,
+            ),
+            FontRole::Ui105,
+            th.text_primary,
+            TextAlign::Left,
+            true,
+        );
+        y += 27.0;
+    }
+
+    // Build unified ordered list: enabled categories in active order first, then disabled built-ins & custom ones
+    let enabled_order = st.settings_mgr.settings.visible_categories.clone();
+    let custom_cats = st.settings_mgr.settings.custom_categories.clone();
+    let mut rows: Vec<(String, String, Option<String>, bool, bool, usize)> = Vec::new();
+
+    let build_meta = |id: &str| -> Option<(String, Option<String>, bool)> {
+        let lbl = st.settings_mgr.settings.resolve_category_label(lang, id)?;
+        if let Some(cc) = st.settings_mgr.settings.find_custom_category(id) {
+            let mut parts: Vec<String> = Vec::new();
+            if cc.normalized_base_type() != "all" {
+                if let Some(bt_lbl) = st
+                    .settings_mgr
+                    .settings
+                    .resolve_category_label(lang, cc.normalized_base_type())
+                {
+                    parts.push(bt_lbl);
+                }
+            }
+            if !cc.match_apps.trim().is_empty() {
+                parts.push(cc.match_apps.trim().to_string());
+            }
+            if !cc.match_keywords.trim().is_empty() {
+                parts.push(cc.match_keywords.trim().to_string());
+            }
+            if !cc.match_tag.trim().is_empty() {
+                parts.push(format!("#{}", cc.match_tag.trim()));
+            }
+            let sub = if parts.is_empty() {
+                None
+            } else {
+                Some(parts.join(" · "))
+            };
+            Some((lbl, sub, true))
+        } else {
+            Some((lbl, None, false))
+        }
+    };
+
+    for (pos, eid) in enabled_order.iter().enumerate() {
+        if let Some((lbl, sub, is_custom)) = build_meta(eid) {
+            rows.push((eid.clone(), lbl, sub, is_custom, true, pos));
+        }
+    }
+    for &bid in ALL_CUSTOMIZABLE_CATEGORIES {
+        if !rows.iter().any(|r| r.0 == bid) {
+            if let Some((lbl, sub, is_custom)) = build_meta(bid) {
+                rows.push((bid.to_string(), lbl, sub, is_custom, false, usize::MAX));
+            }
+        }
+    }
+    for cc in &custom_cats {
+        let key = cc.category_key();
+        if !rows.iter().any(|r| r.0 == key) {
+            if let Some((lbl, sub, is_custom)) = build_meta(&key) {
+                rows.push((key, lbl, sub, is_custom, false, usize::MAX));
+            }
+        }
+    }
+
+    let enabled_len = enabled_order.len();
+    let mini_lbl = tr(lang, "CatMinimalBadge");
+    let mini_w = (c.gfx.measure_text_width(mini_lbl, FontRole::Ui10) + 10.0).clamp(28.0, 42.0);
+    for (id, lbl, sub, is_custom, is_on, pos) in rows {
+        // Compute trailing controls width up-front; stack onto a crisp 2nd sub-row on very narrow
+        // panes (e.g. 300px Minimal @ 125-140% UI scale) so text NEVER collides with the `极简` pill!
+        let mut ctrl_w = 3.0 + 19.0 + 3.0 + mini_w;
+        if is_custom {
+            ctrl_w += 21.0;
+        }
+        if is_on && enabled_len > 1 {
+            ctrl_w += 42.0;
+        }
+        let two_row = (w - ctrl_w - 34.0) < 76.0;
+        let row_h = if two_row { 44.0 } else { 24.0 };
+        let row_r = RectF::new(x, y, w, row_h);
+        let row_h_hov = hover_in.map(|(hx, hy)| row_r.contains(hx, hy)).unwrap_or(false);
+        c.fill_rounded(
+            row_r,
+            6.0,
+            if row_h_hov {
+                th.card_hover
+            } else if is_on {
+                th.card_bg
+            } else {
+                th.input_bg
+                    .with_alpha_override(if th.spec.is_light { 165 } else { 150 })
+            },
+        );
+        c.stroke_rounded(
+            row_r.inset(0.5),
+            5.5,
+            1.0,
+            if is_on {
+                th.border
+            } else {
+                th.border.with_alpha_override(115)
+            },
+        );
+
+        let top_band_h = 22.0;
+        let cb_y = if two_row { row_r.y + 4.0 } else { row_r.y + 5.0 };
+        let cb_r = RectF::new(row_r.x + 8.0, cb_y, 14.0, 14.0);
+        if is_on {
+            c.fill_rounded(cb_r, 3.5, th.accent);
+            draw_icon(c, IconKind::Check, cb_r.inset(2.0), Rgba::new(255, 255, 255, 255));
+        } else {
+            c.stroke_rounded(cb_r.inset(0.5), 3.0, 1.0, th.text_secondary);
+        }
+
+        let toggle_r = if two_row {
+            RectF::new(row_r.x, row_r.y, row_r.w, top_band_h)
+        } else {
+            RectF::new(row_r.x, row_r.y, (row_r.w - ctrl_w - 4.0).max(24.0), row_r.h)
+        };
+        let display_txt = if let Some(rule_sub) = sub {
+            format!("{lbl}  ·  {rule_sub}")
+        } else {
+            lbl
+        };
+        let txt_x = cb_r.x + cb_r.w + 7.0;
+        let txt_w = (toggle_r.x + toggle_r.w - txt_x - 4.0).max(0.0);
+        if txt_w > 4.0 {
+            c.draw_text(
+                &display_txt,
+                RectF::new(txt_x, row_r.y, txt_w, if two_row { top_band_h } else { row_r.h }),
+                FontRole::Ui105,
+                if is_on {
+                    th.text_primary
+                } else {
+                    th.text_secondary
+                },
+                TextAlign::Left,
+                true,
+            );
+        }
+        // Push row-toggle hit zone FIRST so right-aligned controls pushed afterwards ALWAYS win hit_test!
+        st.push_hit(toggle_r, UiAction::ToggleVisibleCategory(id.clone()), true);
+
+        // Right-side controls from right to left: [× Delete (custom only)] [↓] [↑] [✎ Edit] [极简]
+        let ctrl_y = if two_row { row_r.y + 22.0 } else { row_r.y + 2.0 };
+        let mut rx = row_r.x + row_r.w - 3.0;
+        if is_custom {
+            rx -= 19.0;
+            let del_r = RectF::new(rx, ctrl_y, 19.0, 20.0);
+            let dh = hover_in.map(|(hx, hy)| del_r.contains(hx, hy)).unwrap_or(false);
+            draw_icon_btn(
+                c,
+                st,
+                th,
+                del_r,
+                IconKind::Trash,
+                false,
+                true,
+                dh,
+                UiAction::DeleteCustomCategory(id.clone()),
+            );
+            rx -= 2.0;
+        }
+        if is_on && enabled_len > 1 {
+            rx -= 19.0;
+            let down_r = RectF::new(rx, ctrl_y, 19.0, 20.0);
+            if pos + 1 < enabled_len {
+                let dh = hover_in.map(|(hx, hy)| down_r.contains(hx, hy)).unwrap_or(false);
+                draw_icon_btn(
+                    c,
+                    st,
+                    th,
+                    down_r,
+                    IconKind::ArrowDown,
+                    false,
+                    false,
+                    dh,
+                    UiAction::MoveVisibleCategory(id.clone(), 1),
+                );
+            }
+            rx -= 21.0;
+            let up_r = RectF::new(rx, ctrl_y, 19.0, 20.0);
+            if pos > 0 {
+                let uh = hover_in.map(|(hx, hy)| up_r.contains(hx, hy)).unwrap_or(false);
+                draw_icon_btn(
+                    c,
+                    st,
+                    th,
+                    up_r,
+                    IconKind::ArrowUp,
+                    false,
+                    false,
+                    uh,
+                    UiAction::MoveVisibleCategory(id.clone(), -1),
+                );
+            }
+            rx -= 2.0;
+        }
+        rx -= 19.0;
+        let edit_r = RectF::new(rx, ctrl_y, 19.0, 20.0);
+        let eh = hover_in.map(|(hx, hy)| edit_r.contains(hx, hy)).unwrap_or(false);
+        draw_icon_btn(
+            c,
+            st,
+            th,
+            edit_r,
+            IconKind::Edit,
+            false,
+            false,
+            eh,
+            UiAction::OpenEditCategoryOverlay(id.clone()),
+        );
+
+        rx -= 3.0 + mini_w;
+        let mini_r = RectF::new(rx, ctrl_y + 1.0, mini_w, 18.0);
+        let mini_on = st.settings_mgr.settings.is_minimal_rail_category(&id);
+        let mini_h = hover_in.map(|(hx, hy)| mini_r.contains(hx, hy)).unwrap_or(false);
+        c.fill_rounded(
+            mini_r,
+            4.5,
+            if mini_on {
+                th.accent_soft
+            } else if mini_h {
+                th.card_hover
+            } else {
+                Rgba::new(0, 0, 0, 0)
+            },
+        );
+        c.stroke_rounded(
+            mini_r.inset(0.5),
+            4.0,
+            1.0,
+            if mini_on {
+                th.accent.with_alpha_override(190)
+            } else if mini_h {
+                th.border
+            } else {
+                th.border.with_alpha_override(125)
+            },
+        );
+        c.draw_text(
+            mini_lbl,
+            mini_r,
+            FontRole::Ui10,
+            if mini_on {
+                th.accent
+            } else if mini_h {
+                th.text_primary
+            } else {
+                th.text_secondary
+            },
+            TextAlign::Center,
+            true,
+        );
+        st.push_hit(mini_r, UiAction::ToggleMinimalRailCategory(id), true);
+
+        y += row_h + 3.0;
+    }
+    y + 6.0
 }
 
 /// Shared All-Features Keyboard Shortcuts customizer used by both Sidebar and Centered drawer.
@@ -6892,6 +8313,273 @@ pub fn draw_active_overlay(
                 );
             }
         }
+        ActiveOverlay::ConfirmDelete => {
+            let Some(pending) = st.pending_delete_confirm.clone() else {
+                return;
+            };
+            let has_preview = matches!(
+                pending,
+                PendingDeleteConfirm::PinnedCard { .. } | PendingDeleteConfirm::Snippet { .. }
+            );
+            let is_mixed_batch = matches!(
+                &pending,
+                PendingDeleteConfirm::BatchCards { unpinned_ids, .. } if !unpinned_ids.is_empty()
+            );
+            let mw = clamp_modal(bounds.w, 24.0, 276.0, 412.0);
+            let pad = if mw < 240.0 { 12.0 } else { 16.0 };
+            let iw = (mw - pad * 2.0).max(100.0);
+            let stack_3btn = is_mixed_batch && iw < 252.0;
+            let base_mh: f32 = if has_preview {
+                196.0
+            } else if stack_3btn {
+                204.0
+            } else {
+                170.0
+            };
+            let mh = base_mh.min((bounds.h - 10.0).max(148.0));
+            let mr = RectF::new(
+                bounds.x + (bounds.w - mw) * 0.5,
+                bounds.y + (bounds.h - mh) * 0.5,
+                mw,
+                mh,
+            );
+            c.fill_rounded(mr, 12.0, th.spec.surface.with_alpha(252));
+            c.stroke_rounded(mr.inset(0.5), 12.0, 1.0, th.danger.with_alpha_override(155));
+            st.push_hit(mr, UiAction::FocusField(FocusedField::None), false);
+
+            draw_icon(
+                c,
+                IconKind::Shield,
+                RectF::new(mr.x + pad, mr.y + 15.0, 16.0, 16.0),
+                th.danger,
+            );
+            let (title, msg, preview_opt): (&str, String, Option<String>) = match &pending {
+                PendingDeleteConfirm::PinnedCard { preview, .. } => (
+                    tr(&lang, "ConfirmDelPinnedTitle"),
+                    tr(&lang, "ConfirmDelPinnedMsg").to_string(),
+                    Some(preview.clone()),
+                ),
+                PendingDeleteConfirm::Snippet { title, .. } => (
+                    tr(&lang, "ConfirmDelSnippetTitle"),
+                    tr(&lang, "ConfirmDelSnippetMsg").to_string(),
+                    Some(title.clone()),
+                ),
+                PendingDeleteConfirm::BatchCards {
+                    all_ids,
+                    unpinned_ids,
+                    pinned_count,
+                } => {
+                    let body = if unpinned_ids.is_empty() {
+                        tr_fmt1(&lang, "ConfirmDelBatchAllPinnedMsg", all_ids.len())
+                    } else {
+                        tr_fmt2(
+                            &lang,
+                            "ConfirmDelBatchMixedMsg",
+                            all_ids.len(),
+                            *pinned_count,
+                        )
+                    };
+                    (tr(&lang, "ConfirmDelBatchTitle"), body, None)
+                }
+            };
+            c.draw_text(
+                title,
+                RectF::new(mr.x + pad + 22.0, mr.y + 12.0, (iw - 24.0).max(40.0), 22.0),
+                FontRole::Title13Semi,
+                th.text_primary,
+                TextAlign::Left,
+                true,
+            );
+            c.draw_text_wrapped(
+                &msg,
+                RectF::new(mr.x + pad, mr.y + 42.0, iw, if has_preview { 44.0 } else { 64.0 }),
+                FontRole::Ui115,
+                th.text_secondary,
+                TextAlign::Left,
+                false,
+            );
+
+            if let Some(prev) = preview_opt {
+                let pr = RectF::new(mr.x + pad, mr.y + 92.0, iw, 34.0);
+                c.fill_rounded(pr, 7.0, th.input_bg);
+                c.stroke_rounded(pr.inset(0.5), 7.0, 1.0, th.border);
+                c.draw_text(
+                    &prev,
+                    RectF::new(pr.x + 10.0, pr.y, (pr.w - 20.0).max(20.0), pr.h),
+                    FontRole::Ui115Med,
+                    th.text_primary,
+                    TextAlign::Left,
+                    true,
+                );
+            }
+
+            let by = mr.y + mh - 40.0;
+            let bh = 28.0;
+            match &pending {
+                PendingDeleteConfirm::BatchCards {
+                    all_ids,
+                    unpinned_ids,
+                    ..
+                } if !unpinned_ids.is_empty() => {
+                    let unpin_lbl =
+                        tr_fmt1(&lang, "BtnDeleteUnpinnedOnly", unpinned_ids.len());
+                    let all_lbl =
+                        tr_fmt1(&lang, "BtnDeleteIncludePinned", all_ids.len());
+                    let cancel_lbl = tr(&lang, "BtnCancel");
+                    if stack_3btn {
+                        // Narrow/scaled window: 2-row layout guarantees zero overlap between Cancel & Danger!
+                        let row1_y = by - bh - 6.0;
+                        let unpin_r = RectF::new(mr.x + pad, row1_y, iw, bh);
+                        let half_gap = 6.0;
+                        let cancel_w = ((iw - half_gap) * 0.42).floor().max(42.0);
+                        let all_w = (iw - half_gap - cancel_w).max(48.0);
+                        let cancel_r = RectF::new(mr.x + pad, by, cancel_w, bh);
+                        let all_r = RectF::new(cancel_r.x + cancel_w + half_gap, by, all_w, bh);
+                        draw_pill_btn(
+                            c,
+                            st,
+                            th,
+                            unpin_r,
+                            &unpin_lbl,
+                            false,
+                            true,
+                            false,
+                            hover_pt.map(|(x, y)| unpin_r.contains(x, y)).unwrap_or(false),
+                            UiAction::ConfirmDeleteProceedUnpinnedOnly,
+                        );
+                        draw_pill_btn(
+                            c,
+                            st,
+                            th,
+                            cancel_r,
+                            cancel_lbl,
+                            false,
+                            false,
+                            false,
+                            hover_pt.map(|(x, y)| cancel_r.contains(x, y)).unwrap_or(false),
+                            UiAction::OverlayCancel,
+                        );
+                        draw_pill_btn(
+                            c,
+                            st,
+                            th,
+                            all_r,
+                            &all_lbl,
+                            false,
+                            false,
+                            true,
+                            hover_pt.map(|(x, y)| all_r.contains(x, y)).unwrap_or(false),
+                            UiAction::ConfirmDeleteProceedAll,
+                        );
+                    } else {
+                        let gap = 6.0;
+                        let mut cancel_w =
+                            (c.gfx.measure_text_width(cancel_lbl, FontRole::Ui115) + 16.0)
+                                .clamp(48.0, 68.0);
+                        let mut all_w =
+                            (c.gfx.measure_text_width(&all_lbl, FontRole::Ui115) + 16.0)
+                                .clamp(78.0, 134.0);
+                        let mut unpin_w =
+                            (c.gfx.measure_text_width(&unpin_lbl, FontRole::Ui115Med) + 18.0)
+                                .clamp(84.0, 146.0);
+                        let avail = (iw - gap * 2.0).max(90.0);
+                        if cancel_w + all_w + unpin_w > avail {
+                            let scale = avail / (cancel_w + all_w + unpin_w);
+                            cancel_w = (cancel_w * scale).floor();
+                            all_w = (all_w * scale).floor();
+                            unpin_w = (avail - cancel_w - all_w).max(24.0);
+                        }
+                        let cancel_r = RectF::new(mr.x + pad, by, cancel_w, bh);
+                        let unpin_r = RectF::new(mr.x + mw - pad - unpin_w, by, unpin_w, bh);
+                        let all_r = RectF::new(unpin_r.x - gap - all_w, by, all_w, bh);
+                        draw_pill_btn(
+                            c,
+                            st,
+                            th,
+                            cancel_r,
+                            cancel_lbl,
+                            false,
+                            false,
+                            false,
+                            hover_pt.map(|(x, y)| cancel_r.contains(x, y)).unwrap_or(false),
+                            UiAction::OverlayCancel,
+                        );
+                        draw_pill_btn(
+                            c,
+                            st,
+                            th,
+                            all_r,
+                            &all_lbl,
+                            false,
+                            false,
+                            true,
+                            hover_pt.map(|(x, y)| all_r.contains(x, y)).unwrap_or(false),
+                            UiAction::ConfirmDeleteProceedAll,
+                        );
+                        draw_pill_btn(
+                            c,
+                            st,
+                            th,
+                            unpin_r,
+                            &unpin_lbl,
+                            false,
+                            true,
+                            false,
+                            hover_pt.map(|(x, y)| unpin_r.contains(x, y)).unwrap_or(false),
+                            UiAction::ConfirmDeleteProceedUnpinnedOnly,
+                        );
+                    }
+                }
+                _ => {
+                    let del_lbl = match &pending {
+                        PendingDeleteConfirm::BatchCards { all_ids, .. } => {
+                            tr_fmt1(&lang, "BtnDeleteIncludePinned", all_ids.len())
+                        }
+                        _ => tr(&lang, "BtnConfirmForceDelete").to_string(),
+                    };
+                    let cancel_lbl = tr(&lang, "BtnCancel");
+                    let gap = 8.0;
+                    let avail = (iw - gap).max(72.0);
+                    let mut del_w =
+                        (c.gfx.measure_text_width(&del_lbl, FontRole::Ui115Med) + 22.0)
+                            .clamp(68.0, 148.0);
+                    let mut cancel_w =
+                        (c.gfx.measure_text_width(cancel_lbl, FontRole::Ui115) + 20.0)
+                            .clamp(52.0, 84.0);
+                    if del_w + cancel_w > avail {
+                        let scale = avail / (del_w + cancel_w);
+                        cancel_w = (cancel_w * scale).floor().max(32.0);
+                        del_w = (avail - cancel_w).max(36.0);
+                    }
+                    let del_r = RectF::new(mr.x + mw - pad - del_w, by, del_w, bh);
+                    let cancel_r = RectF::new(del_r.x - gap - cancel_w, by, cancel_w, bh);
+                    draw_pill_btn(
+                        c,
+                        st,
+                        th,
+                        cancel_r,
+                        cancel_lbl,
+                        false,
+                        false,
+                        false,
+                        hover_pt.map(|(x, y)| cancel_r.contains(x, y)).unwrap_or(false),
+                        UiAction::OverlayCancel,
+                    );
+                    draw_pill_btn(
+                        c,
+                        st,
+                        th,
+                        del_r,
+                        &del_lbl,
+                        false,
+                        false,
+                        true,
+                        hover_pt.map(|(x, y)| del_r.contains(x, y)).unwrap_or(false),
+                        UiAction::ConfirmDeleteProceedAll,
+                    );
+                }
+            }
+        }
         ActiveOverlay::AddAutoRule => {
             let mw = clamp_modal(bounds.w, 32.0, 270.0, 384.0);
             let mh = 364.0_f32.min((bounds.h - 8.0).max(200.0));
@@ -7033,6 +8721,360 @@ pub fn draw_active_overlay(
                 false,
                 hover_pt.map(|(x, y)| save_r.contains(x, y)).unwrap_or(false),
                 UiAction::RuleSave,
+            );
+        }
+        ActiveOverlay::ManageToolbarButtons | ActiveOverlay::ManageCategories => {
+            let is_tools = st.overlay == ActiveOverlay::ManageToolbarButtons;
+            let mw = clamp_modal(bounds.w, 20.0, 286.0, 420.0);
+            let mh = 436.0_f32
+                .min((bounds.h - 12.0).max(160.0))
+                .min(bounds.h.max(120.0));
+            let mr = RectF::new(
+                bounds.x + (bounds.w - mw) * 0.5,
+                bounds.y + (bounds.h - mh) * 0.5,
+                mw,
+                mh,
+            );
+            c.fill_rounded(mr, 12.0, th.spec.surface.with_alpha(252));
+            c.stroke_rounded(mr.inset(0.5), 12.0, 1.0, th.border);
+            st.push_hit(mr, UiAction::FocusField(FocusedField::None), false);
+
+            let pad = 14.0;
+            let hdr_h = 38.0;
+            let foot_h = 44.0;
+            let title = tr(
+                &lang,
+                if is_tools {
+                    "ManageToolbarModalTitle"
+                } else {
+                    "ManageCategoriesModalTitle"
+                },
+            );
+            c.draw_text(
+                title,
+                RectF::new(mr.x + pad, mr.y + 8.0, (mw - pad * 2.0 - 28.0).max(60.0), 22.0),
+                FontRole::Title13Semi,
+                th.text_primary,
+                TextAlign::Left,
+                true,
+            );
+            let cls_r = RectF::new(mr.x + mw - pad - 22.0, mr.y + 8.0, 22.0, 22.0);
+            let cls_h = hover_pt.map(|(x, y)| cls_r.contains(x, y)).unwrap_or(false);
+            draw_icon_btn(
+                c,
+                st,
+                th,
+                cls_r,
+                IconKind::Close,
+                false,
+                false,
+                cls_h,
+                UiAction::OverlayCancel,
+            );
+            c.draw_line(
+                mr.x + 1.0,
+                mr.y + hdr_h,
+                mr.x + mw - 1.0,
+                mr.y + hdr_h,
+                1.0,
+                th.border.with_alpha_override(140),
+            );
+
+            let scroll_area = RectF::new(
+                mr.x,
+                mr.y + hdr_h + 2.0,
+                mw,
+                (mh - hdr_h - foot_h - 4.0).max(80.0),
+            );
+            let hover_in = hover_pt.filter(|&(hx, hy)| scroll_area.contains(hx, hy));
+            let content_w = (mw - pad * 2.0 - 6.0).max(160.0);
+
+            c.push_clip(scroll_area);
+            st.push_hit_clip(scroll_area);
+            let start_y = scroll_area.y + 8.0 - st.manage_modal_scroll_y;
+            let end_y = if is_tools {
+                let btns = st.settings_mgr.settings.search_toolbar_buttons.clone();
+                draw_customizable_list_section(
+                    c,
+                    st,
+                    th,
+                    mr.x + pad,
+                    start_y,
+                    content_w,
+                    tr(&lang, "ToolbarCustomizeTitle"),
+                    tr(&lang, "ToolbarCustomizeHint"),
+                    tr(&lang, "BtnResetDefault"),
+                    &btns,
+                    ALL_SEARCH_TOOLBAR_BUTTONS,
+                    |id| toolbar_button_label(&lang, id).to_string(),
+                    UiAction::ToggleSearchToolbarButton,
+                    UiAction::MoveSearchToolbarButton,
+                    UiAction::ResetSearchToolbarButtons,
+                    hover_in,
+                )
+            } else {
+                draw_customizable_categories_section(
+                    c,
+                    st,
+                    th,
+                    &lang,
+                    mr.x + pad,
+                    start_y,
+                    content_w,
+                    hover_in,
+                )
+            };
+            st.pop_hit_clip();
+            c.pop_clip();
+
+            let total_h = (end_y - start_y + 12.0).max(0.0);
+            st.manage_modal_max_scroll = (total_h - scroll_area.h).max(0.0);
+            st.manage_modal_scroll_y = st
+                .manage_modal_scroll_y
+                .clamp(0.0, st.manage_modal_max_scroll);
+            let sb_scroll = st.manage_modal_scroll_y;
+            let sb_max = st.manage_modal_max_scroll;
+            draw_scrollbar(
+                c,
+                st,
+                th,
+                ScrollbarTarget::ManageModal,
+                scroll_area,
+                sb_scroll,
+                sb_max,
+                hover_pt,
+                false,
+            );
+
+            c.draw_line(
+                mr.x + 1.0,
+                mr.y + mh - foot_h,
+                mr.x + mw - 1.0,
+                mr.y + mh - foot_h,
+                1.0,
+                th.border.with_alpha_override(140),
+            );
+            let done_w = 72.0;
+            let done_r = RectF::new(
+                mr.x + mw - pad - done_w,
+                mr.y + mh - foot_h + 8.0,
+                done_w,
+                28.0,
+            );
+            draw_pill_btn(
+                c,
+                st,
+                th,
+                done_r,
+                tr(&lang, "BtnDone"),
+                false,
+                true,
+                false,
+                hover_pt.map(|(x, y)| done_r.contains(x, y)).unwrap_or(false),
+                UiAction::OverlayCancel,
+            );
+        }
+        ActiveOverlay::EditCategory => {
+            let is_builtin = st.edit_cat_is_builtin;
+            let mw = clamp_modal(bounds.w, 30.0, 260.0, 386.0);
+            let desired_mh = if is_builtin {
+                148.0_f32
+            } else if mw < 310.0 {
+                376.0_f32
+            } else {
+                352.0_f32
+            };
+            let mh = desired_mh
+                .min((bounds.h - 12.0).max(136.0))
+                .min(bounds.h.max(120.0));
+            let mr = RectF::new(
+                bounds.x + (bounds.w - mw) * 0.5,
+                bounds.y + (bounds.h - mh) * 0.5,
+                mw,
+                mh,
+            );
+            c.fill_rounded(mr, 12.0, th.spec.surface.with_alpha(252));
+            c.stroke_rounded(mr.inset(0.5), 12.0, 1.0, th.border);
+            st.push_hit(mr, UiAction::FocusField(FocusedField::None), false);
+
+            let pad = 16.0;
+            let iw = mw - pad * 2.0;
+            let by = mr.y + mh - 40.0;
+            let modal_title = if is_builtin {
+                tr(&lang, "CatModalRenameTitle")
+            } else if st.edit_cat_target_id.is_some() {
+                tr(&lang, "CatModalEditTitle")
+            } else {
+                tr(&lang, "CatModalAddTitle")
+            };
+            c.draw_text(
+                modal_title,
+                RectF::new(mr.x + pad, mr.y + 12.0, iw, 22.0),
+                FontRole::Title13Semi,
+                th.text_primary,
+                TextAlign::Left,
+                true,
+            );
+
+            // Clip form fields strictly above the bottom Save/Cancel row so narrow/short windows
+            // never paint wrapped chips or inputs over modal action buttons!
+            let form_clip = RectF::new(
+                mr.x + pad - 2.0,
+                mr.y + 38.0,
+                iw + 4.0,
+                (by - (mr.y + 38.0) - 6.0).max(20.0),
+            );
+            let form_hover = hover_pt.filter(|&(hx, hy)| form_clip.contains(hx, hy));
+            c.push_clip(form_clip);
+            st.push_hit_clip(form_clip);
+
+            let name_s = st.edit_cat_name.clone();
+            let name_ph = if is_builtin {
+                tr(&lang, "CatModalRenamePlaceholder")
+            } else {
+                tr(&lang, "CatModalNamePlaceholder")
+            };
+            draw_text_input(
+                c,
+                st,
+                th,
+                RectF::new(mr.x + pad, mr.y + 42.0, iw, 28.0),
+                FocusedField::CategoryName,
+                &name_s,
+                name_ph,
+                None,
+                false,
+            );
+
+            if !is_builtin {
+                let mut cy = mr.y + 78.0;
+                c.draw_text(
+                    tr(&lang, "CatModalBaseTypeLabel"),
+                    RectF::new(mr.x + pad + 2.0, cy, iw, 16.0),
+                    FontRole::Ui10,
+                    th.text_secondary,
+                    TextAlign::Left,
+                    true,
+                );
+                cy += 18.0;
+
+                // 7 compact wrap-friendly base-type selector chips
+                let base_choices: [(&'static str, &'static str); 7] = [
+                    ("all", "SidebarFilterAll"),
+                    ("text", "SidebarFilterText"),
+                    ("link", "SidebarFilterLink"),
+                    ("image", "SidebarFilterImage"),
+                    ("file", "SidebarFilterFile"),
+                    ("code", "SidebarFilterCode"),
+                    ("pinned", "SidebarFilterPinned"),
+                ];
+                let cur_bt = st.edit_cat_base_type.clone();
+                let mut cx = mr.x + pad;
+                let max_x = mr.x + pad + iw;
+                let chip_h = 22.0;
+                for (bt_id, i18n_key) in base_choices {
+                    let lbl = tr(&lang, i18n_key);
+                    let cw = (c.gfx.measure_text_width(lbl, FontRole::Ui105) + 14.0).max(36.0);
+                    if cx + cw > max_x + 0.5 && cx > mr.x + pad {
+                        cx = mr.x + pad;
+                        cy += chip_h + 4.0;
+                    }
+                    let cr = RectF::new(cx, cy, cw, chip_h);
+                    draw_pill_btn(
+                        c,
+                        st,
+                        th,
+                        cr,
+                        lbl,
+                        cur_bt.eq_ignore_ascii_case(bt_id),
+                        false,
+                        false,
+                        form_hover.map(|(hx, hy)| cr.contains(hx, hy)).unwrap_or(false),
+                        UiAction::CategoryModalSetBaseType(bt_id),
+                    );
+                    cx += cw + 4.0;
+                }
+                cy += chip_h + 10.0;
+
+                let kw_s = st.edit_cat_keywords.clone();
+                let app_s = st.edit_cat_apps.clone();
+                let tag_s = st.edit_cat_tag.clone();
+                draw_text_input(
+                    c,
+                    st,
+                    th,
+                    RectF::new(mr.x + pad, cy, iw, 28.0),
+                    FocusedField::CategoryKeywords,
+                    &kw_s,
+                    tr(&lang, "CatModalKeywordsPlaceholder"),
+                    None,
+                    false,
+                );
+                cy += 34.0;
+                draw_text_input(
+                    c,
+                    st,
+                    th,
+                    RectF::new(mr.x + pad, cy, iw, 28.0),
+                    FocusedField::CategoryApps,
+                    &app_s,
+                    tr(&lang, "CatModalAppsPlaceholder"),
+                    None,
+                    false,
+                );
+                cy += 34.0;
+                draw_text_input(
+                    c,
+                    st,
+                    th,
+                    RectF::new(mr.x + pad, cy, iw, 28.0),
+                    FocusedField::CategoryTag,
+                    &tag_s,
+                    tr(&lang, "CatModalTagPlaceholder"),
+                    None,
+                    false,
+                );
+                cy += 32.0;
+                let rem_hint_h = (form_clip.y + form_clip.h - cy).max(0.0);
+                if rem_hint_h >= 12.0 {
+                    c.draw_text_wrapped(
+                        tr(&lang, "CatModalHint"),
+                        RectF::new(mr.x + pad + 2.0, cy, (iw - 4.0).max(40.0), rem_hint_h.min(30.0)),
+                        FontRole::Ui10,
+                        th.text_secondary,
+                        TextAlign::Left,
+                        false,
+                    );
+                }
+            }
+            st.pop_hit_clip();
+            c.pop_clip();
+
+            let save_r = RectF::new(mr.x + mw - pad - 66.0, by, 66.0, 28.0);
+            let cancel_r = RectF::new(save_r.x - 6.0 - 64.0, by, 64.0, 28.0);
+            draw_pill_btn(
+                c,
+                st,
+                th,
+                cancel_r,
+                tr(&lang, "BtnCancel"),
+                false,
+                false,
+                false,
+                hover_pt.map(|(x, y)| cancel_r.contains(x, y)).unwrap_or(false),
+                UiAction::OverlayCancel,
+            );
+            draw_pill_btn(
+                c,
+                st,
+                th,
+                save_r,
+                tr(&lang, "BtnSaveTag"),
+                false,
+                true,
+                false,
+                hover_pt.map(|(x, y)| save_r.contains(x, y)).unwrap_or(false),
+                UiAction::CategoryModalSave,
             );
         }
         ActiveOverlay::None

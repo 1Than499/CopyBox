@@ -13,7 +13,8 @@ use uuid::Uuid;
 use crate::auto_rules::AutoRuleItem;
 use crate::database::DatabaseService;
 use crate::models::{
-    now_iso_string, ClipboardItem, CustomActionItem, CustomTagItem, SnippetItem, UiScaleMode,
+    now_iso_string, ClipboardItem, CustomActionItem, CustomCategoryDef, CustomTagItem, SnippetItem,
+    UiScaleMode,
 };
 use crate::settings::SettingsManager;
 use crate::APP_VERSION;
@@ -68,6 +69,8 @@ pub struct ProfileBackupPackage {
     pub lan_fixed_token: Option<String>,
     pub card_density: Option<String>,
     pub minimal_ui_mode: Option<bool>,
+    pub minimal_show_source_icon: Option<bool>,
+    pub card_source_display_mode: Option<String>,
     pub font_size_percent: Option<i32>,
     pub ui_scale_with_font: Option<bool>,
     pub ui_scale_mode: Option<String>,
@@ -75,6 +78,17 @@ pub struct ProfileBackupPackage {
     pub double_tap_wake_mode: Option<String>,
     pub double_tap_interval_ms: Option<i32>,
     pub vv_auto_erase_char: Option<bool>,
+    pub reset_view_on_show: Option<bool>,
+    pub preserve_rich_text: Option<bool>,
+    pub default_rich_output_mode: Option<String>,
+    pub rich_text_max_item_mb: Option<i32>,
+    pub rich_text_max_items: Option<i32>,
+    pub search_toolbar_buttons: Option<Vec<String>>,
+    pub visible_categories: Option<Vec<String>>,
+    pub minimal_rail_categories: Option<Vec<String>>,
+    pub category_custom_labels: Option<std::collections::BTreeMap<String, String>>,
+    pub custom_categories: Option<Vec<CustomCategoryDef>>,
+    pub link_clipboard_and_snippets_search: Option<bool>,
 }
 
 fn derive_backup_key(password: &str, salt: &[u8], rounds: u32) -> [u8; 32] {
@@ -249,6 +263,8 @@ pub fn build_backup_package(
         lan_fixed_token: Some(s.lan_fixed_token.clone()),
         card_density: Some(s.effective_card_density().to_string()),
         minimal_ui_mode: Some(s.minimal_ui_mode),
+        minimal_show_source_icon: Some(s.minimal_show_source_icon),
+        card_source_display_mode: Some(s.effective_card_source_display_mode().to_string()),
         font_size_percent: Some(s.font_size_percent.clamp(85, 140)),
         ui_scale_with_font: Some(s.ui_scale_with_font),
         ui_scale_mode: Some(s.effective_scale_mode().as_str().to_string()),
@@ -256,6 +272,17 @@ pub fn build_backup_package(
         double_tap_wake_mode: Some(s.effective_double_tap_wake_mode().as_str().to_string()),
         double_tap_interval_ms: Some(s.double_tap_interval_ms.clamp(150, 550)),
         vv_auto_erase_char: Some(s.vv_auto_erase_char),
+        reset_view_on_show: Some(s.reset_view_on_show),
+        preserve_rich_text: Some(s.preserve_rich_text),
+        default_rich_output_mode: Some(s.effective_default_rich_output_mode().as_str().to_string()),
+        rich_text_max_item_mb: Some(s.rich_text_max_item_mb.clamp(1, 16)),
+        rich_text_max_items: Some(s.effective_rich_text_max_items()),
+        search_toolbar_buttons: Some(s.search_toolbar_buttons.clone()),
+        visible_categories: Some(s.visible_categories.clone()),
+        minimal_rail_categories: Some(s.minimal_rail_categories.clone()),
+        category_custom_labels: Some(s.category_custom_labels.clone()),
+        custom_categories: Some(s.custom_categories.clone()),
+        link_clipboard_and_snippets_search: Some(s.link_clipboard_and_snippets_search),
     })
 }
 
@@ -554,6 +581,14 @@ pub fn apply_backup_package(
     if let Some(v) = pkg.minimal_ui_mode {
         settings_mgr.settings.minimal_ui_mode = v;
     }
+    if let Some(v) = pkg.minimal_show_source_icon {
+        settings_mgr.settings.minimal_show_source_icon = v;
+    }
+    if let Some(v) = pkg.card_source_display_mode {
+        if !v.trim().is_empty() {
+            settings_mgr.settings.set_card_source_display_mode(&v);
+        }
+    }
     if let Some(v) = pkg.font_size_percent {
         settings_mgr.settings.font_size_percent = v.clamp(85, 140);
     }
@@ -583,6 +618,54 @@ pub fn apply_backup_package(
     }
     if let Some(v) = pkg.vv_auto_erase_char {
         settings_mgr.settings.vv_auto_erase_char = v;
+    }
+    if let Some(v) = pkg.reset_view_on_show {
+        settings_mgr.settings.reset_view_on_show = v;
+    }
+    if let Some(v) = pkg.preserve_rich_text {
+        settings_mgr.settings.preserve_rich_text = v;
+    }
+    if let Some(v) = pkg.default_rich_output_mode {
+        if !v.trim().is_empty() {
+            settings_mgr.settings.default_rich_output_mode = v;
+        }
+    }
+    if let Some(v) = pkg.rich_text_max_item_mb {
+        settings_mgr.settings.rich_text_max_item_mb = v.clamp(1, 16);
+    }
+    if let Some(v) = pkg.rich_text_max_items {
+        settings_mgr.settings.rich_text_max_items = v;
+    }
+    if let Some(v) = pkg.search_toolbar_buttons {
+        settings_mgr.settings.search_toolbar_buttons = v;
+    }
+    if let Some(incoming_cats) = pkg.custom_categories {
+        // Merge by id instead of wiping local custom categories so older backups without
+        // `minimal_rail_categories` never cause local rail-pinned custom categories to be stripped!
+        for cc in incoming_cats {
+            if let Some(existing) = settings_mgr
+                .settings
+                .custom_categories
+                .iter_mut()
+                .find(|c| c.id == cc.id)
+            {
+                *existing = cc;
+            } else {
+                settings_mgr.settings.custom_categories.push(cc);
+            }
+        }
+    }
+    if let Some(v) = pkg.category_custom_labels {
+        settings_mgr.settings.category_custom_labels = v;
+    }
+    if let Some(v) = pkg.visible_categories {
+        settings_mgr.settings.visible_categories = v;
+    }
+    if let Some(v) = pkg.minimal_rail_categories {
+        settings_mgr.settings.minimal_rail_categories = v;
+    }
+    if let Some(v) = pkg.link_clipboard_and_snippets_search {
+        settings_mgr.settings.link_clipboard_and_snippets_search = v;
     }
     settings_mgr.settings.sanitize();
     settings_mgr.save()?;
@@ -633,6 +716,22 @@ mod tests {
         src_mgr.settings.lan_fixed_token = "Studio_Key-2026".to_string();
         src_mgr.settings.set_card_density("Compact");
         src_mgr.settings.minimal_ui_mode = true;
+        src_mgr.settings.minimal_show_source_icon = false;
+        src_mgr.settings.set_card_source_display_mode("Icon");
+        src_mgr.settings.toggle_search_toolbar_button("pause_monitor");
+        src_mgr.settings.toggle_search_toolbar_button("rich_mode");
+        src_mgr.settings.set_builtin_category_label("text", "笔记");
+        let custom_key = src_mgr
+            .settings
+            .upsert_custom_category(CustomCategoryDef {
+                id: "c_wechat01".to_string(),
+                name: "微信".to_string(),
+                base_type: "all".to_string(),
+                match_keywords: String::new(),
+                match_apps: "WeChat".to_string(),
+                match_tag: String::new(),
+            })
+            .unwrap();
         src_mgr.settings.font_size_percent = 125;
         src_mgr.settings.set_scale_mode(UiScaleMode::UiOnly);
         src_mgr.settings.resize_scales_ui = true;
@@ -656,6 +755,19 @@ mod tests {
         assert_eq!(dst_mgr.settings.cursor_custom_pos(), Some((1180, 260)));
         assert!(!dst_mgr.settings.detect_text_file_paths);
         assert!(dst_mgr.settings.minimal_ui_mode);
+        assert!(!dst_mgr.settings.minimal_show_source_icon);
+        assert!(dst_mgr.settings.is_card_source_icon_mode());
+        assert!(dst_mgr.settings.has_search_toolbar_button("pause_monitor"));
+        assert!(dst_mgr.settings.has_search_toolbar_button("rich_mode"));
+        assert_eq!(
+            dst_mgr.settings.resolve_category_label("zh-CN", "text").as_deref(),
+            Some("笔记")
+        );
+        assert!(dst_mgr.settings.is_category_visible(&custom_key));
+        assert_eq!(
+            dst_mgr.settings.resolve_category_label("zh-CN", &custom_key).as_deref(),
+            Some("微信")
+        );
         assert_eq!(dst_mgr.settings.font_size_percent, 125);
         assert_eq!(dst_mgr.settings.effective_scale_mode(), UiScaleMode::UiOnly);
         assert!(dst_mgr.settings.ui_scale_with_font);
@@ -682,6 +794,19 @@ mod tests {
         assert_eq!(dst_mgr.settings.cursor_custom_pos(), Some((1180, 260)));
         assert!(!dst_mgr.settings.detect_text_file_paths);
         assert!(dst_mgr.settings.minimal_ui_mode);
+        assert!(!dst_mgr.settings.minimal_show_source_icon);
+        assert!(dst_mgr.settings.is_card_source_icon_mode());
+        assert!(dst_mgr.settings.has_search_toolbar_button("pause_monitor"));
+        assert!(dst_mgr.settings.has_search_toolbar_button("rich_mode"));
+        assert_eq!(
+            dst_mgr.settings.resolve_category_label("zh-CN", "text").as_deref(),
+            Some("笔记")
+        );
+        assert!(dst_mgr.settings.is_category_visible(&custom_key));
+        assert_eq!(
+            dst_mgr.settings.resolve_category_label("zh-CN", &custom_key).as_deref(),
+            Some("微信")
+        );
         assert_eq!(dst_mgr.settings.font_size_percent, 125);
         assert_eq!(dst_mgr.settings.effective_scale_mode(), UiScaleMode::UiOnly);
         assert!(dst_mgr.settings.resize_scales_ui);
@@ -692,6 +817,68 @@ mod tests {
         assert_eq!(dst_mgr.settings.double_tap_interval_ms, 220);
         assert!(!dst_mgr.settings.vv_auto_erase_char);
         assert_eq!(dst_mgr.settings.lan_fixed_token, "Studio_Key-2026");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_profile_backup_minimal_rail_three_states_and_nested_null_recovery() {
+        let dir = std::env::temp_dir().join(format!(
+            "copybox_minrail_bak_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Recursive null stripping survives nested null fields inside CustomCategories without corrupting settings
+        let mut nested_val: serde_json::Value = serde_json::from_str(
+            r#"{"MinimalRailCategories":null,"CustomCategories":[{"Id":"c1","Name":"工作","MatchApps":null}]}"#,
+        )
+        .unwrap();
+        crate::settings::strip_json_nulls_recursive(&mut nested_val);
+        let parsed: crate::models::AppSettings = serde_json::from_value(nested_val).unwrap();
+        assert_eq!(parsed.minimal_rail_categories, vec!["image", "file"]);
+        assert_eq!(parsed.custom_categories.len(), 1);
+        assert_eq!(parsed.custom_categories[0].name, "工作");
+
+        // 2. Explicit empty minimal_rail_categories round-trips as [] (not reset to defaults),
+        //    and legacy backup missing minimal_rail_categories preserves local pinned custom categories
+        let src_dir = dir.join("src");
+        let dst_dir = dir.join("dst");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+        let mut src_mgr = SettingsManager::load_with_root(src_dir.clone());
+        let src_db = DatabaseService::open(&src_dir).unwrap();
+        src_mgr.settings.minimal_rail_categories.clear();
+        let empty_bak = dir.join("empty_rail.json");
+        export_package(&empty_bak, &src_mgr, &src_db).unwrap();
+
+        let mut dst_mgr = SettingsManager::load_with_root(dst_dir.clone());
+        let dst_db = DatabaseService::open(&dst_dir).unwrap();
+        let local_cc_key = dst_mgr
+            .settings
+            .upsert_custom_category(crate::models::CustomCategoryDef {
+                id: "c_keep".to_string(),
+                name: "保留分类".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+        dst_mgr.settings.minimal_rail_categories = vec![local_cc_key.clone()];
+
+        // Legacy backup with different custom_categories and no MinimalRailCategories must keep local_cc_key!
+        let legacy_bak = dir.join("legacy_other_cc.json");
+        fs::write(
+            &legacy_bak,
+            r#"{"Version":"5.2.0","ExportedAt":"2026-12-25T00:00:00+08:00","CustomTags":[],"CustomCategories":[{"Id":"c_other","Name":"其他"}]}"#,
+        )
+        .unwrap();
+        import_package(&legacy_bak, &mut dst_mgr, &dst_db).unwrap();
+        assert!(dst_mgr.settings.find_custom_category(&local_cc_key).is_some());
+        assert!(dst_mgr.settings.is_minimal_rail_category(&local_cc_key));
+
+        // Explicit empty backup clears minimal_rail_categories to []
+        import_package(&empty_bak, &mut dst_mgr, &dst_db).unwrap();
+        assert!(dst_mgr.settings.minimal_rail_categories.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -5,8 +5,9 @@ use copybox_core::theme::Rgba;
 use crate::gfx::{Canvas, FontRole, RectF, TextAlign};
 use crate::icons::{draw_icon, IconKind};
 use crate::sidebar_view::{
-    draw_active_overlay, draw_category_pills, draw_hotkeys_content, draw_main_tab_switcher,
-    draw_settings_content, draw_sidebar_actions, draw_snippets_view, draw_tag_group_bar,
+    draw_active_overlay, draw_category_pills, draw_custom_search_toolbar_btn, draw_hotkeys_content,
+    draw_inline_customize_btn, draw_main_tab_switcher, draw_settings_content, draw_sidebar_actions,
+    draw_snippets_view, draw_tag_group_bar,
 };
 use crate::state::{
     ActiveOverlay, AppState, FocusedField, ScrollbarTarget, SidebarView, UiAction,
@@ -15,10 +16,10 @@ use crate::widgets::{
     card_height_for_density, compact_row_height, draw_app_logo_mark, draw_card,
     draw_card_drag_ghost, draw_clipboard_empty_state, draw_compact_row,
     draw_cursor_custom_pos_picker_overlay, draw_drop_hover_overlay, draw_external_batch_bar,
-    draw_hover_tooltip, draw_icon_btn, draw_multi_select_bar, draw_paste_queue_bar,
-    draw_pill_btn, draw_resize_badge, draw_scrollbar, draw_text_input, draw_toast,
-    draw_toolbar_icon_btn, draw_window_chrome, external_batch_bar_height,
-    multi_select_bar_height, paste_queue_bar_height, ThemeRuntime,
+    draw_hover_tooltip, draw_icon_btn, draw_linked_snippets_strip, draw_multi_select_bar,
+    draw_paste_queue_bar, draw_pill_btn, draw_resize_badge, draw_scroll_to_top_btn,
+    draw_scrollbar, draw_text_input, draw_toast, draw_window_chrome, external_batch_bar_height,
+    linked_snippets_strip_height, multi_select_bar_height, paste_queue_bar_height, ThemeRuntime,
 };
 
 /// Computes and caches O(1) prefix-sum row offsets for the Wide / Centered grid where
@@ -56,7 +57,7 @@ fn ensure_wide_layout(st: &mut AppState, cols: usize, font_sc: f32, gap: f32, de
             for it in &st.cards[start..end] {
                 let h = card_height_for_density(
                     it,
-                    st.file_meta_cache.get(&it.id),
+                    st.file_meta_cache.get(&it.id).map(|m| m.as_ref()),
                     font_sc,
                     is_compact,
                 );
@@ -98,13 +99,10 @@ pub fn render_centered(
     st.hovered_card_rect = None;
     let th = ThemeRuntime::from_state(st);
     let bounds = RectF::new(0.0, 0.0, dip_w, dip_h);
-    let lang = st.lang().to_string();
+    let lang = st.lang();
     let corner_r = 12.0;
 
-    // Clear outside R-corners to true alpha=0 transparency; zero-layer rounded primitives
-    // (FillRoundedRectangle + top/bottom-rounded header/footer + BitmapBrush wallpaper) deliver
-    // razor-sharp anti-aliased 12px R-corners with ZERO ID2D1Layer offscreen bitmap allocations!
-    c.clear(Rgba::new(0, 0, 0, 0));
+    // `draw_window_chrome` clears outside R-corners to alpha=0 once per frame (zero redundant full-frame clear).
     draw_window_chrome(c, st, &th, bounds, corner_r);
 
     let is_cursor = st.settings_mgr.settings.is_cursor_mode();
@@ -124,7 +122,7 @@ pub fn render_centered(
     // so the segmented capsule still gets its full comfortable width with zero overlap.
     let show_legacy = st.settings_mgr.settings.enable_legacy_system_actions;
     let ultra_narrow_hdr = dip_w < 380.0;
-    let compact_hdr_btns = dip_w < 520.0 && (is_cursor || show_legacy);
+    let compact_hdr_btns = dip_w < 520.0;
     let bs = if ultra_narrow_hdr {
         20.0
     } else if compact_hdr_btns {
@@ -141,7 +139,7 @@ pub fn render_centered(
     };
     let r_margin = if ultra_narrow_hdr { 8.0 } else { 12.0 };
     let by = (header_h - bs) * 0.5;
-    let right_ctrl_count = if is_cursor { 7.0 } else { 6.0 };
+    let right_ctrl_count = 7.0;
     let right_ctrl_left = dip_w
         - r_margin
         - (right_ctrl_count * bs + (right_ctrl_count - 1.0) * b_gap)
@@ -179,8 +177,8 @@ pub fn render_centered(
     draw_main_tab_switcher(c, st, &th, RectF::new(seg_x, 7.0, seg_w, 32.0), hover_pt);
 
     // Right controls (100% consistent left-to-right order between Compact & Wide!):
-    // - Centered:      [LAN] [Theme] [Settings] [Minimize] [Close]
-    // - Cursor (Wide): [LayoutSwitch] [LAN] [Theme] [Pin] [Settings] [Close]
+    // - Centered:      [MinimalMode] [LAN] [Theme] [Pin] [Settings] [Minimize] [Close]
+    // - Cursor (Wide): [LayoutSwitch] [MinimalMode] [LAN] [Theme] [Pin] [Settings] [Close]
     let mut rx = dip_w - r_margin;
     let close_r = RectF::new(rx - bs, by, bs, bs);
     rx -= bs + b_gap;
@@ -284,6 +282,8 @@ pub fn render_centered(
         rx -= bs + b_gap;
         let set_r = RectF::new(rx - bs, by, bs, bs);
         rx -= bs + b_gap;
+        let pin_r = RectF::new(rx - bs, by, bs, bs);
+        rx -= bs + b_gap;
         let thm_r = RectF::new(rx - bs, by, bs, bs);
         rx -= bs + b_gap;
         let lan_r = RectF::new(rx - bs, by, bs, bs);
@@ -331,6 +331,17 @@ pub fn render_centered(
             c,
             st,
             &th,
+            pin_r,
+            IconKind::Pin,
+            st.is_pinned,
+            false,
+            hover_pt.map(|(x, y)| pin_r.contains(x, y)).unwrap_or(false),
+            UiAction::TogglePinWindow,
+        );
+        draw_icon_btn(
+            c,
+            st,
+            &th,
             set_r,
             IconKind::Settings,
             st.overlay == ActiveOverlay::CenteredSettings
@@ -364,34 +375,72 @@ pub fn render_centered(
     }
 
     // 2. Main Body routed by unified top-level tab (Clipboard / Snippets / legacy Actions)
+    let base_hover = if st.overlay != ActiveOverlay::None {
+        None
+    } else {
+        hover_pt
+    };
     let footer_h = 30.0;
     let body_r = RectF::new(0.0, header_h, dip_w, (dip_h - header_h - footer_h).max(60.0));
     if st.sidebar_view == SidebarView::Snippets {
-        draw_snippets_view(c, st, &th, body_r, hover_pt, true);
+        draw_snippets_view(c, st, &th, body_r, base_hover, true);
     } else if st.sidebar_view == SidebarView::Actions
         && st.settings_mgr.settings.enable_legacy_system_actions
     {
         let aw = (dip_w - 32.0).clamp(280.0, 460.0);
         let ar = RectF::new((dip_w - aw) * 0.5, body_r.y, aw, body_r.h);
-        draw_sidebar_actions(c, st, &th, ar, hover_pt);
+        draw_sidebar_actions(c, st, &th, ar, base_hover);
     } else {
-    // 2a. Toolbar: Search + Category Pills + Compact/Multi/Batch/Scratchpad (responsive 1-row or 2-row when narrow!)
+    // 2a. Toolbar: Search + Category Pills + User-customized quick action buttons + inline right-end edit button (`✎`)
     let pad = if dip_w < 340.0 { 10.0 } else { 16.0 };
     let mut y = header_h + 12.0;
     let btn_w = if dip_w < 340.0 { 24.0 } else { 29.0 };
+    let edit_btn_w = if dip_w < 340.0 { 21.0 } else { 24.0 };
     let btn_gap = if dip_w < 340.0 { 3.0 } else { 5.0 };
-    let note_r = RectF::new(dip_w - pad - btn_w, y, btn_w, 32.0);
-    let ext_r = RectF::new(note_r.x - btn_gap - btn_w, y, btn_w, 32.0);
-    let multi_r = RectF::new(ext_r.x - btn_gap - btn_w, y, btn_w, 32.0);
-    let compact_r = RectF::new(multi_r.x - btn_gap - btn_w, y, btn_w, 32.0);
+    let visible_btns: Vec<String> = st.settings_mgr.settings.search_toolbar_buttons.clone();
+    let btn_count = visible_btns.len();
+    let avail_w = (dip_w - pad * 2.0).max(120.0);
 
-    // Only share Search + Categories on 1 row when there is generous room (>= 760 DIP)
-    // so all 6 built-in category pills never get clipped on medium-width windows (e.g. 638px)!
-    let wide_toolbar = dip_w >= 760.0;
-    let search_w = if wide_toolbar {
-        (dip_w * 0.32).clamp(200.0, 295.0)
+    // Keep Search + Categories + <=4 buttons + edit trigger on 1 ultra-clean row on wide windows (>=760 DIP);
+    // when user picks >4 tools or window is narrower, fit inline buttons cleanly beside Search
+    // and wrap overflow tools (plus the trailing edit trigger) onto a crisp secondary strip directly below Search.
+    let wide_toolbar = dip_w >= 760.0 && btn_count <= 4;
+    let tools_lead = if dip_w < 340.0 { 6.0 } else { 8.0 };
+    let min_search_w = if dip_w >= 560.0 {
+        210.0
+    } else if dip_w >= 400.0 {
+        140.0
     } else {
-        (compact_r.x - if dip_w < 340.0 { 6.0 } else { 8.0 } - pad).max(80.0)
+        92.0
+    };
+    let all_inline_w = if btn_count == 0 {
+        edit_btn_w
+    } else {
+        btn_w * btn_count as f32 + btn_gap * btn_count as f32 + edit_btn_w
+    };
+    let inline_budget = (avail_w - min_search_w - tools_lead).max(0.0);
+    let (inline_cnt, edit_is_inline) = if wide_toolbar || all_inline_w <= inline_budget + 0.5 {
+        (btn_count, true)
+    } else {
+        let cap = ((inline_budget + btn_gap) / (btn_w + btn_gap))
+            .floor()
+            .max(0.0) as usize;
+        (btn_count.min(cap), false)
+    };
+    let inline_tools_w = if edit_is_inline {
+        all_inline_w
+    } else if inline_cnt == 0 {
+        0.0
+    } else {
+        btn_w * inline_cnt as f32 + btn_gap * (inline_cnt - 1) as f32
+    };
+    let tools_left_x = dip_w - pad - inline_tools_w;
+    let search_w = if wide_toolbar {
+        (dip_w * 0.30).clamp(192.0, 285.0)
+    } else if inline_tools_w <= 0.5 {
+        avail_w
+    } else {
+        (tools_left_x - tools_lead - pad).max(80.0)
     };
     let search_r = RectF::new(pad, y, search_w, 32.0);
     let search_state = st.search_input.clone();
@@ -412,56 +461,35 @@ pub fn render_centered(
         draw_icon_btn(c, st, &th, clr_r, IconKind::Close, false, false, h, UiAction::ClearSearch);
     }
 
-    let (density_icon, density_active) = match st.settings_mgr.settings.effective_card_density() {
-        "Compact" => (IconKind::DensityCompact, true),
-        "SingleLine" => (IconKind::CompactList, true),
-        _ => (IconKind::DensityComfortable, false),
-    };
-    draw_toolbar_icon_btn(
-        c,
-        st,
-        &th,
-        compact_r,
-        density_icon,
-        density_active,
-        hover_pt.map(|(x, y)| compact_r.contains(x, y)).unwrap_or(false),
-        UiAction::ToggleCompactListMode,
-    );
-    let multi_active = st.multi_select_mode || !st.selected_card_ids.is_empty();
-    draw_toolbar_icon_btn(
-        c,
-        st,
-        &th,
-        multi_r,
-        IconKind::CheckSquare,
-        multi_active,
-        hover_pt.map(|(x, y)| multi_r.contains(x, y)).unwrap_or(false),
-        UiAction::ToggleMultiSelectMode,
-    );
-    draw_toolbar_icon_btn(
-        c,
-        st,
-        &th,
-        ext_r,
-        IconKind::LayersPlus,
-        st.external_batch_active,
-        hover_pt.map(|(x, y)| ext_r.contains(x, y)).unwrap_or(false),
-        UiAction::ToggleExternalBatch,
-    );
-    draw_toolbar_icon_btn(
-        c,
-        st,
-        &th,
-        note_r,
-        IconKind::Note,
-        st.scratchpad_expanded,
-        hover_pt.map(|(x, y)| note_r.contains(x, y)).unwrap_or(false),
-        UiAction::ToggleScratchpad,
-    );
+    for (bi, btn_id) in visible_btns.iter().take(inline_cnt).enumerate() {
+        let br = RectF::new(
+            tools_left_x + bi as f32 * (btn_w + btn_gap),
+            y,
+            btn_w,
+            32.0,
+        );
+        draw_custom_search_toolbar_btn(c, st, &th, br, btn_id, hover_pt);
+    }
+    if edit_is_inline {
+        let ex = if inline_cnt == 0 {
+            tools_left_x
+        } else {
+            tools_left_x + inline_cnt as f32 * (btn_w + btn_gap)
+        };
+        draw_inline_customize_btn(
+            c,
+            st,
+            &th,
+            RectF::new(ex, y + 3.0, edit_btn_w, 26.0),
+            hover_pt,
+            UiAction::OpenManageToolbarButtonsOverlay,
+        );
+    }
 
     if wide_toolbar {
         let pills_x = search_r.x + search_r.w + 12.0;
-        let pills_r = RectF::new(pills_x, y + 4.0, (compact_r.x - 10.0 - pills_x).max(80.0), 24.0);
+        let pills_right = tools_left_x - 10.0;
+        let pills_r = RectF::new(pills_x, y + 4.0, (pills_right - pills_x).max(80.0), 24.0);
         draw_category_pills(c, st, &th, pills_r, hover_pt);
         y += 38.0;
         let tags_r = RectF::new(pad, y, (dip_w - pad * 2.0).max(100.0), 22.0);
@@ -469,6 +497,35 @@ pub fn render_centered(
         y += 30.0;
     } else {
         y += 38.0;
+        if !edit_is_inline {
+            let wrap_btn_w = if dip_w < 340.0 { 24.0 } else { 28.0 };
+            let wrap_btn_h = 26.0;
+            let wrap_gap = if dip_w < 340.0 { 3.5 } else { 5.0 };
+            let mut bx = pad;
+            let max_x = dip_w - pad;
+            for btn_id in &visible_btns[inline_cnt..] {
+                if bx + wrap_btn_w > max_x + 0.5 && bx > pad {
+                    bx = pad;
+                    y += wrap_btn_h + 4.0;
+                }
+                let br = RectF::new(bx, y, wrap_btn_w, wrap_btn_h);
+                draw_custom_search_toolbar_btn(c, st, &th, br, btn_id, hover_pt);
+                bx += wrap_btn_w + wrap_gap;
+            }
+            if bx + edit_btn_w > max_x + 0.5 && bx > pad {
+                bx = pad;
+                y += wrap_btn_h + 4.0;
+            }
+            draw_inline_customize_btn(
+                c,
+                st,
+                &th,
+                RectF::new(bx, y + 1.0, edit_btn_w, wrap_btn_h - 2.0),
+                hover_pt,
+                UiAction::OpenManageToolbarButtonsOverlay,
+            );
+            y += wrap_btn_h + 7.0;
+        }
         let pills_r = RectF::new(pad, y, (dip_w - pad * 2.0).max(100.0), 24.0);
         draw_category_pills(c, st, &th, pills_r, hover_pt);
         y += 29.0;
@@ -563,6 +620,14 @@ pub fn render_centered(
         }
     }
 
+    // Linked cross-search hits from Snippets ("来自常用")
+    let linked_h = linked_snippets_strip_height(st, 3);
+    if linked_h > 0.0 {
+        let lr = RectF::new(pad, y, dip_w - pad * 2.0, linked_h);
+        draw_linked_snippets_strip(c, st, &th, lr, hover_pt, 3);
+        y += linked_h + 8.0;
+    }
+
     // 3. Responsive 1/2/3-Column Virtualized Row-Adaptive Card Grid (or High-Density Single-Line Strip List)
     let grid_r = RectF::new(0.0, y, dip_w, (dip_h - footer_h - y).max(60.0));
     st.list_viewport = grid_r;
@@ -597,9 +662,9 @@ pub fn render_centered(
 
     c.push_clip(grid_r);
     st.push_hit_clip(grid_r);
-    let grid_hover = hover_pt.filter(|&(hx, hy)| grid_r.contains(hx, hy));
+    let grid_hover = base_hover.filter(|&(hx, hy)| grid_r.contains(hx, hy));
     let count = st.cards.len();
-    if count == 0 {
+    if count == 0 && st.linked_snippet_hits.is_empty() {
         draw_clipboard_empty_state(c, st, &th, grid_r, grid_hover);
     }
     let rows = st.wide_row_offsets.len();
@@ -666,6 +731,17 @@ pub fn render_centered(
     let sb_max = st.list_max_scroll;
     let sb_reserve = st.has_right_resize_edge;
     draw_scrollbar(
+        c,
+        st,
+        &th,
+        ScrollbarTarget::CardList,
+        grid_r,
+        sb_scroll,
+        sb_max,
+        hover_pt,
+        sb_reserve,
+    );
+    draw_scroll_to_top_btn(
         c,
         st,
         &th,
@@ -824,8 +900,8 @@ pub fn render_centered(
             );
         } else {
             let done_r = RectF::new(dr.x + dw - 66.0, dr.y + 8.0, 54.0, 26.0);
-            let ver_badge = format!("v{}", copybox_core::APP_VERSION);
-            let vw = (c.gfx.measure_text_width(&ver_badge, FontRole::Mono10) + 14.0).clamp(48.0, 68.0);
+            let ver_badge = format!("v{}", copybox_core::APP_DISPLAY_VERSION);
+            let vw = (c.gfx.measure_text_width(&ver_badge, FontRole::Mono10) + 14.0).clamp(52.0, 86.0);
             let ver_r = RectF::new(done_r.x - vw - 8.0, dr.y + 10.0, vw, 22.0);
             c.draw_text(
                 tr(&lang, "SettingsTitle"),

@@ -509,6 +509,8 @@ pub fn render_preview_card(
         tr(lang, "SidebarFilterFile")
     } else if meta.color_swatch.is_some() {
         if lang == "en-US" { "Color" } else { "色值" }
+    } else if item.is_link() {
+        tr(lang, "SidebarFilterLink")
     } else if item.is_code() || meta.is_json {
         tr(lang, "SidebarFilterCode")
     } else {

@@ -98,20 +98,51 @@ pub fn extract_single_line_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed.len() > 1024
-        || trimmed.contains('\n')
-        || trimmed.contains('\r')
-        || trimmed.contains(' ')
+        || trimmed.chars().any(char::is_whitespace)
     {
         return None;
     }
-    let lower = trimmed.to_ascii_lowercase();
-    if (lower.starts_with("http://") || lower.starts_with("https://"))
-        && trimmed.len() > 10
-        && trimmed.contains('.')
-    {
+    let rest = if let Some(s) = trimmed.get(..7).filter(|p| p.eq_ignore_ascii_case("http://")) {
+        &trimmed[s.len()..]
+    } else if let Some(s) = trimmed.get(..8).filter(|p| p.eq_ignore_ascii_case("https://")) {
+        &trimmed[s.len()..]
+    } else {
+        return None;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        return None;
+    }
+    // Strip optional userinfo@
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if let Some(bracketed) = host_port.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    if host.is_empty() {
+        return None;
+    }
+    let is_localhost = host.eq_ignore_ascii_case("localhost") || host == "::1";
+    let is_dotted_host = host.contains('.')
+        && !host.starts_with('.')
+        && !host.ends_with('.')
+        && !host.contains("..");
+    if is_localhost || is_dotted_host {
         Some(trimmed.to_string())
     } else {
         None
+    }
+}
+
+/// Canonical single-source text item classifier (`Link` -> `Code` -> `Text`).
+pub fn classify_text_item_type(text: &str) -> &'static str {
+    if extract_single_line_url(text).is_some() {
+        "Link"
+    } else if detect_is_code(text) {
+        "Code"
+    } else {
+        "Text"
     }
 }
 
@@ -177,6 +208,11 @@ pub fn normalize_plain_text(raw: &str) -> String {
 }
 
 pub fn detect_is_code(text: &str) -> bool {
+    // Pure single-line HTTP/HTTPS URLs (even containing `/Function` or `/fprintf` in path)
+    // must NEVER be misclassified as Code!
+    if extract_single_line_url(text).is_some() {
+        return false;
+    }
     // Cap scan window BEFORE touching huge multi-megabyte tails so `trim()`/`ends_with()` stay O(1).
     let sample_slice = if text.len() > 262_144 {
         let mut end = 8192;

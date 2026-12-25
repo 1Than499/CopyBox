@@ -11,8 +11,8 @@ use copybox_core::database::{DatabaseService, DeletedCardBackup, StorageUsageSta
 use copybox_core::hotkeys::HotkeyAction;
 use copybox_core::lan_sync::LanSyncServer;
 use copybox_core::models::{
-    ClipboardItem, CustomTagItem, DbStats, DoubleTapWakeMode, FileOutputMode, SnippetItem,
-    UiScaleMode,
+    ClipboardItem, CustomTagItem, DbStats, DoubleTapWakeMode, FileOutputMode, RichOutputMode,
+    SnippetItem, UiScaleMode,
 };
 use copybox_core::qrcode::QrMatrix;
 use copybox_core::queue::PasteQueueState;
@@ -47,9 +47,30 @@ pub enum ActiveOverlay {
     RenameCard,
     CardQrCode,
     BackupPassword,
+    ConfirmDelete,
     AddAutoRule,
+    ManageToolbarButtons,
+    ManageCategories,
+    EditCategory,
     CenteredSettings,
     CenteredHotkeys,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingDeleteConfirm {
+    PinnedCard {
+        id: i64,
+        preview: String,
+    },
+    Snippet {
+        id: i64,
+        title: String,
+    },
+    BatchCards {
+        all_ids: Vec<i64>,
+        unpinned_ids: Vec<i64>,
+        pinned_count: usize,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -77,6 +98,10 @@ pub enum FocusedField {
     RuleProcess,
     RuleKeyword,
     RuleTag,
+    CategoryName,
+    CategoryKeywords,
+    CategoryApps,
+    CategoryTag,
     LanToken,
 }
 
@@ -87,6 +112,7 @@ pub enum ScrollbarTarget {
     Settings,
     Hotkeys,
     EditCardBody,
+    ManageModal,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -121,11 +147,13 @@ pub enum UiAction {
     // Scratchpad, Multi-select, External Batch & Queue
     ToggleCompactListMode,
     SetCardDensity(&'static str),
+    SetCardSourceDisplayMode(&'static str),
     ToggleScratchpad,
     CopyScratchpad,
     ClearScratchpad,
     ToggleMultiSelectMode,
     ToggleCardMultiSelect(usize),
+    MultiToggleSelectAll,
     MultiCopyMerged,
     MultiPasteMerged,
     MultiAddToQueue,
@@ -165,6 +193,7 @@ pub enum UiAction {
     CardRevealFile(i64),
     CardCopyFilePath(i64),
     SetCardFileMode(i64, FileOutputMode),
+    SetCardRichMode(i64, RichOutputMode),
     CardCopy(i64),
     CardEdit(i64),
     CardRename(i64),
@@ -196,6 +225,8 @@ pub enum UiAction {
     PinnedFavCopy(i64),
     PinnedFavUnpin(i64),
     PinnedFavContextMenu(i64),
+    LinkedClipActivate(i64),
+    JumpLinkedSnippets,
     ShowCardQrCode(i64),
     ShowSnippetQrCode(i64),
     QrCopyContent,
@@ -223,8 +254,14 @@ pub enum UiAction {
     SetCursorPanelStyle(&'static str),
     ToggleCursorPanelStyle,
     ToggleMinimalUiMode,
+    ToggleMinimalShowSourceIcon,
     ToggleMinimalSearch,
     OpenMinimalTagFilterMenu,
+    OpenMinimalQuickToolsMenu,
+    TogglePauseMonitoring,
+    CycleWindowMode,
+    ToggleRichDefaultOutputMode,
+    ToggleCardSourceDisplayQuick,
     SetCursorAnchor(&'static str),
     StartPickCursorCustomPos,
     SaveCurrentAsCursorCustomPos,
@@ -232,6 +269,7 @@ pub enum UiAction {
     CancelPickCursorCustomPos,
     TogglePreferTextCaret,
     ToggleAutoFocusSearch,
+    ToggleResetViewOnShow,
     ClearSettingsSearch,
     JumpSettingsSection(usize),
     ToggleWindowAnimations,
@@ -295,6 +333,11 @@ pub enum UiAction {
     ToggleSingleClickPaste,
     SetDefaultFileOutputMode(&'static str),
     ToggleDetectTextFilePaths,
+    TogglePreserveRichText,
+    SetDefaultRichOutputMode(&'static str),
+    SetRichMaxItemMb(i32),
+    SetRichMaxItems(i32),
+    CleanRichCacheNow,
     SetExternalBatchMode(&'static str),
     SetQueueOrder(bool),
     SetQueueBatchSep(&'static str),
@@ -312,9 +355,28 @@ pub enum UiAction {
     StartBackfillOcr,
     ExportBackup,
     ImportBackup,
+    ExportFullData,
+    ImportFullData,
     ImportDitto,
+    ToggleSearchToolbarButton(&'static str),
+    MoveSearchToolbarButton(&'static str, isize),
+    ResetSearchToolbarButtons,
+    OpenManageToolbarButtonsOverlay,
+    OpenManageCategoriesOverlay,
+    ToggleVisibleCategory(String),
+    ToggleMinimalRailCategory(String),
+    MoveVisibleCategory(String, isize),
+    OpenAddCategoryOverlay,
+    OpenEditCategoryOverlay(String),
+    DeleteCustomCategory(String),
+    CategoryModalSetBaseType(&'static str),
+    CategoryModalSave,
+    ResetVisibleCategories,
+    ToggleLinkClipboardSnippetsSearch,
     BackupPasswordSubmitPlain,
     BackupPasswordSubmitEncrypted,
+    ConfirmDeleteProceedAll,
+    ConfirmDeleteProceedUnpinnedOnly,
     CleanOldImages,
     VacuumDatabaseNow,
     ClearHistoryConfirm,
@@ -349,6 +411,7 @@ pub enum UiAction {
     // Footer & Scrollbars
     TrimMemoryNow,
     Scrollbar(ScrollbarTarget),
+    ScrollToTop(ScrollbarTarget),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -391,11 +454,40 @@ pub struct CachedCardVisual {
     pub sensitive: Option<SensitiveInspection>,
     pub code_tokens: Option<Vec<CodeToken>>,
     pub preview_snippet: String,
+    pub single_line_snippet: String,
     pub color_label: String,
     pub custom_title: Option<String>,
     pub char_count: usize,
     pub line_count: usize,
     pub image_dims: Option<(u32, u32)>,
+}
+
+fn collapse_whitespace_single_line(src: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(src.len().min(max_chars.saturating_mul(3)));
+    let mut prev_ws = true;
+    let mut cnt = 0usize;
+    for ch in src.chars() {
+        if ch.is_whitespace() {
+            if !prev_ws {
+                if cnt >= max_chars {
+                    break;
+                }
+                out.push(' ');
+                cnt += 1;
+                prev_ws = true;
+            }
+        } else {
+            if cnt >= max_chars {
+                break;
+            }
+            out.push(ch);
+            cnt += 1;
+            prev_ws = false;
+        }
+    }
+    let trimmed = out.trim_end().len();
+    out.truncate(trimmed);
+    out
 }
 
 /// Ultra-fast pure-Rust image header dimension probe (PNG / JPEG / BMP / GIF / WebP).
@@ -500,6 +592,7 @@ pub fn card_content_fingerprint(item: &ClipboardItem) -> u64 {
     mix(&(item.content.len() as u64).to_le_bytes());
     mix(item.summary.as_bytes());
     mix(item.sha256.as_bytes());
+    mix(&item.rich_format_mask.to_le_bytes());
     let cb = item.content.as_bytes();
     let head = cb.len().min(64);
     mix(&cb[..head]);
@@ -516,7 +609,7 @@ pub struct AppState {
 
     pub cards: Vec<ClipboardItem>,
     pub cards_version: u64,
-    pub file_meta_cache: HashMap<i64, FileCardMeta>,
+    pub file_meta_cache: HashMap<i64, Arc<FileCardMeta>>,
     pub file_meta_checked: HashMap<i64, (u64, Instant)>,
     pub card_visual_cache: HashMap<i64, (Arc<CachedCardVisual>, u64)>,
     pub visual_cache_tick: u64,
@@ -530,8 +623,8 @@ pub struct AppState {
     pub minimal_layout_w_bits: u32,
     pub minimal_layout_fs_bits: u32,
     pub minimal_layout_ui_fs_bits: u32,
-    pub minimal_layout_mask_epoch: u64,
     pub minimal_layout_auto_mask: bool,
+    pub minimal_layout_show_source_icon: bool,
     pub minimal_row_heights: Vec<f32>,
     pub minimal_row_offsets: Vec<f32>,
     pub minimal_row_measured: Vec<bool>,
@@ -547,6 +640,7 @@ pub struct AppState {
     pub wide_total_h: f32,
     pub last_card_density: &'static str,
     pub file_card_modes: HashMap<i64, FileOutputMode>,
+    pub rich_card_modes: HashMap<i64, RichOutputMode>,
     pub custom_tags: Vec<CustomTagItem>,
     pub paste_queue: PasteQueueState,
     pub queue_expanded: bool,
@@ -611,6 +705,8 @@ pub struct AppState {
     pub snippet_folders: Vec<String>,
     pub snippet_alias_index: Vec<(i64, String, String)>,
     pub pinned_favorites: Vec<ClipboardItem>,
+    pub linked_snippet_hits: Vec<SnippetItem>,
+    pub linked_clipboard_hits: Vec<ClipboardItem>,
     pub snippets_loaded: bool,
     pub snippet_filter: String,
     pub snippet_search_input: TextFieldState,
@@ -638,6 +734,10 @@ pub struct AppState {
     pub backup_pwd_input: TextFieldState,
     pub backup_pwd_busy: bool,
     pub ditto_import_busy: bool,
+    pub full_data_busy: bool,
+
+    // v5.1.9 Delete confirmation guard for pinned items & reusable snippets
+    pub pending_delete_confirm: Option<PendingDeleteConfirm>,
 
     // v5.0.0 Add/Edit Custom Auto-Rule modal
     pub edit_auto_rule_idx: Option<usize>,
@@ -649,7 +749,19 @@ pub struct AppState {
     pub add_rule_clean_url: bool,
     pub add_rule_pin: bool,
 
+    // v5.2.1 Rename built-in / Add or Edit custom category modal
+    pub edit_cat_target_id: Option<String>,
+    pub edit_cat_is_builtin: bool,
+    pub edit_cat_return_to_manage: bool,
+    pub edit_cat_name: TextFieldState,
+    pub edit_cat_base_type: String,
+    pub edit_cat_keywords: TextFieldState,
+    pub edit_cat_apps: TextFieldState,
+    pub edit_cat_tag: TextFieldState,
+
     // Scroll offsets
+    pub manage_modal_scroll_y: f32,
+    pub manage_modal_max_scroll: f32,
     pub list_scroll_y: f32,
     pub list_max_scroll: f32,
     pub settings_scroll_y: f32,
@@ -762,8 +874,8 @@ impl AppState {
             minimal_layout_w_bits: 0,
             minimal_layout_fs_bits: 0,
             minimal_layout_ui_fs_bits: 0,
-            minimal_layout_mask_epoch: 0,
             minimal_layout_auto_mask: true,
+            minimal_layout_show_source_icon: true,
             minimal_row_heights: Vec::new(),
             minimal_row_offsets: Vec::new(),
             minimal_row_measured: Vec::new(),
@@ -779,6 +891,7 @@ impl AppState {
             wide_total_h: 10.0,
             last_card_density: init_last_density,
             file_card_modes: HashMap::new(),
+            rich_card_modes: HashMap::new(),
             custom_tags: Vec::new(),
             paste_queue: PasteQueueState::new(q_rev, q_loop),
             queue_expanded: false,
@@ -828,6 +941,8 @@ impl AppState {
             snippet_folders: Vec::new(),
             snippet_alias_index: Vec::new(),
             pinned_favorites: Vec::new(),
+            linked_snippet_hits: Vec::new(),
+            linked_clipboard_hits: Vec::new(),
             snippets_loaded: false,
             snippet_filter: "all".to_string(),
             snippet_search_input: TextFieldState::new(""),
@@ -851,6 +966,8 @@ impl AppState {
             backup_pwd_input: TextFieldState::new(""),
             backup_pwd_busy: false,
             ditto_import_busy: false,
+            full_data_busy: false,
+            pending_delete_confirm: None,
             edit_auto_rule_idx: None,
             add_rule_name: TextFieldState::new(""),
             add_rule_proc: TextFieldState::new(""),
@@ -859,6 +976,16 @@ impl AppState {
             add_rule_regex: false,
             add_rule_clean_url: false,
             add_rule_pin: false,
+            edit_cat_target_id: None,
+            edit_cat_is_builtin: false,
+            edit_cat_return_to_manage: false,
+            edit_cat_name: TextFieldState::new(""),
+            edit_cat_base_type: "all".to_string(),
+            edit_cat_keywords: TextFieldState::new(""),
+            edit_cat_apps: TextFieldState::new(""),
+            edit_cat_tag: TextFieldState::new(""),
+            manage_modal_scroll_y: 0.0,
+            manage_modal_max_scroll: 0.0,
             list_scroll_y: 0.0,
             list_max_scroll: 0.0,
             settings_scroll_y: 0.0,
@@ -928,8 +1055,12 @@ impl AppState {
             })
     }
 
-    pub fn lang(&self) -> &str {
-        &self.settings_mgr.settings.language
+    pub fn lang(&self) -> &'static str {
+        if self.settings_mgr.settings.language.eq_ignore_ascii_case("en-US") {
+            "en-US"
+        } else {
+            "zh-CN"
+        }
     }
 
     /// Returns the effective output mode (`File` / `Path` / `Both`) for a File card:
@@ -939,6 +1070,15 @@ impl AppState {
             .get(&item_id)
             .copied()
             .unwrap_or_else(|| self.settings_mgr.settings.effective_default_file_output_mode())
+    }
+
+    /// Returns the effective output mode (`Rich` / `Plain`) for a card with preserved rich formats:
+    /// per-card toggle takes precedence, falling back to `settings.default_rich_output_mode`.
+    pub fn effective_rich_mode(&self, item_id: i64) -> RichOutputMode {
+        self.rich_card_modes
+            .get(&item_id)
+            .copied()
+            .unwrap_or_else(|| self.settings_mgr.settings.effective_default_rich_output_mode())
     }
 
     pub fn reload_all(&mut self) {
@@ -994,6 +1134,8 @@ impl AppState {
         self.snippets.shrink_to_fit();
         self.pinned_favorites.clear();
         self.pinned_favorites.shrink_to_fit();
+        self.linked_clipboard_hits.clear();
+        self.linked_clipboard_hits.shrink_to_fit();
         self.snippet_folders.clear();
         self.snippet_folders.shrink_to_fit();
         self.snippets_loaded = false;
@@ -1043,6 +1185,8 @@ impl AppState {
         self.snippet_alias_index.shrink_to_fit();
         self.cards.clear();
         self.cards.shrink_to_fit();
+        self.linked_snippet_hits.clear();
+        self.linked_snippet_hits.shrink_to_fit();
         self.sidebar_card_heights.clear();
         self.sidebar_card_heights.shrink_to_fit();
         self.sidebar_card_offsets.clear();
@@ -1086,10 +1230,38 @@ impl AppState {
             .db
             .get_recent_items(&q, "pinned", 200)
             .unwrap_or_default();
+        if self.settings_mgr.settings.link_clipboard_and_snippets_search && !q.trim().is_empty() {
+            let pinned_ids: HashSet<i64> = self.pinned_favorites.iter().map(|p| p.id).collect();
+            self.linked_clipboard_hits = self
+                .db
+                .get_recent_items(&q, "all", 40)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|it| !pinned_ids.contains(&it.id))
+                .collect();
+        } else {
+            self.linked_clipboard_hits.clear();
+        }
         self.snippets_loaded = true;
         let nav_total = self.snippets_nav_total();
         if self.snippet_selected_idx >= nav_total {
             self.snippet_selected_idx = 0;
+        }
+        self.sync_linked_snippet_hits();
+    }
+
+    /// Keeps Clipboard-tab's inline "From Snippets" cross-search hits synchronized whenever
+    /// snippets are created, edited, deleted, pinned, reordered, or searched.
+    pub fn sync_linked_snippet_hits(&mut self) {
+        if self.settings_mgr.settings.link_clipboard_and_snippets_search
+            && !self.search_input.text.trim().is_empty()
+        {
+            self.linked_snippet_hits = self
+                .db
+                .get_snippets(&self.search_input.text, "all")
+                .unwrap_or_default();
+        } else {
+            self.linked_snippet_hits.clear();
         }
     }
 
@@ -1192,9 +1364,20 @@ impl AppState {
         self.cards_version = self.cards_version.wrapping_add(1).max(1);
     }
 
-    /// Invalidates Minimal Stream Mode row-height layout (e.g. when toggling sensitive mask reveal).
+    /// Invalidates Minimal Stream Mode row-height layout (e.g. when switching display modes).
     pub fn invalidate_minimal_layout(&mut self) {
-        self.minimal_layout_mask_epoch = self.minimal_layout_mask_epoch.wrapping_add(1);
+        self.minimal_layout_ver = 0;
+    }
+
+    /// Marks ONLY the toggled card's cached row height dirty so clicking a sensitive eye button
+    /// triggers an O(1) single-row re-measure instead of rebuilding all 1,000-5,000 rows!
+    pub fn invalidate_minimal_row_by_id(&mut self, id: i64) {
+        if let Some(idx) = self.cards.iter().position(|c| c.id == id) {
+            if let Some(slot) = self.minimal_row_measured.get_mut(idx) {
+                *slot = false;
+                return;
+            }
+        }
         self.minimal_layout_ver = 0;
     }
 
@@ -1278,7 +1461,7 @@ impl AppState {
             .as_ref()
             .is_some_and(|m| m.is_single_local_image() || (m.total_count > 1 && m.first_image_entry().is_some()));
         if let Some(meta) = next_meta {
-            self.file_meta_cache.insert(id, meta);
+            self.file_meta_cache.insert(id, Arc::new(meta));
         } else {
             self.file_meta_cache.remove(&id);
         }
@@ -1367,6 +1550,11 @@ impl AppState {
         } else {
             preview_src.to_string()
         };
+        let single_line_snippet = if is_img || is_file {
+            String::new()
+        } else {
+            collapse_whitespace_single_line(&preview_snippet, 160)
+        };
         let color_label = if meta.color_swatch.is_some() {
             item.content.trim().to_string()
         } else {
@@ -1426,6 +1614,7 @@ impl AppState {
             sensitive,
             code_tokens,
             preview_snippet,
+            single_line_snippet,
             color_label,
             custom_title,
             char_count,
@@ -1442,21 +1631,61 @@ impl AppState {
         let hide_pinned = self.settings_mgr.settings.hide_pinned_in_clipboard_list;
         // Release prior card buffers BEFORE querying so reload peak RAM stays 1× instead of 2×.
         self.cards.clear();
-        self.cards = self
-            .db
-            .get_recent_items_ex(
-                &self.search_input.text,
-                &self.active_category,
-                limit,
-                hide_pinned,
-            )
-            .unwrap_or_default();
+        if self
+            .active_category
+            .starts_with(copybox_core::models::CUSTOM_CATEGORY_PREFIX)
+        {
+            if let Some(def) = self
+                .settings_mgr
+                .settings
+                .find_custom_category(&self.active_category)
+                .cloned()
+            {
+                let fetch_limit = (limit.saturating_mul(3)).clamp(600, 4000);
+                let mut candidates = self
+                    .db
+                    .get_recent_items_ex(
+                        &self.search_input.text,
+                        def.normalized_base_type(),
+                        fetch_limit,
+                        false,
+                    )
+                    .unwrap_or_default();
+                let compiled = def.compile();
+                candidates.retain(|item| compiled.matches_item(item));
+                candidates.truncate(limit);
+                self.cards = candidates;
+            } else {
+                self.active_category = "all".to_string();
+                self.cards = self
+                    .db
+                    .get_recent_items_ex(
+                        &self.search_input.text,
+                        &self.active_category,
+                        limit,
+                        hide_pinned,
+                    )
+                    .unwrap_or_default();
+            }
+        } else {
+            self.cards = self
+                .db
+                .get_recent_items_ex(
+                    &self.search_input.text,
+                    &self.active_category,
+                    limit,
+                    hide_pinned,
+                )
+                .unwrap_or_default();
+        }
+        self.sync_linked_snippet_hits();
         self.bump_cards_version();
 
         // Keep persistent caches across reloads, pruning stale IDs cleanly when maps grow.
         if self.file_meta_checked.len() > 256
             || self.card_visual_cache.len() > 192
             || self.file_card_modes.len() > 512
+            || self.rich_card_modes.len() > 512
             || self.revealed_masks.len() > 512
         {
             let live_ids: HashSet<i64> = self.cards.iter().map(|c| c.id).collect();
@@ -1464,6 +1693,7 @@ impl AppState {
             self.file_meta_cache.retain(|k, _| live_ids.contains(k));
             self.card_visual_cache.retain(|k, _| live_ids.contains(k));
             self.file_card_modes.retain(|k, _| live_ids.contains(k));
+            self.rich_card_modes.retain(|k, _| live_ids.contains(k));
             self.revealed_masks.retain(|k| live_ids.contains(k));
         }
 
@@ -1530,10 +1760,70 @@ impl AppState {
         }
     }
 
+    pub fn are_all_visible_cards_selected(&self) -> bool {
+        !self.cards.is_empty()
+            && self
+                .cards
+                .iter()
+                .all(|c| self.selected_card_ids.contains(&c.id))
+    }
+
+    pub fn toggle_select_all_visible_cards(&mut self) {
+        self.multi_select_mode = true;
+        if self.are_all_visible_cards_selected() {
+            self.selected_card_ids.clear();
+            self.multi_select_anchor = None;
+        } else {
+            self.select_all_visible_cards();
+        }
+    }
+
     pub fn clear_multi_select(&mut self) {
         self.selected_card_ids.clear();
         self.multi_select_anchor = None;
         self.multi_select_mode = false;
+    }
+
+    /// Resets the window back to the default All-Clipboard list at top (used when
+    /// `reset_view_on_show` is enabled and the window transitions from hidden -> visible).
+    /// Returns `true` if the active search/category changed and `refresh_cards()` is needed.
+    pub fn reset_to_default_view(&mut self) -> bool {
+        let need_requery =
+            !self.search_input.text.is_empty() || !self.active_category.eq_ignore_ascii_case("all");
+        self.sidebar_view = SidebarView::Clipboard;
+        self.overlay = ActiveOverlay::None;
+        self.focused = FocusedField::None;
+        self.pending_delete_confirm = None;
+        self.search_input.clear();
+        self.snippet_search_input.clear();
+        self.settings_search_input.clear();
+        self.linked_snippet_hits.clear();
+        self.linked_clipboard_hits.clear();
+        self.minimal_search_open = false;
+        self.active_category = "all".to_string();
+        self.snippet_filter = "all".to_string();
+        self.snippet_scroll_y = 0.0;
+        self.snippet_selected_idx = 0;
+        self.release_snippets_cache();
+        self.clear_editor_buffers();
+        self.edit_card_id = None;
+        self.edit_snippet_id = None;
+        self.rename_card_id = None;
+        self.rename_card_input.clear();
+        self.edit_auto_rule_idx = None;
+        self.qr_source_card_id = None;
+        self.qr_matrix = None;
+        self.qr_text.clear();
+        self.backup_pwd_input.clear();
+        if !self.backup_pwd_busy {
+            self.backup_pwd_target_path.clear();
+        }
+        self.clear_multi_select();
+        self.list_scroll_y = 0.0;
+        self.selected_index = 0;
+        self.pills_scroll_x = 0.0;
+        self.tags_scroll_x = 0.0;
+        need_requery
     }
 
     /// Resolves currently multi-selected items in exact user selection order, loading full
@@ -1617,6 +1907,10 @@ impl AppState {
             FocusedField::RuleProcess => Some(&self.add_rule_proc),
             FocusedField::RuleKeyword => Some(&self.add_rule_keyword),
             FocusedField::RuleTag => Some(&self.add_rule_tag),
+            FocusedField::CategoryName => Some(&self.edit_cat_name),
+            FocusedField::CategoryKeywords => Some(&self.edit_cat_keywords),
+            FocusedField::CategoryApps => Some(&self.edit_cat_apps),
+            FocusedField::CategoryTag => Some(&self.edit_cat_tag),
             FocusedField::LanToken => Some(&self.lan_token_input),
             FocusedField::EditCardBody | FocusedField::None => None,
         }
@@ -1645,6 +1939,10 @@ impl AppState {
             FocusedField::RuleProcess => Some(&mut self.add_rule_proc),
             FocusedField::RuleKeyword => Some(&mut self.add_rule_keyword),
             FocusedField::RuleTag => Some(&mut self.add_rule_tag),
+            FocusedField::CategoryName => Some(&mut self.edit_cat_name),
+            FocusedField::CategoryKeywords => Some(&mut self.edit_cat_keywords),
+            FocusedField::CategoryApps => Some(&mut self.edit_cat_apps),
+            FocusedField::CategoryTag => Some(&mut self.edit_cat_tag),
             FocusedField::LanToken => Some(&mut self.lan_token_input),
             FocusedField::EditCardBody | FocusedField::None => None,
         }
@@ -1739,6 +2037,7 @@ impl AppState {
             ScrollbarTarget::Settings => self.settings_scroll_y,
             ScrollbarTarget::Hotkeys => self.hotkeys_scroll_y,
             ScrollbarTarget::EditCardBody => self.edit_body_input.scroll_y,
+            ScrollbarTarget::ManageModal => self.manage_modal_scroll_y,
         }
     }
 
@@ -1758,6 +2057,9 @@ impl AppState {
             }
             ScrollbarTarget::EditCardBody => {
                 self.edit_body_input.scroll_y = val.clamp(0.0, self.edit_body_input.max_scroll_y);
+            }
+            ScrollbarTarget::ManageModal => {
+                self.manage_modal_scroll_y = val.clamp(0.0, self.manage_modal_max_scroll);
             }
         }
     }

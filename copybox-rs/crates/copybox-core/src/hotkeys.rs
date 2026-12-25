@@ -336,9 +336,107 @@ pub fn vk_to_key_name(vk: u32) -> Option<String> {
         0xDC => "\\",
         0xDD => "]",
         0xDE => "'",
+        0xDF => "Oem8",
+        0xE2 => "Oem102",
         _ => return None,
     };
     Some(name.to_string())
+}
+
+/// Resolves a real physical Virtual-Key code when Windows IME / keyboard layout delivers
+/// `VK_PROCESSKEY (0xE5)` or `0xFF` in `WM_KEYDOWN` / `WM_SYSKEYDOWN`.
+/// Standard PC/AT Set-1 scancodes ensure `Ctrl+\`` (scancode `0x29` -> `VK_OEM_3 = 0xC0`)
+/// and all OEM punctuation/alphanumeric keys record reliably even while Chinese IME is active.
+pub fn resolve_vk_from_scancode(vk: u32, scancode: u8, extended: bool) -> u32 {
+    if vk != 0 && vk != 0xE5 && vk != 0xFF {
+        return vk;
+    }
+    if extended {
+        return match scancode {
+            0x48 => 0x26, // Up
+            0x50 => 0x28, // Down
+            0x4B => 0x25, // Left
+            0x4D => 0x27, // Right
+            0x47 => 0x24, // Home
+            0x4F => 0x23, // End
+            0x49 => 0x21, // PgUp
+            0x51 => 0x22, // PgDn
+            0x52 => 0x2D, // Ins
+            0x53 => 0x2E, // Del
+            0x1C => 0x0D, // Numpad Enter
+            0x35 => 0x6F, // Numpad Divide (VK_DIVIDE)
+            _ => vk,
+        };
+    }
+    match scancode {
+        0x01 => 0x1B, // Esc
+        0x02 => b'1' as u32,
+        0x03 => b'2' as u32,
+        0x04 => b'3' as u32,
+        0x05 => b'4' as u32,
+        0x06 => b'5' as u32,
+        0x07 => b'6' as u32,
+        0x08 => b'7' as u32,
+        0x09 => b'8' as u32,
+        0x0A => b'9' as u32,
+        0x0B => b'0' as u32,
+        0x0C => 0xBD, // -
+        0x0D => 0xBB, // =
+        0x0E => 0x08, // Backspace
+        0x0F => 0x09, // Tab
+        0x10 => b'Q' as u32,
+        0x11 => b'W' as u32,
+        0x12 => b'E' as u32,
+        0x13 => b'R' as u32,
+        0x14 => b'T' as u32,
+        0x15 => b'Y' as u32,
+        0x16 => b'U' as u32,
+        0x17 => b'I' as u32,
+        0x18 => b'O' as u32,
+        0x19 => b'P' as u32,
+        0x1A => 0xDB, // [
+        0x1B => 0xDD, // ]
+        0x1C => 0x0D, // Enter
+        0x1E => b'A' as u32,
+        0x1F => b'S' as u32,
+        0x20 => b'D' as u32,
+        0x21 => b'F' as u32,
+        0x22 => b'G' as u32,
+        0x23 => b'H' as u32,
+        0x24 => b'J' as u32,
+        0x25 => b'K' as u32,
+        0x26 => b'L' as u32,
+        0x27 => 0xBA, // ;
+        0x28 => 0xDE, // '
+        0x29 => 0xC0, // ` (VK_OEM_3)
+        0x2B => 0xDC, // \
+        0x2C => b'Z' as u32,
+        0x2D => b'X' as u32,
+        0x2E => b'C' as u32,
+        0x2F => b'V' as u32,
+        0x30 => b'B' as u32,
+        0x31 => b'N' as u32,
+        0x32 => b'M' as u32,
+        0x33 => 0xBC, // ,
+        0x34 => 0xBE, // .
+        0x35 => 0xBF, // /
+        0x39 => 0x20, // Space
+        0x3B..=0x44 => 0x70 + (scancode as u32 - 0x3B), // F1..F10
+        0x47 => 0x67, // Num7
+        0x48 => 0x68, // Num8
+        0x49 => 0x69, // Num9
+        0x4B => 0x64, // Num4
+        0x4C => 0x65, // Num5
+        0x4D => 0x66, // Num6
+        0x4F => 0x61, // Num1
+        0x50 => 0x62, // Num2
+        0x51 => 0x63, // Num3
+        0x52 => 0x60, // Num0
+        0x56 => 0xE2, // ISO OEM_102
+        0x57 => 0x7A, // F11
+        0x58 => 0x7B, // F12
+        _ => vk,
+    }
 }
 
 pub fn key_name_to_vk(raw: &str) -> Option<u32> {
@@ -407,11 +505,13 @@ pub fn key_name_to_vk(raw: &str) -> Option<u32> {
         "OEMMINUS" | "MINUS" => Some(0xBD),
         "OEMPERIOD" | "PERIOD" => Some(0xBE),
         "OEM2" | "SLASH" => Some(0xBF),
-        "OEM3" | "GRAVE" | "BACKTICK" => Some(0xC0),
+        "OEM3" | "GRAVE" | "BACKTICK" | "TILDE" => Some(0xC0),
         "OEM4" => Some(0xDB),
         "OEM5" => Some(0xDC),
         "OEM6" => Some(0xDD),
         "OEM7" => Some(0xDE),
+        "OEM8" => Some(0xDF),
+        "OEM102" => Some(0xE2),
         _ => None,
     }
 }
@@ -742,5 +842,33 @@ mod tests {
             "Ctrl+Alt+C"
         );
         assert_eq!(effective_binding(&s, HotkeyAction::InAppPin), "P");
+    }
+
+    #[test]
+    fn test_v519_ctrl_backtick_and_scancode_ime_recovery() {
+        for raw in ["Ctrl+`", "Ctrl+~", "Ctrl+Oem3", "Ctrl+Grave", "Control+Backtick"] {
+            let g = parse_gesture(raw).expect(raw);
+            assert_eq!(g.vk, 0xC0, "expected VK_OEM_3 for {raw}");
+            assert!(g.ctrl && !g.alt && !g.shift && !g.win);
+            assert_eq!(g.win32_mods(), 0x0002);
+            assert!(is_valid_for_scope(g, HotkeyScope::Global));
+            assert_eq!(g.format_canonical().as_deref(), Some("Ctrl+`"));
+        }
+
+        // Chinese IME VK_PROCESSKEY (0xE5) + scancode 0x29 must recover physical VK_OEM_3 (`)
+        assert_eq!(resolve_vk_from_scancode(0xE5, 0x29, false), 0xC0);
+        assert_eq!(resolve_vk_from_scancode(0xE5, 0x33, false), 0xBC); // ','
+        assert_eq!(resolve_vk_from_scancode(0xE5, 0x27, false), 0xBA); // ';'
+        assert_eq!(resolve_vk_from_scancode(0xE5, 0x53, true), 0x2E); // Extended Del
+        // Normal physical VK passes through untouched
+        assert_eq!(resolve_vk_from_scancode(0xC0, 0x29, false), 0xC0);
+        assert_eq!(resolve_vk_from_scancode(b'V' as u32, 0x2F, false), b'V' as u32);
+
+        let mut s = AppSettings::default();
+        set_binding(&mut s, HotkeyAction::ToggleWindow, "Ctrl+`");
+        assert_eq!(effective_binding(&s, HotkeyAction::ToggleWindow), "Ctrl+`");
+        assert_eq!(s.hotkey_modifiers, "Ctrl");
+        assert_eq!(s.hotkey_key, "`");
+        assert_eq!(format_toggle_hotkey_display(&s), "Ctrl+`");
     }
 }

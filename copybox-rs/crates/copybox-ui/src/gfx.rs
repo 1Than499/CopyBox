@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::mem::{size_of, ManuallyDrop};
 use std::path::Path;
@@ -15,13 +16,19 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Bitmap, ID2D1DCRenderTarget, ID2D1Factory, ID2D1Geometry,
     ID2D1HwndRenderTarget, ID2D1RenderTarget, ID2D1SolidColorBrush,
     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_BRUSH_PROPERTIES,
-    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BRUSH_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_CLIP,
-    D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS,
-    D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
+    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BRUSH_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ELLIPSE,
+    D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
+    D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS, D2D1_PRESENT_OPTIONS_NONE,
+    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
     D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE, D2D1_ROUNDED_RECT,
     D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
+
+/// Clip text cleanly to its bounding box while enabling native Windows color Emoji (COLR/CPAL).
+const TEXT_DRAW_OPTS: D2D1_DRAW_TEXT_OPTIONS = D2D1_DRAW_TEXT_OPTIONS(
+    D2D1_DRAW_TEXT_OPTIONS_CLIP.0 | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT.0,
+);
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, AC_SRC_ALPHA,
     AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP,
@@ -89,6 +96,37 @@ pub enum TextAlign {
     Right,
 }
 
+#[inline]
+fn hash_text_fnv1a64(text: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in text.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h ^ ((text.len() as u64).rotate_left(32))
+}
+
+#[inline]
+fn with_utf16_stack<R>(text: &str, f: impl FnOnce(&[u16]) -> R) -> R {
+    if text.len() <= 128 {
+        let mut buf = [0u16; 128];
+        let mut n = 0usize;
+        for u in text.encode_utf16() {
+            if n < buf.len() {
+                buf[n] = u;
+                n += 1;
+            } else {
+                let wide: Vec<u16> = text.encode_utf16().collect();
+                return f(&wide);
+            }
+        }
+        f(&buf[..n])
+    } else {
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        f(&wide)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FontRole {
     Title13Semi,
@@ -115,6 +153,7 @@ pub struct GfxContext {
     pub fmt_ui_10: IDWriteTextFormat,
     pub fmt_mono_11: IDWriteTextFormat,
     pub fmt_mono_10: IDWriteTextFormat,
+    text_width_cache: RefCell<HashMap<(u8, u64), f32>>,
 }
 
 struct FontFormats {
@@ -213,6 +252,7 @@ impl GfxContext {
                 fmt_ui_10: f.ui_10,
                 fmt_mono_11: f.mono_11,
                 fmt_mono_10: f.mono_10,
+                text_width_cache: RefCell::new(HashMap::with_capacity(128)),
                 d2d,
                 dwrite,
                 wic,
@@ -241,6 +281,7 @@ impl GfxContext {
                 self.fmt_ui_10 = f.ui_10;
                 self.fmt_mono_11 = f.mono_11;
                 self.fmt_mono_10 = f.mono_10;
+                self.text_width_cache.borrow_mut().clear();
             }
         }
     }
@@ -308,11 +349,14 @@ impl GfxContext {
         if text.is_empty() {
             return 0.0;
         }
-        unsafe {
-            let wide: Vec<u16> = text.encode_utf16().collect();
+        let cache_key = (role as u8, hash_text_fnv1a64(text));
+        if let Some(&w) = self.text_width_cache.borrow().get(&cache_key) {
+            return w;
+        }
+        let measured = with_utf16_stack(text, |wide| unsafe {
             if let Ok(layout) = self
                 .dwrite
-                .CreateTextLayout(&wide, self.format(role), 100_000.0, 40.0)
+                .CreateTextLayout(wide, self.format(role), 100_000.0, 40.0)
             {
                 let _ = layout.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
                 let no_trim = DWRITE_TRIMMING {
@@ -327,7 +371,13 @@ impl GfxContext {
                 }
             }
             text.chars().count() as f32 * 8.0
+        });
+        let mut cache = self.text_width_cache.borrow_mut();
+        if cache.len() >= 1024 {
+            cache.clear();
         }
+        cache.insert(cache_key, measured);
+        measured
     }
 
     /// Creates a DirectWrite text layout matching `draw_text_input(..., multiline=true)` so
@@ -449,11 +499,10 @@ impl GfxContext {
         if text.is_empty() {
             return 18.0;
         }
-        unsafe {
-            let wide: Vec<u16> = text.encode_utf16().collect();
+        with_utf16_stack(text, |wide| unsafe {
             if let Ok(layout) = self
                 .dwrite
-                .CreateTextLayout(&wide, self.format(role), max_width.max(40.0), 4000.0)
+                .CreateTextLayout(wide, self.format(role), max_width.max(40.0), 4000.0)
             {
                 let _ = layout.SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK);
                 let mut metrics = Default::default();
@@ -462,7 +511,7 @@ impl GfxContext {
                 }
             }
             20.0
-        }
+        })
     }
 
     /// Creates a full-height wrapping DirectWrite text layout for the multiline inline editor.
@@ -690,10 +739,14 @@ impl GfxContext {
 }
 
 pub struct ThumbCache {
-    map: HashMap<String, (ID2D1Bitmap, u32, u32, usize, u64)>,
+    /// Two-level bucketed map (`max_w -> path -> entry`) so hot-path cache hits perform
+    /// zero `format!("{path}@{max_w}")` heap allocations per frame!
+    map: HashMap<u32, HashMap<String, (ID2D1Bitmap, u32, u32, usize, u64)>>,
     icon_map: HashMap<String, (ID2D1Bitmap, u32, u32, u64)>,
-    failed: HashMap<String, Instant>,
+    failed_thumbs: HashMap<u32, HashMap<String, Instant>>,
+    failed_icons: HashMap<String, Instant>,
     total_bytes: usize,
+    total_entries: usize,
     max_entries: usize,
     max_bytes: usize,
     tick: u64,
@@ -719,8 +772,10 @@ impl ThumbCache {
         Self {
             map: HashMap::new(),
             icon_map: HashMap::new(),
-            failed: HashMap::new(),
+            failed_thumbs: HashMap::new(),
+            failed_icons: HashMap::new(),
             total_bytes: 0,
+            total_entries: 0,
             max_entries: max_entries.max(1),
             max_bytes: max_bytes.max(256 * 1024),
             tick: 0,
@@ -730,15 +785,18 @@ impl ThumbCache {
     pub fn clear(&mut self) {
         self.map.clear();
         self.icon_map.clear();
-        self.failed.clear();
+        self.failed_thumbs.clear();
+        self.failed_icons.clear();
         self.total_bytes = 0;
+        self.total_entries = 0;
     }
 
     pub fn clear_and_shrink(&mut self) {
         self.clear();
         self.map.shrink_to_fit();
         self.icon_map.shrink_to_fit();
-        self.failed.shrink_to_fit();
+        self.failed_thumbs.shrink_to_fit();
+        self.failed_icons.shrink_to_fit();
     }
 
     pub fn cached_bytes(&self) -> usize {
@@ -746,7 +804,7 @@ impl ThumbCache {
     }
 
     pub fn cached_entries(&self) -> usize {
-        self.map.len()
+        self.total_entries
     }
 
     /// Dedicated small-icon bitmap pool (up to 96 cached 32x32 icons, <384 KB total) so
@@ -766,18 +824,18 @@ impl ThumbCache {
             *last_used = now_tick;
             return Some((bmp.clone(), *w, *h));
         }
-        if let Some(&failed_at) = self.failed.get(path) {
+        if let Some(&failed_at) = self.failed_icons.get(path) {
             if failed_at.elapsed() < Self::FAILED_TTL {
                 return None;
             }
-            self.failed.remove(path);
+            self.failed_icons.remove(path);
         }
         let p = Path::new(path);
         let Some((bmp, w, h)) = load_d2d_bitmap_scaled(&gfx.wic, rt, p, 64) else {
-            if self.failed.len() > 128 {
-                self.failed.clear();
+            if self.failed_icons.len() > 128 {
+                self.failed_icons.clear();
             }
-            self.failed.insert(path.to_string(), Instant::now());
+            self.failed_icons.insert(path.to_string(), Instant::now());
             return None;
         };
         if self.icon_map.len() >= Self::MAX_ICONS {
@@ -806,61 +864,81 @@ impl ThumbCache {
         if path.is_empty() {
             return None;
         }
-        let key = format!("{path}@{max_w}");
         self.tick = self.tick.wrapping_add(1);
         let now_tick = self.tick;
-        if let Some((bmp, w, h, _, last_used)) = self.map.get_mut(&key) {
+        if let Some((bmp, w, h, _, last_used)) = self
+            .map
+            .get_mut(&max_w)
+            .and_then(|bucket| bucket.get_mut(path))
+        {
             *last_used = now_tick;
             return Some((bmp.clone(), *w, *h));
         }
         // Negative cache: avoid hammering disk I/O every frame for missing/corrupt image files!
-        if let Some(&failed_at) = self.failed.get(&key) {
-            if failed_at.elapsed() < Self::FAILED_TTL {
-                return None;
+        if let Some(bucket) = self.failed_thumbs.get_mut(&max_w) {
+            if let Some(&failed_at) = bucket.get(path) {
+                if failed_at.elapsed() < Self::FAILED_TTL {
+                    return None;
+                }
+                bucket.remove(path);
             }
-            self.failed.remove(&key);
         }
+        let record_fail = |failed: &mut HashMap<u32, HashMap<String, Instant>>| {
+            let total_failed: usize = failed.values().map(HashMap::len).sum();
+            if total_failed > 128 {
+                failed.clear();
+            }
+            failed
+                .entry(max_w)
+                .or_default()
+                .insert(path.to_string(), Instant::now());
+        };
         let p = Path::new(path);
         if !p.exists() {
-            if self.failed.len() > 128 {
-                self.failed.clear();
-            }
-            self.failed.insert(key, Instant::now());
+            record_fail(&mut self.failed_thumbs);
             return None;
         }
         let Some((bmp, w, h)) = load_d2d_bitmap_scaled(&gfx.wic, rt, p, max_w) else {
-            if self.failed.len() > 128 {
-                self.failed.clear();
-            }
-            self.failed.insert(key, Instant::now());
+            record_fail(&mut self.failed_thumbs);
             return None;
         };
         let entry_bytes = (w as usize).saturating_mul(h as usize).saturating_mul(4);
         // Dual byte-budget + entry-count true-LRU eviction so browsing dense screenshot histories
         // or high-res wallpapers stays silky smooth while strictly capping decoded bitmap RAM!
-        if self.map.len() >= self.max_entries
-            || (self.total_bytes.saturating_add(entry_bytes) > self.max_bytes && !self.map.is_empty())
+        if self.total_entries >= self.max_entries
+            || (self.total_bytes.saturating_add(entry_bytes) > self.max_bytes
+                && self.total_entries > 0)
         {
-            let mut order: Vec<(String, u64)> = self
-                .map
-                .iter()
-                .map(|(k, (_, _, _, _, t))| (k.clone(), *t))
-                .collect();
-            order.sort_unstable_by_key(|(_, t)| *t);
+            let mut order: Vec<(u32, String, u64)> = Vec::with_capacity(self.total_entries);
+            for (&mw, bucket) in &self.map {
+                for (k, (_, _, _, _, t)) in bucket {
+                    order.push((mw, k.clone(), *t));
+                }
+            }
+            order.sort_unstable_by_key(|(_, _, t)| *t);
             let target_entries = self.max_entries.saturating_sub((self.max_entries / 4).max(1));
             let target_bytes = self.max_bytes.saturating_sub(entry_bytes);
-            for (old_k, _) in order {
-                if self.map.len() <= target_entries && self.total_bytes <= target_bytes {
+            for (old_mw, old_k, _) in order {
+                if self.total_entries <= target_entries && self.total_bytes <= target_bytes {
                     break;
                 }
-                if let Some((_, _, _, old_bytes, _)) = self.map.remove(&old_k) {
-                    self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
+                if let Some(bucket) = self.map.get_mut(&old_mw) {
+                    if let Some((_, _, _, old_bytes, _)) = bucket.remove(&old_k) {
+                        self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
+                        self.total_entries = self.total_entries.saturating_sub(1);
+                    }
+                    if bucket.is_empty() {
+                        self.map.remove(&old_mw);
+                    }
                 }
             }
         }
         self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
+        self.total_entries = self.total_entries.saturating_add(1);
         self.map
-            .insert(key, (bmp.clone(), w, h, entry_bytes, now_tick));
+            .entry(max_w)
+            .or_default()
+            .insert(path.to_string(), (bmp.clone(), w, h, entry_bytes, now_tick));
         Some((bmp, w, h))
     }
 }
@@ -1319,7 +1397,7 @@ impl<'a> Canvas<'a> {
                     },
                     &layout,
                     b,
-                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    TEXT_DRAW_OPTS,
                 );
             }
         }
@@ -1340,12 +1418,11 @@ impl<'a> Canvas<'a> {
         }
         let Some(b) = self.brush(color) else { return };
         let fmt = self.gfx.format(role);
-        unsafe {
-            let wide: Vec<u16> = text.encode_utf16().collect();
+        with_utf16_stack(text, |wide| unsafe {
             if let Ok(layout) = self
                 .gfx
                 .dwrite
-                .CreateTextLayout(&wide, fmt, rect.w, rect.h)
+                .CreateTextLayout(wide, fmt, rect.w, rect.h)
             {
                 if force_wrap {
                     let _ = layout.SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK);
@@ -1368,19 +1445,19 @@ impl<'a> Canvas<'a> {
                     },
                     &layout,
                     b,
-                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    TEXT_DRAW_OPTS,
                 );
             } else {
                 self.rt.DrawText(
-                    &wide,
+                    wide,
                     fmt,
                     &rect.to_d2d(),
                     b,
-                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    TEXT_DRAW_OPTS,
                     DWRITE_MEASURING_MODE_NATURAL,
                 );
             }
-        }
+        });
     }
 
     pub fn draw_text_layout(&self, layout: &IDWriteTextLayout, x: f32, y: f32, color: Rgba) {
@@ -1390,7 +1467,7 @@ impl<'a> Canvas<'a> {
                     D2D_POINT_2F { x, y },
                     layout,
                     b,
-                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    TEXT_DRAW_OPTS,
                 );
             }
         }
@@ -1506,7 +1583,7 @@ impl<'a> Canvas<'a> {
                         },
                         &layout,
                         b,
-                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        TEXT_DRAW_OPTS,
                     );
                 }
             }
@@ -1596,7 +1673,7 @@ impl<'a> Canvas<'a> {
                     },
                     &layout,
                     default_b,
-                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    TEXT_DRAW_OPTS,
                 );
             }
         }

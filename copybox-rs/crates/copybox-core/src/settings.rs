@@ -133,6 +133,23 @@ impl SettingsManager {
     }
 }
 
+pub fn strip_json_nulls_recursive(val: &mut serde_json::Value) {
+    match val {
+        serde_json::Value::Object(map) => {
+            map.retain(|_, v| !v.is_null());
+            for v in map.values_mut() {
+                strip_json_nulls_recursive(v);
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for v in arr.iter_mut() {
+                strip_json_nulls_recursive(v);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn load_settings_from_root(app_root: &Path) -> AppSettings {
     let local_config = app_root.join("settings.json");
     let legacy_copybox_cfg = get_local_app_data_dir().join("CopyBox").join("settings.json");
@@ -161,9 +178,7 @@ fn load_settings_from_root(app_root: &Path) -> AppSettings {
                 .and_then(|v| v.as_object().map(|o| o.contains_key("FollowAppDirectory")))
                 .unwrap_or(false);
             let parsed_settings = if let Some(mut val) = parsed_val {
-                if let Some(obj) = val.as_object_mut() {
-                    obj.retain(|_, v| !v.is_null());
-                }
+                strip_json_nulls_recursive(&mut val);
                 serde_json::from_value::<AppSettings>(val).ok()
             } else {
                 serde_json::from_str::<AppSettings>(json).ok()

@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0" xmlns:asmv3="urn:schemas-microsoft-com:asm.v3">
-  <assemblyIdentity version="5.1.1.0" processorArchitecture="amd64" name="CopyBox" type="win32"/>
-  <description>CopyBox v5.1.1 Native Clipboard Manager</description>
+  <assemblyIdentity version="5.2.1.0" processorArchitecture="amd64" name="CopyBox" type="win32"/>
+  <description>CopyBox v5.2.1 Native Clipboard Manager</description>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
       <requestedPrivileges>

@@ -215,6 +215,9 @@ mod tests {
 
     #[test]
     fn test_file_output_mode_both_writes_hdrop_and_text_to_clipboard() {
+        let _clip_lock = clipboard::CLIPBOARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         use copybox_core::models::{ClipboardItem, FileOutputMode};
         use windows::Win32::System::DataExchange::IsClipboardFormatAvailable;
         use windows::Win32::System::Ole::{CF_HDROP, CF_UNICODETEXT};

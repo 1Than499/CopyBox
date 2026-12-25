@@ -3591,6 +3591,7 @@ mod tests {
                 lang: "zh-CN".to_string(),
                 font_size_percent: 100,
                 scale_mode: copybox_core::models::UiScaleMode::TextOnly,
+                clip_suppressor: None,
             };
             gfx.render_offscreen_png(
                 308,
@@ -5384,16 +5385,16 @@ mod tests {
             )
             .unwrap();
 
-            // Verify left rail buttons all stay within MINIMAL_RAIL_W
+            // Verify calm curated left rail: 9 uncluttered controls (Search | All, Image, File, Tag, Snippets | More, Pin, Exit Minimal)
+            // all strictly within MINIMAL_RAIL_W and preserving wide breathing whitespace above the bottom divider!
             for req in [
-                UiAction::OpenSettings,
                 UiAction::ToggleMinimalSearch,
                 UiAction::SelectCategory("all".to_string()),
-                UiAction::SelectCategory("text".to_string()),
                 UiAction::SelectCategory("image".to_string()),
                 UiAction::SelectCategory("file".to_string()),
                 UiAction::OpenMinimalTagFilterMenu,
                 UiAction::SwitchTab(SidebarView::Snippets),
+                UiAction::OpenMinimalQuickToolsMenu,
                 UiAction::TogglePinWindow,
                 UiAction::ToggleMinimalUiMode,
             ] {
@@ -5408,6 +5409,29 @@ mod tests {
                     req
                 );
             }
+            assert!(
+                !st.hit_zones
+                    .iter()
+                    .any(|h| h.action == UiAction::SelectCategory("text".to_string())),
+                "default calm minimal rail must keep lower-frequency categories in the Tag/Filter menu unless user pins them"
+            );
+            let sn_bot = st
+                .hit_zones
+                .iter()
+                .find(|h| h.action == UiAction::SwitchTab(SidebarView::Snippets))
+                .map(|z| z.rect.y + z.rect.h)
+                .unwrap();
+            let more_top = st
+                .hit_zones
+                .iter()
+                .find(|h| h.action == UiAction::OpenMinimalQuickToolsMenu)
+                .map(|z| z.rect.y)
+                .unwrap();
+            assert!(
+                more_top - sn_bot >= 120.0,
+                "620px minimal rail should preserve generous breathing gap between navigation and bottom controls, got {:.1}",
+                more_top - sn_bot
+            );
 
             // Verify BOTH real File card AND Text-File-Path card expose all 4 FileOutputMode pills inline!
             let file_mode_hits: Vec<i64> = st
@@ -5754,8 +5778,8 @@ mod tests {
                 .collect();
             rail_zones.sort_by(|a, b| a.rect.y.partial_cmp(&b.rect.y).unwrap());
             assert!(
-                rail_zones.len() >= 9,
-                "ultra-short minimal rail must retain all core icons + snippets + settings, got {}",
+                rail_zones.len() >= 7 && rail_zones.len() <= 9,
+                "ultra-short minimal rail must stay calm and retain all core icons + exit button without crowding, got {}",
                 rail_zones.len()
             );
             for pair in rail_zones.windows(2) {
@@ -7111,6 +7135,2089 @@ mod tests {
                 |c| render_pin_card_offscreen(c, pin_spec, 360.0, 220.0, true, 0.0, 1.0, false),
             )
             .unwrap();
+
+            drop(st);
+            drop(db);
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
+        unsafe {
+            CoUninitialize();
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn generate_v521_readme_screenshots() {
+        use std::path::PathBuf;
+        use std::sync::Arc;
+
+        use copybox_core::database::DatabaseService;
+        use copybox_core::models::{
+            ClipboardItem, CustomCategoryDef, DoubleTapWakeMode, FileOutputMode, RichFormatPayload,
+            SnippetItem, UiScaleMode, RICH_FORMAT_NAME_HTML,
+        };
+        use copybox_core::settings::SettingsManager;
+        use copybox_win::clipboard::{encode_bgra_to_png, ClipboardGuard};
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+
+        use crate::centered_view::render_centered;
+        use crate::gfx::GfxContext;
+        use crate::minimal_view::render_minimal;
+        use crate::sidebar_view::render_sidebar;
+        use crate::state::{ActiveOverlay, AppState, FocusedField};
+
+        let _mem_guard = TEST_MEM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        {
+            let tmp_dir = std::env::temp_dir().join("CopyBox_v521_Docs");
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            std::fs::create_dir_all(tmp_dir.join("images")).unwrap();
+
+            for proc_name in [
+                "msedge.exe",
+                "explorer.exe",
+                "notepad.exe",
+                "powershell.exe",
+                "cmd.exe",
+                "mspaint.exe",
+            ] {
+                let _ = copybox_win::app_icon::ensure_app_icon_cached_sync(&tmp_dir, proc_name);
+            }
+
+            // Generate a sleek transparent-rounded PNG preview image (320x192)
+            let (iw, ih) = (320u32, 192u32);
+            let mut bgra = vec![0u8; (iw * ih * 4) as usize];
+            let rad = 24.0f32;
+            for y in 0..ih {
+                for x in 0..iw {
+                    let i = ((y * iw + x) * 4) as usize;
+                    let fx = x as f32;
+                    let fy = y as f32;
+                    let dx = if fx < rad {
+                        rad - fx
+                    } else if fx > (iw as f32 - 1.0 - rad) {
+                        fx - (iw as f32 - 1.0 - rad)
+                    } else {
+                        0.0
+                    };
+                    let dy = if fy < rad {
+                        rad - fy
+                    } else if fy > (ih as f32 - 1.0 - rad) {
+                        fy - (ih as f32 - 1.0 - rad)
+                    } else {
+                        0.0
+                    };
+                    let dist = (dx * dx + dy * dy).sqrt();
+                    if dist > rad {
+                        continue;
+                    }
+                    let alpha = ((rad - dist).clamp(0.0, 1.0) * 255.0) as u8;
+                    let u = fx / iw as f32;
+                    let v = fy / ih as f32;
+                    let in_hdr = y < 38;
+                    let in_chip = (22..154).contains(&x) && (56..136).contains(&y);
+                    let in_chip2 = (168..298).contains(&x) && (56..136).contains(&y);
+                    let (r, g, b) = if in_hdr {
+                        (18u8, 30u8, 52u8)
+                    } else if in_chip {
+                        (
+                            (16.0 + u * 45.0) as u8,
+                            (165.0 + v * 45.0) as u8,
+                            (135.0 + u * 60.0) as u8,
+                        )
+                    } else if in_chip2 {
+                        (
+                            (38.0 + u * 40.0) as u8,
+                            (128.0 + v * 50.0) as u8,
+                            (230.0 - v * 35.0) as u8,
+                        )
+                    } else {
+                        (
+                            (14.0 + v * 16.0) as u8,
+                            (22.0 + v * 18.0) as u8,
+                            (38.0 + u * 24.0) as u8,
+                        )
+                    };
+                    bgra[i] = b;
+                    bgra[i + 1] = g;
+                    bgra[i + 2] = r;
+                    bgra[i + 3] = alpha;
+                }
+            }
+            let demo_img = tmp_dir.join("images").join("v521_rounded_alpha_demo.png");
+            let png_bytes = encode_bgra_to_png(iw, ih, &bgra).expect("encode rounded alpha png");
+            std::fs::write(&demo_img, &png_bytes).unwrap();
+
+            let sample_pdf = tmp_dir.join("CopyBox_v5.2.1_Christmas_Notes.pdf");
+            std::fs::write(&sample_pdf, b"%PDF-1.7 CopyBox v5.2.1").unwrap();
+
+            let db = Arc::new(DatabaseService::open(&tmp_dir).unwrap());
+            let _ = db.clear_all();
+            let _ = db.add_custom_tag("开发", "💻");
+            let _ = db.add_custom_tag("财务", "🧾");
+            let _ = db.add_custom_tag("工作", "📁");
+
+            let burn_exp = (chrono::Local::now() + chrono::Duration::minutes(5))
+                .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, false);
+
+            let cards: Vec<(ClipboardItem, Option<&str>)> = vec![
+                (
+                    ClipboardItem {
+                        item_type: "Text".to_string(),
+                        content: "CopyBox v5.2.🎄 圣诞特别版 — 透明圆角 PNG 不发白、9 键清爽极简左轨、主界面自由定制分类与 14 项按钮、KeePass 置顶不遮挡、全量数据 ZIP 备份！".to_string(),
+                        summary: "CopyBox v5.2.🎄 圣诞版核心亮点".to_string(),
+                        source_app: "Microsoft Edge".to_string(),
+                        source_process: "msedge.exe".to_string(),
+                        is_pinned: true,
+                        custom_tag: "工作".to_string(),
+                        char_count: 74,
+                        sha256: "shot_v521_1".to_string(),
+                        ..Default::default()
+                    },
+                    Some("<b>CopyBox v5.2.🎄</b> 圣诞特别版：支持<i>原格式 / 纯文本</i>卡片内一键切换！"),
+                ),
+                (
+                    ClipboardItem {
+                        item_type: "Text".to_string(),
+                        content: "报销发票清单：2026 Q4 差旅与办公采购明细已核对归档，税号 91110105MA00ABC123。".to_string(),
+                        summary: "报销发票清单：2026 Q4 差旅明细".to_string(),
+                        source_app: "Microsoft Edge".to_string(),
+                        source_process: "msedge.exe".to_string(),
+                        custom_tag: "财务".to_string(),
+                        char_count: 42,
+                        sha256: "shot_v521_2".to_string(),
+                        ..Default::default()
+                    },
+                    Some("<p>报销<strong>发票</strong>清单：2026 Q4 差旅与办公采购明细已归档。</p>"),
+                ),
+                (
+                    ClipboardItem {
+                        item_type: "File".to_string(),
+                        content: sample_pdf.to_string_lossy().into_owned(),
+                        summary: "[文件] CopyBox_v5.2.1_Christmas_Notes.pdf".to_string(),
+                        source_app: "Explorer".to_string(),
+                        source_process: "explorer.exe".to_string(),
+                        custom_tag: "工作".to_string(),
+                        sha256: "shot_v521_3".to_string(),
+                        ..Default::default()
+                    },
+                    None,
+                ),
+                (
+                    ClipboardItem {
+                        item_type: "Link".to_string(),
+                        content: "https://github.com/1Than499/CopyBox/releases/tag/v5.2.1".to_string(),
+                        summary: "https://github.com/1Than499/CopyBox/releases/tag/v5.2.1".to_string(),
+                        source_app: "Microsoft Edge".to_string(),
+                        source_process: "msedge.exe".to_string(),
+                        char_count: 55,
+                        sha256: "shot_v521_4".to_string(),
+                        ..Default::default()
+                    },
+                    None,
+                ),
+                (
+                    ClipboardItem {
+                        item_type: "Code".to_string(),
+                        content: "pub fn merge_imported_full_data_settings(dst: &mut AppSettings, src: &AppSettings) {\n    // Restore portable prefs while keeping local paths intact\n    dst.sanitize();\n}".to_string(),
+                        summary: "[代码] 全量数据 ZIP 设置恢复".to_string(),
+                        source_app: "PowerShell".to_string(),
+                        source_process: "powershell.exe".to_string(),
+                        custom_tag: "开发".to_string(),
+                        char_count: 168,
+                        sha256: "shot_v521_5".to_string(),
+                        ..Default::default()
+                    },
+                    None,
+                ),
+                (
+                    ClipboardItem {
+                        item_type: "Image".to_string(),
+                        content: "images\\v521_rounded_alpha_demo.png".to_string(),
+                        full_image_path: demo_img.to_string_lossy().into_owned(),
+                        summary: "[透明圆角 PNG] 320 × 192 px · Alpha 保真".to_string(),
+                        source_app: "Paint".to_string(),
+                        source_process: "mspaint.exe".to_string(),
+                        sha256: "shot_v521_6".to_string(),
+                        ..Default::default()
+                    },
+                    None,
+                ),
+                (
+                    ClipboardItem {
+                        item_type: "Text".to_string(),
+                        content: "OPENAI_API_KEY=sk-proj-9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d".to_string(),
+                        summary: "OPENAI_API_KEY=sk-proj-9a8b...".to_string(),
+                        source_app: "CMD".to_string(),
+                        source_process: "cmd.exe".to_string(),
+                        expires_at: burn_exp.clone(),
+                        char_count: 55,
+                        sha256: "shot_v521_7".to_string(),
+                        ..Default::default()
+                    },
+                    None,
+                ),
+                (
+                    ClipboardItem {
+                        item_type: "Text".to_string(),
+                        content: "晚上 7 点团队圣诞聚餐地址已发微信群里，记得准时到场！".to_string(),
+                        summary: "团队圣诞聚餐地址通知".to_string(),
+                        source_app: "WeChat".to_string(),
+                        source_process: "WeChat.exe".to_string(),
+                        char_count: 26,
+                        sha256: "shot_v521_8".to_string(),
+                        ..Default::default()
+                    },
+                    None,
+                ),
+                (
+                    ClipboardItem {
+                        item_type: "Text".to_string(),
+                        content: "SQL 模板：SELECT id, summary FROM ClipboardItems ORDER BY SortOrder DESC LIMIT 50;".to_string(),
+                        summary: "SQL 查询模板".to_string(),
+                        source_app: "Notepad".to_string(),
+                        source_process: "notepad.exe".to_string(),
+                        char_count: 82,
+                        sha256: "shot_v521_9".to_string(),
+                        ..Default::default()
+                    },
+                    None,
+                ),
+                (
+                    ClipboardItem {
+                        item_type: "Code".to_string(),
+                        content: "fn main() {\n    println!(\"Merry Christmas from CopyBox v5.2.🎄!\");\n}".to_string(),
+                        summary: "Merry Christmas Rust 彩蛋".to_string(),
+                        source_app: "PowerShell".to_string(),
+                        source_process: "powershell.exe".to_string(),
+                        char_count: 68,
+                        sha256: "shot_v521_10".to_string(),
+                        ..Default::default()
+                    },
+                    None,
+                ),
+            ];
+
+            for (mut it, rich_html) in cards.into_iter().rev() {
+                let id = db.insert_item(&mut it).unwrap();
+                if !it.expires_at.is_empty() {
+                    let _ = db.set_item_expires_at(id, &it.expires_at);
+                }
+                if let Some(html) = rich_html {
+                    let _ = db.save_item_rich_formats(
+                        id,
+                        &[RichFormatPayload {
+                            format_name: RICH_FORMAT_NAME_HTML.to_string(),
+                            raw_bytes: html.as_bytes().to_vec(),
+                        }],
+                    );
+                }
+            }
+
+            let snippets = [
+                SnippetItem {
+                    title: "公司发票抬头与税号".to_string(),
+                    content: "公司名称：北京示例科技有限公司\n税号：91110105MA00ABC123".to_string(),
+                    folder: "财务".to_string(),
+                    shortcut_alias: "fp".to_string(),
+                    is_pinned: true,
+                    use_count: 42,
+                    ..Default::default()
+                },
+                SnippetItem {
+                    title: "日报模板（自动填日期+光标落位）".to_string(),
+                    content: "【{{date}} 工作日报】\n1. 今日完成：{{cursor}}\n2. 明日计划：".to_string(),
+                    folder: "办公".to_string(),
+                    shortcut_alias: "daily".to_string(),
+                    is_pinned: true,
+                    use_count: 35,
+                    ..Default::default()
+                },
+            ];
+            for mut sn in snippets {
+                let _ = db.insert_snippet(&mut sn);
+            }
+
+            let assets_dir = PathBuf::from(r"D:\bank\assets");
+            let _ = std::fs::create_dir_all(&assets_dir);
+            let gfx = GfxContext::new().unwrap();
+
+            let mut mgr = SettingsManager::load_with_root(tmp_dir.clone());
+            mgr.settings.theme_mode = "Dark".to_string();
+            mgr.settings.window_mode = "Centered".to_string();
+            mgr.settings.window_opacity = 1.0;
+            mgr.settings.language = "zh-CN".to_string();
+            mgr.settings.auto_mask_sensitive_data = true;
+            mgr.settings.enable_text_expander = true;
+            mgr.settings.card_source_display_mode = "Icon".to_string();
+            mgr.settings.minimal_show_source_icon = true;
+            mgr.settings.link_clipboard_and_snippets_search = true;
+            mgr.settings.double_tap_wake_mode = DoubleTapWakeMode::DoubleV.as_str().to_string();
+            mgr.settings.set_scale_mode(UiScaleMode::UiAndText);
+            mgr.settings.search_toolbar_buttons = vec![
+                "density".to_string(),
+                "multi_select".to_string(),
+                "external_batch".to_string(),
+                "scratchpad".to_string(),
+                "rich_mode".to_string(),
+                "source_display".to_string(),
+            ];
+            let wx_key = mgr
+                .settings
+                .upsert_custom_category(CustomCategoryDef {
+                    id: "c_wx521".to_string(),
+                    name: "微信".to_string(),
+                    base_type: "text".to_string(),
+                    match_apps: "WeChat".to_string(),
+                    ..Default::default()
+                })
+                .unwrap();
+            let inv_key = mgr
+                .settings
+                .upsert_custom_category(CustomCategoryDef {
+                    id: "c_inv521".to_string(),
+                    name: "发票".to_string(),
+                    base_type: "text".to_string(),
+                    match_keywords: "发票,税号".to_string(),
+                    ..Default::default()
+                })
+                .unwrap();
+            mgr.settings.visible_categories = vec![
+                wx_key,
+                inv_key,
+                "text".to_string(),
+                "link".to_string(),
+                "image".to_string(),
+                "file".to_string(),
+                "code".to_string(),
+            ];
+            mgr.settings.minimal_rail_categories =
+                copybox_core::models::default_minimal_rail_categories();
+
+            let mut st = AppState::new(mgr, db.clone(), Arc::new(ClipboardGuard::new()));
+            st.reload_all();
+            st.memory_text = "0.1 MB".to_string();
+            if let Some(f1) = st.cards.iter().find(|c| c.is_file()) {
+                st.file_card_modes.insert(f1.id, FileOutputMode::File);
+            }
+
+            // 1. Centered Wide Dark (v521_wide_dark.png) — custom cats, 6 quick tools + inline edit,
+            //    right-side real app source icons, rich-text pills, centered pin button!
+            gfx.render_offscreen_png(
+                860,
+                580,
+                1.5,
+                &assets_dir.join("v521_wide_dark.png"),
+                |c| render_centered(c, &mut st, 860.0, 580.0, None),
+            )
+            .unwrap();
+
+            // 2. Minimal Stream Mode Dark (v521_minimal_dark.png) — 9-key calm rail with generous whitespace,
+            //    crisp card separation, right-side app icons, rich pills + scrolled floating Back-to-Top button!
+            st.settings_mgr.settings.minimal_ui_mode = true;
+            st.settings_mgr.settings.window_mode = "Cursor".to_string();
+            st.minimal_search_open = false;
+            st.invalidate_minimal_layout();
+            // First render computes exact max_scroll, then scroll slightly down to showcase the floating `↑` top button
+            gfx.render_offscreen_png(
+                380,
+                620,
+                1.5,
+                &assets_dir.join("v521_minimal_dark.png"),
+                |c| render_minimal(c, &mut st, 380.0, 620.0, None),
+            )
+            .unwrap();
+            st.list_scroll_y = (st.list_max_scroll).min(170.0).max(130.0);
+            gfx.render_offscreen_png(
+                380,
+                620,
+                1.5,
+                &assets_dir.join("v521_minimal_dark.png"),
+                |c| render_minimal(c, &mut st, 380.0, 620.0, None),
+            )
+            .unwrap();
+
+            // 3. Minimal Stream Mode Light + Focus-Preserving Search & Quick Tools Drawer (v521_minimal_light.png)
+            st.settings_mgr.settings.theme_mode = "Light".to_string();
+            st.list_scroll_y = 0.0;
+            st.minimal_search_open = true;
+            st.noactivate_search_mode = true;
+            st.focused = FocusedField::Search;
+            st.invalidate_minimal_layout();
+            gfx.render_offscreen_png(
+                380,
+                620,
+                1.5,
+                &assets_dir.join("v521_minimal_light.png"),
+                |c| render_minimal(c, &mut st, 380.0, 620.0, None),
+            )
+            .unwrap();
+
+            // 4. Main-view Manage Categories Modal with per-row `极简` rail toggle (v521_manage_categories_dark.png)
+            st.settings_mgr.settings.theme_mode = "Dark".to_string();
+            st.settings_mgr.settings.minimal_ui_mode = false;
+            st.settings_mgr.settings.window_mode = "Sidebar".to_string();
+            st.minimal_search_open = false;
+            st.noactivate_search_mode = false;
+            st.focused = FocusedField::None;
+            st.overlay = ActiveOverlay::ManageCategories;
+            st.manage_modal_scroll_y = 0.0;
+            gfx.render_offscreen_png(
+                420,
+                530,
+                1.5,
+                &assets_dir.join("v521_manage_categories_dark.png"),
+                |c| render_sidebar(c, &mut st, 420.0, 530.0, None),
+            )
+            .unwrap();
+
+            // 5. Centered Settings Dark showcasing v5.2.🎄 badge & Full-Data ZIP Export/Import (v521_settings_fulldata_dark.png)
+            st.refresh_storage_usage();
+            st.settings_mgr.settings.storage_directory = r"D:\Portable\CopyBox".to_string();
+            st.overlay = ActiveOverlay::CenteredSettings;
+            st.settings_mgr.settings.window_mode = "Centered".to_string();
+            st.settings_search_input.set_text("数据");
+            st.settings_scroll_y = 0.0;
+            gfx.render_offscreen_png(
+                860,
+                580,
+                1.5,
+                &assets_dir.join("v521_settings_fulldata_dark.png"),
+                |c| render_centered(c, &mut st, 860.0, 580.0, None),
+            )
+            .unwrap();
+
+            // 6. Cross-Tab Clipboard <-> Snippets Linked Search (v521_linked_search_dark.png)
+            st.overlay = ActiveOverlay::None;
+            st.settings_search_input.clear();
+            st.settings_mgr.settings.window_mode = "Sidebar".to_string();
+            st.search_input.set_text("发票");
+            st.snippet_search_input.set_text("发票");
+            st.refresh_cards();
+            st.refresh_snippets();
+            gfx.render_offscreen_png(
+                380,
+                580,
+                1.5,
+                &assets_dir.join("v521_linked_search_dark.png"),
+                |c| render_sidebar(c, &mut st, 380.0, 580.0, None),
+            )
+            .unwrap();
+
+            drop(st);
+            drop(db);
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
+        unsafe {
+            CoUninitialize();
+        }
+    }
+
+    #[test]
+    fn test_v519_link_pill_select_all_reset_view_and_confirm_delete_overlays() {
+        use crate::centered_view::render_centered;
+        use crate::gfx::GfxContext;
+        use crate::minimal_view::render_minimal;
+        use crate::sidebar_view::render_sidebar;
+        use crate::state::{ActiveOverlay, AppState, PendingDeleteConfirm, SidebarView, UiAction};
+        use copybox_core::database::DatabaseService;
+        use copybox_core::models::ClipboardItem;
+        use copybox_core::settings::SettingsManager;
+        use copybox_win::clipboard::ClipboardGuard;
+        use std::sync::Arc;
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        {
+            let tmp_dir = std::env::temp_dir().join(format!(
+                "copybox_v519_ui_test_{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            std::fs::create_dir_all(&tmp_dir).unwrap();
+            let mut sm = SettingsManager::load_with_root(tmp_dir.clone());
+            sm.settings.language = "zh-CN".to_string();
+            sm.settings.theme_mode = "Dark".to_string();
+            sm.settings.reset_view_on_show = true;
+            let db = Arc::new(DatabaseService::open(&tmp_dir).unwrap());
+            db.clear_all().unwrap();
+
+            let mut c1 = ClipboardItem {
+                item_type: "Link".to_string(),
+                content: "https://github.com/1Than499/CopyBox".to_string(),
+                summary: "https://github.com/1Than499/CopyBox".to_string(),
+                sha256: "v519_ui_1".to_string(),
+                is_pinned: true,
+                ..Default::default()
+            };
+            let id1 = db.insert_item(&mut c1).unwrap();
+            let mut c2 = ClipboardItem {
+                item_type: "Text".to_string(),
+                content: "常规文本卡片".to_string(),
+                summary: "常规文本卡片".to_string(),
+                sha256: "v519_ui_2".to_string(),
+                ..Default::default()
+            };
+            let id2 = db.insert_item(&mut c2).unwrap();
+
+            let mut st = AppState::new(sm, Arc::clone(&db), Arc::new(ClipboardGuard::new()));
+            let gfx = GfxContext::new().expect("gfx");
+
+            // 1. Centered wide view renders all 7 category pills including Link & Pinned coexisting
+            let out_dir = tmp_dir.join("renders");
+            std::fs::create_dir_all(&out_dir).unwrap();
+            gfx.render_offscreen_png(860, 580, 1.0, &out_dir.join("wide_cats.png"), |c| {
+                render_centered(c, &mut st, 860.0, 580.0, None);
+            })
+            .unwrap();
+            for cat in ["all", "text", "link", "image", "file", "code", "pinned"] {
+                assert!(
+                    st.hit_zones
+                        .iter()
+                        .any(|z| z.action == UiAction::SelectCategory(cat.to_string())),
+                    "centered view missing category pill '{cat}'"
+                );
+            }
+
+            // 2. Minimal mode defaults to calm curated rail (keeps Link in Tag/Filter menu until pinned),
+            //    and exposes dedicated Link icon on left rail immediately when user pins it!
+            st.settings_mgr.settings.minimal_ui_mode = true;
+            gfx.render_offscreen_png(380, 640, 1.0, &out_dir.join("minimal_rail_default.png"), |c| {
+                render_minimal(c, &mut st, 380.0, 640.0, None);
+            })
+            .unwrap();
+            assert!(
+                !st.hit_zones
+                    .iter()
+                    .any(|z| z.action == UiAction::SelectCategory("link".to_string())),
+                "calm default minimal rail should not crowd with link icon unless pinned"
+            );
+            st.settings_mgr.settings.toggle_minimal_rail_category("link");
+            gfx.render_offscreen_png(380, 640, 1.0, &out_dir.join("minimal_rail.png"), |c| {
+                render_minimal(c, &mut st, 380.0, 640.0, None);
+            })
+            .unwrap();
+            assert!(st
+                .hit_zones
+                .iter()
+                .any(|z| z.action == UiAction::SelectCategory("link".to_string())));
+            st.settings_mgr.settings.toggle_minimal_rail_category("link");
+            st.settings_mgr.settings.minimal_ui_mode = false;
+
+            // 3. Multi-select bar (both compact & wide) exposes MultiToggleSelectAll and toggles cleanly
+            st.multi_select_mode = true;
+            assert!(!st.are_all_visible_cards_selected());
+            st.toggle_select_all_visible_cards();
+            assert!(st.are_all_visible_cards_selected());
+            assert_eq!(st.selected_card_ids.len(), 2);
+            st.toggle_select_all_visible_cards();
+            assert!(!st.are_all_visible_cards_selected());
+            assert!(st.multi_select_mode);
+
+            for (w, h, wide) in [(360u32, 640u32, false), (860u32, 580u32, true)] {
+                gfx.render_offscreen_png(w, h, 1.0, &out_dir.join(format!("multi_{w}.png")), |c| {
+                    if wide {
+                        render_centered(c, &mut st, w as f32, h as f32, None);
+                    } else {
+                        render_sidebar(c, &mut st, w as f32, h as f32, None);
+                    }
+                })
+                .unwrap();
+                assert!(
+                    st.hit_zones
+                        .iter()
+                        .any(|z| z.action == UiAction::MultiToggleSelectAll),
+                    "multi-select bar ({w}x{h}) missing Select All toggle button"
+                );
+            }
+
+            // 4. ConfirmDelete overlay renders cleanly for PinnedCard, Snippet, and mixed BatchCards
+            let scenarios = [
+                (
+                    "pinned",
+                    PendingDeleteConfirm::PinnedCard {
+                        id: id1,
+                        preview: "https://github.com/1Than499/CopyBox".to_string(),
+                    },
+                    false,
+                ),
+                (
+                    "snippet",
+                    PendingDeleteConfirm::Snippet {
+                        id: 99,
+                        title: "日报模板 (;;daily)".to_string(),
+                    },
+                    false,
+                ),
+                (
+                    "batch_mixed",
+                    PendingDeleteConfirm::BatchCards {
+                        all_ids: vec![id1, id2],
+                        unpinned_ids: vec![id2],
+                        pinned_count: 1,
+                    },
+                    true,
+                ),
+            ];
+            for (tag, pending, expect_unpinned_btn) in scenarios {
+                st.pending_delete_confirm = Some(pending);
+                st.overlay = ActiveOverlay::ConfirmDelete;
+                gfx.render_offscreen_png(
+                    360,
+                    640,
+                    1.0,
+                    &out_dir.join(format!("confirm_{tag}.png")),
+                    |c| {
+                        render_sidebar(c, &mut st, 360.0, 640.0, None);
+                    },
+                )
+                .unwrap();
+                assert!(st
+                    .hit_zones
+                    .iter()
+                    .any(|z| z.action == UiAction::OverlayCancel));
+                assert!(st
+                    .hit_zones
+                    .iter()
+                    .any(|z| z.action == UiAction::ConfirmDeleteProceedAll));
+                assert_eq!(
+                    st.hit_zones
+                        .iter()
+                        .any(|z| z.action == UiAction::ConfirmDeleteProceedUnpinnedOnly),
+                    expect_unpinned_btn
+                );
+            }
+
+            // 5. `reset_to_default_view` resets tab, category, search, scroll, selection & multi-select
+            st.sidebar_view = SidebarView::Snippets;
+            st.overlay = ActiveOverlay::ConfirmDelete;
+            st.search_input.set_text("github");
+            st.active_category = "link".to_string();
+            st.list_scroll_y = 240.0;
+            st.selected_index = 1;
+            st.minimal_search_open = true;
+            st.select_all_visible_cards();
+            assert!(st.reset_to_default_view());
+            assert_eq!(st.sidebar_view, SidebarView::Clipboard);
+            assert_eq!(st.overlay, ActiveOverlay::None);
+            assert!(st.pending_delete_confirm.is_none());
+            assert!(st.search_input.text.is_empty());
+            assert_eq!(st.active_category, "all");
+            assert_eq!(st.list_scroll_y, 0.0);
+            assert_eq!(st.selected_index, 0);
+            assert!(!st.multi_select_mode);
+            assert!(st.selected_card_ids.is_empty());
+            assert!(!st.minimal_search_open);
+            // Second call on already-default view needs no redundant SQLite requery
+            assert!(!st.reset_to_default_view());
+
+            // 6. Settings General view exposes ToggleResetViewOnShow toggle
+            st.sidebar_view = SidebarView::Settings;
+            st.settings_search_input.set_text("默认列表");
+            gfx.render_offscreen_png(360, 640, 1.0, &out_dir.join("settings_reset.png"), |c| {
+                render_sidebar(c, &mut st, 360.0, 640.0, None);
+            })
+            .unwrap();
+            assert!(st
+                .hit_zones
+                .iter()
+                .any(|z| z.action == UiAction::ToggleResetViewOnShow));
+
+            drop(st);
+            drop(db);
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
+        unsafe {
+            CoUninitialize();
+        }
+    }
+
+    #[test]
+    fn test_v520_rich_card_pill_minimal_mode_narrow_confirm_and_settings_render() {
+        use crate::centered_view::render_centered;
+        use crate::gfx::GfxContext;
+        use crate::minimal_view::render_minimal;
+        use crate::sidebar_view::render_sidebar;
+        use crate::state::{ActiveOverlay, AppState, PendingDeleteConfirm, SidebarView, UiAction};
+        use copybox_core::database::DatabaseService;
+        use copybox_core::models::{
+            ClipboardItem, RichFormatPayload, RichOutputMode, RICH_FORMAT_NAME_HTML,
+            RICH_FORMAT_NAME_RTF,
+        };
+        use copybox_core::settings::SettingsManager;
+        use copybox_win::clipboard::ClipboardGuard;
+        use std::sync::Arc;
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        {
+            let tmp_dir = std::env::temp_dir().join(format!(
+                "copybox_v520_ui_test_{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            std::fs::create_dir_all(&tmp_dir).unwrap();
+            let mut sm = SettingsManager::load_with_root(tmp_dir.clone());
+            sm.settings.language = "zh-CN".to_string();
+            sm.settings.theme_mode = "Dark".to_string();
+            let db = Arc::new(DatabaseService::open(&tmp_dir).unwrap());
+            db.clear_all().unwrap();
+
+            let mut rich_item = ClipboardItem {
+                item_type: "Text".to_string(),
+                content: "2026 年度财务核算报表（含颜色表格与字体样式）".to_string(),
+                summary: "2026 年度财务核算报表（含颜色表格与字体样式）".to_string(),
+                source_app: "Microsoft Excel".to_string(),
+                source_process: "EXCEL.EXE".to_string(),
+                sha256: "v520_ui_rich_1".to_string(),
+                pending_rich_formats: vec![
+                    RichFormatPayload {
+                        format_name: RICH_FORMAT_NAME_HTML.to_string(),
+                        raw_bytes: b"<html><body><table><tr><td>Q4</td><td>100%</td></tr></table></body></html>".to_vec(),
+                    },
+                    RichFormatPayload {
+                        format_name: RICH_FORMAT_NAME_RTF.to_string(),
+                        raw_bytes: b"{\\rtf1\\ansi 2026 Q4}".to_vec(),
+                    },
+                ],
+                ..Default::default()
+            };
+            let rid = db.insert_item(&mut rich_item).unwrap();
+
+            let mut st = AppState::new(sm, Arc::clone(&db), Arc::new(ClipboardGuard::new()));
+            st.refresh_storage_usage();
+            let gfx = GfxContext::new().expect("gfx");
+            let out_dir = tmp_dir.join("renders");
+            std::fs::create_dir_all(&out_dir).unwrap();
+
+            // 1. Sidebar & Centered views emit per-card `原格式 | 纯文本` toggle hit zones with card_idx=None
+            for (w, h, wide) in [(360u32, 640u32, false), (860u32, 580u32, true)] {
+                gfx.render_offscreen_png(w, h, 1.0, &out_dir.join(format!("rich_{w}.png")), |c| {
+                    if wide {
+                        render_centered(c, &mut st, w as f32, h as f32, None);
+                    } else {
+                        render_sidebar(c, &mut st, w as f32, h as f32, None);
+                    }
+                })
+                .unwrap();
+                for mode in [RichOutputMode::Rich, RichOutputMode::Plain] {
+                    let z = st
+                        .hit_zones
+                        .iter()
+                        .find(|z| z.action == UiAction::SetCardRichMode(rid, mode))
+                        .unwrap_or_else(|| panic!("missing rich pill {:?} in {w}x{h}", mode));
+                    assert!(z.card_idx.is_none());
+                }
+            }
+
+            // 2. Single-Line compact density also exposes a clickable rich-mode toggle pill
+            st.settings_mgr.settings.set_card_density("SingleLine");
+            gfx.render_offscreen_png(360, 640, 1.0, &out_dir.join("rich_single.png"), |c| {
+                render_sidebar(c, &mut st, 360.0, 640.0, None);
+            })
+            .unwrap();
+            assert!(st
+                .hit_zones
+                .iter()
+                .any(|z| matches!(z.action, UiAction::SetCardRichMode(id, _) if id == rid)));
+            st.settings_mgr.settings.set_card_density("Comfortable");
+
+            // 3. Minimal Stream Mode exposes inline `原格式 | 纯文本` pills cleanly
+            st.settings_mgr.settings.minimal_ui_mode = true;
+            gfx.render_offscreen_png(380, 640, 1.0, &out_dir.join("rich_minimal.png"), |c| {
+                render_minimal(c, &mut st, 380.0, 640.0, None);
+            })
+            .unwrap();
+            assert!(st
+                .hit_zones
+                .iter()
+                .any(|z| z.action == UiAction::SetCardRichMode(rid, RichOutputMode::Rich)));
+            assert!(st
+                .hit_zones
+                .iter()
+                .any(|z| z.action == UiAction::SetCardRichMode(rid, RichOutputMode::Plain)));
+            st.settings_mgr.settings.minimal_ui_mode = false;
+
+            // 4. Audit regression: narrow scaled ConfirmDelete (214 DIP wide) stacks 3 buttons with ZERO overlap!
+            st.pending_delete_confirm = Some(PendingDeleteConfirm::BatchCards {
+                all_ids: vec![rid, 999],
+                unpinned_ids: vec![rid],
+                pinned_count: 1,
+            });
+            st.overlay = ActiveOverlay::ConfirmDelete;
+            gfx.render_offscreen_png(214, 460, 1.0, &out_dir.join("confirm_narrow.png"), |c| {
+                render_sidebar(c, &mut st, 214.0, 460.0, None);
+            })
+            .unwrap();
+            // Use `.rfind` so we check the actual Cancel button rect (not the full-screen backdrop dismiss zone!)
+            let r_cancel = st
+                .hit_zones
+                .iter()
+                .rfind(|z| z.action == UiAction::OverlayCancel)
+                .unwrap()
+                .rect;
+            let r_all = st
+                .hit_zones
+                .iter()
+                .rfind(|z| z.action == UiAction::ConfirmDeleteProceedAll)
+                .unwrap()
+                .rect;
+            let r_unpin = st
+                .hit_zones
+                .iter()
+                .rfind(|z| z.action == UiAction::ConfirmDeleteProceedUnpinnedOnly)
+                .unwrap()
+                .rect;
+            let overlaps = |a: crate::gfx::RectF, b: crate::gfx::RectF| {
+                a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y
+            };
+            assert!(!overlaps(r_cancel, r_all), "Cancel and Danger buttons must NEVER overlap");
+            assert!(!overlaps(r_cancel, r_unpin), "Cancel and Unpinned buttons must NEVER overlap");
+            assert!(!overlaps(r_all, r_unpin), "Danger and Unpinned buttons must NEVER overlap");
+            st.overlay = ActiveOverlay::None;
+            st.pending_delete_confirm = None;
+
+            // 5. Settings renders Rich Text controls & Storage Rich Cache cleaner button
+            st.sidebar_view = SidebarView::Settings;
+            st.settings_search_input.set_text("富文本");
+            gfx.render_offscreen_png(360, 720, 1.0, &out_dir.join("settings_rich.png"), |c| {
+                render_sidebar(c, &mut st, 360.0, 720.0, None);
+            })
+            .unwrap();
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::TogglePreserveRichText));
+            assert!(st
+                .hit_zones
+                .iter()
+                .any(|z| z.action == UiAction::SetDefaultRichOutputMode("Rich")));
+            assert!(st
+                .hit_zones
+                .iter()
+                .any(|z| z.action == UiAction::SetRichMaxItemMb(4)));
+            assert!(st
+                .hit_zones
+                .iter()
+                .any(|z| z.action == UiAction::SetRichMaxItems(500)));
+
+            st.settings_search_input.set_text("存储");
+            gfx.render_offscreen_png(360, 720, 1.0, &out_dir.join("settings_storage.png"), |c| {
+                render_sidebar(c, &mut st, 360.0, 720.0, None);
+            })
+            .unwrap();
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::CleanRichCacheNow));
+
+            drop(st);
+            drop(db);
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
+        unsafe {
+            CoUninitialize();
+        }
+    }
+
+    #[test]
+    fn test_v521_christmas_display_version_and_color_emoji_render() {
+        use std::sync::Arc;
+        use copybox_core::database::DatabaseService;
+        use copybox_core::settings::SettingsManager;
+        use copybox_win::clipboard::ClipboardGuard;
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+
+        use crate::centered_view::render_centered;
+        use crate::context_menu::build_tray_context_menu;
+        use crate::gfx::GfxContext;
+        use crate::minimal_view::render_minimal;
+        use crate::popup_menu::{measure_popup_menu, render_popup_menu_surface};
+        use crate::sidebar_view::render_sidebar;
+        use crate::state::{ActiveOverlay, AppState, SidebarView, UiAction};
+        use crate::widgets::ThemeRuntime;
+
+        assert_eq!(copybox_core::APP_VERSION, "5.2.1");
+        assert_eq!(copybox_core::APP_DISPLAY_VERSION, "5.2.🎄");
+
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        {
+            let tmp_dir = std::env::temp_dir().join(format!(
+                "copybox_v521_xmas_{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            let _ = std::fs::create_dir_all(&tmp_dir);
+            let custom_out = std::env::var("COPYBOX_V521_VERIFY_DIR")
+                .ok()
+                .map(std::path::PathBuf::from);
+            let out_dir = custom_out.clone().unwrap_or_else(|| tmp_dir.join("renders"));
+            let _ = std::fs::create_dir_all(&out_dir);
+
+            let db = Arc::new(DatabaseService::open(&tmp_dir).unwrap());
+            let mut mgr = SettingsManager::load_with_root(tmp_dir.clone());
+            mgr.settings.language = "zh-CN".to_string();
+            mgr.settings.theme_mode = "Dark".to_string();
+            let mut st = AppState::new(mgr, db.clone(), Arc::new(ClipboardGuard::new()));
+            let mut gfx = GfxContext::new().unwrap();
+
+            // 1. Seeded welcome card & JSON snippet carry `5.2.🎄`
+            assert!(
+                st.cards.iter().any(|it| it.content.contains("5.2.🎄")),
+                "seeded items should mention 5.2.🎄"
+            );
+
+            // 2. Sidebar Settings (header version pill + About card) at 100% and 140% scale
+            st.sidebar_view = SidebarView::Settings;
+            st.settings_search_input.set_text("关于");
+            gfx.render_offscreen_png(
+                360,
+                520,
+                1.5,
+                &out_dir.join("v521_xmas_sidebar_settings.png"),
+                |c| render_sidebar(c, &mut st, 360.0, 520.0, None),
+            )
+            .unwrap();
+            let sb_ver = st
+                .hit_zones
+                .iter()
+                .find(|z| z.action == UiAction::OpenGithubReleases)
+                .expect("sidebar version badge");
+            assert!(
+                sb_ver.rect.w >= 52.0 && sb_ver.rect.x + sb_ver.rect.w <= 355.0,
+                "sidebar version badge out of bounds: {:?}",
+                sb_ver.rect
+            );
+
+            gfx.set_font_size_percent(140);
+            st.settings_mgr.settings.font_size_percent = 140;
+            gfx.render_offscreen_png(
+                360,
+                520,
+                1.5,
+                &out_dir.join("v521_xmas_sidebar_settings_140.png"),
+                |c| render_sidebar(c, &mut st, 360.0, 520.0, None),
+            )
+            .unwrap();
+            let sb_ver_140 = st
+                .hit_zones
+                .iter()
+                .find(|z| z.action == UiAction::OpenGithubReleases)
+                .expect("sidebar 140% version badge");
+            assert!(
+                sb_ver_140.rect.w >= 52.0 && sb_ver_140.rect.w <= 86.5,
+                "sidebar 140% badge width unexpected: {:?}",
+                sb_ver_140.rect
+            );
+            gfx.set_font_size_percent(100);
+            st.settings_mgr.settings.font_size_percent = 100;
+
+            // 3. Centered Settings modal version badge
+            st.settings_mgr.settings.window_mode = "Centered".to_string();
+            st.overlay = ActiveOverlay::CenteredSettings;
+            st.settings_search_input.set_text("关于");
+            gfx.render_offscreen_png(
+                860,
+                580,
+                1.5,
+                &out_dir.join("v521_xmas_centered_settings.png"),
+                |c| render_centered(c, &mut st, 860.0, 580.0, None),
+            )
+            .unwrap();
+            assert!(st
+                .hit_zones
+                .iter()
+                .any(|z| z.action == UiAction::OpenGithubReleases));
+            st.overlay = ActiveOverlay::None;
+
+            // 4. Minimal Settings version badge
+            st.settings_mgr.settings.minimal_ui_mode = true;
+            st.sidebar_view = SidebarView::Settings;
+            gfx.render_offscreen_png(
+                380,
+                520,
+                1.5,
+                &out_dir.join("v521_xmas_minimal_settings.png"),
+                |c| render_minimal(c, &mut st, 380.0, 520.0, None),
+            )
+            .unwrap();
+            assert!(st
+                .hit_zones
+                .iter()
+                .any(|z| z.action == UiAction::OpenGithubReleases));
+
+            // 5. Tray Popup Menu header displays `v5.2.🎄`
+            let (tray_hdr, tray_entries) =
+                build_tray_context_menu("zh-CN", false, false, false, false);
+            assert_eq!(tray_hdr.version, "v5.2.🎄");
+            let tray_metrics = measure_popup_menu(&gfx, Some(&tray_hdr), &tray_entries, 700.0);
+            let th = ThemeRuntime::from_state(&st);
+            gfx.render_offscreen_png(
+                tray_metrics.surface_w.ceil() as u32,
+                tray_metrics.surface_h.ceil() as u32,
+                1.5,
+                &out_dir.join("v521_xmas_tray_menu.png"),
+                |c| {
+                    render_popup_menu_surface(
+                        c,
+                        &th,
+                        Some(&tray_hdr),
+                        &tray_entries,
+                        &tray_metrics,
+                        Some(0),
+                        None,
+                        0.0,
+                    );
+                },
+            )
+            .unwrap();
+
+            drop(st);
+            drop(db);
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
+        unsafe {
+            CoUninitialize();
+        }
+    }
+
+    #[test]
+    fn test_v521_five_ux_features_customize_minimal_top_fulldata_linked_search() {
+        use std::sync::Arc;
+        use copybox_core::database::DatabaseService;
+        use copybox_core::models::{ClipboardItem, SnippetItem};
+        use copybox_core::settings::SettingsManager;
+        use copybox_win::clipboard::ClipboardGuard;
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+
+        use crate::centered_view::render_centered;
+        use crate::gfx::GfxContext;
+        use crate::minimal_view::render_minimal;
+        use crate::sidebar_view::render_sidebar;
+        use crate::state::{AppState, ScrollbarTarget, SidebarView, UiAction};
+
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        {
+            let tmp_dir = std::env::temp_dir().join(format!(
+                "copybox_v521_five_ux_{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            std::fs::create_dir_all(&tmp_dir).unwrap();
+            let custom_out = std::env::var("COPYBOX_V521_FIVE_VERIFY_DIR")
+                .ok()
+                .map(std::path::PathBuf::from);
+            let out_dir = custom_out.unwrap_or_else(|| tmp_dir.join("renders"));
+            let _ = std::fs::create_dir_all(&out_dir);
+
+            let db = Arc::new(DatabaseService::open(&tmp_dir).unwrap());
+            db.clear_all().unwrap();
+
+            // Seed rich set of 14 items so lists genuinely scroll past Back-to-Top threshold
+            let sample_texts = [
+                ("Text", "报销发票清单：2026 Q4 差旅与办公采购明细已归档，请核对。", true, "WPS Writer"),
+                ("Code", "fn main() {\n    println!(\"CopyBox v5.2.🎄\");\n}", false, "VS Code"),
+                ("Link", "https://github.com/1Than499/CopyBox/releases", false, "Microsoft Edge"),
+                ("Text", "会议纪要：本周五下午 3 点评审前端界面改版与性能优化方案。", false, "Feishu"),
+                ("Text", "项目进度同步：极简模式卡片边框与间距已优化，深浅主题对比更清晰。", false, "WeChat"),
+                ("Text", "快递单号 SF1029384756123 预计明日上午送达前台。", false, "Chrome"),
+                ("Text", "设计规范：卡片圆角 7.5px，间距 6px，焦点态蓝色高亮描边。", false, "Figma"),
+                ("Text", "SQL 查询模板：SELECT id, summary FROM ClipboardItems LIMIT 50;", false, "DataGrip"),
+                ("Text", "客户对接人：林经理 138-0000-1234（北京朝阳区）", false, "DingTalk"),
+                ("Text", "待办清单：1. 核对版本说明 2. 生成最新截图 3. 发布圣诞版", false, "Notion"),
+                ("Text", "常用命令：cargo test --workspace -- --test-threads=4", false, "Windows Terminal"),
+                ("Text", "圣诞贺卡文案：愿你新的一年代码无 Bug，剪贴板井井有条 🎄", false, "Notepad"),
+                ("Text", "运维记录：数据库定期 VACUUM 后体积缩减 42%，运行丝滑。", false, "Terminal"),
+                ("Text", "产品建议：支持自定义搜索栏快捷按钮与分类排序，提升高频效率。", false, "Feishu"),
+                ("Text", "备份提示：完整数据 .zip 内含数据库快照、全部截图与可读 CSV 表格。", false, "WPS Writer"),
+            ];
+            for (i, (itype, body, pinned, app)) in sample_texts.iter().enumerate() {
+                let mut it = ClipboardItem {
+                    item_type: (*itype).to_string(),
+                    content: (*body).to_string(),
+                    summary: (*body).chars().take(48).collect(),
+                    source_app: (*app).to_string(),
+                    source_process: (*app).to_string(),
+                    is_pinned: *pinned,
+                    sha256: format!("five_ux_sha_{i}"),
+                    ..Default::default()
+                };
+                db.insert_item(&mut it).unwrap();
+            }
+
+            let mut sn1 = SnippetItem {
+                title: "公司发票抬头".to_string(),
+                content: "北京示例科技有限公司 税号 91110105MA00ABC123".to_string(),
+                folder: "财务".to_string(),
+                shortcut_alias: "fp".to_string(),
+                is_pinned: true,
+                ..Default::default()
+            };
+            let sn1_id = db.insert_snippet(&mut sn1).unwrap();
+            let mut sn2 = SnippetItem {
+                title: "标准邮件落款".to_string(),
+                content: "Best regards,\nCopyBox Team".to_string(),
+                folder: "办公".to_string(),
+                ..Default::default()
+            };
+            db.insert_snippet(&mut sn2).unwrap();
+
+            let mut mgr = SettingsManager::load_with_root(tmp_dir.clone());
+            mgr.settings.language = "zh-CN".to_string();
+            mgr.settings.theme_mode = "Dark".to_string();
+            let mut st = AppState::new(mgr, Arc::clone(&db), Arc::new(ClipboardGuard::new()));
+            let gfx = GfxContext::new().expect("gfx");
+
+            // 1. Minimal Mode card differentiation (Dark & Light) + Back-to-Top button when scrolled
+            st.settings_mgr.settings.minimal_ui_mode = true;
+            st.list_scroll_y = 0.0;
+            gfx.render_offscreen_png(380, 560, 1.5, &out_dir.join("v521_5ux_minimal_dark.png"), |c| {
+                render_minimal(c, &mut st, 380.0, 560.0, None);
+            })
+            .unwrap();
+            assert!(
+                !st.hit_zones.iter().any(|z| matches!(z.action, UiAction::ScrollToTop(_))),
+                "Back-to-top must stay hidden at scroll_y = 0"
+            );
+
+            st.settings_mgr.settings.theme_mode = "Light".to_string();
+            gfx.render_offscreen_png(380, 560, 1.5, &out_dir.join("v521_5ux_minimal_light.png"), |c| {
+                render_minimal(c, &mut st, 380.0, 560.0, None);
+            })
+            .unwrap();
+
+            st.settings_mgr.settings.theme_mode = "Dark".to_string();
+            st.list_scroll_y = 260.0;
+            gfx.render_offscreen_png(
+                380,
+                560,
+                1.5,
+                &out_dir.join("v521_5ux_minimal_scrolled_topbtn.png"),
+                |c| render_minimal(c, &mut st, 380.0, 560.0, None),
+            )
+            .unwrap();
+            assert!(
+                st.hit_zones
+                    .iter()
+                    .any(|z| z.action == UiAction::ScrollToTop(ScrollbarTarget::CardList)),
+                "Minimal feed must show ScrollToTop button when scrolled down"
+            );
+            st.settings_mgr.settings.minimal_ui_mode = false;
+
+            // 2. Sidebar & Centered Back-to-Top button + Custom Search Bar Buttons & Category Pills
+            st.settings_mgr.settings.toggle_search_toolbar_button("scratchpad");
+            assert!(st.settings_mgr.settings.move_search_toolbar_button("multi_select", -1));
+            st.settings_mgr.settings.toggle_visible_category("code");
+            assert!(st.settings_mgr.settings.move_visible_category("image", -1));
+            assert!(st.settings_mgr.settings.move_visible_category("image", -1));
+
+            st.list_scroll_y = 240.0;
+            gfx.render_offscreen_png(
+                360,
+                600,
+                1.5,
+                &out_dir.join("v521_5ux_sidebar_custom_topbtn.png"),
+                |c| render_sidebar(c, &mut st, 360.0, 600.0, None),
+            )
+            .unwrap();
+            assert!(!st.hit_zones.iter().any(|z| z.action == UiAction::ToggleScratchpad));
+            assert!(!st
+                .hit_zones
+                .iter()
+                .any(|z| z.action == UiAction::SelectCategory("code".to_string())));
+            let multi_x = st
+                .hit_zones
+                .iter()
+                .find(|z| z.action == UiAction::ToggleMultiSelectMode)
+                .unwrap()
+                .rect
+                .x;
+            let density_x = st
+                .hit_zones
+                .iter()
+                .find(|z| z.action == UiAction::ToggleCompactListMode)
+                .unwrap()
+                .rect
+                .x;
+            assert!(multi_x < density_x, "Reordered multi_select must appear before density");
+            let img_cat_x = st
+                .hit_zones
+                .iter()
+                .find(|z| z.action == UiAction::SelectCategory("image".to_string()))
+                .unwrap()
+                .rect
+                .x;
+            let txt_cat_x = st
+                .hit_zones
+                .iter()
+                .find(|z| z.action == UiAction::SelectCategory("text".to_string()))
+                .unwrap()
+                .rect
+                .x;
+            assert!(img_cat_x < txt_cat_x, "Reordered image category must appear before text");
+            assert!(st
+                .hit_zones
+                .iter()
+                .any(|z| z.action == UiAction::ScrollToTop(ScrollbarTarget::CardList)));
+
+            // Centered mode also respects custom buttons + shows ScrollToTop
+            st.settings_mgr.settings.window_mode = "Centered".to_string();
+            gfx.render_offscreen_png(
+                860,
+                540,
+                1.5,
+                &out_dir.join("v521_5ux_centered_custom_topbtn.png"),
+                |c| render_centered(c, &mut st, 860.0, 540.0, None),
+            )
+            .unwrap();
+            assert!(!st.hit_zones.iter().any(|z| z.action == UiAction::ToggleScratchpad));
+            assert!(st
+                .hit_zones
+                .iter()
+                .any(|z| z.action == UiAction::ScrollToTop(ScrollbarTarget::CardList)));
+            st.settings_mgr.settings.window_mode = "Sidebar".to_string();
+            st.settings_mgr.settings.reset_search_toolbar_buttons();
+            st.settings_mgr.settings.reset_visible_categories();
+            st.list_scroll_y = 0.0;
+
+            // 3. Linked Clipboard <-> Snippets Search (ON vs OFF)
+            st.settings_mgr.settings.link_clipboard_and_snippets_search = true;
+            st.search_input.set_text("发票");
+            st.snippet_search_input.set_text("发票");
+            st.refresh_cards();
+            assert_eq!(st.linked_snippet_hits.len(), 1);
+            assert_eq!(st.linked_snippet_hits[0].id, sn1_id);
+            gfx.render_offscreen_png(
+                360,
+                560,
+                1.5,
+                &out_dir.join("v521_5ux_linked_search_clipboard.png"),
+                |c| render_sidebar(c, &mut st, 360.0, 560.0, None),
+            )
+            .unwrap();
+            assert!(st
+                .hit_zones
+                .iter()
+                .any(|z| z.action == UiAction::SnippetActivate(sn1_id)));
+            assert!(st
+                .hit_zones
+                .iter()
+                .any(|z| z.action == UiAction::JumpLinkedSnippets));
+
+            st.sidebar_view = SidebarView::Snippets;
+            st.refresh_snippets();
+            // Pinned item matched in Pinned Favorites; search "会议" hits an UNPINNED clipboard item!
+            st.search_input.set_text("会议");
+            st.snippet_search_input.set_text("会议");
+            st.refresh_snippets();
+            assert_eq!(st.linked_clipboard_hits.len(), 1);
+            let linked_clip_id = st.linked_clipboard_hits[0].id;
+            gfx.render_offscreen_png(
+                360,
+                560,
+                1.5,
+                &out_dir.join("v521_5ux_linked_search_snippets.png"),
+                |c| render_sidebar(c, &mut st, 360.0, 560.0, None),
+            )
+            .unwrap();
+            assert!(st
+                .hit_zones
+                .iter()
+                .any(|z| z.action == UiAction::LinkedClipActivate(linked_clip_id)));
+
+            // Turning linked search OFF clears cross-tab hits cleanly
+            st.settings_mgr.settings.link_clipboard_and_snippets_search = false;
+            st.refresh_cards();
+            st.refresh_snippets();
+            assert!(st.linked_snippet_hits.is_empty());
+            assert!(st.linked_clipboard_hits.is_empty());
+
+            // 4. Settings UI renders Toolbar/Category customizer, Link Search toggle, and Full Data Export/Import
+            st.sidebar_view = SidebarView::Settings;
+            st.settings_search_input.set_text("自定义");
+            gfx.render_offscreen_png(
+                360,
+                840,
+                1.5,
+                &out_dir.join("v521_5ux_settings_customize.png"),
+                |c| render_sidebar(c, &mut st, 360.0, 840.0, None),
+            )
+            .unwrap();
+            assert!(st
+                .hit_zones
+                .iter()
+                .any(|z| z.action == UiAction::ToggleSearchToolbarButton("density")));
+            assert!(st
+                .hit_zones
+                .iter()
+                .any(|z| z.action == UiAction::ResetSearchToolbarButtons));
+            assert!(st
+                .hit_zones
+                .iter()
+                .any(|z| z.action == UiAction::ToggleVisibleCategory("link".to_string())));
+            assert!(st
+                .hit_zones
+                .iter()
+                .any(|z| z.action == UiAction::ResetVisibleCategories));
+
+            st.settings_search_input.set_text("打通");
+            gfx.render_offscreen_png(
+                360,
+                420,
+                1.5,
+                &out_dir.join("v521_5ux_settings_link_search.png"),
+                |c| render_sidebar(c, &mut st, 360.0, 420.0, None),
+            )
+            .unwrap();
+            assert!(st
+                .hit_zones
+                .iter()
+                .any(|z| z.action == UiAction::ToggleLinkClipboardSnippetsSearch));
+
+            st.settings_search_input.set_text("数据");
+            gfx.render_offscreen_png(
+                360,
+                520,
+                1.5,
+                &out_dir.join("v521_5ux_settings_fulldata.png"),
+                |c| render_sidebar(c, &mut st, 360.0, 520.0, None),
+            )
+            .unwrap();
+            assert!(st
+                .hit_zones
+                .iter()
+                .any(|z| z.action == UiAction::ExportFullData));
+            assert!(st
+                .hit_zones
+                .iter()
+                .any(|z| z.action == UiAction::ImportFullData));
+
+            drop(st);
+            drop(db);
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
+        unsafe {
+            CoUninitialize();
+        }
+    }
+
+    #[test]
+    fn test_centered_header_pin_button_order_and_narrow_width() {
+        let _mem_guard = TEST_MEM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use crate::centered_view::render_centered;
+        use crate::gfx::{GfxContext, RectF};
+        use crate::state::{AppState, SidebarView, UiAction};
+        use copybox_core::database::DatabaseService;
+        use copybox_core::settings::SettingsManager;
+        use copybox_win::clipboard::ClipboardGuard;
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        {
+            let tmp_dir = std::env::temp_dir().join("copybox_centered_pin_hdr_test");
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            let _ = std::fs::create_dir_all(&tmp_dir);
+            let db = std::sync::Arc::new(DatabaseService::open(&tmp_dir).unwrap());
+            let mut sm = SettingsManager::load_with_root(tmp_dir.clone());
+            sm.settings.window_mode = "Centered".to_string();
+            sm.settings.language = "zh-CN".to_string();
+            sm.settings.minimal_ui_mode = false;
+            let guard = std::sync::Arc::new(ClipboardGuard::new());
+            let mut st = AppState::new(sm, db.clone(), guard);
+            st.is_pinned = true;
+            let gfx = GfxContext::new().unwrap();
+            let out_dir = tmp_dir.join("out");
+            let _ = std::fs::create_dir_all(&out_dir);
+
+            let find_rect = |st: &AppState, act: &UiAction| -> RectF {
+                st.hit_zones
+                    .iter()
+                    .find(|z| &z.action == act)
+                    .map(|z| z.rect)
+                    .unwrap_or_else(|| panic!("Missing hit zone for {act:?}"))
+            };
+
+            for &(w, h, fname) in &[
+                (860u32, 560u32, "centered_pin_wide.png"),
+                (420u32, 480u32, "centered_pin_narrow.png"),
+            ] {
+                gfx.render_offscreen_png(w, h, 1.5, &out_dir.join(fname), |c| {
+                    render_centered(c, &mut st, w as f32, h as f32, None);
+                })
+                .unwrap();
+                let r_min_mode = find_rect(&st, &UiAction::ToggleMinimalUiMode);
+                let r_lan = find_rect(&st, &UiAction::ToggleLanOverlay);
+                let r_thm = find_rect(&st, &UiAction::QuickToggleTheme);
+                let r_pin = find_rect(&st, &UiAction::TogglePinWindow);
+                let r_set = find_rect(&st, &UiAction::OpenSettings);
+                let r_min = find_rect(&st, &UiAction::MinimizeWindow);
+                let r_cls = find_rect(&st, &UiAction::CloseWindow);
+
+                let seq = [r_min_mode, r_lan, r_thm, r_pin, r_set, r_min, r_cls];
+                for pair in seq.windows(2) {
+                    assert!(
+                        pair[0].x + pair[0].w <= pair[1].x + 0.01,
+                        "Centered header buttons overlap at width {w}: {:?} vs {:?}",
+                        pair[0],
+                        pair[1]
+                    );
+                }
+                let r_tab_snip = find_rect(&st, &UiAction::SwitchTab(SidebarView::Snippets));
+                assert!(
+                    r_tab_snip.x + r_tab_snip.w <= r_min_mode.x + 0.01,
+                    "Centered tab switcher overlaps right controls at width {w}: tab={:?} first_btn={:?}",
+                    r_tab_snip,
+                    r_min_mode
+                );
+            }
+
+            drop(st);
+            drop(db);
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
+        unsafe {
+            CoUninitialize();
+        }
+    }
+
+    #[test]
+    fn test_card_source_icon_and_minimal_source_toggle_renders() {
+        let _mem_guard = TEST_MEM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use crate::centered_view::render_centered;
+        use crate::gfx::GfxContext;
+        use crate::minimal_view::render_minimal;
+        use crate::sidebar_view::render_sidebar;
+        use crate::state::{AppState, SidebarView, UiAction};
+        use copybox_core::database::DatabaseService;
+        use copybox_core::models::ClipboardItem;
+        use copybox_core::settings::SettingsManager;
+        use copybox_win::clipboard::ClipboardGuard;
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        {
+            let tmp_dir = std::env::temp_dir().join(format!(
+                "copybox_source_icon_test_{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            std::fs::create_dir_all(&tmp_dir).unwrap();
+            let out_dir = std::env::var("COPYBOX_SOURCE_ICON_VERIFY_DIR")
+                .ok()
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| tmp_dir.join("renders"));
+            std::fs::create_dir_all(&out_dir).unwrap();
+
+            let db = std::sync::Arc::new(DatabaseService::open(&tmp_dir).unwrap());
+            db.clear_all().unwrap();
+            for (i, (kind, txt, app, proc_name, pinned)) in [
+                ("Text", "项目周报：完成极简与常规模式来源图标显示与设置开关，并补充多模式离屏视觉验收。", "Microsoft Edge", "msedge.exe", true),
+                ("Code", "pub fn draw_source_app_icon(c: &mut Canvas, rect: RectF) {\n    println!(\"Clean right icon!\");\n}", "Visual Studio Code", "Code.exe", false),
+                ("Link", "https://github.com/1Than499/CopyBox/releases/tag/v5.2.1", "Google Chrome", "chrome.exe", false),
+                ("Text", "财务审批单 #2026-1225：请核对报销凭证和发票抬头信息后提交。", "Windows Explorer", "explorer.exe", false),
+            ]
+            .iter()
+            .enumerate()
+            {
+                let mut item = ClipboardItem {
+                    item_type: (*kind).to_string(),
+                    content: (*txt).to_string(),
+                    summary: (*txt).chars().take(48).collect(),
+                    source_app: (*app).to_string(),
+                    source_process: (*proc_name).to_string(),
+                    is_pinned: *pinned,
+                    sha256: format!("source_icon_sha_{i}"),
+                    ..Default::default()
+                };
+                db.insert_item(&mut item).unwrap();
+            }
+
+            // Pre-extract real explorer.exe / notepad.exe icons into local cache so screenshots show real Windows icons!
+            let _ = copybox_win::app_icon::ensure_app_icon_cached_sync(&tmp_dir, "explorer.exe");
+            let _ = copybox_win::app_icon::ensure_app_icon_cached_sync(&tmp_dir, "msedge.exe");
+
+            let mut sm = SettingsManager::load_with_root(tmp_dir.clone());
+            sm.settings.language = "zh-CN".to_string();
+            sm.settings.theme_mode = "Dark".to_string();
+            let guard = std::sync::Arc::new(ClipboardGuard::new());
+            let mut st = AppState::new(sm, db.clone(), guard);
+            st.reload_all();
+            assert!(st.settings_mgr.settings.minimal_show_source_icon);
+            assert!(!st.settings_mgr.settings.is_card_source_icon_mode());
+
+            let gfx = GfxContext::new().unwrap();
+
+            // 1. Minimal mode: source icon ON vs OFF
+            st.settings_mgr.settings.minimal_ui_mode = true;
+            st.settings_mgr.settings.minimal_show_source_icon = true;
+            gfx.render_offscreen_png(360, 520, 1.5, &out_dir.join("minimal_source_icon_on.png"), |c| {
+                render_minimal(c, &mut st, 360.0, 520.0, None);
+            })
+            .unwrap();
+            assert!(st.minimal_layout_show_source_icon);
+
+            st.settings_mgr.settings.minimal_show_source_icon = false;
+            gfx.render_offscreen_png(360, 520, 1.5, &out_dir.join("minimal_source_icon_off.png"), |c| {
+                render_minimal(c, &mut st, 360.0, 520.0, None);
+            })
+            .unwrap();
+            assert!(!st.minimal_layout_show_source_icon);
+
+            // 2. Standard Sidebar mode: Bottom Text vs Right Icon (Comfortable)
+            st.settings_mgr.settings.minimal_ui_mode = false;
+            st.settings_mgr.settings.window_mode = "Sidebar".to_string();
+            st.settings_mgr.settings.set_card_density("Comfortable");
+            st.settings_mgr.settings.set_card_source_display_mode("Text");
+            gfx.render_offscreen_png(360, 560, 1.5, &out_dir.join("sidebar_source_text.png"), |c| {
+                render_sidebar(c, &mut st, 360.0, 560.0, None);
+            })
+            .unwrap();
+
+            st.settings_mgr.settings.set_card_source_display_mode("Icon");
+            gfx.render_offscreen_png(360, 560, 1.5, &out_dir.join("sidebar_source_icon.png"), |c| {
+                render_sidebar(c, &mut st, 360.0, 560.0, None);
+            })
+            .unwrap();
+
+            // 3. Standard Single-Line density with Right Icon
+            st.settings_mgr.settings.set_card_density("SingleLine");
+            gfx.render_offscreen_png(380, 460, 1.5, &out_dir.join("singleline_source_icon.png"), |c| {
+                render_sidebar(c, &mut st, 380.0, 460.0, None);
+            })
+            .unwrap();
+
+            // 4. Standard Centered wide mode with Right Icon
+            st.settings_mgr.settings.window_mode = "Centered".to_string();
+            st.settings_mgr.settings.set_card_density("Comfortable");
+            gfx.render_offscreen_png(860, 540, 1.5, &out_dir.join("centered_source_icon.png"), |c| {
+                render_centered(c, &mut st, 860.0, 540.0, None);
+            })
+            .unwrap();
+
+            // 5. Settings search "来源" must expose BOTH Minimal source-icon toggle AND Regular Text/Icon switcher!
+            st.settings_mgr.settings.window_mode = "Sidebar".to_string();
+            st.sidebar_view = SidebarView::Settings;
+            st.settings_search_input.set_text("来源");
+            gfx.render_offscreen_png(360, 560, 1.5, &out_dir.join("settings_source_display.png"), |c| {
+                render_sidebar(c, &mut st, 360.0, 560.0, None);
+            })
+            .unwrap();
+            assert!(
+                st.hit_zones
+                    .iter()
+                    .any(|z| z.action == UiAction::ToggleMinimalShowSourceIcon),
+                "Missing MinimalShowSourceIcon toggle in Settings!"
+            );
+            assert!(
+                st.hit_zones
+                    .iter()
+                    .any(|z| z.action == UiAction::SetCardSourceDisplayMode("Text")),
+                "Missing CardSourceDisplayMode(Text) button in Settings!"
+            );
+            assert!(
+                st.hit_zones
+                    .iter()
+                    .any(|z| z.action == UiAction::SetCardSourceDisplayMode("Icon")),
+                "Missing CardSourceDisplayMode(Icon) button in Settings!"
+            );
+
+            drop(st);
+            drop(db);
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
+        unsafe {
+            CoUninitialize();
+        }
+    }
+
+    #[test]
+    fn test_custom_categories_rename_add_and_14_quick_tools_with_minimal() {
+        let _mem_guard = TEST_MEM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use crate::centered_view::render_centered;
+        use crate::gfx::GfxContext;
+        use crate::minimal_view::render_minimal;
+        use crate::sidebar_view::render_sidebar;
+        use crate::state::{ActiveOverlay, AppState, FocusedField, SidebarView, UiAction};
+        use copybox_core::database::DatabaseService;
+        use copybox_core::models::{ClipboardItem, CustomCategoryDef};
+        use copybox_core::settings::SettingsManager;
+        use copybox_win::clipboard::ClipboardGuard;
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        {
+            let tmp_dir = std::env::temp_dir().join(format!(
+                "copybox_custom_cat_tools_{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            std::fs::create_dir_all(&tmp_dir).unwrap();
+            let out_dir = std::env::var("COPYBOX_CUSTOM_CAT_TOOLS_VERIFY_DIR")
+                .ok()
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| tmp_dir.join("renders"));
+            std::fs::create_dir_all(&out_dir).unwrap();
+
+            let db = std::sync::Arc::new(DatabaseService::open(&tmp_dir).unwrap());
+            db.clear_all().unwrap();
+            for (i, (kind, txt, app, proc_name)) in [
+                ("Text", "报销发票：北京示例科技有限公司 税号 91110105MA00ABC123", "Microsoft Edge", "msedge.exe"),
+                ("Text", "晚上 7 点团队聚餐地址发群里了", "WeChat", "WeChat.exe"),
+                ("Code", "cargo test --workspace -- --test-threads=4", "Windows Terminal", "WindowsTerminal.exe"),
+                ("Link", "https://github.com/1Than499/CopyBox", "Google Chrome", "chrome.exe"),
+            ]
+            .iter()
+            .enumerate()
+            {
+                let mut it = ClipboardItem {
+                    item_type: (*kind).to_string(),
+                    content: (*txt).to_string(),
+                    summary: (*txt).chars().take(48).collect(),
+                    source_app: (*app).to_string(),
+                    source_process: (*proc_name).to_string(),
+                    sha256: format!("cat_tool_sha_{i}"),
+                    ..Default::default()
+                };
+                db.insert_item(&mut it).unwrap();
+            }
+
+            let mut sm = SettingsManager::load_with_root(tmp_dir.clone());
+            sm.settings.language = "zh-CN".to_string();
+            sm.settings.theme_mode = "Dark".to_string();
+            // Enable 8 quick tools (original 4 + 4 promoted from Settings!)
+            for extra in ["pause_monitor", "rich_mode", "auto_mask", "source_display"] {
+                sm.settings.toggle_search_toolbar_button(extra);
+            }
+            // Rename built-in "text" -> "笔记" and add 2 custom categories ("微信", "发票")
+            sm.settings.set_builtin_category_label("text", "笔记");
+            let wx_key = sm
+                .settings
+                .upsert_custom_category(CustomCategoryDef {
+                    id: "c_wx01".to_string(),
+                    name: "微信".to_string(),
+                    base_type: "all".to_string(),
+                    match_keywords: String::new(),
+                    match_apps: "WeChat".to_string(),
+                    match_tag: String::new(),
+                })
+                .unwrap();
+            let inv_key = sm
+                .settings
+                .upsert_custom_category(CustomCategoryDef {
+                    id: "c_inv01".to_string(),
+                    name: "发票".to_string(),
+                    base_type: "text".to_string(),
+                    match_keywords: "发票,税号".to_string(),
+                    match_apps: String::new(),
+                    match_tag: String::new(),
+                })
+                .unwrap();
+            // Put custom categories right up front so Minimal rail displays them immediately too!
+            sm.settings.visible_categories = vec![
+                wx_key.clone(),
+                inv_key.clone(),
+                "text".to_string(),
+                "link".to_string(),
+                "image".to_string(),
+                "file".to_string(),
+            ];
+
+            let guard = std::sync::Arc::new(ClipboardGuard::new());
+            let mut st = AppState::new(sm, db.clone(), guard);
+            st.reload_all();
+            let gfx = GfxContext::new().unwrap();
+
+            // 1. Sidebar with 8 quick tools (wraps to 2nd row cleanly) + custom category active filtering!
+            st.active_category = inv_key.clone();
+            st.refresh_cards();
+            assert_eq!(st.cards.len(), 1, "Custom category '发票' must filter strictly to 1 matching invoice card");
+            assert!(st.cards[0].content.contains("发票"));
+
+            st.active_category = "all".to_string();
+            st.refresh_cards();
+            assert_eq!(st.cards.len(), 4);
+            gfx.render_offscreen_png(360, 560, 1.5, &out_dir.join("sidebar_8_tools_and_custom_cats.png"), |c| {
+                render_sidebar(c, &mut st, 360.0, 560.0, None);
+            })
+            .unwrap();
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::TogglePauseMonitoring));
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::ToggleRichDefaultOutputMode));
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::OpenManageToolbarButtonsOverlay));
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::OpenManageCategoriesOverlay));
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::SelectCategory(wx_key.clone())));
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::SelectCategory(inv_key.clone())));
+
+            // 2. Centered wide mode with 8 quick tools + custom categories + inline right-end edit buttons
+            st.settings_mgr.settings.window_mode = "Centered".to_string();
+            gfx.render_offscreen_png(860, 540, 1.5, &out_dir.join("centered_8_tools_and_custom_cats.png"), |c| {
+                render_centered(c, &mut st, 860.0, 540.0, None);
+            })
+            .unwrap();
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::TogglePauseMonitoring));
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::OpenManageToolbarButtonsOverlay));
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::OpenManageCategoriesOverlay));
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::SelectCategory(wx_key.clone())));
+
+            // 2b. Centered wide mode default 4 buttons (1-row toolbar) also shows both right-end edit buttons cleanly
+            let saved_btns = st.settings_mgr.settings.search_toolbar_buttons.clone();
+            st.settings_mgr.settings.reset_search_toolbar_buttons();
+            gfx.render_offscreen_png(860, 540, 1.5, &out_dir.join("centered_4_tools_inline_edit.png"), |c| {
+                render_centered(c, &mut st, 860.0, 540.0, None);
+            })
+            .unwrap();
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::OpenManageToolbarButtonsOverlay));
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::OpenManageCategoriesOverlay));
+            st.settings_mgr.settings.search_toolbar_buttons = saved_btns;
+
+            // 3. Minimal mode: pin custom categories explicitly onto Minimal rail + bottom `⋯` More menu + expanded search quick tools strip!
+            st.settings_mgr.settings.window_mode = "Sidebar".to_string();
+            st.settings_mgr.settings.minimal_ui_mode = true;
+            st.settings_mgr.settings.minimal_rail_categories = vec![
+                wx_key.clone(),
+                inv_key.clone(),
+            ];
+            st.minimal_search_open = true;
+            st.active_category = wx_key.clone();
+            st.refresh_cards();
+            assert_eq!(st.cards.len(), 1);
+            assert_eq!(st.cards[0].source_app, "WeChat");
+            gfx.render_offscreen_png(360, 540, 1.5, &out_dir.join("minimal_custom_cat_rail_and_tools.png"), |c| {
+                render_minimal(c, &mut st, 360.0, 540.0, None);
+            })
+            .unwrap();
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::OpenMinimalQuickToolsMenu));
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::OpenManageToolbarButtonsOverlay));
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::TogglePauseMonitoring));
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::SelectCategory(wx_key.clone())));
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::SelectCategory(inv_key.clone())));
+
+            // 3b. Default calm Light Minimal Mode at user-reported compact 360x460 height (visual regression capture)
+            st.settings_mgr.settings.theme_mode = "Light".to_string();
+            st.settings_mgr.settings.window_mode = "Cursor".to_string();
+            st.settings_mgr.settings.minimal_rail_categories = copybox_core::models::default_minimal_rail_categories();
+            st.minimal_search_open = false;
+            st.active_category = "all".to_string();
+            st.refresh_cards();
+            gfx.render_offscreen_png(360, 460, 2.0, &out_dir.join("minimal_light_calm_rail_360x460.png"), |c| {
+                render_minimal(c, &mut st, 360.0, 460.0, None);
+            })
+            .unwrap();
+            st.settings_mgr.settings.theme_mode = "Dark".to_string();
+            st.settings_mgr.settings.window_mode = "Sidebar".to_string();
+
+            // 4. Settings page: verify 14 quick buttons (2-col candidates) + "+ Add" / "✎ Edit" / "🗑 Delete" category controls
+            st.settings_mgr.settings.minimal_ui_mode = false;
+            st.sidebar_view = SidebarView::Settings;
+            st.settings_search_input.set_text("排序");
+            gfx.render_offscreen_png(360, 740, 1.5, &out_dir.join("settings_14_tools_and_cat_custom.png"), |c| {
+                render_sidebar(c, &mut st, 360.0, 740.0, None);
+            })
+            .unwrap();
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::OpenAddCategoryOverlay));
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::OpenEditCategoryOverlay("all".to_string())));
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::ToggleMinimalRailCategory("image".to_string())));
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::ToggleMinimalRailCategory(wx_key.clone())));
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::OpenEditCategoryOverlay(wx_key.clone())));
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::DeleteCustomCategory(wx_key.clone())));
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::ToggleSearchToolbarButton("pause_monitor")));
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::ToggleSearchToolbarButton("clear_clipboard")));
+
+            // 5. Add Custom Category modal overlay
+            st.edit_cat_target_id = None;
+            st.edit_cat_is_builtin = false;
+            st.edit_cat_name.set_text("工作待办");
+            st.edit_cat_base_type = "text".to_string();
+            st.edit_cat_keywords.set_text("待办,会议,周报");
+            st.edit_cat_apps.set_text("Feishu,WeChat");
+            st.overlay = ActiveOverlay::EditCategory;
+            st.focused = FocusedField::CategoryName;
+            gfx.render_offscreen_png(420, 480, 1.5, &out_dir.join("modal_add_custom_category.png"), |c| {
+                render_sidebar(c, &mut st, 420.0, 480.0, None);
+            })
+            .unwrap();
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::CategoryModalSave));
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::CategoryModalSetBaseType("link")));
+
+            // 6. Rename Built-in Category modal overlay
+            st.edit_cat_target_id = Some("text".to_string());
+            st.edit_cat_is_builtin = true;
+            st.edit_cat_name.set_text("笔记");
+            gfx.render_offscreen_png(400, 340, 1.5, &out_dir.join("modal_rename_builtin_category.png"), |c| {
+                render_sidebar(c, &mut st, 400.0, 340.0, None);
+            })
+            .unwrap();
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::CategoryModalSave));
+
+            // 7. Main-view Manage Categories & Manage Toolbar Buttons dedicated modals!
+            st.sidebar_view = SidebarView::Clipboard;
+            st.overlay = ActiveOverlay::ManageCategories;
+            st.manage_modal_scroll_y = 0.0;
+            gfx.render_offscreen_png(420, 520, 1.5, &out_dir.join("modal_manage_categories.png"), |c| {
+                render_sidebar(c, &mut st, 420.0, 520.0, None);
+            })
+            .unwrap();
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::OpenAddCategoryOverlay));
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::OpenEditCategoryOverlay("all".to_string())));
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::ToggleMinimalRailCategory("image".to_string())));
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::ToggleMinimalRailCategory(wx_key.clone())));
+
+            st.overlay = ActiveOverlay::ManageToolbarButtons;
+            st.manage_modal_scroll_y = 0.0;
+            gfx.render_offscreen_png(420, 520, 1.5, &out_dir.join("modal_manage_toolbar_buttons.png"), |c| {
+                render_sidebar(c, &mut st, 420.0, 520.0, None);
+            })
+            .unwrap();
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::ToggleSearchToolbarButton("pause_monitor")));
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::ResetSearchToolbarButtons));
+
+            drop(st);
+            drop(db);
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
+        unsafe {
+            CoUninitialize();
+        }
+    }
+
+    #[test]
+    fn test_v521_audit_linked_sync_narrow_compact_and_modal_hover_isolation() {
+        use crate::gfx::GfxContext;
+        use crate::sidebar_view::render_sidebar;
+        use crate::state::{ActiveOverlay, AppState, SidebarView, UiAction};
+        use copybox_core::database::DatabaseService;
+        use copybox_core::models::{ClipboardItem, SnippetItem};
+        use copybox_core::settings::SettingsManager;
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        {
+            let tmp_dir = std::env::temp_dir().join(format!(
+                "cb_v521_ui_audit_{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            std::fs::create_dir_all(&tmp_dir).unwrap();
+
+            let mut mgr = SettingsManager::load_with_root(tmp_dir.clone());
+            mgr.settings.storage_directory = tmp_dir.to_string_lossy().into_owned();
+            mgr.settings.link_clipboard_and_snippets_search = true;
+            mgr.settings.card_density = "SingleLine".to_string();
+
+            let db = std::sync::Arc::new(DatabaseService::open(&tmp_dir).unwrap());
+            db.clear_all().unwrap();
+            let mut item = ClipboardItem {
+                item_type: "Text".to_string(),
+                content: "Alpha linked item content".to_string(),
+                summary: "Alpha linked item".to_string(),
+                custom_tag: "工作".to_string(),
+                sha256: "v521-ui-card-1".to_string(),
+                ..Default::default()
+            };
+            db.insert_item(&mut item).unwrap();
+            let mut snip = SnippetItem {
+                title: "Alpha Snippet".to_string(),
+                content: "Alpha snippet body".to_string(),
+                ..Default::default()
+            };
+            db.insert_snippet(&mut snip).unwrap();
+
+            let guard = std::sync::Arc::new(copybox_win::clipboard::ClipboardGuard::new());
+            let mut st = AppState::new(mgr, db.clone(), guard);
+            st.search_input.set_text("Alpha");
+            st.refresh_cards();
+            assert_eq!(st.linked_snippet_hits.len(), 1);
+
+            // 1. Deleting snippet and calling refresh_snippets MUST clear linked_snippet_hits immediately!
+            db.delete_snippet(snip.id).unwrap();
+            st.refresh_snippets();
+            assert!(
+                st.linked_snippet_hits.is_empty(),
+                "linked_snippet_hits must never retain ghost deleted snippets"
+            );
+
+            // 2. Narrow single-line compact row (210 DIP) renders cleanly & hover stays within bounds
+            let gfx = GfxContext::new().expect("gfx init");
+            let out_dir = tmp_dir.join("renders");
+            std::fs::create_dir_all(&out_dir).unwrap();
+            st.search_input.clear();
+            st.refresh_cards();
+            st.sidebar_view = SidebarView::Clipboard;
+            st.overlay = ActiveOverlay::None;
+            gfx.render_offscreen_png(210, 320, 1.0, &out_dir.join("narrow_single.png"), |c| {
+                render_sidebar(c, &mut st, 210.0, 320.0, Some((100.0, 145.0)));
+            })
+            .unwrap();
+            assert!(!st.card_rects.is_empty());
+            let card_r = st.card_rects[0].1;
+            let card_mid = (card_r.x + card_r.w * 0.5, card_r.y + card_r.h * 0.5);
+
+            // 3. When a modal overlay is open, hovering over card coordinates MUST NOT hover underlying cards!
+            st.overlay = ActiveOverlay::ManageCategories;
+            gfx.render_offscreen_png(360, 420, 1.0, &out_dir.join("modal_no_hover_leak.png"), |c| {
+                render_sidebar(c, &mut st, 360.0, 420.0, Some(card_mid));
+            })
+            .unwrap();
+            assert!(
+                st.hovered_card_idx.is_none(),
+                "hovered_card_idx must remain None while a modal overlay is active"
+            );
+
+            // 4. EditCategory at cramped 260x280 keeps Save/Cancel accessible & unclipped
+            st.overlay = ActiveOverlay::EditCategory;
+            st.edit_cat_is_builtin = false;
+            gfx.render_offscreen_png(260, 280, 1.0, &out_dir.join("edit_cat_cramped.png"), |c| {
+                render_sidebar(c, &mut st, 260.0, 280.0, None);
+            })
+            .unwrap();
+            let save_z = st
+                .hit_zones
+                .iter()
+                .find(|z| z.action == UiAction::CategoryModalSave)
+                .expect("Save button must exist even in 260x280 modal");
+            assert!(save_z.rect.w > 40.0 && save_z.rect.h >= 24.0);
+            assert!(save_z.rect.y + save_z.rect.h <= 280.0);
+
+            drop(st);
+            drop(db);
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
+        unsafe {
+            CoUninitialize();
+        }
+    }
+
+    #[test]
+    fn test_v521_minimal_narrow_category_rows_no_overlap_and_perf_caches() {
+        let _mem_guard = TEST_MEM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use crate::gfx::{FontRole, GfxContext};
+        use crate::minimal_view::render_minimal;
+        use crate::state::{ActiveOverlay, AppState, SidebarView, UiAction};
+        use copybox_core::database::DatabaseService;
+        use copybox_core::models::{ClipboardItem, CustomCategoryDef};
+        use copybox_core::settings::SettingsManager;
+        use copybox_win::clipboard::ClipboardGuard;
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        {
+            let tmp_dir = std::env::temp_dir().join(format!(
+                "copybox_v521_narrow_perf_{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            std::fs::create_dir_all(&tmp_dir).unwrap();
+            let db = std::sync::Arc::new(DatabaseService::open(&tmp_dir).unwrap());
+            db.clear_all().unwrap();
+            for i in 0..4 {
+                let mut it = ClipboardItem {
+                    item_type: "Text".to_string(),
+                    content: format!("测试卡片 #{i} ghp_1234567890abcdef1234567890abcdef1234"),
+                    summary: format!("测试卡片 #{i}"),
+                    sha256: format!("v521_np_{i}"),
+                    ..Default::default()
+                };
+                db.insert_item(&mut it).unwrap();
+            }
+
+            let mut sm = SettingsManager::load_with_root(tmp_dir.clone());
+            sm.settings.minimal_ui_mode = true;
+            let wx_key = sm
+                .settings
+                .upsert_custom_category(CustomCategoryDef {
+                    id: "c_wx_narrow".to_string(),
+                    name: "微信工作群".to_string(),
+                    base_type: "text".to_string(),
+                    match_apps: "WeChat".to_string(),
+                    ..Default::default()
+                })
+                .unwrap();
+            // Place custom category first so it sits immediately in the first viewport of the narrow modal
+            sm.settings.visible_categories.retain(|c| c != &wx_key);
+            sm.settings.visible_categories.insert(0, wx_key.clone());
+            let mut st = AppState::new(sm, db.clone(), std::sync::Arc::new(ClipboardGuard::new()));
+            st.reload_all();
+            let mut gfx = GfxContext::new().unwrap();
+
+            // 1. DirectWrite width cache consistency + automatic invalidation on font scale change
+            let w1 = gfx.measure_text_width("CopyBox 极简左轨", FontRole::Ui115);
+            let w2 = gfx.measure_text_width("CopyBox 极简左轨", FontRole::Ui115);
+            assert!((w1 - w2).abs() < 0.001);
+            gfx.set_font_scales(1.35, 1.35);
+            let w3 = gfx.measure_text_width("CopyBox 极简左轨", FontRole::Ui115);
+            assert!(w3 > w1 + 4.0, "width cache must invalidate on font scale change");
+            gfx.set_font_scales(1.0, 1.0);
+
+            // 2. Single-row sensitive mask invalidation must NOT nuke whole-list layout version
+            let out_dir = tmp_dir.join("renders");
+            std::fs::create_dir_all(&out_dir).unwrap();
+            gfx.render_offscreen_png(340, 460, 1.0, &out_dir.join("min_init.png"), |c| {
+                render_minimal(c, &mut st, 340.0, 460.0, None);
+            })
+            .unwrap();
+            let ver_before = st.minimal_layout_ver;
+            assert!(ver_before > 0);
+            assert!(st.minimal_row_measured[0]);
+            let first_id = st.cards[0].id;
+            st.invalidate_minimal_row_by_id(first_id);
+            assert_eq!(st.minimal_layout_ver, ver_before);
+            assert!(!st.minimal_row_measured[0]);
+            assert!(st.minimal_row_measured[1]);
+
+            // 3. Narrow Minimal 300px @ 140% zoom (~214 DIP): ManageCategories modal has zero overlap & accurate hit_test!
+            st.overlay = ActiveOverlay::ManageCategories;
+            gfx.render_offscreen_png(214, 420, 1.0, &out_dir.join("narrow_manage_cats.png"), |c| {
+                render_minimal(c, &mut st, 214.0, 420.0, None);
+            })
+            .unwrap();
+            let mini_z = st
+                .hit_zones
+                .iter()
+                .find(|z| z.action == UiAction::ToggleMinimalRailCategory(wx_key.clone()))
+                .expect("narrow ManageCategories must expose minimal rail pill")
+                .rect;
+            let hit = st.hit_test(mini_z.x + mini_z.w * 0.5, mini_z.y + mini_z.h * 0.5);
+            assert_eq!(
+                hit.map(|(_, z)| z.action.clone()),
+                Some(UiAction::ToggleMinimalRailCategory(wx_key.clone())),
+                "ToggleMinimalRailCategory pill must never be hijacked by ToggleVisibleCategory on narrow widths!"
+            );
+
+            // 4. Narrow Minimal Settings page (214 DIP) reserves >= 13 DIP right edge for scrollbar
+            st.overlay = ActiveOverlay::None;
+            st.sidebar_view = SidebarView::Settings;
+            st.settings_search_input.set_text("排序");
+            gfx.render_offscreen_png(214, 480, 1.0, &out_dir.join("narrow_settings_cats.png"), |c| {
+                render_minimal(c, &mut st, 214.0, 480.0, None);
+            })
+            .unwrap();
+            if let Some(del_z) = st
+                .hit_zones
+                .iter()
+                .find(|z| z.action == UiAction::DeleteCustomCategory(wx_key.clone()))
+            {
+                assert!(
+                    del_z.rect.x + del_z.rect.w <= 214.0 - 13.0 + 0.5,
+                    "trailing delete button {:?} must leave >=13 DIP clearance for scrollbar",
+                    del_z.rect
+                );
+            }
 
             drop(st);
             drop(db);

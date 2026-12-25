@@ -22,8 +22,8 @@ use windows::Win32::System::Memory::{
 };
 use windows::Win32::System::Ole::{
     DoDragDrop, IDropSource, IDropSource_Impl, IDropTarget, IDropTarget_Impl, RegisterDragDrop,
-    ReleaseStgMedium, RevokeDragDrop, CF_DIB, CF_HDROP, CF_TEXT, CF_UNICODETEXT, DROPEFFECT,
-    DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, DROPEFFECT_NONE,
+    ReleaseStgMedium, RevokeDragDrop, CF_DIB, CF_DIBV5, CF_HDROP, CF_TEXT, CF_UNICODETEXT,
+    DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, DROPEFFECT_NONE,
 };
 use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
@@ -33,7 +33,12 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GetCursorPos, WindowFromPoint, GA_ROOT};
 
-use crate::clipboard::encode_image_file_to_dib_bytes;
+use crate::clipboard::{
+    cf_png_format_id, decode_image_bytes_bgra, encode_bgra_to_dib_bytes,
+    encode_bgra_to_dibv5_bytes, encode_bgra_to_png, encode_image_file_to_dib_bytes,
+    encode_image_file_to_dibv5_bytes, load_image_file_png_bytes, parse_and_trim_png_bytes,
+    probe_png_decodable_with_wic, read_file_bytes_delete_safe,
+};
 use crate::sys_ctrl::{check_window_uipi_mismatch, UipiMismatch};
 
 static IS_INTERNAL_DRAG: AtomicBool = AtomicBool::new(false);
@@ -277,6 +282,11 @@ impl CopyBoxDragData {
             push_unique(&mut fmts, make_hglobal_format(CF_TEXT.0));
         }
         if self.dib_image_path.is_some() {
+            let cf_png = cf_png_format_id() as u16;
+            if cf_png != 0 {
+                push_unique(&mut fmts, make_hglobal_format(cf_png));
+            }
+            push_unique(&mut fmts, make_hglobal_format(CF_DIBV5.0));
             push_unique(&mut fmts, make_hglobal_format(CF_DIB.0));
         }
         if let Ok(extras) = self.extra_formats.lock() {
@@ -322,6 +332,10 @@ impl IDataObject_Impl for CopyBoxDragData_Impl {
 
             if let Some(extra) = self.find_extra(fmt) {
                 return alloc_hglobal_bytes(&extra);
+            }
+
+            if fmt.dwAspect != DVASPECT_CONTENT.0 || (fmt.lindex != -1 && fmt.lindex != 0) {
+                return Err(DV_E_FORMATETC.into());
             }
 
             if fmt.cfFormat == CF_UNICODETEXT.0 {
@@ -377,6 +391,18 @@ impl IDataObject_Impl for CopyBoxDragData_Impl {
                     );
                     return alloc_hglobal_bytes(bytes);
                 }
+            } else if fmt.cfFormat == cf_png_format_id() as u16 && fmt.cfFormat != 0 {
+                if let Some(ref img_path) = self.dib_image_path {
+                    if let Some((_, _, png_bytes)) = load_image_file_png_bytes(img_path) {
+                        return alloc_hglobal_bytes(&png_bytes);
+                    }
+                }
+            } else if fmt.cfFormat == CF_DIBV5.0 {
+                if let Some(ref img_path) = self.dib_image_path {
+                    if let Some((_, _, dibv5_bytes)) = encode_image_file_to_dibv5_bytes(img_path) {
+                        return alloc_hglobal_bytes(&dibv5_bytes);
+                    }
+                }
             } else if fmt.cfFormat == CF_DIB.0 {
                 if let Some(ref img_path) = self.dib_image_path {
                     if let Some((_, _, dib_bytes)) = encode_image_file_to_dib_bytes(img_path) {
@@ -402,8 +428,12 @@ impl IDataObject_Impl for CopyBoxDragData_Impl {
                 return DV_E_FORMATETC;
             }
             if self.find_extra(fmt).is_some() {
-                S_OK
-            } else if fmt.cfFormat == CF_UNICODETEXT.0 && self.text_utf16.is_some() {
+                return S_OK;
+            }
+            if fmt.dwAspect != DVASPECT_CONTENT.0 || (fmt.lindex != -1 && fmt.lindex != 0) {
+                return DV_E_FORMATETC;
+            }
+            if fmt.cfFormat == CF_UNICODETEXT.0 && self.text_utf16.is_some() {
                 S_OK
             } else if fmt.cfFormat == CF_TEXT.0 && self.text_ansi.is_some() {
                 S_OK
@@ -419,7 +449,11 @@ impl IDataObject_Impl for CopyBoxDragData_Impl {
                 && self.single_file_utf16.is_some()
             {
                 S_OK
-            } else if fmt.cfFormat == CF_DIB.0 && self.dib_image_path.is_some() {
+            } else if (fmt.cfFormat == CF_DIB.0
+                || fmt.cfFormat == CF_DIBV5.0
+                || (fmt.cfFormat == cf_png_format_id() as u16 && fmt.cfFormat != 0))
+                && self.dib_image_path.is_some()
+            {
                 S_OK
             } else {
                 DV_E_FORMATETC
@@ -628,18 +662,57 @@ fn try_build_shell_data_object(
                 }
             }
         }
-        // Attach CF_DIB directly onto the pure Shell IDataObject for image cards (<= 8MB)
-        // so Paint / Word / Photoshop / DingTalk also accept bitmap drops alongside Explorer/Electron files!
+        // Attach PNG (full alpha), and for images <= 16 MP also attach CF_DIBV5 & CF_DIB
+        // sequentially (dropping each buffer before encoding the next to keep drag peak RAM low).
         if let Some(img_path) = dib_image_path {
-            let within_limit = std::fs::metadata(img_path)
-                .map(|m| m.len() <= 8 * 1024 * 1024)
-                .unwrap_or(false);
-            if within_limit {
-                if let Some((_, _, dib_bytes)) = encode_image_file_to_dib_bytes(img_path) {
-                    let fmt_dib = make_hglobal_format(CF_DIB.0);
-                    if let Ok(mut med) = alloc_hglobal_bytes(&dib_bytes) {
-                        if shell_obj.SetData(&fmt_dib, &med, true).is_err() {
-                            ReleaseStgMedium(&mut med);
+            const MAX_PREATTACH_FILE_BYTES: usize = 8 * 1024 * 1024;
+            const MAX_PREATTACH_DIB_PIXELS: u64 = 16_000_000;
+            if let Some(raw_bytes) = read_file_bytes_delete_safe(img_path, MAX_PREATTACH_FILE_BYTES) {
+                let cf_png = cf_png_format_id() as u16;
+                let attach_fmt = |cf: u16, data: &[u8]| {
+                    if cf != 0 && !data.is_empty() {
+                        let f = make_hglobal_format(cf);
+                        if let Ok(mut med) = alloc_hglobal_bytes(data) {
+                            if shell_obj.SetData(&f, &med, true).is_err() {
+                                ReleaseStgMedium(&mut med);
+                            }
+                        }
+                    }
+                };
+                if let Some((pw, ph, trimmed)) = parse_and_trim_png_bytes(&raw_bytes) {
+                    let pixels = (pw.max(0) as u64).saturating_mul(ph.max(0) as u64);
+                    if pixels > MAX_PREATTACH_DIB_PIXELS {
+                        if probe_png_decodable_with_wic(trimmed).is_some() {
+                            attach_fmt(cf_png, trimmed);
+                        }
+                    } else if let Some((dw, dh, bgra)) = decode_image_bytes_bgra(&raw_bytes) {
+                        if dw == pw && dh == ph {
+                            attach_fmt(cf_png, trimmed);
+                        } else if let Some(enc) = encode_bgra_to_png(dw as u32, dh as u32, &bgra) {
+                            attach_fmt(cf_png, &enc);
+                        }
+                        drop(raw_bytes);
+                        if let Some(dibv5) = encode_bgra_to_dibv5_bytes(dw, dh, &bgra) {
+                            attach_fmt(CF_DIBV5.0, &dibv5);
+                        }
+                        if let Some(dib) = encode_bgra_to_dib_bytes(dw, dh, &bgra) {
+                            attach_fmt(CF_DIB.0, &dib);
+                        }
+                    }
+                } else if let Some((dw, dh, bgra)) = decode_image_bytes_bgra(&raw_bytes) {
+                    drop(raw_bytes);
+                    if dw > 0 && dh > 0 {
+                        if let Some(enc) = encode_bgra_to_png(dw as u32, dh as u32, &bgra) {
+                            attach_fmt(cf_png, &enc);
+                        }
+                        let pixels = (dw as u64).saturating_mul(dh as u64);
+                        if pixels <= MAX_PREATTACH_DIB_PIXELS {
+                            if let Some(dibv5) = encode_bgra_to_dibv5_bytes(dw, dh, &bgra) {
+                                attach_fmt(CF_DIBV5.0, &dibv5);
+                            }
+                            if let Some(dib) = encode_bgra_to_dib_bytes(dw, dh, &bgra) {
+                                attach_fmt(CF_DIB.0, &dib);
+                            }
                         }
                     }
                 }
@@ -796,6 +869,7 @@ fn extract_dropped_payload(data: &IDataObject) -> Option<DroppedPayload> {
         }
 
         // 2. Fallback to CF_UNICODETEXT (selected text dragged from Browser / IDE / Word)
+        const MAX_DROP_TEXT_BYTES: usize = 4 * 1024 * 1024;
         let f_text = make_hglobal_format(CF_UNICODETEXT.0);
         if let Ok(mut med) = data.GetData(&f_text) {
             let mut extracted = None;
@@ -807,11 +881,36 @@ fn extract_dropped_payload(data: &IDataObject) -> Option<DroppedPayload> {
                     if !ptr.is_null() {
                         if bytes >= 2 {
                             let max_u16 = bytes / 2;
-                            let slice = std::slice::from_raw_parts(ptr, max_u16);
-                            let len = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
-                            let s = String::from_utf16_lossy(&slice[..len]);
-                            if !s.trim().is_empty() {
-                                extracted = Some(s);
+                            let probe_limit = max_u16.min(MAX_DROP_TEXT_BYTES.saturating_add(1));
+                            let probe = std::slice::from_raw_parts(ptr, probe_limit);
+                            let len_opt = match probe.iter().position(|&c| c == 0) {
+                                Some(pos) => Some(pos),
+                                None if max_u16 > MAX_DROP_TEXT_BYTES => None,
+                                None => Some(probe.len()),
+                            };
+                            if let Some(len) = len_opt {
+                                let valid = &probe[..len];
+                                let mut utf8_bytes = 0usize;
+                                let mut within = true;
+                                for res in std::char::decode_utf16(valid.iter().copied()) {
+                                    utf8_bytes = utf8_bytes
+                                        .saturating_add(res.unwrap_or('\u{FFFD}').len_utf8());
+                                    if utf8_bytes > MAX_DROP_TEXT_BYTES {
+                                        within = false;
+                                        break;
+                                    }
+                                }
+                                if within && utf8_bytes > 0 {
+                                    let mut s = String::new();
+                                    if s.try_reserve_exact(utf8_bytes).is_ok() {
+                                        for res in std::char::decode_utf16(valid.iter().copied()) {
+                                            s.push(res.unwrap_or('\u{FFFD}'));
+                                        }
+                                        if !s.trim().is_empty() {
+                                            extracted = Some(s);
+                                        }
+                                    }
+                                }
                             }
                         }
                         let _ = GlobalUnlock(hglobal);
@@ -948,12 +1047,16 @@ pub fn verify_data_object_roundtrip(text: &str, file_path: &str) -> bool {
     let fmt_ansi = make_hglobal_format(CF_TEXT.0);
     let fmt_file = make_hglobal_format(CF_HDROP.0);
     let fmt_pref = make_hglobal_format(cf_preferred_drop_effect());
+    let fmt_png = make_hglobal_format(cf_png_format_id() as u16);
+    let fmt_dibv5 = make_hglobal_format(CF_DIBV5.0);
     let fmt_dib = make_hglobal_format(CF_DIB.0);
     unsafe {
         if obj.QueryGetData(&fmt_txt) != S_OK
             || obj.QueryGetData(&fmt_ansi) != S_OK
             || obj.QueryGetData(&fmt_file) != S_OK
             || obj.QueryGetData(&fmt_pref) != S_OK
+            || obj.QueryGetData(&fmt_png) != S_OK
+            || obj.QueryGetData(&fmt_dibv5) != S_OK
             || obj.QueryGetData(&fmt_dib) != S_OK
         {
             return false;
@@ -1002,8 +1105,10 @@ pub fn verify_data_object_roundtrip(text: &str, file_path: &str) -> bool {
         let has_hdrop = slice.iter().any(|f| f.cfFormat == CF_HDROP.0);
         let has_text = slice.iter().any(|f| f.cfFormat == CF_UNICODETEXT.0);
         let has_ansi = slice.iter().any(|f| f.cfFormat == CF_TEXT.0);
+        let has_png = slice.iter().any(|f| f.cfFormat == cf_png_format_id() as u16);
+        let has_dibv5 = slice.iter().any(|f| f.cfFormat == CF_DIBV5.0);
         let has_dib = slice.iter().any(|f| f.cfFormat == CF_DIB.0);
-        if !(has_hdrop && has_text && has_ansi && has_dib) {
+        if !(has_hdrop && has_text && has_ansi && has_png && has_dibv5 && has_dib) {
             return false;
         }
         if en.Reset().is_err() {

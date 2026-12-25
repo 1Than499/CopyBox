@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::Once;
+use std::time::{Duration, Instant};
 
 use copybox_core::card_meta::{
     analyze_card_meta, inspect_local_image_text_path, tokenize_code_with_limit, CodeTokenKind,
@@ -9,7 +10,7 @@ use copybox_core::i18n::tr;
 use copybox_core::models::{ClipboardItem, SnippetItem, UiScaleMode};
 use copybox_core::sensitive::inspect_if_sensitive;
 use copybox_core::theme::{get_spec, PaletteSpec, Rgba};
-use copybox_win::clipboard::{set_clipboard_image_file, set_clipboard_text};
+use copybox_win::clipboard::{set_clipboard_image_file, set_clipboard_text, ClipboardSuppressor};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
@@ -32,17 +33,18 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_NUMPAD0, VK_OEM_MINUS, VK_OEM_PLUS, VK_PRIOR, VK_SHIFT, VK_SUBTRACT, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetCursorPos, GetWindowLongPtrW,
-    GetWindowRect, IsWindow, KillTimer, LoadCursorW, RegisterClassW, SendMessageW, SetCursor,
-    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW,
-    GWLP_USERDATA, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT,
-    HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_SIZEALL, MINMAXINFO,
-    SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOW, WM_CAPTURECHANGED, WM_DESTROY, WM_DPICHANGED,
-    WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_NCLBUTTONDOWN,
-    WM_NCMOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_SIZING, WM_TIMER,
-    WMSZ_BOTTOM, WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT, WMSZ_TOP, WMSZ_TOPLEFT,
-    WMSZ_TOPRIGHT, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetCursorPos,
+    GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, IsWindow, KillTimer, LoadCursorW,
+    RegisterClassW, SendMessageW, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
+    HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_TOPMOST, IDC_ARROW,
+    IDC_HAND, IDC_SIZEALL, MINMAXINFO, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SW_SHOW, WM_CAPTURECHANGED, WM_DESTROY, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_ERASEBKGND,
+    WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCMOUSEMOVE, WM_PAINT, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_SIZE, WM_SIZING, WM_TIMER, WMSZ_BOTTOM, WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT,
+    WMSZ_LEFT, WMSZ_RIGHT, WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::gfx::{
@@ -54,12 +56,17 @@ use crate::popup_menu::{
     self, show_themed_popup_menu_with_theme_zoom, PopupMenuEntry, PopupMenuItem, PopupPlacement,
 };
 use crate::widgets::{RgbaAlphaExt, ThemeRuntime};
+use crate::window_host::{
+    eval_topmost_reassert_needed, is_external_window_covering, is_same_process_hwnd,
+    is_taskbar_window, TopmostGuardAction,
+};
 
 static REGISTER_PIN_CLASS: Once = Once::new();
 const PIN_CLASS_NAME: PCWSTR = w!("CopyBoxPinImageWindow");
 const WM_NCMOUSELEAVE: u32 = 0x02A2;
 
 const TIMER_COPIED_FLASH: usize = 9101;
+const TIMER_TOPMOST_GUARD: usize = 9102;
 /// Outer transparent drop-shadow margin (guarantees true anti-aliased per-pixel alpha R-corners).
 const SHADOW_PAD: f32 = 4.0;
 const CARD_RADIUS_TEXT: f32 = 12.0;
@@ -128,9 +135,15 @@ pub struct PinCardSpec {
     pub lang: String,
     pub font_size_percent: i32,
     pub scale_mode: UiScaleMode,
+    pub clip_suppressor: Option<ClipboardSuppressor>,
 }
 
 impl PinCardSpec {
+    pub fn with_clip_suppressor(mut self, suppressor: ClipboardSuppressor) -> Self {
+        self.clip_suppressor = Some(suppressor);
+        self
+    }
+
     pub fn with_scale_mode(mut self, mode: UiScaleMode) -> Self {
         self.scale_mode = mode;
         self
@@ -225,6 +238,7 @@ pub fn build_pin_spec_from_card(
             lang: lang.to_string(),
             font_size_percent,
             scale_mode: UiScaleMode::TextOnly,
+            clip_suppressor: None,
         });
     }
 
@@ -252,6 +266,7 @@ pub fn build_pin_spec_from_card(
                     lang: lang.to_string(),
                     font_size_percent,
                     scale_mode: UiScaleMode::TextOnly,
+                    clip_suppressor: None,
                 });
             }
         }
@@ -305,6 +320,7 @@ pub fn build_pin_spec_from_card(
         lang: lang.to_string(),
         font_size_percent,
         scale_mode: UiScaleMode::TextOnly,
+        clip_suppressor: None,
     })
 }
 
@@ -346,6 +362,7 @@ pub fn build_pin_spec_from_snippet(
             lang: lang.to_string(),
             font_size_percent,
             scale_mode: UiScaleMode::TextOnly,
+            clip_suppressor: None,
         });
     }
 
@@ -383,6 +400,7 @@ pub fn build_pin_spec_from_snippet(
         lang: lang.to_string(),
         font_size_percent,
         scale_mode: UiScaleMode::TextOnly,
+        clip_suppressor: None,
     })
 }
 
@@ -692,6 +710,7 @@ struct PinWindowData {
     opacity: f32,
     hovered: bool,
     is_resizing: bool,
+    is_moving_or_sizing: bool,
     copied_flash: bool,
     hover_pt: Option<(f32, f32)>,
     tracking_client: bool,
@@ -699,6 +718,9 @@ struct PinWindowData {
     hits: PinHitRects,
     monitor_dpi_scale: f32,
     dpi_scale: f32,
+    last_zorder_fg: isize,
+    last_zorder_fg_reasserts: u8,
+    last_zorder_reassert_at: Instant,
 }
 
 impl PinWindowData {
@@ -848,6 +870,7 @@ pub fn spawn_pin_image_window(image_path: &Path) -> bool {
         lang: "zh-CN".to_string(),
         font_size_percent: 100,
         scale_mode: UiScaleMode::TextOnly,
+        clip_suppressor: None,
     })
 }
 
@@ -1006,6 +1029,7 @@ pub fn spawn_pin_window(mut spec: PinCardSpec) -> bool {
             opacity: 1.0,
             hovered: false,
             is_resizing: false,
+            is_moving_or_sizing: false,
             copied_flash: false,
             hover_pt: None,
             tracking_client: false,
@@ -1013,6 +1037,9 @@ pub fn spawn_pin_window(mut spec: PinCardSpec) -> bool {
             hits: PinHitRects::default(),
             monitor_dpi_scale,
             dpi_scale,
+            last_zorder_fg: 0,
+            last_zorder_fg_reasserts: 0,
+            last_zorder_reassert_at: Instant::now() - Duration::from_secs(10),
         });
 
         // Paint & commit the initial ULW_ALPHA frame BEFORE ShowWindow so frame 0 has crisp R-corners
@@ -1027,6 +1054,7 @@ pub fn spawn_pin_window(mut spec: PinCardSpec) -> bool {
         });
 
         let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetTimer(hwnd, TIMER_TOPMOST_GUARD, 250, None);
         true
     }
 }
@@ -1128,6 +1156,9 @@ unsafe fn cursor_inside_window(hwnd: HWND) -> bool {
 }
 
 unsafe fn trigger_copy_from_pin(hwnd: HWND, d: &mut PinWindowData) {
+    if let Some(ref sup) = d.spec.clip_suppressor {
+        sup.suppress_internal(1800);
+    }
     let ok = match &d.spec.content {
         PinContent::Image { path, .. } => set_clipboard_image_file(path).is_some(),
         _ => d.raw_copy_text().map(set_clipboard_text).unwrap_or(false),
@@ -1226,6 +1257,13 @@ unsafe fn reset_pin_size_and_zoom(hwnd: HWND, d: &mut PinWindowData) {
     d.text_zoom = 1.0;
     d.opacity = 1.0;
     d.scroll_y = 0.0;
+    if let PinContent::Image { orig_w, .. } = d.spec.content {
+        if orig_w > 0 {
+            let shadow_px2 = (SHADOW_PAD * 2.0 * d.dpi_scale).round() as i32;
+            let inner_w = (d.init_px_w - shadow_px2).max(1) as f32;
+            d.zoom = (inner_w / orig_w as f32).clamp(0.10, 8.0);
+        }
+    }
     d.invalidate_layout();
 
     let mut wr = RECT::default();
@@ -1408,7 +1446,7 @@ unsafe extern "system" fn pin_wnd_proc(
             if let Some(d) = get_pin_data(hwnd) {
                 let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
                 let (min_dw, min_dh) = min_dip_size_for(&d.spec.content);
-                let mon = copybox_win::window_fx::get_target_monitor_bounds("FollowCursor");
+                let mon = copybox_win::window_fx::get_monitor_bounds_for_window(hwnd);
                 let max_w =
                     ((mon.work_rect.right - mon.work_rect.left) as f32 * 0.94).max(320.0) as i32;
                 let max_h =
@@ -1482,15 +1520,22 @@ unsafe extern "system" fn pin_wnd_proc(
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
+        WM_ENTERSIZEMOVE => {
+            if let Some(d) = get_pin_data(hwnd) {
+                d.is_moving_or_sizing = true;
+            }
+            LRESULT(0)
+        }
         WM_SIZING => {
             if let Some(d) = get_pin_data(hwnd) {
                 d.is_resizing = true;
+                d.is_moving_or_sizing = true;
                 let edge = wparam.0 as u32;
                 let rect = &mut *(lparam.0 as *mut RECT);
                 let (min_dw, min_dh) = min_dip_size_for(&d.spec.content);
                 let min_w = (min_dw * d.dpi_scale).round() as i32;
                 let min_h = (min_dh * d.dpi_scale).round() as i32;
-                let mon = copybox_win::window_fx::get_target_monitor_bounds("FollowCursor");
+                let mon = copybox_win::window_fx::get_monitor_bounds_for_window(hwnd);
                 let max_w =
                     ((mon.work_rect.right - mon.work_rect.left) as f32 * 0.94).max(320.0) as i32;
                 let max_h =
@@ -1532,6 +1577,7 @@ unsafe extern "system" fn pin_wnd_proc(
         }
         WM_EXITSIZEMOVE => {
             if let Some(d) = get_pin_data(hwnd) {
+                d.is_moving_or_sizing = false;
                 if d.is_resizing {
                     d.is_resizing = false;
                     // Compact backing DIB to exact settled dimensions to keep RAM minimal
@@ -1834,10 +1880,65 @@ unsafe extern "system" fn pin_wnd_proc(
                 }
                 return LRESULT(0);
             }
+            if wparam.0 == TIMER_TOPMOST_GUARD {
+                if let Some(d) = get_pin_data(hwnd) {
+                    if !d.context_menu_open
+                        && !d.is_resizing
+                        && !d.is_moving_or_sizing
+                        && !d.dragging_scrollbar
+                        && !popup_menu::is_active()
+                    {
+                        let cur_fg = GetForegroundWindow();
+                        let cur_fg_raw = cur_fg.0 as isize;
+                        let self_raw = hwnd.0 as isize;
+                        let self_pid = is_same_process_hwnd(cur_fg);
+                        let is_tb = is_taskbar_window(cur_fg);
+                        if cur_fg_raw == 0 || cur_fg_raw == self_raw || self_pid || is_tb {
+                            if cur_fg_raw == self_raw || self_pid {
+                                d.last_zorder_fg = cur_fg_raw;
+                                d.last_zorder_fg_reasserts = 0;
+                            }
+                            return LRESULT(0);
+                        }
+                        let elapsed_ms = d.last_zorder_reassert_at.elapsed().as_millis();
+                        if cur_fg_raw == d.last_zorder_fg
+                            && (d.last_zorder_fg_reasserts >= 2
+                                || (d.last_zorder_fg_reasserts == 1 && elapsed_ms < 150))
+                        {
+                            return LRESULT(0);
+                        }
+                        let covered = is_external_window_covering(hwnd, cur_fg).is_some();
+                        if eval_topmost_reassert_needed(
+                            cur_fg_raw,
+                            self_raw,
+                            false,
+                            false,
+                            covered,
+                            &mut d.last_zorder_fg,
+                            &mut d.last_zorder_fg_reasserts,
+                            elapsed_ms,
+                        ) == TopmostGuardAction::Reassert
+                        {
+                            d.last_zorder_reassert_at = Instant::now();
+                            let _ = SetWindowPos(
+                                hwnd,
+                                HWND_TOPMOST,
+                                0,
+                                0,
+                                0,
+                                0,
+                                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                            );
+                        }
+                    }
+                }
+                return LRESULT(0);
+            }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_DESTROY => {
             let _ = KillTimer(hwnd, TIMER_COPIED_FLASH);
+            let _ = KillTimer(hwnd, TIMER_TOPMOST_GUARD);
             ACTIVE_PINS.with(|list| {
                 list.borrow_mut().retain(|e| e.hwnd != hwnd);
             });
@@ -2673,6 +2774,7 @@ pub fn render_pin_card_offscreen(
         opacity: 1.0,
         hovered,
         is_resizing: false,
+        is_moving_or_sizing: false,
         copied_flash,
         hover_pt: None,
         tracking_client: false,
@@ -2680,6 +2782,9 @@ pub fn render_pin_card_offscreen(
         hits: PinHitRects::default(),
         monitor_dpi_scale: 1.0,
         dpi_scale: 1.0,
+        last_zorder_fg: 0,
+        last_zorder_fg_reasserts: 0,
+        last_zorder_reassert_at: Instant::now() - Duration::from_secs(10),
     };
 
     let card_r = compute_card_rect(dip_w, dip_h);

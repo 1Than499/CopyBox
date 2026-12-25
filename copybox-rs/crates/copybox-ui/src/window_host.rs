@@ -5,13 +5,19 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use copybox_core::auto_rules::{evaluate_auto_rules, validate_rule_regex, AutoRuleItem};
-use copybox_core::card_meta::{analyze_card_meta, detect_is_code, format_file_size, try_format_json};
+use copybox_core::card_meta::{
+    analyze_card_meta, classify_text_item_type, format_file_size, try_format_json,
+};
 use copybox_core::database::DatabaseService;
 use copybox_core::ditto_import::{
     find_default_ditto_db_path, import_ditto_db, recommended_history_limit_after_import,
     DittoImportError, DittoImportReport,
 };
 use copybox_core::expander::{vk_to_expander_key, ExpanderKey, TextExpanderBuffer};
+use copybox_core::full_data_backup::{
+    export_full_data_archive, import_full_data_archive, serialize_settings_json,
+    FullDataExportReport, FullDataImportReport,
+};
 use copybox_core::hotkeys::{
     effective_binding, find_conflict, format_gesture, format_tray_tooltip, is_modifier_vk,
     is_valid_for_scope, match_in_app_hotkey, parse_gesture, reset_all_bindings, set_binding,
@@ -27,8 +33,10 @@ use copybox_core::macros::{
     expand_macros, expand_macros_with_cursor, extract_input_prompts, has_input_prompts,
 };
 use copybox_core::models::{
-    ClipboardItem, CustomActionItem, DoubleTapWakeMode, FileOutputMode, SnippetItem, UiScaleMode,
+    ClipboardItem, CustomActionItem, DoubleTapWakeMode, FileOutputMode, RichFormatPayload,
+    RichOutputMode, SnippetItem, UiScaleMode,
 };
+use copybox_core::sensitive::inspect_if_sensitive;
 use copybox_core::profile_backup::{
     apply_backup_package, build_backup_package, import_package_with_password,
     is_encrypted_backup_file, read_and_decrypt_backup_package, write_backup_package_to_file,
@@ -53,8 +61,8 @@ use copybox_win::clipboard::{
     set_clipboard_text, ClipboardCaptureResult, ClipboardGuard,
 };
 use copybox_win::hotkey::{
-    register_hotkey, register_win_v_hotkey, try_parse_hotkey_gesture, unregister_hotkey,
-    BUILTIN_GLOBAL_HOTKEY_BASE, CUSTOM_ACTION_HOTKEY_BASE, WIN_V_HOTKEY_ID,
+    register_hotkey, register_win_v_hotkey, resolve_vk_layout_aware, try_parse_hotkey_gesture,
+    unregister_hotkey, BUILTIN_GLOBAL_HOTKEY_BASE, CUSTOM_ACTION_HOTKEY_BASE, WIN_V_HOTKEY_ID,
 };
 use copybox_win::media::{control_media, query_current_media, MediaAction, MediaInfo};
 use copybox_win::memory::{get_formatted_memory_usage, trim_working_set};
@@ -63,10 +71,11 @@ use copybox_win::ole_dnd::{
     register_drop_target, revoke_drop_target, start_ole_drag_ex, DropTargetEvent, DroppedPayload,
 };
 use copybox_win::paste::{
-    collect_multi_file_paths, copy_item_to_clipboard_with_mode, copy_multiple_items_to_clipboard,
+    collect_multi_file_paths, copy_item_to_clipboard_with_mode,
+    copy_item_to_clipboard_with_mode_and_rich, copy_multiple_items_to_clipboard,
     copy_multiple_items_to_clipboard_with_mode, drop_paste_at_cursor_with_followup_guarded,
     erase_trigger_text_at_caret, expand_text_inline_at_caret_for_hwnd, merge_items_text,
-    paste_item_to_target_with_mode_ex, paste_multiple_items_to_target_with_mode,
+    paste_item_to_target_with_mode_and_rich_ex, paste_multiple_items_to_target_with_mode,
     paste_plain_text_direct_to_target, paste_queue_all_sequentially, paste_queue_item_serial,
     prepare_queue_item_for_paste, record_foreground_window, send_win_menu_mask_key,
     BatchAbortReason, QueueAutoAdvance, QueueBatchSeparator,
@@ -146,14 +155,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_NCRBUTTONDOWN, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETICON,
     WM_SETTINGCHANGE, WM_SIZE,
     WM_SIZING, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW, WS_EX_APPWINDOW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_POPUP,
-    WS_SYSMENU,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
 };
 
 use crate::centered_view::render_centered;
 use crate::context_menu::{
     confirm_dialog, pick_folder, pick_open_file, pick_open_file_with_dir, pick_save_file,
-    show_card_context_menu, show_minimal_tag_filter_menu, show_snippet_context_menu,
+    show_card_context_menu, show_minimal_quick_tools_menu, show_minimal_tag_filter_menu,
+    show_snippet_context_menu,
     show_tag_assign_menu, show_tag_delete_menu, show_tray_context_menu, CardMenuChoice,
     SnippetMenuChoice,
 };
@@ -168,8 +178,8 @@ use crate::pin_window::{
 use crate::preview_window::PreviewPopup;
 use crate::sidebar_view::render_sidebar;
 use crate::state::{
-    ActiveOverlay, AppState, CardReorderDrag, FocusedField, ScrollbarGeometry, ScrollbarTarget,
-    SidebarView, UiAction,
+    ActiveOverlay, AppState, CardReorderDrag, FocusedField, PendingDeleteConfirm,
+    ScrollbarGeometry, ScrollbarTarget, SidebarView, UiAction,
 };
 use crate::template_dialog::show_template_input_dialog;
 use crate::text_input::position_ime_window;
@@ -196,8 +206,16 @@ const WM_APP_DITTO_IMPORT_DONE: u32 = WM_APP + 25;
 const WM_APP_APP_ICON_READY: u32 = WM_APP + 26;
 const WM_APP_DOUBLE_TAP_WAKE: u32 = WM_APP + 27;
 const WM_APP_DOUBLE_TAP_PRECHECK: u32 = WM_APP + 28;
+const WM_APP_RECORD_KEY: u32 = WM_APP + 29;
+const WM_APP_FULL_DATA_DONE: u32 = WM_APP + 30;
 
 static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+
+enum FullDataJobResult {
+    ExportOk(FullDataExportReport),
+    ImportOk(FullDataImportReport),
+    Err(String),
+}
 
 enum BackupJobResult {
     ExportOk { tags: usize, snips: usize, encrypted: bool },
@@ -743,11 +761,13 @@ fn expander_runtime() -> &'static Mutex<ExpanderRuntime> {
 
 static ACTIVE_HOOK_HWND: AtomicIsize = AtomicIsize::new(0);
 static ACTIVE_KB_HOOK_HWND: AtomicIsize = AtomicIsize::new(0);
+static HOST_ABOVE_FOREGROUND: AtomicBool = AtomicBool::new(true);
 static KB_HOOK_ARMED: AtomicBool = AtomicBool::new(false);
 static KB_HOOK_STICKY: AtomicBool = AtomicBool::new(false);
 static KB_HOOK_MULTI_SELECT: AtomicBool = AtomicBool::new(false);
 static KB_HOOK_FROM_HOTKEY: AtomicBool = AtomicBool::new(false);
 static KB_HOOK_SEARCH_ACTIVE: AtomicBool = AtomicBool::new(false);
+static RECORD_HK_ARMED: AtomicBool = AtomicBool::new(false);
 // 256-bit lock-free bitmap of non-modifier VKs whose WM_KEYDOWN was swallowed by no-activate search,
 // so matching WM_KEYUP events are cleanly consumed without leaking stray KEYUPs into Explorer/IME.
 static KB_SEARCH_SWALLOWED_UP: [AtomicU64; 4] = [
@@ -767,6 +787,16 @@ fn mark_search_swallowed_vk(vk: u16) {
     }
 }
 
+fn is_search_swallowed_vk(vk: u16) -> bool {
+    if vk < 256 {
+        let word = (vk >> 6) as usize;
+        let bit = 1u64 << (vk & 63);
+        (KB_SEARCH_SWALLOWED_UP[word].load(Ordering::Relaxed) & bit) != 0
+    } else {
+        false
+    }
+}
+
 fn take_search_swallowed_vk(vk: u16) -> bool {
     if vk < 256 {
         let word = (vk >> 6) as usize;
@@ -774,6 +804,12 @@ fn take_search_swallowed_vk(vk: u16) -> bool {
         (KB_SEARCH_SWALLOWED_UP[word].fetch_and(!bit, Ordering::Relaxed) & bit) != 0
     } else {
         false
+    }
+}
+
+fn clear_all_swallowed_vks() {
+    for slot in &KB_SEARCH_SWALLOWED_UP {
+        slot.store(0, Ordering::Relaxed);
     }
 }
 static WIN_V_HOOK_ARMED: AtomicBool = AtomicBool::new(false);
@@ -1314,6 +1350,57 @@ unsafe extern "system" fn low_level_keyboard_proc(
             h
         };
 
+        // Low-level shortcut recorder interceptor (Issue #32-5):
+        // Captures physical keys like `Ctrl+\`` BEFORE Chinese IME / Windows turns them into
+        // `VK_PROCESSKEY (0xE5)` or swallows them for punctuation/layout toggles!
+        if !injected && RECORD_HK_ARMED.load(Ordering::Relaxed) {
+            let raw_hwnd = ACTIVE_KB_HOOK_HWND.load(Ordering::Relaxed);
+            if raw_hwnd != 0 {
+                let rec_hwnd = HWND(raw_hwnd as *mut _);
+                if get_fg(&mut fg_cache) == rec_hwnd {
+                    let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+                    let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+                    if is_up && take_search_swallowed_vk(vk) {
+                        return LRESULT(1);
+                    }
+                    if is_down && !is_modifier_vk(vk as u32) {
+                        let (ctrl, alt, shift, win) = get_mods(&mut mods_cache);
+                        // Never hijack OS window-switch shortcuts (Alt+Tab / Alt+Esc) during recording
+                        if alt && !ctrl && !win && (vk == VK_TAB.0 || vk == VK_ESCAPE.0) {
+                            return CallNextHookEx(None, code, wparam, lparam);
+                        }
+                        if is_search_swallowed_vk(vk) {
+                            return LRESULT(1);
+                        }
+                        let ext = (kb.flags.0 & 1) != 0;
+                        let real_vk =
+                            resolve_vk_layout_aware(vk as u32, kb.scanCode as u8, ext);
+                        if win || alt {
+                            // Suppress Windows Start Menu / system menu bar on Win/Alt release
+                            send_win_menu_mask_key();
+                        }
+                        let mods: isize = isize::from(ctrl)
+                            | (isize::from(alt) << 1)
+                            | (isize::from(shift) << 2)
+                            | (isize::from(win) << 3);
+                        mark_search_swallowed_vk(vk);
+                        let _ = PostMessageW(
+                            rec_hwnd,
+                            WM_APP_RECORD_KEY,
+                            WPARAM(real_vk as usize),
+                            LPARAM(mods),
+                        );
+                        return LRESULT(1);
+                    }
+                }
+            }
+        }
+
+        // Prevent key-repeat leak right after shortcut recording finishes while finger is still held
+        if !injected && (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && is_search_swallowed_vk(vk) {
+            return LRESULT(1);
+        }
+
         // Hold-Ctrl+Alt + rapid V-tap sequential paste catcher (fires ONLY when logical OS mods
         // were temporarily cleared by our own synthetic Ctrl+V while fingers are STILL holding mods!)
         if !injected
@@ -1401,11 +1488,13 @@ unsafe extern "system" fn low_level_keyboard_proc(
             }
         }
 
-        // Track 2 fallback for the configured main ToggleWindow hotkey (e.g. Alt+V) ONLY when
+        // Track 2 fallback for the configured main ToggleWindow hotkey (e.g. Alt+V or Ctrl+`) ONLY when
         // RegisterHotKey failed because another app already claimed that combo.
         if !injected && MAIN_HK_HOOK_ARMED.load(Ordering::Relaxed) {
             let target_vk = MAIN_HK_VK.load(Ordering::Relaxed) as u16;
-            if target_vk != 0 && vk == target_vk {
+            let ext = (kb.flags.0 & 1) != 0;
+            let hook_vk = resolve_vk_layout_aware(vk as u32, kb.scanCode as u8, ext) as u16;
+            if target_vk != 0 && hook_vk == target_vk {
                 let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
                 let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
                 let raw_hwnd = ACTIVE_KB_HOOK_HWND.load(Ordering::Relaxed);
@@ -1418,6 +1507,9 @@ unsafe extern "system" fn low_level_keyboard_proc(
                             | (u32::from(win_down) << 3);
                         if cur_mods == MAIN_HK_MODS.load(Ordering::Relaxed) {
                             reset_double_tap_state_nonblocking();
+                            if win_down || alt {
+                                send_win_menu_mask_key();
+                            }
                             if !MAIN_HK_HELD.swap(true, Ordering::SeqCst) {
                                 let hwnd = HWND(raw_hwnd as *mut _);
                                 let _ = PostMessageW(
@@ -1434,7 +1526,11 @@ unsafe extern "system" fn low_level_keyboard_proc(
                         return LRESULT(1);
                     }
                 }
-            } else if (vk == VK_MENU.0 || vk == VK_LMENU.0 || vk == VK_RMENU.0)
+            } else if (vk == VK_MENU.0
+                || vk == VK_LMENU.0
+                || vk == VK_RMENU.0
+                || vk == VK_LWIN.0
+                || vk == VK_RWIN.0)
                 && (msg == WM_KEYUP || msg == WM_SYSKEYUP)
             {
                 if MAIN_HK_HELD.swap(false, Ordering::SeqCst) {
@@ -1494,10 +1590,12 @@ unsafe extern "system" fn low_level_keyboard_proc(
                 let hwnd = HWND(raw_hwnd as *mut _);
                 let fg = get_fg(&mut fg_cache);
                 let (copybox_visible, caps_lock) = if dt_mode == DoubleTapWakeMode::DoubleV {
+                    // ZERO cross-process DWM/GW_HWNDPREV RPC inside WH_KEYBOARD_LL:
+                    // read UI-thread-maintained atomic visibility/z-order flag to guarantee <1ms hook time.
                     let vis = !DOUBLE_TAP_HIDING_ANIM.load(Ordering::Relaxed)
                         && IsWindowVisible(hwnd).as_bool()
                         && !IsIconic(hwnd).as_bool()
-                        && is_window_above_foreground(hwnd);
+                        && (fg == hwnd || HOST_ABOVE_FOREGROUND.load(Ordering::Relaxed));
                     let caps = (GetKeyState(VK_CAPITAL.0 as i32) & 1) != 0;
                     (vis, caps)
                 } else {
@@ -1738,26 +1836,187 @@ unsafe extern "system" fn low_level_keyboard_proc(
     CallNextHookEx(None, code, wparam, lparam)
 }
 
+pub(crate) fn is_ignorable_system_overlay_class(cls: &str) -> bool {
+    cls.eq_ignore_ascii_case("Shell_TrayWnd")
+        || cls.eq_ignore_ascii_case("Shell_SecondaryTrayWnd")
+        || cls.eq_ignore_ascii_case("NotifyIconOverflowWindow")
+        || cls.eq_ignore_ascii_case("TopLevelWindowForOverflowXamlIsland")
+        || cls.eq_ignore_ascii_case("IME")
+        || cls.eq_ignore_ascii_case("MSCTFIME UI")
+        || cls.eq_ignore_ascii_case("tooltips_class32")
+        || cls.eq_ignore_ascii_case("Windows.UI.Core.CoreWindow")
+        || cls.eq_ignore_ascii_case("XamlExplorerHostIslandWindow")
+        || cls.eq_ignore_ascii_case("EdgeUiInputTopWndClass")
+        || cls.eq_ignore_ascii_case("MultitaskingViewFrame")
+        || cls.eq_ignore_ascii_case("TaskListThumbnailWnd")
+}
+
+pub(crate) fn is_same_process_hwnd(hwnd: HWND) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+    unsafe {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        pid != 0 && pid == GetCurrentProcessId()
+    }
+}
+
+pub(crate) fn is_hwnd_topmost(hwnd: HWND) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+    unsafe {
+        IsWindow(hwnd).as_bool()
+            && ((GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32) & WS_EX_TOPMOST.0) != 0
+    }
+}
+
+/// Pure anti-fight state machine for topmost Z-order re-assertion.
+/// Re-asserts at most TWICE per distinct external foreground window (`cur_fg`):
+/// 1. Immediately when a newly focused external window covers us (e.g. KeePass master password
+///    topmost dialog, Task Manager, or modal utility popups);
+/// 2. At most ONE follow-up >= 150ms later to catch WinForms/KeePass/Electron dialogs that
+///    re-promote themselves asynchronously after `WM_ACTIVATE`.
+/// Never loops indefinitely, eliminating Z-order fighting, flicker, and CPU spin!
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TopmostGuardAction {
+    None,
+    Reassert,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn eval_topmost_reassert_needed(
+    cur_fg: isize,
+    self_hwnd: isize,
+    cur_fg_is_self_pid: bool,
+    cur_fg_is_taskbar: bool,
+    is_covered_by_external: bool,
+    last_fg: &mut isize,
+    reassert_count: &mut u8,
+    elapsed_since_last_ms: u128,
+) -> TopmostGuardAction {
+    if cur_fg == 0 || cur_fg == self_hwnd || cur_fg_is_self_pid || cur_fg_is_taskbar {
+        if cur_fg == self_hwnd || cur_fg_is_self_pid {
+            *last_fg = cur_fg;
+            *reassert_count = 0;
+        }
+        return TopmostGuardAction::None;
+    }
+    if cur_fg != *last_fg {
+        *last_fg = cur_fg;
+        *reassert_count = 0;
+    }
+    if !is_covered_by_external {
+        return TopmostGuardAction::None;
+    }
+    if *reassert_count == 0 {
+        *reassert_count = 1;
+        return TopmostGuardAction::Reassert;
+    }
+    if *reassert_count == 1 && elapsed_since_last_ms >= 150 {
+        *reassert_count = 2;
+        return TopmostGuardAction::Reassert;
+    }
+    TopmostGuardAction::None
+}
+
+/// Scans the Z-order strictly above `hwnd` (`GW_HWNDPREV`) and returns `Some(blocker_hwnd)` when
+/// any visible, non-cloaked external window (excluding our own process windows, Taskbar, IME, and
+/// click-through overlays) actually overlaps `hwnd` OR is the active external `WS_EX_TOPMOST` foreground window.
+pub(crate) fn is_external_window_covering(hwnd: HWND, cur_fg: HWND) -> Option<HWND> {
+    unsafe {
+        let my_rect = get_window_rect(hwnd)?;
+        let self_pid = GetCurrentProcessId();
+        let mut cur = GetWindow(hwnd, GW_HWNDPREV).unwrap_or_default();
+        let mut steps = 0u32;
+        let mut stack_buf = [0u8; 128];
+        while !cur.0.is_null() && steps < 96 {
+            if IsWindowVisible(cur).as_bool() && !IsIconic(cur).as_bool() {
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(cur, Some(&mut pid));
+                if pid != 0 && pid != self_pid {
+                    let ex = GetWindowLongPtrW(cur, GWL_EXSTYLE) as u32;
+                    let is_click_through =
+                        (ex & (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0))
+                            == (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0);
+                    if !is_click_through {
+                        let ignore_cls = get_window_class_ascii_stack(cur, &mut stack_buf)
+                            .is_some_and(is_ignorable_system_overlay_class);
+                        if !ignore_cls {
+                            let mut cloaked = 0u32;
+                            let _ = DwmGetWindowAttribute(
+                                cur,
+                                DWMWA_CLOAKED,
+                                (&mut cloaked as *mut u32).cast(),
+                                std::mem::size_of::<u32>() as u32,
+                            );
+                            if cloaked == 0 {
+                                if let Some(r) = get_window_rect(cur) {
+                                    let non_empty =
+                                        (r.right - r.left) >= 40 && (r.bottom - r.top) >= 30;
+                                    if non_empty {
+                                        let overlaps = r.left < my_rect.right
+                                            && r.right > my_rect.left
+                                            && r.top < my_rect.bottom
+                                            && r.bottom > my_rect.top;
+                                        let is_active_topmost_fg = !cur_fg.0.is_null()
+                                            && cur == cur_fg
+                                            && (ex & WS_EX_TOPMOST.0) != 0;
+                                        if overlaps || is_active_topmost_fg {
+                                            return Some(cur);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            cur = GetWindow(cur, GW_HWNDPREV).unwrap_or_default();
+            steps += 1;
+        }
+        None
+    }
+}
+
 fn is_window_above_foreground(hwnd: HWND) -> bool {
     unsafe {
         let fg = GetForegroundWindow();
         if fg.0.is_null() || fg == hwnd {
             return true;
         }
-        // When the Taskbar, a minimized window, or a WS_EX_TOPMOST utility window (e.g. pinned card
-        // or always-on-top Task Manager) holds focus, comparing against `fg` via GW_HWNDPREV would
-        // falsely claim our non-topmost Centered window is buried beneath it. Instead, check whether
-        // any visible non-topmost normal app window actually sits above and overlaps `hwnd`!
+        // When the Taskbar, a minimized window, or a WS_EX_TOPMOST utility window (e.g. KeePass
+        // password dialog, pinned card, or always-on-top Task Manager) holds focus:
+        // - First check whether an external topmost foreground window (`fg`) literally sits above
+        //   and overlaps `hwnd` — if so, we ARE buried underneath it so hotkey should RAISE us!
+        // - Otherwise check whether any visible non-topmost normal app window overlaps `hwnd`.
         let fg_is_topmost = (GetWindowLongPtrW(fg, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0;
         if is_taskbar_window(fg) || IsIconic(fg).as_bool() || fg_is_topmost {
             let Some(my_rect) = get_window_rect(hwnd) else {
                 return true;
             };
             let self_pid = GetCurrentProcessId();
+            let fg_is_external_topmost = fg_is_topmost
+                && !is_taskbar_window(fg)
+                && !IsIconic(fg).as_bool()
+                && !is_same_process_hwnd(fg);
             let mut cur = GetWindow(hwnd, GW_HWNDPREV).unwrap_or_default();
             let mut steps = 0u32;
             while !cur.0.is_null() && steps < 512 {
                 if IsWindowVisible(cur).as_bool() && !IsIconic(cur).as_bool() {
+                    if fg_is_external_topmost && cur == fg {
+                        if let Some(r) = get_window_rect(cur) {
+                            let non_empty = (r.right - r.left) >= 40 && (r.bottom - r.top) >= 30;
+                            let overlaps = r.left < my_rect.right
+                                && r.right > my_rect.left
+                                && r.top < my_rect.bottom
+                                && r.bottom > my_rect.top;
+                            if non_empty && overlaps {
+                                return false;
+                            }
+                        }
+                    }
                     let ex = GetWindowLongPtrW(cur, GWL_EXSTYLE) as u32;
                     let is_topmost_or_tool = (ex & (WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0)) != 0;
                     if !is_topmost_or_tool && !is_taskbar_window(cur) {
@@ -2256,7 +2515,7 @@ enum WindowAnim {
     },
 }
 
-fn is_taskbar_window(hwnd: HWND) -> bool {
+pub(crate) fn is_taskbar_window(hwnd: HWND) -> bool {
     if hwnd.0.is_null() {
         return false;
     }
@@ -2333,6 +2592,7 @@ struct WindowHost {
     has_pending_burns: bool,
     pending_backup_rx: Option<std::sync::mpsc::Receiver<BackupJobResult>>,
     pending_ditto_rx: Option<std::sync::mpsc::Receiver<Result<DittoImportReport, DittoImportError>>>,
+    pending_full_data_rx: Option<std::sync::mpsc::Receiver<FullDataJobResult>>,
     alt_drag_paste: Option<usize>,
     pending_multi_toggle: Option<usize>,
     pending_single_click_paste: Option<usize>,
@@ -2355,6 +2615,11 @@ struct WindowHost {
     shown_at: Instant,
     centered_open_fg: HWND,
     centered_was_minimized: bool,
+    last_zorder_fg: isize,
+    last_zorder_fg_reasserts: u8,
+    last_zorder_reassert_at: Instant,
+    last_zorder_probe_at: Instant,
+    uipi_topmost_hint_pid: u32,
     prev_mouse_down: bool,
     mouse_hook: Option<HHOOK>,
     kb_hook: Option<HHOOK>,
@@ -2536,6 +2801,10 @@ impl WindowHost {
         self.styled_mode = want_mode;
         self.surface_is_layered = want_layered;
         self.chrome_dirty = true;
+        self.last_zorder_fg = 0;
+        self.last_zorder_fg_reasserts = 0;
+        self.last_zorder_reassert_at = Instant::now() - Duration::from_secs(10);
+        self.last_zorder_probe_at = Instant::now() - Duration::from_secs(10);
 
         let (_, _, tx, y, w, h) = self.compute_target_geometry();
 
@@ -2555,16 +2824,24 @@ impl WindowHost {
 
             match want_mode {
                 HostWindowMode::Centered => {
-                    // Centered mode: Taskbar app window (WS_EX_APPWINDOW, NOT Topmost, NOT ToolWindow) + per-pixel alpha ULW
+                    // Centered mode: Taskbar app window (WS_EX_APPWINDOW, NOT ToolWindow) + per-pixel alpha ULW
                     // + WS_EX_NOACTIVATE so opening/clicking cards NEVER steals Explorer rename/input focus!
+                    // Keep WS_EX_TOPMOST when pinned or hovering over a topmost foreground window (e.g. KeePass).
+                    let want_topmost = self.should_keep_window_topmost();
                     let style = (WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU).0 as isize;
                     SetWindowLongPtrW(self.hwnd, GWL_STYLE, style);
+                    let topmost_flag = if want_topmost { WS_EX_TOPMOST.0 } else { 0 };
                     let ex = cleared_ex
-                        | ((WS_EX_APPWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE).0 as isize);
+                        | ((WS_EX_APPWINDOW.0 | WS_EX_LAYERED.0 | WS_EX_NOACTIVATE.0 | topmost_flag)
+                            as isize);
                     SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, ex);
                     let _ = SetWindowPos(
                         self.hwnd,
-                        HWND_NOTOPMOST,
+                        if want_topmost {
+                            HWND_TOPMOST
+                        } else {
+                            HWND_NOTOPMOST
+                        },
                         tx,
                         y,
                         w,
@@ -2797,7 +3074,10 @@ impl WindowHost {
         let is_masked = s.auto_mask_sensitive_data && !self.state.revealed_masks.contains(&item.id);
         let Some(pin_spec) =
             build_pin_spec_from_card(item, is_masked, spec, &lang, s.font_size_percent)
-                .map(|p| p.with_scale_mode(s.effective_scale_mode()))
+                .map(|p| {
+                    p.with_scale_mode(s.effective_scale_mode())
+                        .with_clip_suppressor(self.state.clip_guard.suppressor())
+                })
         else {
             return false;
         };
@@ -2826,7 +3106,10 @@ impl WindowHost {
         };
         let Some(pin_spec) =
             build_pin_spec_from_snippet(snip, expanded, spec, &lang, s.font_size_percent)
-                .map(|p| p.with_scale_mode(s.effective_scale_mode()))
+                .map(|p| {
+                    p.with_scale_mode(s.effective_scale_mode())
+                        .with_clip_suppressor(self.state.clip_guard.suppressor())
+                })
         else {
             return false;
         };
@@ -3107,11 +3390,15 @@ impl WindowHost {
         self.state.focused = FocusedField::None;
         self.activate_for_input();
         // Temporarily unregister global hotkeys so pressing e.g. Alt+V or Ctrl+Alt+C
-        // is captured directly by WM_KEYDOWN / WM_SYSKEYDOWN instead of firing WM_HOTKEY!
+        // is captured directly instead of firing WM_HOTKEY, and arm low-level hook capture
+        // so IME-intercepted shortcuts like `Ctrl+\`` are captured reliably!
         self.unregister_all_hotkeys();
+        RECORD_HK_ARMED.store(true, Ordering::SeqCst);
+        self.sync_kb_hook();
     }
 
     fn cancel_recording_hotkey(&mut self) {
+        RECORD_HK_ARMED.store(false, Ordering::SeqCst);
         if self.state.recording_hotkey.take().is_some() {
             self.register_all_hotkeys();
         }
@@ -3160,24 +3447,45 @@ impl WindowHost {
             return true;
         }
 
+        let mut used_hook_fallback = false;
         if action.scope() == HotkeyScope::Global {
-            let probe_id = BUILTIN_GLOBAL_HOTKEY_BASE;
-            let ok = register_hotkey(self.hwnd, probe_id, parsed.win32_mods(), parsed.vk);
-            if !ok {
+            let is_os_reserved = (parsed.alt && !parsed.ctrl && !parsed.win && matches!(parsed.vk, 0x09 | 0x1B))
+                || (parsed.win && !parsed.ctrl && !parsed.alt && parsed.vk == b'L' as u32)
+                || (parsed.ctrl && parsed.alt && parsed.vk == 0x2E);
+            if is_os_reserved {
                 self.state.set_toast(tr(&lang, "HotkeysRegFailedToast"));
                 self.invalidate();
                 return true;
             }
-            unregister_hotkey(self.hwnd, probe_id);
+            let probe_id = BUILTIN_GLOBAL_HOTKEY_BASE;
+            let ok = register_hotkey(self.hwnd, probe_id, parsed.win32_mods(), parsed.vk);
+            if !ok {
+                if action == HotkeyAction::ToggleWindow {
+                    // ToggleWindow already has dual-track WH_KEYBOARD_LL fallback (`MAIN_HK_HOOK_ARMED`),
+                    // so shortcuts occupied by terminals/IMEs (e.g. `Ctrl+\``) still work seamlessly!
+                    used_hook_fallback = true;
+                } else {
+                    self.state.set_toast(tr(&lang, "HotkeysRegFailedToast"));
+                    self.invalidate();
+                    return true;
+                }
+            } else {
+                unregister_hotkey(self.hwnd, probe_id);
+            }
         }
 
         set_binding(&mut self.state.settings_mgr.settings, action, &gesture_str);
         let _ = self.state.settings_mgr.save();
         self.state.recording_hotkey = None;
+        RECORD_HK_ARMED.store(false, Ordering::SeqCst);
         self.register_all_hotkeys();
         self.update_tray_tooltip();
-        self.state
-            .set_toast(tr_fmt1(&lang, "HotkeysSavedToast", &gesture_str));
+        let toast_key = if used_hook_fallback {
+            "HotkeysSavedViaHookToast"
+        } else {
+            "HotkeysSavedToast"
+        };
+        self.state.set_toast(tr_fmt1(&lang, toast_key, &gesture_str));
         self.invalidate();
         true
     }
@@ -3206,7 +3514,7 @@ impl WindowHost {
                     let target = self.state.target_hwnd;
                     let settings = self.state.settings_mgr.settings.clone();
                     let guard = self.state.clip_guard.clone();
-                    let keep_open = !self.is_centered_mode() && self.state.is_pinned;
+                    let keep_open = self.state.is_pinned;
                     if self.visible && !keep_open {
                         self.dismiss_window(false);
                     }
@@ -3764,7 +4072,7 @@ impl WindowHost {
         };
         let settings = self.state.settings_mgr.settings.clone();
         let guard = self.state.clip_guard.clone();
-        let keep_open = !self.is_centered_mode() && self.state.is_pinned;
+        let keep_open = self.state.is_pinned;
         let file_mode = self.state.effective_file_mode(item.id);
         let plain = settings.queue_plain_text_only;
         let auto_adv = QueueAutoAdvance::from_setting(&settings.queue_single_auto_advance);
@@ -3935,7 +4243,7 @@ impl WindowHost {
         let target = self.state.target_hwnd;
         let settings = self.state.settings_mgr.settings.clone();
         let guard = self.state.clip_guard.clone();
-        let keep_open = !self.is_centered_mode() && self.state.is_pinned;
+        let keep_open = self.state.is_pinned;
         let sep = QueueBatchSeparator::from_setting(&settings.queue_batch_paste_separator);
         let hwnd_raw = self.hwnd.0 as isize;
         let done_slot = self.batch_done_result.clone();
@@ -4454,17 +4762,32 @@ impl WindowHost {
                     _ => {}
                 }
             }
-        } else if now_wide {
-            match self.state.sidebar_view {
-                SidebarView::Settings => {
-                    self.state.sidebar_view = SidebarView::Clipboard;
-                    self.state.overlay = ActiveOverlay::CenteredSettings;
+        } else {
+            // Returning to Standard view: if Minimal was filtering a hidden category (e.g. `color`
+            // or a minimal-only rail filter), reset to "all" so the user never lands in an invisible filter!
+            if !self.state.active_category.starts_with("tag:")
+                && !self
+                    .state
+                    .settings_mgr
+                    .settings
+                    .is_category_visible(&self.state.active_category)
+            {
+                self.state.active_category = "all".to_string();
+                self.state.list_scroll_y = 0.0;
+                self.state.refresh_cards();
+            }
+            if now_wide && self.state.overlay == ActiveOverlay::None {
+                match self.state.sidebar_view {
+                    SidebarView::Settings => {
+                        self.state.sidebar_view = SidebarView::Clipboard;
+                        self.state.overlay = ActiveOverlay::CenteredSettings;
+                    }
+                    SidebarView::Hotkeys => {
+                        self.state.sidebar_view = SidebarView::Clipboard;
+                        self.state.overlay = ActiveOverlay::CenteredHotkeys;
+                    }
+                    _ => {}
                 }
-                SidebarView::Hotkeys => {
-                    self.state.sidebar_view = SidebarView::Clipboard;
-                    self.state.overlay = ActiveOverlay::CenteredHotkeys;
-                }
-                _ => {}
             }
         }
 
@@ -4825,6 +5148,21 @@ impl WindowHost {
         }
     }
 
+    fn is_cursor_on_hotkey_record_btn(&self) -> bool {
+        let Some(pt) = get_cursor_pos() else {
+            return false;
+        };
+        let Some(wr) = get_window_rect(self.hwnd) else {
+            return false;
+        };
+        let dip_x = (pt.x - wr.left) as f32 / self.dpi_scale;
+        let dip_y = (pt.y - wr.top) as f32 / self.dpi_scale;
+        matches!(
+            self.state.hit_test(dip_x, dip_y),
+            Some((_, z)) if matches!(z.action, UiAction::StartRecordHotkey(_))
+        )
+    }
+
     fn is_cursor_on_window_drag_or_slider_area(&self) -> bool {
         let Some(pt) = get_cursor_pos() else {
             return false;
@@ -4834,11 +5172,12 @@ impl WindowHost {
         };
         let dip_x = (pt.x - wr.left) as f32 / self.dpi_scale;
         let dip_y = (pt.y - wr.top) as f32 / self.dpi_scale;
+        let no_overlay = self.state.overlay == ActiveOverlay::None;
         match self.state.hit_test(dip_x, dip_y) {
-            None => !self.is_sidebar_mode(),
+            None => !self.is_sidebar_mode() && no_overlay,
             Some((_, z)) => match z.action {
-                UiAction::DragWindowHeader => !self.is_sidebar_mode(),
-                UiAction::FocusField(FocusedField::None) => !self.is_sidebar_mode(),
+                UiAction::DragWindowHeader => !self.is_sidebar_mode() && no_overlay,
+                UiAction::FocusField(FocusedField::None) => !self.is_sidebar_mode() && no_overlay,
                 UiAction::SliderBrightness
                 | UiAction::SliderVolume
                 | UiAction::SliderOpacity
@@ -5395,6 +5734,10 @@ impl WindowHost {
 
     fn finish_modal_popup_guard(&mut self) {
         self.in_modal_dialog = false;
+        if self.state.overlay == ActiveOverlay::ConfirmDelete {
+            self.state.overlay = ActiveOverlay::None;
+            self.state.pending_delete_confirm = None;
+        }
         self.ensure_noactivate_style();
         self.prev_mouse_down = unsafe { is_any_mouse_button_down() };
         self.shown_at = Instant::now();
@@ -6232,7 +6575,7 @@ impl WindowHost {
             self.state.clear_multi_select();
         }
 
-        let keep_open = (!self.is_centered_mode() && self.state.is_pinned)
+        let keep_open = self.state.is_pinned
             || (self.is_centered_mode() && !self.state.settings_mgr.settings.hide_on_deactivate);
         if !keep_open {
             self.dismiss_window(false);
@@ -6442,25 +6785,64 @@ impl WindowHost {
         let was = self.state.noactivate_search_mode;
         self.state.noactivate_search_mode = false;
         KB_HOOK_SEARCH_ACTIVE.store(false, Ordering::SeqCst);
-        if was && self.is_centered_mode() && !self.state.settings_mgr.settings.hide_on_deactivate {
-            unsafe {
-                let _ = KillTimer(self.hwnd, TIMER_CLICK_OUTSIDE);
-            }
+        RECORD_HK_ARMED.store(false, Ordering::SeqCst);
+        clear_all_swallowed_vks();
+        if was && self.is_centered_mode() {
+            self.sync_centered_dismiss_guards();
         }
     }
 
-    /// Reliably lifts the non-topmost, `WS_EX_NOACTIVATE` Centered window above the active
-    /// foreground application (e.g. File Explorer / Browser / Excel) without stealing focus.
-    /// Plain `SetWindowPos(HWND_TOP, SWP_NOACTIVATE)` is silently placed *behind* the active
-    /// foreground window on Windows 10/11; promoting momentarily via `HWND_TOPMOST` then
-    /// immediately restoring `HWND_NOTOPMOST` lands strictly above all non-topmost windows while
-    /// keeping `WS_EX_TOPMOST` cleared so later foreground apps can naturally cover CopyBox.
-    fn raise_centered_above_foreground(&self, x: i32, y: i32, w: i32, h: i32) {
+    /// Returns `true` when the CopyBox host window should stay in the Windows Topmost Z-order band:
+    /// - Sidebar & Cursor modes: ALWAYS topmost.
+    /// - Centered mode: topmost when the user pinned the window (`is_pinned`) OR when the active /
+    ///   target external foreground window is itself a `WS_EX_TOPMOST` window (e.g. KeePass master
+    ///   password dialog, always-on-top Task Manager, or floating password/2FA dialogs) so CopyBox
+    ///   never gets buried underneath the very window the user wants to paste into.
+    fn should_keep_window_topmost(&self) -> bool {
+        if !self.is_centered_mode() {
+            return true;
+        }
+        if self.state.is_pinned {
+            return true;
+        }
+        let cur_fg = unsafe { GetForegroundWindow() };
+        let ext_fg = if !cur_fg.0.is_null()
+            && cur_fg != self.hwnd
+            && !is_taskbar_window(cur_fg)
+            && !is_same_process_hwnd(cur_fg)
+        {
+            cur_fg
+        } else if !self.centered_open_fg.0.is_null()
+            && self.centered_open_fg != self.hwnd
+            && !is_taskbar_window(self.centered_open_fg)
+            && !is_same_process_hwnd(self.centered_open_fg)
+        {
+            self.centered_open_fg
+        } else if !self.state.target_hwnd.0.is_null()
+            && self.state.target_hwnd != self.hwnd
+            && !is_taskbar_window(self.state.target_hwnd)
+            && !is_same_process_hwnd(self.state.target_hwnd)
+        {
+            self.state.target_hwnd
+        } else {
+            HWND::default()
+        };
+        is_hwnd_topmost(ext_fg)
+    }
+
+    /// Applies the current topmost policy (`HWND_TOPMOST` vs `HWND_NOTOPMOST`) without stealing
+    /// focus, optionally resetting the anti-fight guard and notifying once if Windows UIPI blocks
+    /// topmost placement over an elevated (Admin) foreground window.
+    fn sync_window_topmost_zorder(&mut self, reset_guard: bool, notify_uipi: bool) {
+        let want_topmost = self.should_keep_window_topmost();
         unsafe {
-            let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
             let _ = SetWindowPos(
                 self.hwnd,
-                HWND_NOTOPMOST,
+                if want_topmost {
+                    HWND_TOPMOST
+                } else {
+                    HWND_NOTOPMOST
+                },
                 0,
                 0,
                 0,
@@ -6468,17 +6850,210 @@ impl WindowHost {
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
             );
         }
+        if reset_guard {
+            self.last_zorder_fg = 0;
+            self.last_zorder_fg_reasserts = 0;
+            self.last_zorder_reassert_at = Instant::now();
+            self.last_zorder_probe_at = Instant::now() - Duration::from_secs(10);
+        }
+        if want_topmost && notify_uipi && !self.is_self_test {
+            let cur_fg = unsafe { GetForegroundWindow() };
+            let target = if !cur_fg.0.is_null()
+                && cur_fg != self.hwnd
+                && !is_taskbar_window(cur_fg)
+                && !is_same_process_hwnd(cur_fg)
+            {
+                cur_fg
+            } else {
+                self.state.target_hwnd
+            };
+            // Only raise UIPI toast when an external window ACTUALLY still sits above us after SetWindowPos!
+            if let Some(blocker) = is_external_window_covering(self.hwnd, target) {
+                HOST_ABOVE_FOREGROUND.store(false, Ordering::Relaxed);
+                self.maybe_notify_topmost_uipi(blocker);
+            } else {
+                HOST_ABOVE_FOREGROUND.store(true, Ordering::Relaxed);
+            }
+        }
     }
 
-    /// Synchronizes Centered mode's dual external-dismiss guards (`WH_MOUSE_LL` + 25ms
-    /// `TIMER_CLICK_OUTSIDE` for UIPI clicks, hook-timeout fallback, and foreground app switches).
+    fn maybe_notify_topmost_uipi(&mut self, ext_hwnd: HWND) {
+        if ext_hwnd.0.is_null() || ext_hwnd == self.hwnd || is_same_process_hwnd(ext_hwnd) {
+            return;
+        }
+        if check_window_uipi_mismatch(ext_hwnd) != UipiMismatch::TargetHigher {
+            return;
+        }
+        let mut pid = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(ext_hwnd, Some(&mut pid));
+        }
+        if pid != 0 && pid != self.uipi_topmost_hint_pid {
+            self.uipi_topmost_hint_pid = pid;
+            let msg = tr(self.state.lang(), "ToastTopmostBlockedByUipi").to_string();
+            self.state.set_toast(msg);
+            self.invalidate();
+        }
+    }
+
+    /// Lightweight, zero-flicker anti-fight Z-order guard.
+    /// Ensures pinned CopyBox windows (and unpinned windows opened over a `WS_EX_TOPMOST` target
+    /// such as KeePass password dialogs) stay strictly above newly activated topmost dialogs
+    /// without stealing input focus or entering an infinite Z-order battle.
+    fn maybe_reassert_topmost_guard(&mut self) {
+        if self.is_self_test
+            || !self.visible
+            || self.in_modal_dialog
+            || popup_menu::is_active()
+            || self.window_anim.is_some()
+            || unsafe { IsIconic(self.hwnd).as_bool() }
+        {
+            return;
+        }
+        if !self.should_keep_window_topmost() {
+            // Centered mode auto-demote: if we were temporarily promoted to TOPMOST over KeePass
+            // and the user subsequently switched to a normal app while keeping CopyBox open,
+            // drop cleanly back to HWND_NOTOPMOST instead of staying stuck permanently on top.
+            if self.is_centered_mode() && is_hwnd_topmost(self.hwnd) {
+                unsafe {
+                    let _ = SetWindowPos(
+                        self.hwnd,
+                        HWND_NOTOPMOST,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                }
+                self.sync_centered_dismiss_guards();
+            }
+            return;
+        }
+        let cur_fg = unsafe { GetForegroundWindow() };
+        let cur_fg_raw = cur_fg.0 as isize;
+        let self_raw = self.hwnd.0 as isize;
+        let cur_is_self_pid = is_same_process_hwnd(cur_fg);
+        let cur_is_taskbar = is_taskbar_window(cur_fg);
+
+        // Zero-RPC fast early-exit BEFORE walking GW_HWNDPREV / DwmGetWindowAttribute!
+        if cur_fg_raw == 0 || cur_fg_raw == self_raw || cur_is_self_pid || cur_is_taskbar {
+            if cur_fg_raw == self_raw || cur_is_self_pid {
+                self.last_zorder_fg = cur_fg_raw;
+                self.last_zorder_fg_reasserts = 0;
+                HOST_ABOVE_FOREGROUND.store(true, Ordering::Relaxed);
+            }
+            return;
+        }
+
+        // When unpinned and auto-hide is active, ONLY guard against the window we were explicitly
+        // opened over (e.g. KeePass re-asserting TopMost asynchronously 50ms after we popped up);
+        // if the user deliberately switched to a DIFFERENT app, let outside-click / dismiss run!
+        let persistent_topmost = if self.is_centered_mode() {
+            self.state.is_pinned || !self.state.settings_mgr.settings.hide_on_deactivate
+        } else {
+            self.state.is_pinned || self.state.overlay != ActiveOverlay::None
+        };
+        let same_target_fg =
+            cur_fg == self.state.target_hwnd || cur_fg == self.centered_open_fg;
+        if !persistent_topmost && !same_target_fg {
+            return;
+        }
+
+        let elapsed_ms = self.last_zorder_reassert_at.elapsed().as_millis();
+        if cur_fg_raw == self.last_zorder_fg {
+            if self.last_zorder_fg_reasserts >= 2 {
+                return;
+            }
+            if self.last_zorder_fg_reasserts == 1 && elapsed_ms < 150 {
+                return;
+            }
+            // Steady-state probe throttle: cap DWM Z-order scans to <= 4Hz (250ms) when uncovered
+            if self.last_zorder_fg_reasserts == 0
+                && self.last_zorder_probe_at.elapsed().as_millis() < 250
+            {
+                return;
+            }
+        }
+        self.last_zorder_probe_at = Instant::now();
+
+        let blocker = is_external_window_covering(self.hwnd, cur_fg);
+        HOST_ABOVE_FOREGROUND.store(blocker.is_none(), Ordering::Relaxed);
+        let action = eval_topmost_reassert_needed(
+            cur_fg_raw,
+            self_raw,
+            false,
+            false,
+            blocker.is_some(),
+            &mut self.last_zorder_fg,
+            &mut self.last_zorder_fg_reasserts,
+            elapsed_ms,
+        );
+        if action == TopmostGuardAction::Reassert {
+            self.last_zorder_reassert_at = Instant::now();
+            unsafe {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+            // If an elevated (Admin) window still sits on top due to Windows UIPI, inform once.
+            if self.last_zorder_fg_reasserts >= 2 {
+                if let Some(still_blocker) = is_external_window_covering(self.hwnd, cur_fg) {
+                    HOST_ABOVE_FOREGROUND.store(false, Ordering::Relaxed);
+                    self.maybe_notify_topmost_uipi(still_blocker);
+                } else {
+                    HOST_ABOVE_FOREGROUND.store(true, Ordering::Relaxed);
+                }
+            } else {
+                HOST_ABOVE_FOREGROUND.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Reliably lifts the `WS_EX_NOACTIVATE` Centered window above the active foreground
+    /// application (e.g. File Explorer / Browser / Excel / KeePass) without stealing focus.
+    /// Plain `SetWindowPos(HWND_TOP, SWP_NOACTIVATE)` is silently placed *behind* the active
+    /// foreground window on Windows 10/11; promoting via `HWND_TOPMOST` lifts strictly above all
+    /// windows, and we only restore `HWND_NOTOPMOST` when `!should_keep_window_topmost()` (i.e.
+    /// unpinned AND the active foreground app is NOT itself a `WS_EX_TOPMOST` window).
+    fn raise_centered_above_foreground(&self, x: i32, y: i32, w: i32, h: i32) {
+        let keep_topmost = self.should_keep_window_topmost();
+        unsafe {
+            let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+            if !keep_topmost {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    HWND_NOTOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+        }
+    }
+
+    /// Synchronizes Centered mode's dual external-dismiss & topmost-guard timers (`WH_MOUSE_LL` +
+    /// 25ms `TIMER_CLICK_OUTSIDE` for UIPI clicks, hook-timeout fallback, foreground app switches,
+    /// and Z-order topmost re-assertion when pinned or opened over a topmost window).
     fn sync_centered_dismiss_guards(&mut self) {
         if !self.is_centered_mode() {
             return;
         }
         let active_visible = self.visible && !unsafe { IsIconic(self.hwnd).as_bool() };
-        let want_hide = active_visible && self.state.settings_mgr.settings.hide_on_deactivate;
-        let want_timer = want_hide || (active_visible && self.state.noactivate_search_mode);
+        let want_hide = active_visible
+            && !self.state.is_pinned
+            && self.state.settings_mgr.settings.hide_on_deactivate;
+        let want_topmost_guard = active_visible && self.should_keep_window_topmost();
+        let need_fast_poll = want_hide || (active_visible && self.state.noactivate_search_mode);
+        let want_timer = need_fast_poll || want_topmost_guard;
         if want_hide {
             self.install_outside_mouse_hook();
         } else {
@@ -6491,7 +7066,10 @@ impl WindowHost {
                     as u16
                     & 0x8000)
                     != 0;
-                let _ = SetTimer(self.hwnd, TIMER_CLICK_OUTSIDE, 25, None);
+                // Only poll at 40Hz when actively watching outside clicks / no-activate search;
+                // drop to low-power 5Hz (200ms) when only guarding Z-order topmost!
+                let interval_ms = if need_fast_poll { 25 } else { 200 };
+                let _ = SetTimer(self.hwnd, TIMER_CLICK_OUTSIDE, interval_ms, None);
             } else {
                 let _ = KillTimer(self.hwnd, TIMER_CLICK_OUTSIDE);
             }
@@ -6503,16 +7081,25 @@ impl WindowHost {
     fn on_centered_restored_from_taskbar(&mut self) {
         self.centered_was_minimized = false;
         self.shown_at = Instant::now();
+        self.last_zorder_fg = 0;
+        self.last_zorder_fg_reasserts = 0;
+        self.last_zorder_probe_at = Instant::now() - Duration::from_secs(10);
         let fg = unsafe { GetForegroundWindow() };
         self.centered_open_fg = if !fg.0.is_null() && !is_taskbar_window(fg) {
             fg
         } else {
             HWND::default()
         };
+        HOST_ABOVE_FOREGROUND.store(true, Ordering::Relaxed);
+        self.sync_window_topmost_zorder(true, false);
         self.state.memory_text = get_formatted_memory_usage();
+        let reset_needs_requery = self.state.settings_mgr.settings.reset_view_on_show
+            && self.state.reset_to_default_view();
         if self.db_dirty {
             self.state.reload_all();
             self.db_dirty = false;
+        } else if reset_needs_requery {
+            self.state.refresh_cards();
         }
         unsafe {
             let _ = KillTimer(self.hwnd, TIMER_IDLE_TRIM);
@@ -6542,6 +7129,7 @@ impl WindowHost {
 
     fn sync_kb_hook(&mut self) {
         let need_hook = KB_HOOK_ARMED.load(Ordering::SeqCst)
+            || RECORD_HK_ARMED.load(Ordering::SeqCst)
             || WIN_V_HOOK_ARMED.load(Ordering::SeqCst)
             || MAIN_HK_HOOK_ARMED.load(Ordering::SeqCst)
             || REG_ALT_MASK_ARMED.load(Ordering::SeqCst)
@@ -6565,6 +7153,7 @@ impl WindowHost {
             }
         } else {
             ACTIVE_KB_HOOK_HWND.store(0, Ordering::SeqCst);
+            clear_all_swallowed_vks();
             if let Some(hh) = self.kb_hook.take() {
                 unsafe {
                     let _ = UnhookWindowsHookEx(hh);
@@ -6801,6 +7390,8 @@ impl WindowHost {
         KB_HOOK_MULTI_SELECT.store(false, Ordering::Relaxed);
         KB_HOOK_FROM_HOTKEY.store(false, Ordering::Relaxed);
         KB_HOOK_SEARCH_ACTIVE.store(false, Ordering::SeqCst);
+        RECORD_HK_ARMED.store(false, Ordering::SeqCst);
+        clear_all_swallowed_vks();
         self.sync_kb_hook();
         self.update_tray_tooltip();
     }
@@ -6812,6 +7403,8 @@ impl WindowHost {
         KB_HOOK_MULTI_SELECT.store(false, Ordering::Relaxed);
         KB_HOOK_FROM_HOTKEY.store(false, Ordering::Relaxed);
         KB_HOOK_SEARCH_ACTIVE.store(false, Ordering::SeqCst);
+        RECORD_HK_ARMED.store(false, Ordering::SeqCst);
+        clear_all_swallowed_vks();
         WIN_V_HOOK_ARMED.store(false, Ordering::SeqCst);
         WIN_V_HELD.store(false, Ordering::SeqCst);
         WIN_V_SUPPRESS_START.store(false, Ordering::SeqCst);
@@ -6927,6 +7520,8 @@ impl WindowHost {
                 FocusedField::Search => {
                     if let Some(it) = self.state.cards.get(self.state.selected_index).cloned() {
                         self.paste_item(&it, shift);
+                    } else if let Some(sn) = self.state.linked_snippet_hits.first().cloned() {
+                        self.paste_snippet_by_id_ex(sn.id, shift);
                     }
                 }
                 FocusedField::SnippetSearch => {
@@ -7016,19 +7611,23 @@ impl WindowHost {
                 return;
             }
             self.cancel_hover_preview();
+            let in_settings = (self.uses_compact_layout()
+                && self.state.sidebar_view == SidebarView::Settings)
+                || self.state.overlay == ActiveOverlay::CenteredSettings;
+            if in_settings && !self.state.settings_search_input.text.is_empty() {
+                self.dispatch_action(UiAction::ClearSettingsSearch, 0.0);
+                return;
+            }
             if self.state.overlay == ActiveOverlay::CenteredHotkeys {
-                self.state.overlay = ActiveOverlay::CenteredSettings;
-                self.invalidate();
+                self.dispatch_action(UiAction::CloseHotkeysView, 0.0);
             } else if self.state.overlay != ActiveOverlay::None {
                 self.dispatch_action(UiAction::OverlayCancel, 0.0);
             } else if self.uses_compact_layout() && self.state.sidebar_view == SidebarView::Hotkeys
             {
-                self.state.sidebar_view = SidebarView::Settings;
-                self.invalidate();
+                self.dispatch_action(UiAction::CloseHotkeysView, 0.0);
             } else if self.uses_compact_layout() && self.state.sidebar_view == SidebarView::Settings
             {
-                self.state.sidebar_view = SidebarView::Clipboard;
-                self.invalidate();
+                self.dispatch_action(UiAction::CloseSettings, 0.0);
             } else if self.state.multi_select_mode || !self.state.selected_card_ids.is_empty() {
                 self.state.clear_multi_select();
                 self.invalidate();
@@ -7051,15 +7650,21 @@ impl WindowHost {
             return;
         }
 
+        // Never leak list keys or Ctrl+F into modal editors/popups (only allow Ctrl+F in None / CenteredSettings)
+        if self.state.overlay != ActiveOverlay::None {
+            if ctrl && vk == b'F' as u16 && self.state.overlay == ActiveOverlay::CenteredSettings {
+                self.focus_field_smart(FocusedField::SettingsSearch);
+                self.invalidate();
+            }
+            return;
+        }
+
         if ctrl && vk == b'F' as u16 {
-            let in_settings = (self.uses_compact_layout()
-                && self.state.sidebar_view == SidebarView::Settings)
-                || self.state.overlay == ActiveOverlay::CenteredSettings;
+            let in_settings =
+                self.uses_compact_layout() && self.state.sidebar_view == SidebarView::Settings;
             let target_field = if in_settings {
                 FocusedField::SettingsSearch
-            } else if self.state.sidebar_view == SidebarView::Snippets
-                && self.state.overlay == ActiveOverlay::None
-            {
+            } else if self.state.sidebar_view == SidebarView::Snippets {
                 FocusedField::SnippetSearch
             } else {
                 if self.state.sidebar_view != SidebarView::Clipboard {
@@ -7068,16 +7673,10 @@ impl WindowHost {
                 if self.uses_minimal_layout() {
                     self.state.minimal_search_open = true;
                 }
-                self.state.overlay = ActiveOverlay::None;
                 FocusedField::Search
             };
             self.focus_field_smart(target_field);
             self.invalidate();
-            return;
-        }
-
-        // Never leak list keys while an overlay modal is open!
-        if self.state.overlay != ActiveOverlay::None {
             return;
         }
 
@@ -7297,19 +7896,41 @@ impl WindowHost {
         self.in_modal_dialog = false;
         DOUBLE_TAP_HIDING_ANIM.store(false, Ordering::SeqCst);
 
+        let was_visible = self.visible
+            && unsafe { IsWindowVisible(self.hwnd).as_bool() && !IsIconic(self.hwnd).as_bool() };
+
         let fg = record_foreground_window();
         if !fg.0.is_null() && fg != self.hwnd {
             self.state.target_hwnd = fg;
         }
+        self.last_zorder_fg = 0;
+        self.last_zorder_fg_reasserts = 0;
+        self.last_zorder_reassert_at = Instant::now();
+        self.last_zorder_probe_at = Instant::now() - Duration::from_secs(10);
+        // Issue #31: Reset to default All-Clipboard list at top strictly when transitioning
+        // from hidden -> visible (never disrupts navigation while already open or opening Settings).
+        let reset_needs_requery = !was_visible
+            && !open_settings
+            && self.state.settings_mgr.settings.reset_view_on_show
+            && self.state.reset_to_default_view();
         if self.db_dirty {
             self.state.reload_all();
             self.db_dirty = false;
+        } else if reset_needs_requery {
+            self.state.refresh_cards();
         }
         self.state.memory_text = get_formatted_memory_usage();
 
         if open_settings {
             self.state.refresh_storage_usage();
             self.state.refresh_startup_diagnostics();
+            if matches!(
+                self.state.overlay,
+                ActiveOverlay::ManageCategories | ActiveOverlay::ManageToolbarButtons
+            ) {
+                self.state.overlay = ActiveOverlay::None;
+                self.exit_search_and_focus();
+            }
             if self.uses_compact_layout() {
                 self.state.sidebar_view = SidebarView::Settings;
             } else {
@@ -7367,9 +7988,17 @@ impl WindowHost {
         self.ensure_noactivate_style();
 
         let anim_enabled = self.state.settings_mgr.settings.enable_window_animations;
-        let was_visible = self.visible
-            && unsafe { IsWindowVisible(self.hwnd).as_bool() && !IsIconic(self.hwnd).as_bool() };
         let exact_sz = Some((w.max(1) as u32, h.max(1) as u32));
+        // Update `centered_open_fg` BEFORE `raise_centered_above_foreground` so `should_keep_window_topmost()`
+        // inspects the fresh foreground window (e.g. KeePass) rather than a stale previous HWND!
+        self.centered_open_fg = if want_auto_focus {
+            self.hwnd
+        } else if !fg.0.is_null() && fg != self.hwnd && !is_taskbar_window(fg) {
+            fg
+        } else {
+            HWND::default()
+        };
+        HOST_ABOVE_FOREGROUND.store(true, Ordering::Relaxed);
 
         unsafe {
             let _ = KillTimer(self.hwnd, TIMER_IDLE_TRIM);
@@ -7532,13 +8161,6 @@ impl WindowHost {
             self.visible = true;
             self.centered_was_minimized = false;
             self.shown_at = Instant::now();
-            self.centered_open_fg = if want_auto_focus {
-                self.hwnd
-            } else if !fg.0.is_null() && fg != self.hwnd && !is_taskbar_window(fg) {
-                fg
-            } else {
-                HWND::default()
-            };
             self.outside_hover_ticks = 0;
             self.mouse_entered_after_show = false;
             self.prev_mouse_down = ((GetAsyncKeyState(VK_LBUTTON.0 as i32)
@@ -7588,6 +8210,7 @@ impl WindowHost {
             return;
         }
         // Immediately disarm no-activate keyboard capture the instant hide begins
+        HOST_ABOVE_FOREGROUND.store(false, Ordering::Relaxed);
         self.uninstall_noactivate_kb_hook();
         // Compute current alpha if interrupting an active open fade so close animation starts cleanly
         let current_alpha: u8 = match self.window_anim {
@@ -7751,6 +8374,10 @@ impl WindowHost {
         self.pending_dblclk_paste = None;
         self.pending_vv_erase = None;
         self.in_modal_dialog = false;
+        if self.state.overlay == ActiveOverlay::ConfirmDelete {
+            self.state.overlay = ActiveOverlay::None;
+            self.state.pending_delete_confirm = None;
+        }
         self.ensure_noactivate_style();
         self.visible = false;
         self.state.dragging_text_field = None;
@@ -7867,6 +8494,7 @@ impl WindowHost {
         }
         let prev_modal = self.in_modal_dialog;
         self.in_modal_dialog = true;
+        HOST_ABOVE_FOREGROUND.store(false, Ordering::Relaxed);
         unsafe {
             let cmd = if activate_next {
                 SW_MINIMIZE
@@ -7874,6 +8502,17 @@ impl WindowHost {
                 SW_SHOWMINNOACTIVE
             };
             let _ = ShowWindow(self.hwnd, cmd);
+            if !self.state.is_pinned {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    HWND_NOTOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
         }
         self.in_modal_dialog = prev_modal;
     }
@@ -8010,6 +8649,25 @@ impl WindowHost {
                     } else {
                         self.window_anim = None;
                         stop_vsync_anim_pacer(self.hwnd);
+                        if self.should_keep_window_topmost()
+                            && is_external_window_covering(
+                                self.hwnd,
+                                unsafe { GetForegroundWindow() },
+                            )
+                            .is_some()
+                        {
+                            unsafe {
+                                let _ = SetWindowPos(
+                                    self.hwnd,
+                                    HWND_TOPMOST,
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                                );
+                            }
+                        }
                         if self.pending_icon_repaint {
                             self.pending_icon_repaint = false;
                             self.invalidate();
@@ -8071,6 +8729,25 @@ impl WindowHost {
                     } else {
                         self.window_anim = None;
                         stop_vsync_anim_pacer(self.hwnd);
+                        if self.should_keep_window_topmost()
+                            && is_external_window_covering(
+                                self.hwnd,
+                                unsafe { GetForegroundWindow() },
+                            )
+                            .is_some()
+                        {
+                            unsafe {
+                                let _ = SetWindowPos(
+                                    self.hwnd,
+                                    HWND_TOPMOST,
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                                );
+                            }
+                        }
                         if self.pending_icon_repaint {
                             self.pending_icon_repaint = false;
                             self.invalidate();
@@ -8097,9 +8774,14 @@ impl WindowHost {
         {
             return;
         }
+        // Keep pinned windows (and windows opened above a WS_EX_TOPMOST dialog like KeePass)
+        // cleanly on top BEFORE the `!should_auto_hide` early return!
+        self.maybe_reassert_topmost_guard();
+
         let is_centered = self.is_centered_mode();
         let should_auto_hide = if is_centered {
-            self.state.settings_mgr.settings.hide_on_deactivate
+            !self.state.is_pinned
+                && self.state.settings_mgr.settings.hide_on_deactivate
                 && self.state.overlay == ActiveOverlay::None
         } else {
             !self.state.is_pinned && self.state.overlay == ActiveOverlay::None
@@ -8390,11 +9072,37 @@ impl WindowHost {
         let rule_out = evaluate_auto_rules(&self.state.settings_mgr.settings, &item);
         if let Some(cleaned) = rule_out.cleaned_content {
             item.content = cleaned.clone();
+            if !item.is_image() && !item.is_file() {
+                item.item_type = classify_text_item_type(&cleaned).to_string();
+            }
             item.char_count = cleaned.chars().count() as i64;
             item.sha256 = sha256_hex(cleaned.as_bytes());
             item.summary = item.default_auto_summary();
+            // Auto-rules rewrote plain text -> drop stale original rich payloads so paste matches cleaned text
+            item.pending_rich_formats.clear();
+            item.rich_format_mask = 0;
+            item.rich_total_bytes = 0;
             self.state.clip_guard.suppress_internal(1200);
             let _ = set_clipboard_text(&cleaned);
+        }
+        // Privacy guard (Issue #33): inspect ONLY plain text (NEVER raw RTF/HTML `\pict` hex bytes!).
+        // If the plain text itself genuinely contains sensitive secrets (password/API key/card) and
+        // sensitive masking is active, strip rich formats so raw secrets never linger unmasked in HTML/RTF.
+        if !item.pending_rich_formats.is_empty()
+            && self.state.settings_mgr.settings.auto_mask_sensitive_data
+            && !item.is_image()
+            && !item.is_file()
+        {
+            let scan_limit = item.content.len().min(65_536);
+            let mut end = scan_limit;
+            while end > 0 && !item.content.is_char_boundary(end) {
+                end -= 1;
+            }
+            if inspect_if_sensitive(&item.content[..end]).is_some() {
+                item.pending_rich_formats.clear();
+                item.rich_format_mask = 0;
+                item.rich_total_bytes = 0;
+            }
         }
         if let Some(tag) = rule_out.auto_tag {
             let _ = self.state.db.add_custom_tag(&tag, "🏷️");
@@ -8413,6 +9121,20 @@ impl WindowHost {
                 &item.source_app,
                 &item.source_process,
             ) {
+                if !item.pending_rich_formats.is_empty() {
+                    if let Ok((mask, bytes)) = self
+                        .state
+                        .db
+                        .save_item_rich_formats(promoted.id, &item.pending_rich_formats)
+                    {
+                        promoted.rich_format_mask = mask;
+                        promoted.rich_total_bytes = bytes;
+                    }
+                    let _ = self
+                        .state
+                        .db
+                        .prune_excess_rich_formats(s.effective_rich_text_max_items());
+                }
                 if !item.custom_tag.trim().is_empty() && promoted.custom_tag.trim().is_empty() {
                     let _ = self
                         .state
@@ -8462,6 +9184,12 @@ impl WindowHost {
             .state
             .db
             .prune_old_items_and_orphan_images(s.max_history_count);
+        if item.has_rich_formats() {
+            let _ = self
+                .state
+                .db
+                .prune_excess_rich_formats(s.effective_rich_text_max_items());
+        }
 
         // Broadcast to LAN encrypted peers if active & text
         if !item.is_image() && !item.is_file() {
@@ -8541,7 +9269,8 @@ impl WindowHost {
                     return;
                 }
                 let hash = sha256_hex(text.as_bytes());
-                let is_code = detect_is_code(&text);
+                let itype = classify_text_item_type(&text);
+                let is_code = itype == "Code";
                 let mut summary: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
                 if summary.chars().count() > 80 {
                     summary = summary.chars().take(80).collect::<String>() + "...";
@@ -8552,7 +9281,7 @@ impl WindowHost {
                     summary
                 };
                 let it = ClipboardItem {
-                    item_type: if is_code { "Code" } else { "Text" }.to_string(),
+                    item_type: itype.to_string(),
                     char_count: text.chars().count() as i64,
                     content: text,
                     summary,
@@ -8682,6 +9411,25 @@ impl WindowHost {
         out
     }
 
+    fn load_rich_formats_for_output(
+        &self,
+        item: &ClipboardItem,
+        plain_override: bool,
+    ) -> (bool, Vec<RichFormatPayload>) {
+        if plain_override || !item.has_rich_formats() {
+            return (plain_override, Vec::new());
+        }
+        if self.state.effective_rich_mode(item.id) == RichOutputMode::Plain {
+            return (true, Vec::new());
+        }
+        let rich = self
+            .state
+            .db
+            .get_item_rich_formats(item.id)
+            .unwrap_or_default();
+        (false, rich)
+    }
+
     fn copy_item(&mut self, item: &ClipboardItem, plain: bool) {
         let resolved = self.resolve_full_item(item);
         let item = resolved.as_ref();
@@ -8694,13 +9442,19 @@ impl WindowHost {
         } else {
             file_mode
         };
-        if copy_item_to_clipboard_with_mode(
+        let (eff_plain, rich_payloads) = self.load_rich_formats_for_output(item, plain);
+        if copy_item_to_clipboard_with_mode_and_rich(
             item,
             &self.state.settings_mgr.settings,
             &self.state.clip_guard,
             inputs.as_ref(),
-            plain,
+            eff_plain,
             file_mode,
+            if rich_payloads.is_empty() {
+                None
+            } else {
+                Some(rich_payloads.as_slice())
+            },
         ) {
             play_copy_cue(&self.state.settings_mgr.settings);
             let toast_key = if item.is_file() {
@@ -8784,7 +9538,7 @@ impl WindowHost {
         };
         let settings = self.state.settings_mgr.settings.clone();
         let guard = self.state.clip_guard.clone();
-        let keep_open = !self.is_centered_mode() && self.state.is_pinned;
+        let keep_open = self.state.is_pinned;
         let uipi_higher = check_window_uipi_mismatch(live_uipi_target) == UipiMismatch::TargetHigher;
         let file_mode = self.state.effective_file_mode(item.id);
         let eff_mode = if plain {
@@ -8792,19 +9546,27 @@ impl WindowHost {
         } else {
             file_mode
         };
+        let (eff_plain, rich_payloads) = self.load_rich_formats_for_output(item, plain);
+        let used_rich = !eff_plain && !rich_payloads.is_empty();
+        let rich_slice = if used_rich {
+            Some(rich_payloads.as_slice())
+        } else {
+            None
+        };
         let can_erase_v = !uipi_higher && !(item.is_file() && eff_mode == FileOutputMode::File);
         let leading_backspaces = self.peek_pending_vv_erase(live_uipi_target, can_erase_v);
 
         let ok = if uipi_higher {
             // Windows UIPI blocks SendInput into an elevated target from a medium-integrity process;
             // still copy cleanly to clipboard and inform the user so they can press Ctrl+V immediately.
-            let copied = copy_item_to_clipboard_with_mode(
+            let copied = copy_item_to_clipboard_with_mode_and_rich(
                 item,
                 &settings,
                 &guard,
                 inputs.as_ref(),
-                plain,
+                eff_plain,
                 file_mode,
+                rich_slice,
             );
             if copied {
                 self.pending_vv_erase = None;
@@ -8812,14 +9574,15 @@ impl WindowHost {
             }
             copied
         } else {
-            let pasted = paste_item_to_target_with_mode_ex(
+            let pasted = paste_item_to_target_with_mode_and_rich_ex(
                 item,
                 live_uipi_target,
                 &settings,
                 &guard,
                 inputs.as_ref(),
-                plain,
+                eff_plain,
                 file_mode,
+                rich_slice,
                 leading_backspaces,
                 || {
                     if !keep_open {
@@ -8837,8 +9600,10 @@ impl WindowHost {
             self.state.set_toast(msg);
             self.invalidate();
         } else if ok && keep_open {
-            let key = if plain || (item.is_file() && eff_mode == FileOutputMode::Path) {
+            let key = if eff_plain || (item.is_file() && eff_mode == FileOutputMode::Path) {
                 "ToastPlainPasted"
+            } else if used_rich {
+                "ToastPastedRich"
             } else if item.is_file() && eff_mode == FileOutputMode::Sequential {
                 "ToastPastedFileSequential"
             } else {
@@ -8855,7 +9620,19 @@ impl WindowHost {
     }
 
     fn find_card_by_id(&self, id: i64) -> Option<ClipboardItem> {
-        self.state.cards.iter().find(|c| c.id == id).cloned()
+        self.state
+            .cards
+            .iter()
+            .find(|c| c.id == id)
+            .cloned()
+            .or_else(|| {
+                self.state
+                    .linked_clipboard_hits
+                    .iter()
+                    .find(|c| c.id == id)
+                    .cloned()
+            })
+            .or_else(|| self.state.db.get_item_by_id(id).ok().flatten())
     }
 
     fn edit_body_font_role(&self) -> FontRole {
@@ -8901,8 +9678,8 @@ impl WindowHost {
             return;
         }
         let lang = self.state.lang().to_string();
-        let is_code = detect_is_code(&content);
-        let item_type = if is_code { "Code" } else { "Text" };
+        let item_type = classify_text_item_type(&content);
+        let is_code = item_type == "Code";
         let custom_sum = self.state.edit_summary_input.text.trim().to_string();
         let summary = if !custom_sum.is_empty() {
             custom_sum
@@ -9020,6 +9797,9 @@ impl WindowHost {
         self.state.focused = FocusedField::None;
         self.state.rename_card_id = None;
         self.state.refresh_cards();
+        if self.state.sidebar_view == SidebarView::Snippets || self.state.snippets_loaded {
+            self.state.refresh_snippets();
+        }
         self.db_dirty = false;
         play_copy_cue(&self.state.settings_mgr.settings);
         self.ensure_noactivate_style();
@@ -9027,7 +9807,19 @@ impl WindowHost {
     }
 
     fn find_snippet_by_id(&self, id: i64) -> Option<SnippetItem> {
-        self.state.snippets.iter().find(|s| s.id == id).cloned()
+        self.state
+            .snippets
+            .iter()
+            .find(|s| s.id == id)
+            .cloned()
+            .or_else(|| {
+                self.state
+                    .linked_snippet_hits
+                    .iter()
+                    .find(|s| s.id == id)
+                    .cloned()
+            })
+            .or_else(|| self.state.db.get_snippet_by_id(id).ok().flatten())
     }
 
     fn find_pinned_fav_by_id(&self, id: i64) -> Option<ClipboardItem> {
@@ -9356,6 +10148,73 @@ impl WindowHost {
                 }
             });
         }
+    }
+
+    fn handle_full_data_done(&mut self) {
+        self.state.full_data_busy = false;
+        let Some(rx) = self.pending_full_data_rx.take() else {
+            self.invalidate();
+            return;
+        };
+        let Ok(result) = rx.try_recv() else {
+            self.invalidate();
+            return;
+        };
+        let lang = self.state.lang().to_string();
+        match result {
+            FullDataJobResult::ExportOk(rep) => {
+                play_pop_cue(&self.state.settings_mgr.settings);
+                self.state.set_toast(tr_fmt3(
+                    &lang,
+                    "ToastFullDataExportDone",
+                    rep.item_count,
+                    rep.image_count,
+                    rep.snippet_count,
+                ));
+            }
+            FullDataJobResult::ImportOk(rep) => {
+                let prev_minimal = self.state.settings_mgr.settings.minimal_ui_mode;
+                let mut settings_restored = false;
+                if let Some(incoming) = rep.imported_settings.as_ref() {
+                    copybox_core::full_data_backup::merge_imported_full_data_settings(
+                        &mut self.state.settings_mgr.settings,
+                        incoming,
+                    );
+                    settings_restored = true;
+                }
+                if rep.items_added > 0 {
+                    let unprotected = self.state.db.count_unprotected_items();
+                    let cur = self.state.settings_mgr.settings.max_history_count;
+                    if let Some(new_limit) = recommended_history_limit_after_import(cur, unprotected) {
+                        self.state.settings_mgr.settings.max_history_count = new_limit;
+                        settings_restored = true;
+                    }
+                }
+                if settings_restored {
+                    let _ = self.state.settings_mgr.save();
+                    self.apply_imported_backup_settings_live(prev_minimal);
+                } else {
+                    self.state.reload_all();
+                    self.sync_text_expander_cache();
+                    self.has_pending_burns = self.state.db.has_pending_burn_items();
+                    self.sync_burn_timer();
+                }
+                self.state.refresh_storage_usage();
+                play_pop_cue(&self.state.settings_mgr.settings);
+                self.state.set_toast(tr_fmt3(
+                    &lang,
+                    "ToastFullDataImportDone",
+                    rep.items_added,
+                    rep.images_copied,
+                    rep.snippets_added,
+                ));
+            }
+            FullDataJobResult::Err(err) => {
+                self.state
+                    .set_toast(tr_fmt1(&lang, "ToastFullDataFailed", err));
+            }
+        }
+        self.invalidate();
     }
 
     fn handle_ditto_import_done(&mut self) {
@@ -9777,11 +10636,7 @@ impl WindowHost {
                 return;
             }
             SnippetMenuChoice::Delete => {
-                if self.state.db.delete_snippet(snip.id).unwrap_or(false) {
-                    self.state.refresh_snippets();
-                    self.sync_text_expander_cache();
-                    self.state.set_toast(tr(&lang, "ToastSnippetDeleted"));
-                }
+                self.request_delete_snippet(snip.id);
             }
         }
         self.invalidate();
@@ -9950,6 +10805,91 @@ impl WindowHost {
             }
             _ => {}
         }
+    }
+
+    fn lookup_card_for_delete(&self, id: i64) -> Option<ClipboardItem> {
+        self.state
+            .cards
+            .iter()
+            .find(|c| c.id == id)
+            .or_else(|| self.state.pinned_favorites.iter().find(|c| c.id == id))
+            .cloned()
+            .or_else(|| self.state.db.get_item_by_id(id).ok().flatten())
+    }
+
+    fn request_delete_card(&mut self, id: i64) {
+        if let Some(item) = self.lookup_card_for_delete(id) {
+            if item.is_pinned {
+                let preview = custom_card_title(&item)
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| {
+                        if !item.summary.trim().is_empty() {
+                            Self::compact_preview_snippet(&item.summary, 60)
+                        } else {
+                            Self::compact_preview_snippet(&item.content, 60)
+                        }
+                    });
+                self.state.pending_delete_confirm =
+                    Some(PendingDeleteConfirm::PinnedCard { id, preview });
+                self.state.overlay = ActiveOverlay::ConfirmDelete;
+                self.state.focused = FocusedField::None;
+                self.activate_for_input();
+                return;
+            }
+        }
+        self.delete_cards_with_undo(&[id]);
+    }
+
+    fn request_delete_multi_cards(&mut self, ids: Vec<i64>) {
+        if ids.is_empty() {
+            return;
+        }
+        let mut unpinned_ids = Vec::with_capacity(ids.len());
+        let mut pinned_count = 0usize;
+        for &id in &ids {
+            let is_pinned = self
+                .lookup_card_for_delete(id)
+                .map(|it| it.is_pinned)
+                .unwrap_or(false);
+            if is_pinned {
+                pinned_count += 1;
+            } else {
+                unpinned_ids.push(id);
+            }
+        }
+        if pinned_count > 0 {
+            self.state.pending_delete_confirm = Some(PendingDeleteConfirm::BatchCards {
+                all_ids: ids,
+                unpinned_ids,
+                pinned_count,
+            });
+            self.state.overlay = ActiveOverlay::ConfirmDelete;
+            self.state.focused = FocusedField::None;
+            self.activate_for_input();
+            return;
+        }
+        self.state.clear_multi_select();
+        self.delete_cards_with_undo(&ids);
+    }
+
+    fn request_delete_snippet(&mut self, id: i64) {
+        let Some(snip) = self.find_snippet_by_id(id) else {
+            return;
+        };
+        let title = if !snip.title.trim().is_empty() {
+            let alias = snip.shortcut_alias.trim();
+            if !alias.is_empty() {
+                format!("{}  ({})", snip.title.trim(), alias)
+            } else {
+                snip.title.trim().to_string()
+            }
+        } else {
+            Self::compact_preview_snippet(&snip.content, 60)
+        };
+        self.state.pending_delete_confirm = Some(PendingDeleteConfirm::Snippet { id, title });
+        self.state.overlay = ActiveOverlay::ConfirmDelete;
+        self.state.focused = FocusedField::None;
+        self.activate_for_input();
     }
 
     fn delete_cards_with_undo(&mut self, ids: &[i64]) {
@@ -10121,7 +11061,7 @@ impl WindowHost {
                 self.activate_for_input();
             }
             CardMenuChoice::Delete => {
-                self.delete_cards_with_undo(&[item.id]);
+                self.request_delete_card(item.id);
             }
         }
         self.invalidate();
@@ -10161,13 +11101,33 @@ impl WindowHost {
                 {
                     return;
                 }
+                let prev_view = self.state.sidebar_view;
                 self.cancel_recording_hotkey();
                 self.clear_noactivate_search_mode();
                 self.state.sidebar_view = view;
                 self.state.focused = FocusedField::None;
+                let linked = self.state.settings_mgr.settings.link_clipboard_and_snippets_search;
                 if view == SidebarView::Snippets {
+                    if linked && prev_view != SidebarView::Snippets {
+                        let q = self.state.search_input.text.clone();
+                        if self.state.snippet_search_input.text != q {
+                            self.state.snippet_search_input.set_text(&q);
+                            self.state.snippet_scroll_y = 0.0;
+                        }
+                    }
                     self.state.refresh_snippets();
                 } else {
+                    if linked && view == SidebarView::Clipboard {
+                        if prev_view == SidebarView::Snippets {
+                            let q = self.state.snippet_search_input.text.clone();
+                            if self.state.search_input.text != q {
+                                self.state.search_input.set_text(&q);
+                                self.state.list_scroll_y = 0.0;
+                                self.state.selected_index = 0;
+                            }
+                        }
+                        self.state.refresh_cards();
+                    }
                     self.state.release_snippets_cache();
                 }
                 self.sync_hw_timer();
@@ -10198,6 +11158,9 @@ impl WindowHost {
                 self.state.settings_scroll_y = 0.0;
                 if self.uses_compact_layout() {
                     self.state.sidebar_view = SidebarView::Clipboard;
+                    if self.state.settings_mgr.settings.link_clipboard_and_snippets_search {
+                        self.state.refresh_cards();
+                    }
                 } else if self.state.overlay == ActiveOverlay::CenteredSettings
                     || self.state.overlay == ActiveOverlay::CenteredHotkeys
                 {
@@ -10245,8 +11208,18 @@ impl WindowHost {
             UiAction::TogglePinWindow => {
                 self.state.is_pinned = !self.state.is_pinned;
                 self.sync_noactivate_kb_flags();
-                if self.visible && unsafe { GetForegroundWindow() != self.hwnd } {
-                    self.install_noactivate_kb_hook();
+                if self.visible {
+                    self.sync_window_topmost_zorder(true, self.state.is_pinned);
+                    if self.is_centered_mode() {
+                        self.sync_centered_dismiss_guards();
+                    } else if self.state.is_pinned {
+                        unsafe {
+                            let _ = SetTimer(self.hwnd, TIMER_CLICK_OUTSIDE, 25, None);
+                        }
+                    }
+                    if unsafe { GetForegroundWindow() != self.hwnd } {
+                        self.install_noactivate_kb_hook();
+                    }
                 }
             }
             UiAction::ToggleLanOverlay => self.toggle_lan_server(),
@@ -10297,10 +11270,24 @@ impl WindowHost {
             UiAction::ClearSearch => {
                 self.state.search_input.clear();
                 self.state.list_scroll_y = 0.0;
+                if self.state.settings_mgr.settings.link_clipboard_and_snippets_search {
+                    self.state.snippet_search_input.clear();
+                    self.state.snippet_scroll_y = 0.0;
+                    self.state.linked_snippet_hits.clear();
+                    self.state.linked_clipboard_hits.clear();
+                }
                 self.state.refresh_cards();
             }
             UiAction::SelectCategory(cat) => {
                 if self.uses_minimal_layout() && self.state.sidebar_view != SidebarView::Clipboard {
+                    if matches!(
+                        self.state.sidebar_view,
+                        SidebarView::Settings | SidebarView::Hotkeys
+                    ) {
+                        self.cancel_recording_hotkey();
+                        self.state.settings_search_input.clear();
+                        self.exit_search_and_focus();
+                    }
                     self.state.sidebar_view = SidebarView::Clipboard;
                     self.sync_hw_timer();
                 }
@@ -10358,6 +11345,26 @@ impl WindowHost {
                 self.state.list_scroll_y = 0.0;
                 play_pop_cue(&self.state.settings_mgr.settings);
             }
+            UiAction::SetCardSourceDisplayMode(mode) => {
+                self.state
+                    .settings_mgr
+                    .settings
+                    .set_card_source_display_mode(mode);
+                let _ = self.state.settings_mgr.save();
+                self.state.bump_cards_version();
+                let key = if self
+                    .state
+                    .settings_mgr
+                    .settings
+                    .is_card_source_icon_mode()
+                {
+                    "ToastCardSourceIcon"
+                } else {
+                    "ToastCardSourceText"
+                };
+                self.state.set_toast(tr(&lang, key));
+                play_pop_cue(&self.state.settings_mgr.settings);
+            }
             UiAction::ToggleScratchpad => {
                 self.state.scratchpad_expanded = !self.state.scratchpad_expanded;
                 if self.state.scratchpad_expanded {
@@ -10392,6 +11399,9 @@ impl WindowHost {
             UiAction::ToggleCardMultiSelect(idx) => {
                 self.state.toggle_multi_select_card(idx);
             }
+            UiAction::MultiToggleSelectAll => {
+                self.state.toggle_select_all_visible_cards();
+            }
             UiAction::MultiCopyMerged => {
                 let items = self.state.selected_multi_items();
                 if !items.is_empty() {
@@ -10425,7 +11435,7 @@ impl WindowHost {
                     let target = self.state.target_hwnd;
                     let settings = self.state.settings_mgr.settings.clone();
                     let guard = self.state.clip_guard.clone();
-                    let keep_open = !self.is_centered_mode() && self.state.is_pinned;
+                    let keep_open = self.state.is_pinned;
                     let mode = self.effective_multi_file_mode(&items);
                     let (ok, as_files) = paste_multiple_items_to_target_with_mode(
                         &items,
@@ -10466,8 +11476,7 @@ impl WindowHost {
             UiAction::MultiDeleteSelected => {
                 let ids = self.state.selected_card_ids.clone();
                 if !ids.is_empty() {
-                    self.state.clear_multi_select();
-                    self.delete_cards_with_undo(&ids);
+                    self.request_delete_multi_cards(ids);
                 }
             }
             UiAction::ClearMultiSelect => {
@@ -10675,7 +11684,7 @@ impl WindowHost {
                 if !self.state.revealed_masks.remove(&id) {
                     self.state.revealed_masks.insert(id);
                 }
-                self.state.invalidate_minimal_layout();
+                self.state.invalidate_minimal_row_by_id(id);
             }
             UiAction::CardExtractOcr(id) => {
                 if let Some(it) = self.find_card_by_id(id) {
@@ -10728,6 +11737,9 @@ impl WindowHost {
             }
             UiAction::SetCardFileMode(id, mode) => {
                 self.state.file_card_modes.insert(id, mode);
+            }
+            UiAction::SetCardRichMode(id, mode) => {
+                self.state.rich_card_modes.insert(id, mode);
             }
             UiAction::CardCopy(id) => {
                 if let Some(it) = self.find_card_by_id(id) {
@@ -10807,11 +11819,18 @@ impl WindowHost {
                 }
             }
             UiAction::CardDelete(id) => {
-                self.delete_cards_with_undo(&[id]);
+                self.request_delete_card(id);
             }
             UiAction::ClearSnippetSearch => {
                 self.state.snippet_search_input.clear();
                 self.state.snippet_scroll_y = 0.0;
+                if self.state.settings_mgr.settings.link_clipboard_and_snippets_search {
+                    self.state.search_input.clear();
+                    self.state.list_scroll_y = 0.0;
+                    self.state.linked_snippet_hits.clear();
+                    self.state.linked_clipboard_hits.clear();
+                    self.state.refresh_cards();
+                }
                 self.state.refresh_snippets();
             }
             UiAction::SelectSnippetFilter(f) => {
@@ -10869,11 +11888,7 @@ impl WindowHost {
                 }
             }
             UiAction::SnippetDelete(id) => {
-                if self.state.db.delete_snippet(id).unwrap_or(false) {
-                    self.state.refresh_snippets();
-                    self.sync_text_expander_cache();
-                    self.state.set_toast(tr(&lang, "ToastSnippetDeleted"));
-                }
+                self.request_delete_snippet(id);
             }
             UiAction::SnippetContextMenu(id) => {
                 if let Some(snip) = self.find_snippet_by_id(id) {
@@ -10919,7 +11934,7 @@ impl WindowHost {
                 self.save_snippet_from_modal(true);
                 return;
             }
-            UiAction::PinnedFavActivate(id) => {
+            UiAction::PinnedFavActivate(id) | UiAction::LinkedClipActivate(id) => {
                 if let Some(it) = self.find_pinned_fav_by_id(id) {
                     if self.state.settings_mgr.settings.single_click_paste {
                         self.paste_item(&it, false);
@@ -10928,6 +11943,16 @@ impl WindowHost {
                         self.copy_item(&it, false);
                     }
                 }
+            }
+            UiAction::JumpLinkedSnippets => {
+                let q = self.state.search_input.text.clone();
+                self.state.snippet_search_input.set_text(&q);
+                self.state.snippet_filter = "all".to_string();
+                self.state.snippet_scroll_y = 0.0;
+                self.state.sidebar_view = SidebarView::Snippets;
+                self.state.focused = FocusedField::None;
+                self.state.refresh_snippets();
+                self.sync_hw_timer();
             }
             UiAction::PinnedFavCopy(id) => {
                 if let Some(it) = self.find_pinned_fav_by_id(id) {
@@ -11132,6 +12157,21 @@ impl WindowHost {
                 self.toggle_minimal_ui_mode_live();
                 return;
             }
+            UiAction::ToggleMinimalShowSourceIcon => {
+                let next = !self.state.settings_mgr.settings.minimal_show_source_icon;
+                self.state.settings_mgr.settings.minimal_show_source_icon = next;
+                let _ = self.state.settings_mgr.save();
+                self.state.invalidate_minimal_layout();
+                self.state.set_toast(tr(
+                    &lang,
+                    if next {
+                        "ToastMinimalSourceIconOn"
+                    } else {
+                        "ToastMinimalSourceIconOff"
+                    },
+                ));
+                play_pop_cue(&self.state.settings_mgr.settings);
+            }
             UiAction::ToggleMinimalSearch => {
                 if self.state.sidebar_view != SidebarView::Clipboard {
                     self.state.sidebar_view = SidebarView::Clipboard;
@@ -11144,6 +12184,10 @@ impl WindowHost {
                     self.state.minimal_search_open = false;
                     if !self.state.search_input.text.is_empty() {
                         self.state.search_input.clear();
+                        if self.state.settings_mgr.settings.link_clipboard_and_snippets_search {
+                            self.state.snippet_search_input.clear();
+                            self.state.linked_clipboard_hits.clear();
+                        }
                         self.state.list_scroll_y = 0.0;
                         self.state.refresh_cards();
                     }
@@ -11165,10 +12209,114 @@ impl WindowHost {
                     });
                     self.finish_modal_popup_guard();
                     if let Some(cat) = picked {
-                        self.dispatch_action(UiAction::SelectCategory(cat), 0.0);
+                        if cat == "__manage_categories__" {
+                            self.dispatch_action(UiAction::OpenManageCategoriesOverlay, 0.0);
+                        } else {
+                            self.dispatch_action(UiAction::SelectCategory(cat), 0.0);
+                        }
                         return;
                     }
                 }
+            }
+            UiAction::OpenMinimalQuickToolsMenu => {
+                if self.ensure_gfx_ready() {
+                    self.cancel_hover_preview();
+                    self.in_modal_dialog = true;
+                    let picked = self
+                        .gfx
+                        .as_ref()
+                        .and_then(|gfx| show_minimal_quick_tools_menu(gfx, &self.state, &lang));
+                    self.finish_modal_popup_guard();
+                    if let Some(act) = picked {
+                        // Clipboard-scoped quick tools (Scratchpad / Multi-select / External batch)
+                        // automatically return to the Clipboard feed if triggered from Settings/Snippets!
+                        if matches!(
+                            act,
+                            UiAction::ToggleScratchpad
+                                | UiAction::ToggleMultiSelectMode
+                                | UiAction::ToggleExternalBatch
+                        ) && self.state.sidebar_view != SidebarView::Clipboard
+                        {
+                            if matches!(
+                                self.state.sidebar_view,
+                                SidebarView::Settings | SidebarView::Hotkeys
+                            ) {
+                                self.cancel_recording_hotkey();
+                                self.state.settings_search_input.clear();
+                                self.exit_search_and_focus();
+                            }
+                            self.state.sidebar_view = SidebarView::Clipboard;
+                            self.sync_hw_timer();
+                        }
+                        self.dispatch_action(act, 0.0);
+                        return;
+                    }
+                }
+            }
+            UiAction::TogglePauseMonitoring => {
+                let cur = self.state.clip_guard.is_paused.load(Ordering::Relaxed);
+                let next = !cur;
+                self.state.clip_guard.is_paused.store(next, Ordering::SeqCst);
+                self.update_tray_tooltip();
+                self.state.set_toast(tr(
+                    &lang,
+                    if next {
+                        "ToastMonitorPaused"
+                    } else {
+                        "ToastMonitorResumed"
+                    },
+                ));
+                play_pop_cue(&self.state.settings_mgr.settings);
+            }
+            UiAction::CycleWindowMode => {
+                let next = match self.window_mode() {
+                    HostWindowMode::Sidebar => "Centered",
+                    HostWindowMode::Centered => "Cursor",
+                    HostWindowMode::Cursor => "Sidebar",
+                };
+                self.dispatch_action(UiAction::SetWindowMode(next), 0.0);
+                return;
+            }
+            UiAction::ToggleRichDefaultOutputMode => {
+                let s = &mut self.state.settings_mgr.settings;
+                let currently_rich = s.preserve_rich_text
+                    && s.effective_default_rich_output_mode() == RichOutputMode::Rich;
+                if currently_rich {
+                    s.default_rich_output_mode = "Plain".to_string();
+                } else {
+                    s.preserve_rich_text = true;
+                    s.default_rich_output_mode = "Rich".to_string();
+                }
+                let is_rich = !currently_rich;
+                let _ = self.state.settings_mgr.save();
+                self.state.bump_cards_version();
+                self.state.set_toast(tr(
+                    &lang,
+                    if is_rich {
+                        "ToastRichDefaultRich"
+                    } else {
+                        "ToastRichDefaultPlain"
+                    },
+                ));
+                play_pop_cue(&self.state.settings_mgr.settings);
+            }
+            UiAction::ToggleCardSourceDisplayQuick => {
+                if self.state.settings_mgr.settings.minimal_ui_mode {
+                    self.dispatch_action(UiAction::ToggleMinimalShowSourceIcon, 0.0);
+                } else {
+                    let next = if self
+                        .state
+                        .settings_mgr
+                        .settings
+                        .is_card_source_icon_mode()
+                    {
+                        "Text"
+                    } else {
+                        "Icon"
+                    };
+                    self.dispatch_action(UiAction::SetCardSourceDisplayMode(next), 0.0);
+                }
+                return;
             }
             UiAction::SetCursorAnchor(anchor) => {
                 if anchor.eq_ignore_ascii_case("CustomPosition") {
@@ -11210,6 +12358,11 @@ impl WindowHost {
             UiAction::ToggleAutoFocusSearch => {
                 let s = &mut self.state.settings_mgr.settings;
                 s.auto_focus_search_on_open = !s.auto_focus_search_on_open;
+                let _ = self.state.settings_mgr.save();
+            }
+            UiAction::ToggleResetViewOnShow => {
+                let s = &mut self.state.settings_mgr.settings;
+                s.reset_view_on_show = !s.reset_view_on_show;
                 let _ = self.state.settings_mgr.save();
             }
             UiAction::ClearSettingsSearch => {
@@ -11383,6 +12536,18 @@ impl WindowHost {
                 let _ = self.state.settings_mgr.save();
                 if !enabled {
                     self.cancel_hover_preview();
+                }
+                if self.state.sidebar_view != SidebarView::Settings
+                    && self.state.overlay != ActiveOverlay::CenteredSettings
+                {
+                    self.state.set_toast(tr(
+                        &lang,
+                        if enabled {
+                            "ToastHoverPreviewOn"
+                        } else {
+                            "ToastHoverPreviewOff"
+                        },
+                    ));
                 }
             }
             UiAction::ToggleShowActionsModule => {
@@ -11612,9 +12777,21 @@ impl WindowHost {
             self.sync_edge_poll_timer();
             }
             UiAction::ToggleSoundEffects => {
-                let s = &mut self.state.settings_mgr.settings;
-                s.enable_sound_effects = !s.enable_sound_effects;
+                let next = !self.state.settings_mgr.settings.enable_sound_effects;
+                self.state.settings_mgr.settings.enable_sound_effects = next;
                 let _ = self.state.settings_mgr.save();
+                if self.state.sidebar_view != SidebarView::Settings
+                    && self.state.overlay != ActiveOverlay::CenteredSettings
+                {
+                    self.state.set_toast(tr(
+                        &lang,
+                        if next {
+                            "ToastSoundOn"
+                        } else {
+                            "ToastSoundOff"
+                        },
+                    ));
+                }
             }
             UiAction::ToggleFullscreenDnd => {
                 let s = &mut self.state.settings_mgr.settings;
@@ -11623,17 +12800,41 @@ impl WindowHost {
                 self.sync_double_tap_config();
             }
             UiAction::ToggleManualDnd => {
-                let s = &mut self.state.settings_mgr.settings;
-                s.is_manual_dnd_mode = !s.is_manual_dnd_mode;
+                let next = !self.state.settings_mgr.settings.is_manual_dnd_mode;
+                self.state.settings_mgr.settings.is_manual_dnd_mode = next;
                 let _ = self.state.settings_mgr.save();
                 self.sync_double_tap_config();
                 self.sync_tray_icon_visibility(false);
+                if self.state.sidebar_view != SidebarView::Settings
+                    && self.state.overlay != ActiveOverlay::CenteredSettings
+                {
+                    self.state.set_toast(tr(
+                        &lang,
+                        if next {
+                            "ToastManualDndOn"
+                        } else {
+                            "ToastManualDndOff"
+                        },
+                    ));
+                }
             }
             UiAction::ToggleAutoMask => {
-                let s = &mut self.state.settings_mgr.settings;
-                s.auto_mask_sensitive_data = !s.auto_mask_sensitive_data;
+                let next = !self.state.settings_mgr.settings.auto_mask_sensitive_data;
+                self.state.settings_mgr.settings.auto_mask_sensitive_data = next;
                 let _ = self.state.settings_mgr.save();
                 self.state.invalidate_minimal_layout();
+                if self.state.sidebar_view != SidebarView::Settings
+                    && self.state.overlay != ActiveOverlay::CenteredSettings
+                {
+                    self.state.set_toast(tr(
+                        &lang,
+                        if next {
+                            "ToastAutoMaskOn"
+                        } else {
+                            "ToastAutoMaskOff"
+                        },
+                    ));
+                }
             }
             UiAction::ToggleIgnorePwdManagers => {
                 let s = &mut self.state.settings_mgr.settings;
@@ -11675,6 +12876,52 @@ impl WindowHost {
                 s.detect_text_file_paths = !s.detect_text_file_paths;
                 let _ = self.state.settings_mgr.save();
             }
+            UiAction::TogglePreserveRichText => {
+                let s = &mut self.state.settings_mgr.settings;
+                s.preserve_rich_text = !s.preserve_rich_text;
+                let _ = self.state.settings_mgr.save();
+            }
+            UiAction::SetDefaultRichOutputMode(mode) => {
+                self.state.settings_mgr.settings.default_rich_output_mode = mode.to_string();
+                self.state.rich_card_modes.clear();
+                let _ = self.state.settings_mgr.save();
+            }
+            UiAction::SetRichMaxItemMb(mb) => {
+                self.state.settings_mgr.settings.rich_text_max_item_mb = mb.clamp(1, 16);
+                let _ = self.state.settings_mgr.save();
+            }
+            UiAction::SetRichMaxItems(cnt) => {
+                self.state.settings_mgr.settings.rich_text_max_items = cnt.max(0);
+                let _ = self.state.settings_mgr.save();
+                let eff = self
+                    .state
+                    .settings_mgr
+                    .settings
+                    .effective_rich_text_max_items();
+                if eff > 0 {
+                    let _ = self.state.db.prune_excess_rich_formats(eff);
+                    self.state.reload_all();
+                    self.state.refresh_storage_usage();
+                }
+            }
+            UiAction::CleanRichCacheNow => match self.state.db.clear_all_rich_formats() {
+                Ok((removed, freed)) if removed > 0 || freed > 0 => {
+                    self.state.rich_card_modes.clear();
+                    self.state.reload_all();
+                    self.state.refresh_storage_usage();
+                    play_pop_cue(&self.state.settings_mgr.settings);
+                    self.state.set_toast(tr_fmt2(
+                        &lang,
+                        "ToastRichCacheCleaned",
+                        removed,
+                        format_file_size(freed),
+                    ));
+                }
+                _ => {
+                    self.state.refresh_storage_usage();
+                    self.state.set_toast(tr(&lang, "ToastRichCacheEmpty"));
+                }
+            },
             UiAction::SetExternalBatchMode(mode) => {
                 self.state.settings_mgr.settings.external_batch_mode = mode.to_string();
                 let _ = self.state.settings_mgr.save();
@@ -11746,6 +12993,10 @@ impl WindowHost {
                 }
             }
             UiAction::ToggleFollowAppDir => {
+                if self.state.full_data_busy || self.state.ditto_import_busy {
+                    self.state.set_toast(tr(&lang, "ToastFullDataBusy"));
+                    return;
+                }
                 let next = !self.state.settings_mgr.settings.follow_app_directory;
                 // Flush WAL into main SQLite file BEFORE copying database so recent clips are never lost!
                 self.state.db.checkpoint_wal();
@@ -11759,6 +13010,10 @@ impl WindowHost {
                 }
             }
             UiAction::BrowseStorageDir => {
+                if self.state.full_data_busy || self.state.ditto_import_busy {
+                    self.state.set_toast(tr(&lang, "ToastFullDataBusy"));
+                    return;
+                }
                 self.in_modal_dialog = true;
                 let picked = pick_folder(self.hwnd);
                 self.finish_modal_popup_guard();
@@ -11858,6 +13113,312 @@ impl WindowHost {
                             }
                         }
                     }
+                }
+            }
+            UiAction::ExportFullData => {
+                if self.state.full_data_busy {
+                    self.state.set_toast(tr(&lang, "ToastFullDataBusy"));
+                    return;
+                }
+                let date_tag = chrono::Local::now().format("%Y%m%d").to_string();
+                let def_name = format!("CopyBox-FullData-{date_tag}.zip");
+                self.in_modal_dialog = true;
+                let picked = pick_save_file(
+                    self.hwnd,
+                    &def_name,
+                    "CopyBox Full Data Archive (*.zip)",
+                    "*.zip",
+                );
+                self.finish_modal_popup_guard();
+                if let Some(dest) = picked {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    self.pending_full_data_rx = Some(rx);
+                    self.state.full_data_busy = true;
+                    self.state.set_toast(tr(&lang, "ToastFullDataExporting"));
+                    let db_c = self.state.db.clone();
+                    let settings_json =
+                        serialize_settings_json(&self.state.settings_mgr.settings);
+                    let hwnd_raw = self.hwnd.0 as isize;
+                    std::thread::spawn(move || {
+                        struct NotifyGuard(isize);
+                        impl Drop for NotifyGuard {
+                            fn drop(&mut self) {
+                                unsafe {
+                                    let _ = PostMessageW(
+                                        HWND(self.0 as *mut _),
+                                        WM_APP_FULL_DATA_DONE,
+                                        WPARAM(0),
+                                        LPARAM(0),
+                                    );
+                                }
+                            }
+                        }
+                        let _notify = NotifyGuard(hwnd_raw);
+                        let res = match export_full_data_archive(&dest, &db_c, &settings_json) {
+                            Ok(rep) => FullDataJobResult::ExportOk(rep),
+                            Err(e) => FullDataJobResult::Err(e),
+                        };
+                        let _ = tx.send(res);
+                    });
+                }
+            }
+            UiAction::ImportFullData => {
+                if self.state.full_data_busy {
+                    self.state.set_toast(tr(&lang, "ToastFullDataBusy"));
+                    return;
+                }
+                self.in_modal_dialog = true;
+                let picked =
+                    pick_open_file(self.hwnd, "CopyBox Full Data Archive (*.zip)", "*.zip");
+                self.finish_modal_popup_guard();
+                if let Some(src) = picked {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    self.pending_full_data_rx = Some(rx);
+                    self.state.full_data_busy = true;
+                    self.state.set_toast(tr(&lang, "ToastFullDataImporting"));
+                    let db_c = self.state.db.clone();
+                    let hwnd_raw = self.hwnd.0 as isize;
+                    std::thread::spawn(move || {
+                        struct NotifyGuard(isize);
+                        impl Drop for NotifyGuard {
+                            fn drop(&mut self) {
+                                unsafe {
+                                    let _ = PostMessageW(
+                                        HWND(self.0 as *mut _),
+                                        WM_APP_FULL_DATA_DONE,
+                                        WPARAM(0),
+                                        LPARAM(0),
+                                    );
+                                }
+                            }
+                        }
+                        let _notify = NotifyGuard(hwnd_raw);
+                        let res = match import_full_data_archive(&src, &db_c) {
+                            Ok(rep) => FullDataJobResult::ImportOk(rep),
+                            Err(e) => FullDataJobResult::Err(e),
+                        };
+                        let _ = tx.send(res);
+                    });
+                }
+            }
+            UiAction::ToggleSearchToolbarButton(id) => {
+                self.state.settings_mgr.settings.toggle_search_toolbar_button(id);
+                let _ = self.state.settings_mgr.save();
+            }
+            UiAction::MoveSearchToolbarButton(id, delta) => {
+                if self
+                    .state
+                    .settings_mgr
+                    .settings
+                    .move_search_toolbar_button(id, delta)
+                {
+                    let _ = self.state.settings_mgr.save();
+                }
+            }
+            UiAction::ResetSearchToolbarButtons => {
+                self.state.settings_mgr.settings.reset_search_toolbar_buttons();
+                let _ = self.state.settings_mgr.save();
+                self.state.set_toast(tr(&lang, "ToastCustomizeReset"));
+            }
+            UiAction::OpenManageToolbarButtonsOverlay => {
+                self.cancel_hover_preview();
+                self.clear_noactivate_search_mode();
+                self.state.manage_modal_scroll_y = 0.0;
+                self.state.overlay = ActiveOverlay::ManageToolbarButtons;
+                self.state.focused = FocusedField::None;
+                self.ensure_noactivate_style();
+            }
+            UiAction::OpenManageCategoriesOverlay => {
+                self.cancel_hover_preview();
+                self.clear_noactivate_search_mode();
+                self.state.manage_modal_scroll_y = 0.0;
+                self.state.overlay = ActiveOverlay::ManageCategories;
+                self.state.focused = FocusedField::None;
+                self.ensure_noactivate_style();
+            }
+            UiAction::ToggleVisibleCategory(id) => {
+                self.state
+                    .settings_mgr
+                    .settings
+                    .toggle_visible_category(&id);
+                let _ = self.state.settings_mgr.save();
+                if !self.uses_minimal_layout()
+                    && self.state.active_category == id
+                    && !self.state.settings_mgr.settings.is_category_visible(&id)
+                {
+                    self.state.active_category = "all".to_string();
+                    self.state.list_scroll_y = 0.0;
+                    self.state.refresh_cards();
+                }
+            }
+            UiAction::ToggleMinimalRailCategory(id) => {
+                self.state
+                    .settings_mgr
+                    .settings
+                    .toggle_minimal_rail_category(&id);
+                let _ = self.state.settings_mgr.save();
+            }
+            UiAction::MoveVisibleCategory(id, delta) => {
+                if self
+                    .state
+                    .settings_mgr
+                    .settings
+                    .move_visible_category(&id, delta)
+                {
+                    let _ = self.state.settings_mgr.save();
+                }
+            }
+            UiAction::OpenAddCategoryOverlay => {
+                self.state.edit_cat_return_to_manage =
+                    self.state.overlay == ActiveOverlay::ManageCategories;
+                self.state.edit_cat_target_id = None;
+                self.state.edit_cat_is_builtin = false;
+                self.state.edit_cat_name.clear();
+                self.state.edit_cat_base_type = "all".to_string();
+                self.state.edit_cat_keywords.clear();
+                self.state.edit_cat_apps.clear();
+                self.state.edit_cat_tag.clear();
+                self.state.overlay = ActiveOverlay::EditCategory;
+                self.state.focused = FocusedField::CategoryName;
+                self.activate_for_input();
+            }
+            UiAction::OpenEditCategoryOverlay(id) => {
+                self.state.edit_cat_return_to_manage =
+                    self.state.overlay == ActiveOverlay::ManageCategories;
+                if let Some(cc) = self
+                    .state
+                    .settings_mgr
+                    .settings
+                    .find_custom_category(&id)
+                    .cloned()
+                {
+                    self.state.edit_cat_target_id = Some(cc.id.clone());
+                    self.state.edit_cat_is_builtin = false;
+                    self.state.edit_cat_name.set_text(&cc.name);
+                    self.state.edit_cat_base_type = cc.normalized_base_type().to_string();
+                    self.state.edit_cat_keywords.set_text(&cc.match_keywords);
+                    self.state.edit_cat_apps.set_text(&cc.match_apps);
+                    self.state.edit_cat_tag.set_text(&cc.match_tag);
+                } else {
+                    self.state.edit_cat_target_id = Some(id.clone());
+                    self.state.edit_cat_is_builtin = true;
+                    let cur = self
+                        .state
+                        .settings_mgr
+                        .settings
+                        .category_custom_labels
+                        .get(&id)
+                        .cloned()
+                        .unwrap_or_default();
+                    self.state.edit_cat_name.set_text(&cur);
+                }
+                self.state.overlay = ActiveOverlay::EditCategory;
+                self.state.focused = FocusedField::CategoryName;
+                self.activate_for_input();
+            }
+            UiAction::DeleteCustomCategory(id) => {
+                if self
+                    .state
+                    .settings_mgr
+                    .settings
+                    .delete_custom_category(&id)
+                {
+                    let _ = self.state.settings_mgr.save();
+                    if self.state.active_category == id {
+                        self.state.active_category = "all".to_string();
+                        self.state.list_scroll_y = 0.0;
+                        self.state.refresh_cards();
+                    }
+                    self.state.set_toast(tr(&lang, "ToastCategoryDeleted"));
+                }
+            }
+            UiAction::CategoryModalSetBaseType(bt) => {
+                self.state.edit_cat_base_type = bt.to_string();
+            }
+            UiAction::CategoryModalSave => {
+                if self.state.edit_cat_is_builtin {
+                    if let Some(bid) = self.state.edit_cat_target_id.clone() {
+                        let custom = self.state.edit_cat_name.text.clone();
+                        self.state
+                            .settings_mgr
+                            .settings
+                            .set_builtin_category_label(&bid, &custom);
+                        let _ = self.state.settings_mgr.save();
+                        self.state.set_toast(tr(&lang, "ToastCategorySaved"));
+                    }
+                } else {
+                    let name = self.state.edit_cat_name.text.trim().to_string();
+                    if name.is_empty() {
+                        self.state.set_toast(tr(&lang, "ToastCategoryNeedName"));
+                        return;
+                    }
+                    let def = copybox_core::models::CustomCategoryDef {
+                        id: self.state.edit_cat_target_id.clone().unwrap_or_default(),
+                        name,
+                        base_type: self.state.edit_cat_base_type.clone(),
+                        match_keywords: self.state.edit_cat_keywords.text.clone(),
+                        match_apps: self.state.edit_cat_apps.text.clone(),
+                        match_tag: self.state.edit_cat_tag.text.clone(),
+                    };
+                    self.state
+                        .settings_mgr
+                        .settings
+                        .upsert_custom_category(def);
+                    let _ = self.state.settings_mgr.save();
+                    if self
+                        .state
+                        .active_category
+                        .starts_with(copybox_core::models::CUSTOM_CATEGORY_PREFIX)
+                    {
+                        self.state.refresh_cards();
+                    }
+                    self.state.set_toast(tr(&lang, "ToastCategorySaved"));
+                }
+                let return_manage = self.state.edit_cat_return_to_manage;
+                self.state.edit_cat_target_id = None;
+                self.state.edit_cat_is_builtin = false;
+                self.state.edit_cat_return_to_manage = false;
+                self.state.overlay = if return_manage {
+                    ActiveOverlay::ManageCategories
+                } else if !self.uses_compact_layout() {
+                    ActiveOverlay::CenteredSettings
+                } else {
+                    ActiveOverlay::None
+                };
+                self.state.focused = FocusedField::None;
+                self.ensure_noactivate_style();
+            }
+            UiAction::ResetVisibleCategories => {
+                self.state.settings_mgr.settings.reset_visible_categories();
+                let _ = self.state.settings_mgr.save();
+                self.state.set_toast(tr(&lang, "ToastCustomizeReset"));
+            }
+            UiAction::ToggleLinkClipboardSnippetsSearch => {
+                let next = !self
+                    .state
+                    .settings_mgr
+                    .settings
+                    .link_clipboard_and_snippets_search;
+                self.state
+                    .settings_mgr
+                    .settings
+                    .link_clipboard_and_snippets_search = next;
+                let _ = self.state.settings_mgr.save();
+                if next {
+                    if self.state.sidebar_view == SidebarView::Snippets {
+                        let q = self.state.snippet_search_input.text.clone();
+                        self.state.search_input.set_text(&q);
+                        self.state.refresh_snippets();
+                    } else {
+                        let q = self.state.search_input.text.clone();
+                        self.state.snippet_search_input.set_text(&q);
+                        self.state.refresh_cards();
+                    }
+                    self.state.set_toast(tr(&lang, "ToastLinkSearchOn"));
+                } else {
+                    self.state.linked_snippet_hits.clear();
+                    self.state.linked_clipboard_hits.clear();
+                    self.state.set_toast(tr(&lang, "ToastLinkSearchOff"));
                 }
             }
             UiAction::ImportDitto => {
@@ -12027,8 +13588,68 @@ impl WindowHost {
             UiAction::LanResetRandomToken => {
                 self.reset_lan_token_to_random();
             }
-            UiAction::LanHideOverlay | UiAction::OverlayCancel => {
+            UiAction::ConfirmDeleteProceedAll => {
+                let pending = self.state.pending_delete_confirm.take();
                 self.state.overlay = ActiveOverlay::None;
+                self.ensure_noactivate_style();
+                if let Some(p) = pending {
+                    match p {
+                        PendingDeleteConfirm::PinnedCard { id, .. } => {
+                            self.delete_cards_with_undo(&[id]);
+                        }
+                        PendingDeleteConfirm::BatchCards { all_ids, .. } => {
+                            self.state.clear_multi_select();
+                            self.delete_cards_with_undo(&all_ids);
+                        }
+                        PendingDeleteConfirm::Snippet { id, .. } => {
+                            if self.state.db.delete_snippet(id).unwrap_or(false) {
+                                self.state.refresh_snippets();
+                                self.sync_text_expander_cache();
+                                self.state.set_toast(tr(&lang, "ToastSnippetDeleted"));
+                            }
+                        }
+                    }
+                }
+            }
+            UiAction::ConfirmDeleteProceedUnpinnedOnly => {
+                let pending = self.state.pending_delete_confirm.take();
+                self.state.overlay = ActiveOverlay::None;
+                self.ensure_noactivate_style();
+                if let Some(PendingDeleteConfirm::BatchCards { unpinned_ids, .. }) = pending {
+                    self.state.clear_multi_select();
+                    // Re-verify live DB pin state so an item pinned by background auto-rules
+                    // while the confirmation modal was open is NEVER accidentally deleted!
+                    let still_unpinned: Vec<i64> = unpinned_ids
+                        .into_iter()
+                        .filter(|&id| {
+                            self.state
+                                .db
+                                .get_item_by_id(id)
+                                .ok()
+                                .flatten()
+                                .map(|it| !it.is_pinned)
+                                .unwrap_or(false)
+                        })
+                        .collect();
+                    if !still_unpinned.is_empty() {
+                        self.delete_cards_with_undo(&still_unpinned);
+                    }
+                }
+            }
+            UiAction::LanHideOverlay | UiAction::OverlayCancel => {
+                let return_manage = self.state.overlay == ActiveOverlay::EditCategory
+                    && self.state.edit_cat_return_to_manage;
+                let return_centered_settings = !return_manage
+                    && self.state.overlay == ActiveOverlay::EditCategory
+                    && !self.uses_compact_layout();
+                self.state.overlay = if return_manage {
+                    ActiveOverlay::ManageCategories
+                } else if return_centered_settings {
+                    ActiveOverlay::CenteredSettings
+                } else {
+                    ActiveOverlay::None
+                };
+                self.state.pending_delete_confirm = None;
                 self.exit_search_and_focus();
                 self.state.dragging_text_field = None;
                 self.state.edit_card_id = None;
@@ -12036,6 +13657,9 @@ impl WindowHost {
                 self.state.clear_editor_buffers();
                 self.state.rename_card_id = None;
                 self.state.edit_auto_rule_idx = None;
+                self.state.edit_cat_target_id = None;
+                self.state.edit_cat_is_builtin = false;
+                self.state.edit_cat_return_to_manage = false;
                 self.state.backup_pwd_input.clear();
                 self.state.backup_pwd_target_path.clear();
                 self.state.backup_pwd_busy = false;
@@ -12168,6 +13792,28 @@ impl WindowHost {
                 self.state.set_toast(self.state.memory_text.clone());
             }
             UiAction::Scrollbar(_) => {}
+            UiAction::ScrollToTop(target) => match target {
+                ScrollbarTarget::CardList => {
+                    self.state.list_scroll_y = 0.0;
+                    self.state.selected_index = 0;
+                }
+                ScrollbarTarget::SnippetList => {
+                    self.state.snippet_scroll_y = 0.0;
+                    self.state.snippet_selected_idx = 0;
+                }
+                ScrollbarTarget::Settings => {
+                    self.state.settings_scroll_y = 0.0;
+                }
+                ScrollbarTarget::Hotkeys => {
+                    self.state.hotkeys_scroll_y = 0.0;
+                }
+                ScrollbarTarget::EditCardBody => {
+                    self.state.edit_body_input.scroll_y = 0.0;
+                }
+                ScrollbarTarget::ManageModal => {
+                    self.state.manage_modal_scroll_y = 0.0;
+                }
+            },
         }
         self.invalidate();
     }
@@ -12185,14 +13831,30 @@ impl WindowHost {
     }
 
     fn on_text_changed(&mut self) {
+        let linked = self.state.settings_mgr.settings.link_clipboard_and_snippets_search;
         match self.state.focused {
             FocusedField::Search => {
                 self.state.list_scroll_y = 0.0;
                 self.state.selected_index = 0;
+                if linked {
+                    let q = self.state.search_input.text.clone();
+                    if self.state.snippet_search_input.text != q {
+                        self.state.snippet_search_input.set_text(&q);
+                        self.state.snippet_scroll_y = 0.0;
+                    }
+                }
                 self.state.refresh_cards();
             }
             FocusedField::SnippetSearch => {
                 self.state.snippet_scroll_y = 0.0;
+                if linked {
+                    let q = self.state.snippet_search_input.text.clone();
+                    if self.state.search_input.text != q {
+                        self.state.search_input.set_text(&q);
+                        self.state.list_scroll_y = 0.0;
+                        self.state.selected_index = 0;
+                    }
+                }
                 self.state.refresh_snippets();
             }
             FocusedField::SettingsSearch => {
@@ -12688,6 +14350,17 @@ unsafe extern "system" fn main_wnd_proc(
                     let mouse_msg = ((lparam.0 >> 16) & 0xFFFF) as u32;
                     let is_lbtn_click = mouse_msg == WM_LBUTTONDOWN || mouse_msg == WM_NCLBUTTONDOWN;
                     if is_lbtn_click && ht == HTCLIENT {
+                        if h.is_cursor_on_hotkey_record_btn() {
+                            let cur_ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                            if (cur_ex & (WS_EX_NOACTIVATE.0 as isize)) != 0 {
+                                SetWindowLongPtrW(
+                                    hwnd,
+                                    GWL_EXSTYLE,
+                                    cur_ex & !(WS_EX_NOACTIVATE.0 as isize),
+                                );
+                            }
+                            return LRESULT(MA_ACTIVATE as isize);
+                        }
                         if let Some(field) = h.cursor_text_input_field() {
                             if !h.should_use_noactivate_search(field) {
                                 let cur_ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
@@ -12785,10 +14458,10 @@ unsafe extern "system" fn main_wnd_proc(
                             || h.active_window_move.is_some())
                             && lparam.0 != 0
                         {
-                            let z = if h.is_centered_mode() {
-                                HWND_NOTOPMOST
-                            } else {
+                            let z = if h.should_keep_window_topmost() {
                                 HWND_TOPMOST
+                            } else {
+                                HWND_NOTOPMOST
                             };
                             let sr = *(lparam.0 as *const RECT);
                             let nw = (sr.right - sr.left).max(200);
@@ -13028,7 +14701,8 @@ unsafe extern "system" fn main_wnd_proc(
                 match wparam.0 {
                     TIMER_EDGE_POLL => h.poll_edge_wake(),
                     TIMER_MEM_REFRESH => {
-                        if h.visible && h.window_anim.is_none() {
+                        // Minimal Stream Mode has no memory footer; skip 2s full-window repaints!
+                        if h.visible && h.window_anim.is_none() && !h.uses_minimal_layout() {
                             let next_mem = get_formatted_memory_usage();
                             if next_mem != h.state.memory_text {
                                 h.state.memory_text = next_mem;
@@ -13130,6 +14804,7 @@ unsafe extern "system" fn main_wnd_proc(
             if let Some(h) = get_host(hwnd) {
                 let active_state = (wparam.0 & 0xFFFF) as u32;
                 if active_state != WA_INACTIVE {
+                    HOST_ABOVE_FOREGROUND.store(true, Ordering::Relaxed);
                     if h.is_centered_mode() && h.visible {
                         if h.centered_was_minimized {
                             h.on_centered_restored_from_taskbar();
@@ -13147,6 +14822,7 @@ unsafe extern "system" fn main_wnd_proc(
                     // whenever CopyBox loses focus so WS_EX_NOACTIVATE can NEVER leak cleared!
                     h.cancel_recording_hotkey();
                     h.ensure_noactivate_style();
+                    let mut dismissed = false;
                     if h.visible && !h.in_modal_dialog && !h.state.picking_cursor_custom_pos {
                         if !h.is_centered_mode() {
                             if !h.state.is_pinned
@@ -13154,6 +14830,7 @@ unsafe extern "system" fn main_wnd_proc(
                                 && h.shown_at.elapsed().as_millis() >= 120
                             {
                                 h.hide_window(true);
+                                dismissed = true;
                             }
                         } else {
                             // In Win32 WM_ACTIVATE(WA_INACTIVE), lParam is NULL when switching to another process
@@ -13168,14 +14845,26 @@ unsafe extern "system" fn main_wnd_proc(
                             let has_overlay = h.state.overlay != ActiveOverlay::None;
                             // In Centered mode, clicking outside with HideOnDeactivate ON minimizes cleanly to the
                             // Windows Taskbar (SW_SHOWMINNOACTIVE) instead of retracting to the system tray!
-                            if h.state.settings_mgr.settings.hide_on_deactivate
+                            if !h.state.is_pinned
+                                && h.state.settings_mgr.settings.hide_on_deactivate
                                 && !iconic
                                 && !has_overlay
                                 && !is_taskbar_window(fg_hwnd)
                                 && h.shown_at.elapsed().as_millis() >= 120
                             {
                                 h.minimize_centered_to_taskbar(false);
+                                dismissed = true;
                             }
+                        }
+                    }
+                    if !dismissed && h.visible && !IsIconic(hwnd).as_bool() {
+                        if !h.should_keep_window_topmost() {
+                            HOST_ABOVE_FOREGROUND.store(false, Ordering::Relaxed);
+                        }
+                        // Re-arm no-activate keyboard guard when staying visible after losing focus
+                        // (e.g. pinned window after exiting search input or closing modal).
+                        if !h.in_modal_dialog {
+                            h.install_noactivate_kb_hook();
                         }
                     }
                 }
@@ -13419,13 +15108,13 @@ unsafe extern "system" fn main_wnd_proc(
                     }
                 }
 
-                let (hand, cur_card, cur_act) = match h.state.hit_test(dip_x, dip_y) {
-                    Some((_, z)) => (z.hand_cursor, z.card_idx, Some(z.action.clone())),
+                let (hand, cur_card, cur_act_ref) = match h.state.hit_test(dip_x, dip_y) {
+                    Some((_, z)) => (z.hand_cursor, z.card_idx, Some(&z.action)),
                     None => (false, None, None),
                 };
                 let ibeam = matches!(
-                    cur_act,
-                    Some(UiAction::FocusField(f)) if f != FocusedField::None
+                    cur_act_ref,
+                    Some(UiAction::FocusField(f)) if *f != FocusedField::None
                 );
                 let cur_sb = h.state.hit_test_scrollbar(dip_x, dip_y).map(|s| s.target);
                 if hand != h.hover_hand_cursor || ibeam != h.hover_ibeam_cursor {
@@ -13439,10 +15128,14 @@ unsafe extern "system" fn main_wnd_proc(
                         h.cursors.arrow
                     });
                 }
-                // Skip 95%+ of redundant full-window Direct2D repaints while gliding inside the same card/zone!
-                let sig = (cur_card, cur_act, cur_sb);
-                if h.last_hover_sig.as_ref() != Some(&sig) {
-                    h.last_hover_sig = Some(sig);
+                // Compare by reference first so 1000Hz mouse gliding over String-carrying zones
+                // performs ZERO heap allocations and skips 95%+ of redundant Direct2D repaints!
+                let unchanged = h.last_hover_sig.as_ref().is_some_and(|(pc, pa, ps)| {
+                    *pc == cur_card && pa.as_ref() == cur_act_ref && *ps == cur_sb
+                });
+                if !unchanged {
+                    let cloned_act = cur_act_ref.cloned();
+                    h.last_hover_sig = Some((cur_card, cloned_act, cur_sb));
                     h.invalidate();
                 }
             }
@@ -13603,7 +15296,7 @@ unsafe extern "system" fn main_wnd_proc(
                             {
                                 h.state.minimal_search_open = false;
                             }
-                            if !h.is_sidebar_mode() {
+                            if !h.is_sidebar_mode() && h.state.overlay == ActiveOverlay::None {
                                 if h.drag_restore_fg.is_none() {
                                     h.ensure_noactivate_style();
                                 }
@@ -13661,7 +15354,7 @@ unsafe extern "system" fn main_wnd_proc(
                             let _ = SetCapture(hwnd);
                             return LRESULT(0);
                         }
-                        UiAction::PinnedFavActivate(pid) => {
+                        UiAction::PinnedFavActivate(pid) | UiAction::LinkedClipActivate(pid) => {
                             if h.state.focused != FocusedField::None {
                                 h.clear_noactivate_search_mode();
                                 h.state.focused = FocusedField::None;
@@ -13807,7 +15500,11 @@ unsafe extern "system" fn main_wnd_proc(
                         .hit_test(dip_x, dip_y)
                         .map(|(_, z)| {
                             if is_fav {
-                                matches!(z.action, UiAction::PinnedFavActivate(id) if id == sid)
+                                matches!(
+                                    z.action,
+                                    UiAction::PinnedFavActivate(id) | UiAction::LinkedClipActivate(id)
+                                        if id == sid
+                                )
                             } else {
                                 matches!(z.action, UiAction::SnippetActivate(id) if id == sid)
                             }
@@ -13990,7 +15687,7 @@ unsafe extern "system" fn main_wnd_proc(
                             h.pending_snippet_dblclk = Some((sid, false));
                             let _ = SetCapture(hwnd);
                         }
-                    } else if let UiAction::PinnedFavActivate(pid) = act {
+                    } else if let UiAction::PinnedFavActivate(pid) | UiAction::LinkedClipActivate(pid) = act {
                         if !h.state.settings_mgr.settings.single_click_paste {
                             h.snippet_drag_candidate = None;
                             h.pending_snippet_click = None;
@@ -14006,6 +15703,7 @@ unsafe extern "system" fn main_wnd_proc(
                         h.invalidate();
                     } else if matches!(act, UiAction::FocusField(FocusedField::None))
                         && !h.is_sidebar_mode()
+                        && h.state.overlay == ActiveOverlay::None
                     {
                         h.state.focused = FocusedField::None;
                         if h.drag_restore_fg.is_none() {
@@ -14014,7 +15712,7 @@ unsafe extern "system" fn main_wnd_proc(
                         h.start_window_move(false, (raw_x, raw_y));
                         h.invalidate();
                     }
-                } else if !h.is_sidebar_mode() {
+                } else if !h.is_sidebar_mode() && h.state.overlay == ActiveOverlay::None {
                     h.state.focused = FocusedField::None;
                     if h.drag_restore_fg.is_none() {
                         h.ensure_noactivate_style();
@@ -14056,6 +15754,8 @@ unsafe extern "system" fn main_wnd_proc(
                         h.dispatch_action(UiAction::SnippetContextMenu(sid), dip_x);
                     } else if let UiAction::PinnedFavActivate(pid) = act {
                         h.dispatch_action(UiAction::PinnedFavContextMenu(pid), dip_x);
+                    } else if let UiAction::LinkedClipActivate(cid) = act {
+                        h.dispatch_action(UiAction::CardContextMenu(cid), dip_x);
                     } else if let Some(idx) = card_idx {
                         if let Some(id) = h.state.cards.get(idx).map(|c| c.id) {
                             h.dispatch_action(UiAction::CardContextMenu(id), dip_x);
@@ -14067,14 +15767,14 @@ unsafe extern "system" fn main_wnd_proc(
         }
         WM_MOUSEWHEEL => {
             if let Some(h) = get_host(hwnd) {
-                h.last_hover_sig = None;
-                h.cancel_hover_preview();
                 if h.state.picking_cursor_custom_pos {
                     return LRESULT(0);
                 }
                 let delta = ((wparam.0 >> 16) as i16) as f32 / 120.0;
                 let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
                 if ctrl {
+                    h.last_hover_sig = None;
+                    h.cancel_hover_preview();
                     let cur = h.state.settings_mgr.settings.font_size_percent.clamp(85, 140);
                     let next = (cur + if delta > 0.0 { 5 } else { -5 }).clamp(85, 140);
                     if next != cur {
@@ -14103,61 +15803,90 @@ unsafe extern "system" fn main_wnd_proc(
                 }
                 let h_step = step.clamp(-220.0, 220.0);
                 if let Some((cx, cy)) = h.state.card_reorder.as_ref().map(|d| d.cursor_dip) {
-                    h.state.list_scroll_y =
-                        (h.state.list_scroll_y + step).clamp(0.0, h.state.list_max_scroll);
-                    h.paint();
-                    let _ = ValidateRect(hwnd, None);
-                    h.update_card_reorder_at(cx, cy, false);
+                    let prev = h.state.list_scroll_y;
+                    let next = (prev + step).clamp(0.0, h.state.list_max_scroll);
+                    if (next - prev).abs() > 0.01 {
+                        h.last_hover_sig = None;
+                        h.cancel_hover_preview();
+                        h.state.list_scroll_y = next;
+                        h.paint();
+                        let _ = ValidateRect(hwnd, None);
+                        h.update_card_reorder_at(cx, cy, false);
+                    }
                     return LRESULT(0);
                 }
-                if matches!(
+                let scroll_delta = |cur: &mut f32, delta_v: f32, max_v: f32| -> bool {
+                    let prev = *cur;
+                    let next = (prev + delta_v).clamp(0.0, max_v);
+                    if (next - prev).abs() > 0.01 {
+                        *cur = next;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                let moved = if matches!(
+                    h.state.overlay,
+                    ActiveOverlay::ManageToolbarButtons | ActiveOverlay::ManageCategories
+                ) {
+                    scroll_delta(
+                        &mut h.state.manage_modal_scroll_y,
+                        step,
+                        h.state.manage_modal_max_scroll,
+                    )
+                } else if matches!(
                     h.state.overlay,
                     ActiveOverlay::EditCard | ActiveOverlay::EditSnippet
                 ) {
-                    h.state.edit_body_input.scroll_y = (h.state.edit_body_input.scroll_y + step)
-                        .clamp(0.0, h.state.edit_body_input.max_scroll_y);
-                    h.invalidate();
-                    return LRESULT(0);
-                }
-                if in_hotkeys {
-                    h.state.hotkeys_scroll_y = (h.state.hotkeys_scroll_y + step)
-                        .clamp(0.0, h.state.hotkeys_max_scroll);
+                    scroll_delta(
+                        &mut h.state.edit_body_input.scroll_y,
+                        step,
+                        h.state.edit_body_input.max_scroll_y,
+                    )
+                } else if in_hotkeys {
+                    scroll_delta(&mut h.state.hotkeys_scroll_y, step, h.state.hotkeys_max_scroll)
                 } else if in_settings {
-                    h.state.settings_scroll_y = (h.state.settings_scroll_y + step)
-                        .clamp(0.0, h.state.settings_max_scroll);
+                    scroll_delta(&mut h.state.settings_scroll_y, step, h.state.settings_max_scroll)
                 } else if in_snippets {
                     if let Some((px, py)) = h.hover_pt {
                         if h.state.snippet_pills_rect.contains(px, py)
                             && h.state.snippet_pills_max_scroll > 0.0
                         {
-                            h.state.snippet_pills_scroll_x =
-                                (h.state.snippet_pills_scroll_x + h_step)
-                                    .clamp(0.0, h.state.snippet_pills_max_scroll);
+                            scroll_delta(
+                                &mut h.state.snippet_pills_scroll_x,
+                                h_step,
+                                h.state.snippet_pills_max_scroll,
+                            )
                         } else {
-                            h.state.snippet_scroll_y = (h.state.snippet_scroll_y + step)
-                                .clamp(0.0, h.state.snippet_max_scroll);
+                            scroll_delta(
+                                &mut h.state.snippet_scroll_y,
+                                step,
+                                h.state.snippet_max_scroll,
+                            )
                         }
                     } else {
-                        h.state.snippet_scroll_y = (h.state.snippet_scroll_y + step)
-                            .clamp(0.0, h.state.snippet_max_scroll);
+                        scroll_delta(
+                            &mut h.state.snippet_scroll_y,
+                            step,
+                            h.state.snippet_max_scroll,
+                        )
                     }
                 } else if let Some((px, py)) = h.hover_pt {
-                    // Horizontal scroll built-in category row or custom tag-groups row when wheeling over either bar
                     if h.state.pills_rect.contains(px, py) && h.state.pills_max_scroll > 0.0 {
-                        h.state.pills_scroll_x =
-                            (h.state.pills_scroll_x + h_step).clamp(0.0, h.state.pills_max_scroll);
+                        scroll_delta(&mut h.state.pills_scroll_x, h_step, h.state.pills_max_scroll)
                     } else if h.state.tags_rect.contains(px, py) && h.state.tags_max_scroll > 0.0 {
-                        h.state.tags_scroll_x =
-                            (h.state.tags_scroll_x + h_step).clamp(0.0, h.state.tags_max_scroll);
+                        scroll_delta(&mut h.state.tags_scroll_x, h_step, h.state.tags_max_scroll)
                     } else {
-                        h.state.list_scroll_y =
-                            (h.state.list_scroll_y + step).clamp(0.0, h.state.list_max_scroll);
+                        scroll_delta(&mut h.state.list_scroll_y, step, h.state.list_max_scroll)
                     }
                 } else {
-                    h.state.list_scroll_y =
-                        (h.state.list_scroll_y + step).clamp(0.0, h.state.list_max_scroll);
+                    scroll_delta(&mut h.state.list_scroll_y, step, h.state.list_max_scroll)
+                };
+                if moved {
+                    h.last_hover_sig = None;
+                    h.cancel_hover_preview();
+                    h.invalidate();
                 }
-                h.invalidate();
             }
             LRESULT(0)
         }
@@ -14171,7 +15900,10 @@ unsafe extern "system" fn main_wnd_proc(
         WM_KEYDOWN => {
             if let Some(h) = get_host(hwnd) {
                 h.snap_open_anim_if_active();
-                let vk = wparam.0 as u16;
+                let raw_vk = wparam.0 as u16;
+                let sc = ((lparam.0 >> 16) & 0xFF) as u8;
+                let ext = ((lparam.0 >> 24) & 1) != 0;
+                let resolved_vk = resolve_vk_layout_aware(raw_vk as u32, sc, ext) as u16;
                 let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
                 let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
                 let alt = (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
@@ -14179,9 +15911,39 @@ unsafe extern "system" fn main_wnd_proc(
                     & 0x8000)
                     != 0;
 
-                if h.handle_record_key_event(vk, ctrl, alt, shift, win) {
+                if h.handle_record_key_event(resolved_vk, ctrl, alt, shift, win) {
                     return LRESULT(0);
                 }
+
+                // Direct in-window fallback for Ctrl/Win/Fn-based ToggleWindow hotkeys (e.g. `Ctrl+\``, `F8`)
+                // when CopyBox owns focus so pressing the toggle hotkey always dismisses cleanly!
+                let is_fn_vk = (0x70..=0x87).contains(&(resolved_vk as u32));
+                if h.state.overlay != ActiveOverlay::ConfirmDelete
+                    && (ctrl || alt || win || is_fn_vk)
+                {
+                    if let Some(g) = parse_gesture(&effective_binding(
+                        &h.state.settings_mgr.settings,
+                        HotkeyAction::ToggleWindow,
+                    )) {
+                        if g.vk == resolved_vk as u32
+                            && g.ctrl == ctrl
+                            && g.alt == alt
+                            && g.shift == shift
+                            && g.win == win
+                        {
+                            h.execute_global_hotkey(HotkeyAction::ToggleWindow);
+                            return LRESULT(0);
+                        }
+                    }
+                }
+
+                // Critical Chinese IME guard: if Windows delivered VK_PROCESSKEY (0xE5), IME
+                // already consumed this keystroke (e.g. Backspace/Enter/Esc/Arrows during Pinyin
+                // composition). NEVER pass a resolved VK downstream to editor/search/card logic!
+                if raw_vk == 0xE5 {
+                    return LRESULT(0);
+                }
+                let vk = raw_vk;
 
                 if h.state.picking_cursor_custom_pos {
                     if vk == VK_RETURN.0 && !ctrl && !alt && !win {
@@ -14227,20 +15989,17 @@ unsafe extern "system" fn main_wnd_proc(
                         return LRESULT(0);
                     }
                     if h.state.overlay == ActiveOverlay::CenteredHotkeys {
-                        h.state.overlay = ActiveOverlay::CenteredSettings;
-                        h.invalidate();
+                        h.dispatch_action(UiAction::CloseHotkeysView, 0.0);
                     } else if h.state.overlay != ActiveOverlay::None {
                         h.dispatch_action(UiAction::OverlayCancel, 0.0);
                     } else if h.uses_compact_layout()
                         && h.state.sidebar_view == SidebarView::Hotkeys
                     {
-                        h.state.sidebar_view = SidebarView::Settings;
-                        h.invalidate();
+                        h.dispatch_action(UiAction::CloseHotkeysView, 0.0);
                     } else if h.uses_compact_layout()
                         && h.state.sidebar_view == SidebarView::Settings
                     {
-                        h.state.sidebar_view = SidebarView::Clipboard;
-                        h.invalidate();
+                        h.dispatch_action(UiAction::CloseSettings, 0.0);
                     } else if h.state.multi_select_mode || !h.state.selected_card_ids.is_empty() {
                         h.state.clear_multi_select();
                         h.invalidate();
@@ -14260,6 +16019,11 @@ unsafe extern "system" fn main_wnd_proc(
                     } else {
                         h.dismiss_window(true);
                     }
+                    return LRESULT(0);
+                }
+
+                // ConfirmDelete guard modal: block Enter/Space/Del/all non-Esc keys to prevent accidental deletion!
+                if h.state.overlay == ActiveOverlay::ConfirmDelete {
                     return LRESULT(0);
                 }
 
@@ -14521,6 +16285,12 @@ unsafe extern "system" fn main_wnd_proc(
                                 FocusedField::RuleProcess => FocusedField::RuleName,
                                 FocusedField::RuleKeyword => FocusedField::RuleProcess,
                                 FocusedField::RuleTag => FocusedField::RuleKeyword,
+                                FocusedField::CategoryName if !h.state.edit_cat_is_builtin => {
+                                    FocusedField::CategoryTag
+                                }
+                                FocusedField::CategoryKeywords => FocusedField::CategoryName,
+                                FocusedField::CategoryApps => FocusedField::CategoryKeywords,
+                                FocusedField::CategoryTag => FocusedField::CategoryApps,
                                 other => other,
                             }
                         } else {
@@ -14539,6 +16309,12 @@ unsafe extern "system" fn main_wnd_proc(
                                 FocusedField::RuleProcess => FocusedField::RuleKeyword,
                                 FocusedField::RuleKeyword => FocusedField::RuleTag,
                                 FocusedField::RuleTag => FocusedField::RuleName,
+                                FocusedField::CategoryName if !h.state.edit_cat_is_builtin => {
+                                    FocusedField::CategoryKeywords
+                                }
+                                FocusedField::CategoryKeywords => FocusedField::CategoryApps,
+                                FocusedField::CategoryApps => FocusedField::CategoryTag,
+                                FocusedField::CategoryTag => FocusedField::CategoryName,
                                 other => other,
                             }
                         };
@@ -14550,6 +16326,8 @@ unsafe extern "system" fn main_wnd_proc(
                             FocusedField::Search => {
                                 if let Some(it) = h.state.cards.get(h.state.selected_index).cloned() {
                                     h.paste_item(&it, shift);
+                                } else if let Some(sn) = h.state.linked_snippet_hits.first().cloned() {
+                                    h.paste_snippet_by_id_ex(sn.id, shift);
                                 }
                                 return LRESULT(0);
                             }
@@ -14602,6 +16380,13 @@ unsafe extern "system" fn main_wnd_proc(
                             | FocusedField::RuleKeyword
                             | FocusedField::RuleTag => {
                                 h.dispatch_action(UiAction::RuleSave, 0.0);
+                                return LRESULT(0);
+                            }
+                            FocusedField::CategoryName
+                            | FocusedField::CategoryKeywords
+                            | FocusedField::CategoryApps
+                            | FocusedField::CategoryTag => {
+                                h.dispatch_action(UiAction::CategoryModalSave, 0.0);
                                 return LRESULT(0);
                             }
                             FocusedField::LanToken => {
@@ -14822,7 +16607,10 @@ unsafe extern "system" fn main_wnd_proc(
         }
         WM_SYSKEYDOWN => {
             if let Some(h) = get_host(hwnd) {
-                let vk = wparam.0 as u16;
+                let raw_vk = wparam.0 as u16;
+                let sc = ((lparam.0 >> 16) & 0xFF) as u8;
+                let ext = ((lparam.0 >> 24) & 1) != 0;
+                let resolved_vk = resolve_vk_layout_aware(raw_vk as u32, sc, ext) as u16;
                 let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
                 let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
                 let alt = ((GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0)
@@ -14831,16 +16619,21 @@ unsafe extern "system" fn main_wnd_proc(
                     & 0x8000)
                     != 0;
 
-                if h.handle_record_key_event(vk, ctrl, alt, shift, win) {
+                if h.handle_record_key_event(resolved_vk, ctrl, alt, shift, win) {
                     return LRESULT(0);
                 }
 
                 if h.state.picking_cursor_custom_pos {
-                    if vk == VK_RETURN.0 && !ctrl && !alt && !win {
+                    if resolved_vk == VK_RETURN.0 && !ctrl && !alt && !win {
                         h.confirm_pick_cursor_custom_pos();
-                    } else if vk == VK_ESCAPE.0 {
+                    } else if resolved_vk == VK_ESCAPE.0 {
                         h.cancel_pick_cursor_custom_pos();
                     }
+                    return LRESULT(0);
+                }
+
+                // ConfirmDelete modal blocks Alt+... shortcuts until explicitly confirmed or Esc'd
+                if h.state.overlay == ActiveOverlay::ConfirmDelete {
                     return LRESULT(0);
                 }
 
@@ -14850,7 +16643,7 @@ unsafe extern "system" fn main_wnd_proc(
                     &h.state.settings_mgr.settings,
                     HotkeyAction::ToggleWindow,
                 )) {
-                    if g.vk == vk as u32
+                    if g.vk == resolved_vk as u32
                         && g.ctrl == ctrl
                         && g.alt == alt
                         && g.shift == shift
@@ -14861,16 +16654,29 @@ unsafe extern "system" fn main_wnd_proc(
                     }
                 }
 
-                if let Some(act) = match_in_app_hotkey(
-                    &h.state.settings_mgr.settings,
-                    ctrl,
-                    alt,
-                    shift,
-                    win,
-                    vk as u32,
-                ) {
-                    if h.execute_in_app_hotkey(act) {
-                        return LRESULT(0);
+                if raw_vk == 0xE5 {
+                    return LRESULT(0);
+                }
+                let vk = raw_vk;
+
+                let modal_blocks_global_nav = !matches!(
+                    h.state.overlay,
+                    ActiveOverlay::None
+                        | ActiveOverlay::CenteredSettings
+                        | ActiveOverlay::CenteredHotkeys
+                );
+                if !modal_blocks_global_nav {
+                    if let Some(act) = match_in_app_hotkey(
+                        &h.state.settings_mgr.settings,
+                        ctrl,
+                        alt,
+                        shift,
+                        win,
+                        vk as u32,
+                    ) {
+                        if h.execute_in_app_hotkey(act) {
+                            return LRESULT(0);
+                        }
                     }
                 }
 
@@ -15062,7 +16868,8 @@ unsafe extern "system" fn main_wnd_proc(
                     let should_hide = if !h.is_centered_mode() {
                         !h.state.is_pinned && h.state.overlay == ActiveOverlay::None
                     } else {
-                        h.state.settings_mgr.settings.hide_on_deactivate
+                        !h.state.is_pinned
+                            && h.state.settings_mgr.settings.hide_on_deactivate
                             && h.state.overlay == ActiveOverlay::None
                             && !on_taskbar
                     };
@@ -15184,11 +16991,21 @@ unsafe extern "system" fn main_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_APP_FULL_DATA_DONE => {
+            if let Some(h) = get_host(hwnd) {
+                h.handle_full_data_done();
+            }
+            LRESULT(0)
+        }
         WM_APP_APP_ICON_READY => {
             acknowledge_icon_ready_notification();
             if let Some(h) = get_host(hwnd) {
                 h.state.clear_local_app_icon_cache();
-                if h.is_effectively_visible() && h.uses_minimal_layout() {
+                let wants_app_icons = (h.uses_minimal_layout()
+                    && h.state.settings_mgr.settings.minimal_show_source_icon)
+                    || (!h.uses_minimal_layout()
+                        && h.state.settings_mgr.settings.is_card_source_icon_mode());
+                if h.is_effectively_visible() && wants_app_icons {
                     if h.window_anim.is_none() {
                         h.pending_icon_repaint = false;
                         h.invalidate();
@@ -15269,6 +17086,18 @@ unsafe extern "system" fn main_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_APP_RECORD_KEY => {
+            if let Some(h) = get_host(hwnd) {
+                let vk = wparam.0 as u16;
+                let mods = lparam.0;
+                let ctrl = (mods & 1) != 0;
+                let alt = (mods & 2) != 0;
+                let shift = (mods & 4) != 0;
+                let win = (mods & 8) != 0;
+                let _ = h.handle_record_key_event(vk, ctrl, alt, shift, win);
+            }
+            LRESULT(0)
+        }
         WM_APP_DROP_EVENT => {
             if let Some(h) = get_host(hwnd) {
                 let events: Vec<DropTargetEvent> = {
@@ -15308,6 +17137,7 @@ unsafe extern "system" fn main_wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            RECORD_HK_ARMED.store(false, Ordering::SeqCst);
             register_icon_ready_notifier(0, 0);
             popup_menu::dismiss_active_popup_menu();
             close_all_pin_windows();
@@ -15529,6 +17359,7 @@ pub fn run_app(
             has_pending_burns: false,
             pending_backup_rx: None,
             pending_ditto_rx: None,
+            pending_full_data_rx: None,
             alt_drag_paste: None,
             pending_multi_toggle: None,
             pending_single_click_paste: None,
@@ -15555,6 +17386,11 @@ pub fn run_app(
             shown_at: Instant::now(),
             centered_open_fg: HWND::default(),
             centered_was_minimized: false,
+            last_zorder_fg: 0,
+            last_zorder_fg_reasserts: 0,
+            last_zorder_reassert_at: Instant::now() - Duration::from_secs(10),
+            last_zorder_probe_at: Instant::now() - Duration::from_secs(10),
+            uipi_topmost_hint_pid: 0,
             prev_mouse_down: false,
             mouse_hook: None,
             kb_hook: None,
@@ -15721,13 +17557,25 @@ pub fn run_app(
             } else {
                 true
             };
+            // Verify Centered mode Pin toggle promotes to WS_EX_TOPMOST and unpin restores non-topmost!
+            host.state.is_pinned = true;
+            host.sync_window_topmost_zorder(true, false);
+            let centered_pin_topmost_ok =
+                ((GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32) & WS_EX_TOPMOST.0) != 0;
+            host.state.is_pinned = false;
+            host.sync_window_topmost_zorder(true, false);
+            let centered_unpin_restored_ok =
+                ((GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32) & WS_EX_TOPMOST.0) == 0;
+
             let centered_restore_ok = !IsIconic(hwnd).as_bool()
                 && IsWindowVisible(hwnd).as_bool()
                 && host.visible
                 && GetForegroundWindow() != hwnd
                 && restored_above_fg
                 && (ex_after_restore & WS_EX_TOPMOST.0) == 0
-                && buried_raise_ok;
+                && buried_raise_ok
+                && centered_pin_topmost_ok
+                && centered_unpin_restored_ok;
 
             // Live verification of Centered mode borderless edge-drag resize + 80-step memory stress test!
             let orig_cw = host.state.settings_mgr.settings.centered_width_dip;
@@ -16970,5 +18818,108 @@ mod edge_dwell_tests {
         assert!(!is_shell_or_dialog_text_input_chain("CabinetWClass", "DirectUIHWND", &["SHELLDLL_DefView"]));
         assert!(!is_shell_or_dialog_text_input_chain("#32770", "DirectUIHWND", &["SHELLDLL_DefView"]));
         assert!(!is_shell_or_dialog_text_input_chain("Progman", "SysListView32", &["SHELLDLL_DefView"]));
+    }
+
+    #[test]
+    fn test_topmost_reassert_anti_fight_and_overlay_filter() {
+        let self_h: isize = 0x1000;
+        let keepass_h: isize = 0x2000;
+        let other_h: isize = 0x3000;
+        let mut last_fg: isize = 0;
+        let mut count: u8 = 0;
+
+        // 1. Uncovered external switch -> never calls SetWindowPos
+        assert_eq!(
+            eval_topmost_reassert_needed(
+                keepass_h, self_h, false, false, false, &mut last_fg, &mut count, 999
+            ),
+            TopmostGuardAction::None
+        );
+        assert_eq!(last_fg, keepass_h);
+        assert_eq!(count, 0);
+
+        // 2. Covered by newly shown topmost dialog (e.g. KeePass master password dialog) -> 1st reassert immediately
+        assert_eq!(
+            eval_topmost_reassert_needed(
+                keepass_h, self_h, false, false, true, &mut last_fg, &mut count, 10
+            ),
+            TopmostGuardAction::Reassert
+        );
+        assert_eq!(count, 1);
+
+        // 3. Within <150ms -> debounced (no flicker spam)
+        assert_eq!(
+            eval_topmost_reassert_needed(
+                keepass_h, self_h, false, false, true, &mut last_fg, &mut count, 80
+            ),
+            TopmostGuardAction::None
+        );
+        assert_eq!(count, 1);
+
+        // 4. >=150ms later & still covered (WinForms async TopMost re-promote) -> 2nd & final reassert
+        assert_eq!(
+            eval_topmost_reassert_needed(
+                keepass_h, self_h, false, false, true, &mut last_fg, &mut count, 160
+            ),
+            TopmostGuardAction::Reassert
+        );
+        assert_eq!(count, 2);
+
+        // 5. Further ticks even after 500ms (e.g. elevated UIPI window) -> MUST stop (anti-fight!)
+        assert_eq!(
+            eval_topmost_reassert_needed(
+                keepass_h, self_h, false, false, true, &mut last_fg, &mut count, 500
+            ),
+            TopmostGuardAction::None
+        );
+        assert_eq!(count, 2);
+
+        // 6. Taskbar & null HWND are ignored without wiping cap
+        assert_eq!(
+            eval_topmost_reassert_needed(
+                0x9999, self_h, false, true, true, &mut last_fg, &mut count, 500
+            ),
+            TopmostGuardAction::None
+        );
+        assert_eq!(
+            eval_topmost_reassert_needed(
+                0, self_h, false, false, true, &mut last_fg, &mut count, 500
+            ),
+            TopmostGuardAction::None
+        );
+
+        // 7. Switching to self re-arms so returning to KeePass re-evaluates cleanly
+        assert_eq!(
+            eval_topmost_reassert_needed(
+                self_h, self_h, true, false, true, &mut last_fg, &mut count, 10
+            ),
+            TopmostGuardAction::None
+        );
+        assert_eq!(count, 0);
+        assert_eq!(
+            eval_topmost_reassert_needed(
+                keepass_h, self_h, false, false, true, &mut last_fg, &mut count, 10
+            ),
+            TopmostGuardAction::Reassert
+        );
+        assert_eq!(count, 1);
+
+        // 8. Switching to a different external window resets budget
+        assert_eq!(
+            eval_topmost_reassert_needed(
+                other_h, self_h, false, false, true, &mut last_fg, &mut count, 10
+            ),
+            TopmostGuardAction::Reassert
+        );
+        assert_eq!(last_fg, other_h);
+        assert_eq!(count, 1);
+
+        // 9. System overlay class filter: ignores Taskbar / IME / Tooltips, never ignores KeePass / Win32 dialogs
+        assert!(is_ignorable_system_overlay_class("Shell_TrayWnd"));
+        assert!(is_ignorable_system_overlay_class("MSCTFIME UI"));
+        assert!(is_ignorable_system_overlay_class("tooltips_class32"));
+        assert!(!is_ignorable_system_overlay_class("WindowsForms10.Window.8.app.0.141b42a_r8_ad1"));
+        assert!(!is_ignorable_system_overlay_class("#32770"));
+        assert!(!is_ignorable_system_overlay_class("TaskManagerWindow"));
     }
 }

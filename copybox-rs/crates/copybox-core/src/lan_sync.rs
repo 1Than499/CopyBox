@@ -534,7 +534,7 @@ fn ingest_text(
         summary = summary.chars().take(80).collect::<String>() + "...";
     }
     let mut item = ClipboardItem {
-        item_type: "Text".to_string(),
+        item_type: crate::card_meta::classify_text_item_type(text).to_string(),
         content: text.to_string(),
         summary,
         source_app: source_label.to_string(),

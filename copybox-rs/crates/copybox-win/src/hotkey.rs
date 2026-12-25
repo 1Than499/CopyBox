@@ -1,9 +1,28 @@
-use copybox_core::hotkeys::parse_gesture;
+use copybox_core::hotkeys::{parse_gesture, resolve_vk_from_scancode};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
-    MOD_SHIFT, MOD_WIN,
+    GetKeyboardLayout, MapVirtualKeyExW, RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS,
+    MAPVK_VSC_TO_VK_EX, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN,
 };
+
+/// Resolves a physical Virtual-Key using the active thread keyboard layout when Windows IME
+/// reports `VK_PROCESSKEY (0xE5)` / `0xFF`, falling back to standard PC/AT Set-1 scancodes.
+pub fn resolve_vk_layout_aware(vk: u32, scancode: u8, extended: bool) -> u32 {
+    if vk != 0 && vk != 0xE5 && vk != 0xFF {
+        return vk;
+    }
+    let sc_code = if extended {
+        0xE000u32 | (scancode as u32)
+    } else {
+        scancode as u32
+    };
+    let mapped = unsafe { MapVirtualKeyExW(sc_code, MAPVK_VSC_TO_VK_EX, GetKeyboardLayout(0)) };
+    if mapped != 0 && mapped != 0xE5 && mapped != 0xFF {
+        mapped
+    } else {
+        resolve_vk_from_scancode(vk, scancode, extended)
+    }
+}
 
 pub const MAIN_HOTKEY_ID: i32 = 9001;
 pub const SIDEBAR_HOTKEY_ID: i32 = 9002;

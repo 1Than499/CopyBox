@@ -7,7 +7,7 @@ use chrono::{DateTime, Local, SecondsFormat};
 use rusqlite::{params, Connection, ErrorCode, OpenFlags};
 use uuid::Uuid;
 
-use crate::card_meta::detect_is_code;
+use crate::card_meta::classify_text_item_type;
 use crate::database::DatabaseService;
 use crate::lan_crypto::sha256_hex;
 use crate::models::{now_iso_string, ClipboardItem, CustomTagItem};
@@ -702,11 +702,12 @@ where
                 DittoFormatKind::UnicodeText => {
                     let text = decode_utf16le_nul_terminated(&blob);
                     if !text.is_empty() {
-                        let is_code = detect_is_code(&text);
+                        let itype = classify_text_item_type(&text);
+                        let is_code = itype == "Code";
                         let hash = sha256_hex(text.as_bytes());
                         let summary = make_text_summary(&text, is_code, &clip.quick_paste);
                         built = Some(ClipboardItem {
-                            item_type: if is_code { "Code" } else { "Text" }.to_string(),
+                            item_type: itype.to_string(),
                             char_count: text.chars().count() as i64,
                             content: text,
                             summary,
@@ -734,11 +735,12 @@ where
                         Err(_) => String::from_utf8_lossy(raw).into_owned(),
                     };
                     if !text.is_empty() {
-                        let is_code = detect_is_code(&text);
+                        let itype = classify_text_item_type(&text);
+                        let is_code = itype == "Code";
                         let hash = sha256_hex(text.as_bytes());
                         let summary = make_text_summary(&text, is_code, &clip.quick_paste);
                         built = Some(ClipboardItem {
-                            item_type: if is_code { "Code" } else { "Text" }.to_string(),
+                            item_type: itype.to_string(),
                             char_count: text.chars().count() as i64,
                             content: text,
                             summary,
@@ -807,11 +809,12 @@ where
 
         if built.is_none() && !saw_non_text_format && !is_placeholder_mtext(&clip.m_text) {
             let text = clip.m_text;
-            let is_code = detect_is_code(&text);
+            let itype = classify_text_item_type(&text);
+            let is_code = itype == "Code";
             let hash = sha256_hex(text.as_bytes());
             let summary = make_text_summary(&text, is_code, &clip.quick_paste);
             built = Some(ClipboardItem {
-                item_type: if is_code { "Code" } else { "Text" }.to_string(),
+                item_type: itype.to_string(),
                 char_count: text.chars().count() as i64,
                 content: text,
                 summary,

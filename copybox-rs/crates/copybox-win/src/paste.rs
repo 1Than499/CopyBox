@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use copybox_core::card_meta::normalize_plain_text;
 use copybox_core::macros::{contains_macro, expand_macros, expand_macros_with_cursor};
-use copybox_core::models::{AppSettings, ClipboardItem, FileOutputMode};
+use copybox_core::models::{AppSettings, ClipboardItem, FileOutputMode, RichFormatPayload};
 use copybox_core::queue::clean_queue_item_text;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Threading::GetCurrentProcessId;
@@ -25,7 +25,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::clipboard::{
     get_clipboard_text, set_clipboard_file_drop, set_clipboard_file_drop_and_text,
-    set_clipboard_image_file, set_clipboard_text, ClipboardGuard,
+    set_clipboard_image_file, set_clipboard_text, set_clipboard_text_with_rich_formats,
+    ClipboardGuard,
 };
 use crate::sound::play_paste_cue;
 
@@ -968,6 +969,35 @@ pub fn copy_item_to_clipboard_with_mode(
     set_clipboard_text(&final_text)
 }
 
+pub fn copy_item_to_clipboard_with_mode_and_rich(
+    item: &ClipboardItem,
+    settings: &AppSettings,
+    guard: &ClipboardGuard,
+    input_values: Option<&HashMap<String, String>>,
+    plain_text_only: bool,
+    file_mode: FileOutputMode,
+    rich_formats: Option<&[RichFormatPayload]>,
+) -> bool {
+    if !plain_text_only
+        && !item.is_image()
+        && !item.is_file()
+        && !contains_macro(&item.content)
+    {
+        if let Some(rf) = rich_formats.filter(|s| !s.is_empty()) {
+            guard.suppress_internal(1600);
+            return set_clipboard_text_with_rich_formats(&item.content, rf);
+        }
+    }
+    copy_item_to_clipboard_with_mode(
+        item,
+        settings,
+        guard,
+        input_values,
+        plain_text_only,
+        file_mode,
+    )
+}
+
 pub fn paste_item_to_target(
     item: &ClipboardItem,
     target_hwnd: HWND,
@@ -1021,6 +1051,33 @@ pub fn paste_item_to_target_with_mode_ex(
     input_values: Option<&HashMap<String, String>>,
     plain_text_only: bool,
     file_mode: FileOutputMode,
+    leading_backspaces: usize,
+    on_hide: impl FnOnce(),
+) -> bool {
+    paste_item_to_target_with_mode_and_rich_ex(
+        item,
+        target_hwnd,
+        settings,
+        guard,
+        input_values,
+        plain_text_only,
+        file_mode,
+        None,
+        leading_backspaces,
+        on_hide,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn paste_item_to_target_with_mode_and_rich_ex(
+    item: &ClipboardItem,
+    target_hwnd: HWND,
+    settings: &AppSettings,
+    guard: &ClipboardGuard,
+    input_values: Option<&HashMap<String, String>>,
+    plain_text_only: bool,
+    file_mode: FileOutputMode,
+    rich_formats: Option<&[RichFormatPayload]>,
     leading_backspaces: usize,
     on_hide: impl FnOnce(),
 ) -> bool {
@@ -1080,13 +1137,14 @@ pub fn paste_item_to_target_with_mode_ex(
         };
         set_clipboard_text(&final_text)
     } else {
-        copy_item_to_clipboard_with_mode(
+        copy_item_to_clipboard_with_mode_and_rich(
             item,
             settings,
             guard,
             input_values,
             plain_text_only,
             file_mode,
+            rich_formats,
         )
     };
     if !prepared {

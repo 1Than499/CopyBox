@@ -9,7 +9,7 @@ use copybox_core::text_transform::{
     convert_timestamp, looks_like_markdown_or_excel_table, text_contains_http_url,
     TextTransformKind,
 };
-use copybox_core::APP_VERSION;
+use copybox_core::APP_DISPLAY_VERSION;
 use copybox_win::tray::{
     TRAY_CMD_CLEAR, TRAY_CMD_CLEAR_SYS_CLIP, TRAY_CMD_DND, TRAY_CMD_ELEVATE, TRAY_CMD_EXIT,
     TRAY_CMD_EXT_BATCH, TRAY_CMD_GITHUB_RELEASES, TRAY_CMD_MINIMAL_MODE, TRAY_CMD_PAUSE,
@@ -184,7 +184,7 @@ pub fn build_tray_context_menu_full(
 
     let header = PopupMenuHeader {
         title: tr(lang, "AppTitle").to_string(),
-        version: format!("v{APP_VERSION}"),
+        version: format!("v{APP_DISPLAY_VERSION}"),
         status_badge,
     };
 
@@ -649,6 +649,7 @@ pub fn show_tag_assign_menu(
 }
 
 /// Themed Direct2D popup menu triggered by the Tag filter icon on Minimal Mode's left rail.
+/// Respects user-renamed built-in category labels AND includes all user-created custom categories!
 pub fn show_minimal_tag_filter_menu(
     gfx: &GfxContext,
     st: &AppState,
@@ -660,29 +661,55 @@ pub fn show_minimal_tag_filter_menu(
     const M_PINNED: u32 = 4002;
     const M_CODE: u32 = 4003;
     const M_LINK: u32 = 4004;
-    const M_COLOR: u32 = 4005;
-    const M_TAG_BASE: u32 = 4100;
+    const M_TEXT: u32 = 4005;
+    const M_IMAGE: u32 = 4006;
+    const M_FILE: u32 = 4007;
+    const M_COLOR: u32 = 4008;
+    const M_CUSTOM_BASE: u32 = 4100;
+    const M_TAG_BASE: u32 = 4400;
+    const M_MANAGE_CATS: u32 = 4799;
+
+    let s = &st.settings_mgr.settings;
+    let label_or = |id: &str, fallback_key: &str| -> String {
+        s.resolve_category_label(lang, id)
+            .unwrap_or_else(|| tr(lang, fallback_key).to_string())
+    };
 
     let mut entries = vec![
         PopupMenuEntry::Item(
-            PopupMenuItem::new(M_ALL, tr(lang, "MinimalTagMenuAll"))
+            PopupMenuItem::new(M_ALL, label_or("all", "MinimalTagMenuAll"))
                 .icon(IconKind::Clipboard)
                 .checked(active_cat == "all"),
         ),
         PopupMenuEntry::Item(
-            PopupMenuItem::new(M_PINNED, tr(lang, "MinimalTagMenuPinned"))
+            PopupMenuItem::new(M_PINNED, label_or("pinned", "MinimalTagMenuPinned"))
                 .icon(IconKind::Pin)
                 .checked(active_cat == "pinned"),
         ),
         PopupMenuEntry::Item(
-            PopupMenuItem::new(M_CODE, tr(lang, "MinimalTagMenuCode"))
+            PopupMenuItem::new(M_CODE, label_or("code", "MinimalTagMenuCode"))
                 .icon(IconKind::Code)
                 .checked(active_cat == "code"),
         ),
         PopupMenuEntry::Item(
-            PopupMenuItem::new(M_LINK, tr(lang, "MinimalTagMenuLink"))
+            PopupMenuItem::new(M_LINK, label_or("link", "MinimalTagMenuLink"))
                 .icon(IconKind::Link)
                 .checked(active_cat == "link"),
+        ),
+        PopupMenuEntry::Item(
+            PopupMenuItem::new(M_TEXT, label_or("text", "SidebarFilterText"))
+                .icon(IconKind::Note)
+                .checked(active_cat == "text"),
+        ),
+        PopupMenuEntry::Item(
+            PopupMenuItem::new(M_IMAGE, label_or("image", "SidebarFilterImage"))
+                .icon(IconKind::Image)
+                .checked(active_cat == "image"),
+        ),
+        PopupMenuEntry::Item(
+            PopupMenuItem::new(M_FILE, label_or("file", "SidebarFilterFile"))
+                .icon(IconKind::Folder)
+                .checked(active_cat == "file"),
         ),
         PopupMenuEntry::Item(
             PopupMenuItem::new(M_COLOR, tr(lang, "MinimalTagMenuColor"))
@@ -691,6 +718,23 @@ pub fn show_minimal_tag_filter_menu(
         ),
     ];
 
+    // Snapshot category & tag keys BEFORE entering the modal popup message loop so async state
+    // mutations during menu display can never shift index mapping!
+    let mut custom_keys: Vec<String> = Vec::with_capacity(s.custom_categories.len());
+    if !s.custom_categories.is_empty() {
+        entries.push(PopupMenuEntry::Separator);
+        for (i, cc) in s.custom_categories.iter().enumerate() {
+            let key = cc.category_key();
+            entries.push(PopupMenuEntry::Item(
+                PopupMenuItem::new(M_CUSTOM_BASE + i as u32, cc.name.clone())
+                    .icon(IconKind::Sparkles)
+                    .checked(active_cat == key),
+            ));
+            custom_keys.push(key);
+        }
+    }
+
+    let mut tag_keys: Vec<String> = Vec::with_capacity(tags.len());
     if !tags.is_empty() {
         entries.push(PopupMenuEntry::Separator);
         for (i, tag) in tags.iter().enumerate() {
@@ -705,21 +749,115 @@ pub fn show_minimal_tag_filter_menu(
                     .icon(IconKind::Tag)
                     .checked(active_cat == key),
             ));
+            tag_keys.push(key);
         }
     }
 
+    entries.push(PopupMenuEntry::Separator);
+    entries.push(PopupMenuEntry::Item(
+        PopupMenuItem::new(M_MANAGE_CATS, tr(lang, "MinimalMenuManageCats")).icon(IconKind::Edit),
+    ));
+
     let cmd = show_themed_popup_menu(gfx, st, None, entries, PopupPlacement::CursorStandard)?;
     match cmd {
+        M_MANAGE_CATS => Some("__manage_categories__".to_string()),
         M_ALL => Some("all".to_string()),
         M_PINNED => Some("pinned".to_string()),
         M_CODE => Some("code".to_string()),
         M_LINK => Some("link".to_string()),
+        M_TEXT => Some("text".to_string()),
+        M_IMAGE => Some("image".to_string()),
+        M_FILE => Some("file".to_string()),
         M_COLOR => Some("color".to_string()),
+        n if (M_CUSTOM_BASE..M_TAG_BASE).contains(&n) => {
+            let idx = (n - M_CUSTOM_BASE) as usize;
+            custom_keys.get(idx).cloned()
+        }
         n if n >= M_TAG_BASE => {
             let idx = (n - M_TAG_BASE) as usize;
-            tags.get(idx).map(|t| format!("tag:{}", t.tag_name))
+            tag_keys.get(idx).cloned()
         }
         _ => None,
+    }
+}
+
+/// Themed Direct2D popup menu triggered by the `⋯` More button at the bottom of Minimal Mode's
+/// left rail: exposes every user-selected quick action tool plus 1-click Settings and direct
+/// category/toolbar customization without cluttering the rail itself.
+pub fn show_minimal_quick_tools_menu(
+    gfx: &GfxContext,
+    st: &AppState,
+    lang: &str,
+) -> Option<crate::state::UiAction> {
+    const M_TOOL_BASE: u32 = 4800;
+    const M_OPEN_SETTINGS: u32 = 4997;
+    const M_MANAGE_CATS: u32 = 4998;
+    const M_MANAGE_TOOLS: u32 = 4999;
+
+    let mut actions: Vec<crate::state::UiAction> = Vec::new();
+    let mut entries: Vec<PopupMenuEntry> = Vec::new();
+    for id in &st.settings_mgr.settings.search_toolbar_buttons {
+        if id == "density" {
+            // Card density applies only to Standard view; skip it inside Minimal Stream Mode's menu
+            continue;
+        }
+        if let Some((icon, active, action)) = crate::sidebar_view::toolbar_button_meta(st, id) {
+            let idx = actions.len() as u32;
+            let lbl = crate::sidebar_view::toolbar_button_label(lang, id);
+            entries.push(PopupMenuEntry::Item(
+                PopupMenuItem::new(M_TOOL_BASE + idx, lbl)
+                    .icon(icon)
+                    .checked(active),
+            ));
+            actions.push(action);
+        }
+    }
+    if !entries.is_empty() {
+        entries.push(PopupMenuEntry::Separator);
+    }
+    let in_settings = matches!(
+        st.sidebar_view,
+        crate::state::SidebarView::Settings | crate::state::SidebarView::Hotkeys
+    );
+    entries.push(PopupMenuEntry::Item(
+        PopupMenuItem::new(
+            M_OPEN_SETTINGS,
+            tr(
+                lang,
+                if in_settings {
+                    "MinimalMenuBackToClip"
+                } else {
+                    "MinimalMenuSettings"
+                },
+            ),
+        )
+        .icon(if in_settings {
+            IconKind::Back
+        } else {
+            IconKind::Settings
+        }),
+    ));
+    entries.push(PopupMenuEntry::Separator);
+    entries.push(PopupMenuEntry::Item(
+        PopupMenuItem::new(M_MANAGE_CATS, tr(lang, "MinimalMenuManageCats")).icon(IconKind::Edit),
+    ));
+    entries.push(PopupMenuEntry::Item(
+        PopupMenuItem::new(M_MANAGE_TOOLS, tr(lang, "MinimalMenuManageTools")).icon(IconKind::Sparkles),
+    ));
+
+    let cmd = show_themed_popup_menu(gfx, st, None, entries, PopupPlacement::CursorStandard)?;
+    match cmd {
+        M_OPEN_SETTINGS => Some(if in_settings {
+            crate::state::UiAction::CloseSettings
+        } else {
+            crate::state::UiAction::OpenSettings
+        }),
+        M_MANAGE_CATS => Some(crate::state::UiAction::OpenManageCategoriesOverlay),
+        M_MANAGE_TOOLS => Some(crate::state::UiAction::OpenManageToolbarButtonsOverlay),
+        _ => {
+            let idx = cmd.checked_sub(M_TOOL_BASE)? as usize;
+            actions.into_iter().nth(idx)
+        }
     }
 }
 

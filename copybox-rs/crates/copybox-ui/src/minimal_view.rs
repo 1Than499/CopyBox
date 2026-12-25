@@ -1,32 +1,48 @@
 use copybox_core::card_meta::{format_file_size, shorten_dir_path};
 use copybox_core::i18n::{tr, tr_fmt1};
-use copybox_core::models::FileOutputMode;
+use copybox_core::models::{FileOutputMode, RichOutputMode};
 use copybox_core::pinyin_search::extract_highlight_keyword;
 use copybox_core::theme::Rgba;
 
 use crate::gfx::{Canvas, FontRole, RectF, TextAlign};
 use crate::icons::{draw_icon, IconKind};
 use crate::sidebar_view::{
-    draw_active_overlay, draw_hotkeys_content, draw_settings_content, draw_snippets_view,
+    draw_active_overlay, draw_custom_search_toolbar_btn, draw_hotkeys_content,
+    draw_inline_customize_btn, draw_settings_content, draw_snippets_view, toolbar_button_meta,
 };
-use crate::state::{AppState, FocusedField, ScrollbarTarget, SidebarView, UiAction};
+use crate::state::{ActiveOverlay, AppState, FocusedField, ScrollbarTarget, SidebarView, UiAction};
 use crate::widgets::{
     custom_card_title, draw_card_drag_ghost, draw_clipboard_empty_state,
     draw_cursor_custom_pos_picker_overlay, draw_drop_hover_overlay, draw_external_batch_bar,
-    draw_hover_tooltip, draw_icon_btn, draw_multi_select_bar, draw_paste_queue_bar, draw_pill_btn,
-    draw_resize_badge, draw_scrollbar, draw_text_input, draw_toast, draw_window_chrome,
-    external_batch_bar_height, multi_select_bar_height, paste_queue_bar_height, RgbaAlphaExt,
-    ThemeRuntime,
+    draw_hover_tooltip, draw_icon_btn, draw_linked_snippets_strip, draw_multi_select_bar,
+    draw_paste_queue_bar, draw_pill_btn, draw_resize_badge, draw_scroll_to_top_btn,
+    draw_scrollbar, draw_source_app_icon, draw_text_input, draw_toast, draw_window_chrome,
+    external_batch_bar_height, linked_snippets_strip_height, multi_select_bar_height,
+    paste_queue_bar_height, RgbaAlphaExt, ThemeRuntime,
 };
 
 pub const MINIMAL_RAIL_W: f32 = 40.0;
-const ROW_PAD_L: f32 = 12.0;
-const ROW_RIGHT_RESERVE: f32 = 48.0; // 16px app icon + 4px gap + 18px `⋮` button + 10px margin
+const ROW_PAD_L: f32 = 15.0;
+const ROW_RIGHT_RESERVE_WITH_ICON: f32 = 52.0; // 16px app icon + 4px gap + 18px `⋮` button + 14px card inset
+const ROW_RIGHT_RESERVE_NO_ICON: f32 = 32.0; // 18px `⋮` button + 14px card inset
 const SENSITIVE_EYE_EXTRA_RESERVE: f32 = 22.0;
-const ROW_PAD_V: f32 = 8.0;
+const ROW_PAD_V: f32 = 8.0; // 2.5px top/bottom inter-card gap + 5.5px crisp interior breathing room
 const IMG_MAX_H: f32 = 114.0;
 const FILE_IMG_MAX_H: f32 = 74.0;
 const MINIMAL_SB_RESERVE: f32 = 11.0;
+
+fn minimal_right_reserve(show_source_icon: bool, is_sensitive: bool) -> f32 {
+    let base = if show_source_icon {
+        ROW_RIGHT_RESERVE_WITH_ICON
+    } else {
+        ROW_RIGHT_RESERVE_NO_ICON
+    };
+    if is_sensitive {
+        base + SENSITIVE_EYE_EXTRA_RESERVE
+    } else {
+        base
+    }
+}
 
 fn minimal_file_mode_bar_h(ui_sc: f32) -> f32 {
     (20.0 * ui_sc).round().clamp(20.0, 25.0)
@@ -71,7 +87,11 @@ fn estimate_minimal_row_height_fast(
     } else {
         (12.0 * font_sc * 1.42).max(12.0 * font_sc + 3.0)
     };
-    let body_w = (row_w - ROW_PAD_L - ROW_RIGHT_RESERVE).max(80.0);
+    let base_right_reserve = minimal_right_reserve(
+        st.settings_mgr.settings.minimal_show_source_icon,
+        false,
+    );
+    let body_w = (row_w - ROW_PAD_L - base_right_reserve).max(80.0);
     let approx_char_w = (if is_code { 6.8 } else { 6.6 }) * font_sc;
     let cols_per_line = (body_w / approx_char_w).max(12.0);
 
@@ -96,7 +116,14 @@ fn estimate_minimal_row_height_fast(
         }
     }
     let text_h = (lines.clamp(1, 3) as f32 * line_h).ceil();
-    (ROW_PAD_V * 2.0 + title_extra + text_h).ceil().max(34.0)
+    let rich_extra = if item.has_rich_formats() {
+        5.0 + minimal_file_mode_bar_h(ui_sc)
+    } else {
+        0.0
+    };
+    (ROW_PAD_V * 2.0 + title_extra + text_h + rich_extra)
+        .ceil()
+        .max(34.0)
 }
 
 /// Exact DirectWrite + file-meta row-height measurement invoked lazily ONLY for rows inside
@@ -119,14 +146,12 @@ fn measure_minimal_row_height_exact(
     let item_id = item.id;
     let item_is_image = item.is_image();
     let item_is_file = item.is_file();
+    let item_has_rich = item.has_rich_formats();
     let has_file_meta = st.file_meta_cache.contains_key(&item_id);
     let item_is_code = item.is_code();
     let is_sensitive = visual.sensitive.is_some();
-    let right_reserve = if is_sensitive {
-        ROW_RIGHT_RESERVE + SENSITIVE_EYE_EXTRA_RESERVE
-    } else {
-        ROW_RIGHT_RESERVE
-    };
+    let show_source_icon = st.settings_mgr.settings.minimal_show_source_icon;
+    let right_reserve = minimal_right_reserve(show_source_icon, is_sensitive);
     let body_w = (row_w - ROW_PAD_L - right_reserve).max(70.0);
 
     let title_extra = if visual.custom_title.is_some() {
@@ -207,7 +232,10 @@ fn measure_minimal_row_height_exact(
         .gfx
         .measure_text_height(&visual.preview_snippet, role, body_w);
     let text_h = measured.clamp(line_h, max_text_h);
-    (ROW_PAD_V * 2.0 + title_extra + text_h).ceil().max(34.0)
+    let rich_extra = if item_has_rich { 5.0 + bar_h } else { 0.0 };
+    (ROW_PAD_V * 2.0 + title_extra + text_h + rich_extra)
+        .ceil()
+        .max(34.0)
 }
 
 fn ensure_minimal_layout_estimated(c: &Canvas<'_>, st: &mut AppState, row_w: f32) {
@@ -215,12 +243,14 @@ fn ensure_minimal_layout_estimated(c: &Canvas<'_>, st: &mut AppState, row_w: f32
     let fs_bits = c.gfx.font_scale.to_bits();
     let ui_fs_bits = c.gfx.ui_font_scale.to_bits();
     let auto_mask = st.settings_mgr.settings.auto_mask_sensitive_data;
+    let show_source_icon = st.settings_mgr.settings.minimal_show_source_icon;
     let count = st.cards.len();
     if st.minimal_layout_ver == st.cards_version
         && st.minimal_layout_w_bits == w_bucket
         && st.minimal_layout_fs_bits == fs_bits
         && st.minimal_layout_ui_fs_bits == ui_fs_bits
         && st.minimal_layout_auto_mask == auto_mask
+        && st.minimal_layout_show_source_icon == show_source_icon
         && st.minimal_row_heights.len() == count
         && st.minimal_row_offsets.len() == count
         && st.minimal_row_measured.len() == count
@@ -249,6 +279,7 @@ fn ensure_minimal_layout_estimated(c: &Canvas<'_>, st: &mut AppState, row_w: f32
     st.minimal_layout_fs_bits = fs_bits;
     st.minimal_layout_ui_fs_bits = ui_fs_bits;
     st.minimal_layout_auto_mask = auto_mask;
+    st.minimal_layout_show_source_icon = show_source_icon;
 }
 
 /// Lazily refines row heights ONLY for rows intersecting the live viewport (+ small prefetch margin),
@@ -309,6 +340,9 @@ fn refine_visible_minimal_rows(
             st.list_scroll_y = (st.list_scroll_y + above_delta).max(0.0);
         }
     }
+    // Keep layout version synchronized when lazy file-meta inspection bumps `cards_version`
+    // inside this exact refinement pass so the next frame doesn't wipe all 1k-5k row heights!
+    st.minimal_layout_ver = st.cards_version;
 }
 
 pub fn render_minimal(
@@ -336,9 +370,6 @@ pub fn render_minimal(
     let is_floating = !st.settings_mgr.settings.is_sidebar_mode();
     let corner_r = if is_floating { 12.0 } else { 0.0 };
 
-    if is_floating {
-        c.clear(Rgba::new(0, 0, 0, 0));
-    }
     draw_window_chrome(c, st, &th, bounds, corner_r);
 
     let rail_r = RectF::new(0.0, 0.0, MINIMAL_RAIL_W, dip_h);
@@ -385,11 +416,17 @@ pub fn render_minimal(
         st.push_hit(rail_r, UiAction::DragWindowHeader, false);
     }
 
-    draw_left_icon_rail(c, st, &th, rail_r, hover_pt);
+    let base_hover = if st.overlay != ActiveOverlay::None {
+        None
+    } else {
+        hover_pt
+    };
+
+    let active_shown_on_rail = draw_left_icon_rail(c, st, &th, rail_r, base_hover);
 
     match st.sidebar_view {
         SidebarView::Settings | SidebarView::Hotkeys => {
-            draw_minimal_settings_or_hotkeys(c, st, &th, right_r, corner_r, hover_pt);
+            draw_minimal_settings_or_hotkeys(c, st, &th, right_r, corner_r, base_hover);
         }
         SidebarView::Snippets => {
             // Keep bottom safe breathing inset so floating 12px bottom-right R-corner is never clipped
@@ -398,10 +435,10 @@ pub fn render_minimal(
             } else {
                 right_r
             };
-            draw_snippets_view(c, st, &th, sn_r, hover_pt, false);
+            draw_snippets_view(c, st, &th, sn_r, base_hover, false);
         }
         SidebarView::Clipboard | SidebarView::Actions => {
-            draw_minimal_clipboard_feed(c, st, &th, right_r, hover_pt);
+            draw_minimal_clipboard_feed(c, st, &th, right_r, base_hover, active_shown_on_rail);
         }
     }
 
@@ -420,12 +457,18 @@ pub fn render_minimal(
     }
 }
 
-fn draw_rail_btn(
+enum RailVisual {
+    Icon(IconKind),
+    Glyph(String),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_rail_visual_btn(
     c: &Canvas<'_>,
     st: &mut AppState,
     th: &ThemeRuntime,
     r: RectF,
-    icon: IconKind,
+    visual: RailVisual,
     active: bool,
     dot_accent: bool,
     hover_pt: Option<(f32, f32)>,
@@ -451,12 +494,131 @@ fn draw_rail_btn(
     } else {
         th.text_secondary
     };
-    let inset = ((r.w - 15.0) * 0.5).clamp(4.0, 6.5);
-    draw_icon(c, icon, r.inset(inset), col);
+    match visual {
+        RailVisual::Icon(icon) => {
+            let inset = ((r.w - 15.0) * 0.5).clamp(4.0, 6.5);
+            draw_icon(c, icon, r.inset(inset), col);
+        }
+        RailVisual::Glyph(glyph) => {
+            let is_tiny = r.w <= 23.5;
+            let badge_r = r.inset(if is_tiny { 2.0 } else { 3.5 });
+            c.stroke_rounded(
+                badge_r,
+                if is_tiny { 3.5 } else { 4.5 },
+                1.0,
+                if active {
+                    th.accent.with_alpha_override(185)
+                } else {
+                    th.border.with_alpha_override(175)
+                },
+            );
+            c.draw_text(
+                &glyph,
+                badge_r,
+                if is_tiny { FontRole::Ui10 } else { FontRole::Ui105 },
+                col,
+                TextAlign::Center,
+                true,
+            );
+        }
+    }
     if dot_accent {
         c.fill_circle(r.x + r.w - 5.0, r.y + 5.0, 2.3, th.accent);
     }
     st.push_hit(r, action, true);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_rail_btn(
+    c: &Canvas<'_>,
+    st: &mut AppState,
+    th: &ThemeRuntime,
+    r: RectF,
+    icon: IconKind,
+    active: bool,
+    dot_accent: bool,
+    hover_pt: Option<(f32, f32)>,
+    action: UiAction,
+) {
+    draw_rail_visual_btn(
+        c,
+        st,
+        th,
+        r,
+        RailVisual::Icon(icon),
+        active,
+        dot_accent,
+        hover_pt,
+        action,
+    );
+}
+
+struct MinimalRailLayout {
+    bs: f32,
+    top_y: f32,
+    top_div_y: f32,
+    mid_top: f32,
+    mid_limit: f32,
+    bot_div_y: f32,
+    more_y: f32,
+    pin_y: f32,
+    exit_y: f32,
+    ideal_step: f32,
+    max_fit: usize,
+}
+
+/// Shared responsive rail geometry so button spacing, breathing whitespace, and overflow-category
+/// detection stay strictly aligned across every window height.
+fn compute_minimal_rail_layout(rail_h: f32) -> MinimalRailLayout {
+    let (bs, top_y, div_gap, bot_gap, ideal_gap, min_breath_gap) = if rail_h >= 400.0 {
+        (28.0f32, 10.0f32, 9.0f32, 6.0f32, 9.0f32, 32.0f32)
+    } else if rail_h >= 320.0 {
+        (24.0f32, 6.0f32, 6.0f32, 4.0f32, 5.0f32, 14.0f32)
+    } else {
+        (22.0f32, 5.0f32, 4.0f32, 3.0f32, 3.0f32, 6.0f32)
+    };
+
+    let top_div_y = top_y + bs + div_gap;
+    let exit_y = (rail_h - top_y - bs).max(top_div_y + 18.0);
+    let pin_y = (exit_y - bot_gap - bs).max(top_div_y + 12.0);
+    let more_y = (pin_y - bot_gap - bs).max(top_div_y + 6.0);
+    let bot_div_y = (more_y - div_gap).max(top_div_y + 2.0);
+    let mid_top = top_div_y + div_gap;
+    let hard_limit = (bot_div_y - div_gap).max(mid_top);
+    let breath_limit = (bot_div_y - min_breath_gap).max(mid_top);
+
+    let min_step = bs + (ideal_gap * 0.5).max(3.0);
+    let breath_avail = (breath_limit - mid_top).max(0.0);
+    let breath_fit = if breath_avail >= bs {
+        1 + ((breath_avail - bs) / min_step).floor() as usize
+    } else {
+        0
+    };
+    let (mid_limit, max_fit) = if breath_fit >= 3 {
+        (breath_limit, breath_fit)
+    } else {
+        let hard_avail = (hard_limit - mid_top).max(0.0);
+        let hard_fit = if hard_avail >= bs {
+            1 + ((hard_avail - bs) / (bs + 2.0)).floor() as usize
+        } else {
+            0
+        };
+        (hard_limit, hard_fit)
+    };
+
+    MinimalRailLayout {
+        bs,
+        top_y,
+        top_div_y,
+        mid_top,
+        mid_limit,
+        bot_div_y,
+        more_y,
+        pin_y,
+        exit_y,
+        ideal_step: bs + ideal_gap,
+        max_fit,
+    }
 }
 
 fn draw_left_icon_rail(
@@ -465,7 +627,7 @@ fn draw_left_icon_rail(
     th: &ThemeRuntime,
     rail_r: RectF,
     hover_pt: Option<(f32, f32)>,
-) {
+) -> bool {
     let in_settings = matches!(
         st.sidebar_view,
         SidebarView::Settings | SidebarView::Hotkeys
@@ -477,18 +639,12 @@ fn draw_left_icon_rail(
         || !st.search_input.text.is_empty()
         || st.focused == FocusedField::Search;
 
-    // Responsive rail density: fits all 10 controls cleanly down to 300 DIP height with zero overlap!
-    let (bs, top_y, top_gap, div_gap, bot_gap) = if rail_r.h >= 376.0 {
-        (28.0f32, 8.0f32, 4.0f32, 7.0f32, 6.0f32)
-    } else if rail_r.h >= 306.0 {
-        (24.0f32, 6.0f32, 3.0f32, 5.0f32, 4.0f32)
-    } else {
-        (22.0f32, 5.0f32, 2.0f32, 4.0f32, 3.0f32)
-    };
+    let lay = compute_minimal_rail_layout(rail_r.h);
+    let bs = lay.bs;
     let bx = rail_r.x + (rail_r.w - bs) * 0.5;
 
-    // 1. Top utility pair: Settings (or Back) + Search toggle
-    let settings_r = RectF::new(bx, top_y, bs, bs);
+    // 1. Top single primary utility: Search (or Back when inside Settings / Hotkeys)
+    let top_r = RectF::new(bx, lay.top_y, bs, bs);
     if in_settings {
         let back_act = if st.sidebar_view == SidebarView::Hotkeys {
             UiAction::CloseHotkeysView
@@ -499,7 +655,7 @@ fn draw_left_icon_rail(
             c,
             st,
             th,
-            settings_r,
+            top_r,
             IconKind::Back,
             true,
             false,
@@ -511,128 +667,147 @@ fn draw_left_icon_rail(
             c,
             st,
             th,
-            settings_r,
-            IconKind::Settings,
-            false,
-            false,
+            top_r,
+            IconKind::Search,
+            in_clip && search_open,
+            !st.search_input.text.is_empty(),
             hover_pt,
-            UiAction::OpenSettings,
+            UiAction::ToggleMinimalSearch,
         );
     }
 
-    let search_y = top_y + bs + top_gap;
-    let search_r = RectF::new(bx, search_y, bs, bs);
-    draw_rail_btn(
-        c,
-        st,
-        th,
-        search_r,
-        IconKind::Search,
-        in_clip && search_open,
-        !st.search_input.text.is_empty(),
-        hover_pt,
-        UiAction::ToggleMinimalSearch,
-    );
-
-    let div_y = search_y + bs + div_gap;
     c.draw_line(
         rail_r.x + 11.0,
-        div_y,
+        lay.top_div_y,
         rail_r.x + rail_r.w - 11.0,
-        div_y,
+        lay.top_div_y,
         1.0,
         th.border.with_alpha_override(125),
     );
 
-    // 3. Reserve bottom controls first so middle items NEVER collide with Pin / Exit even on tiny heights
-    let exit_r = RectF::new(bx, (rail_r.h - top_y - bs).max(div_y + 8.0), bs, bs);
-    let pin_r = RectF::new(bx, (exit_r.y - bot_gap - bs).max(div_y + 4.0), bs, bs);
-    let mid_top = div_y + div_gap;
-    let mid_limit = (pin_r.y - 6.0).max(mid_top);
+    // 2. Middle curated navigation: All + user-pinned Minimal rail categories (default: Image & File) + Tag/Filter + Snippets
+    let pinned_cats = st.settings_mgr.settings.effective_minimal_rail_categories();
+    let mut rail_cats: Vec<(RailVisual, String)> = Vec::with_capacity(pinned_cats.len());
+    for cat in &pinned_cats {
+        match cat.as_str() {
+            "text" => rail_cats.push((RailVisual::Icon(IconKind::Note), cat.clone())),
+            "link" => rail_cats.push((RailVisual::Icon(IconKind::Link), cat.clone())),
+            "image" => rail_cats.push((RailVisual::Icon(IconKind::Image), cat.clone())),
+            "file" => rail_cats.push((RailVisual::Icon(IconKind::Folder), cat.clone())),
+            "code" => rail_cats.push((RailVisual::Icon(IconKind::Code), cat.clone())),
+            "pinned" => rail_cats.push((RailVisual::Icon(IconKind::Pin), cat.clone())),
+            other => {
+                if let Some(cc) = st.settings_mgr.settings.find_custom_category(other) {
+                    rail_cats.push((RailVisual::Glyph(cc.rail_glyph()), cat.clone()));
+                }
+            }
+        }
+    }
 
-    // 2. Middle quick filters + Snippets tab (always keeps All + Tag + Snippets even on ultra-short windows)
-    let is_extra_cat = active_cat.starts_with("tag:")
-        || matches!(active_cat.as_str(), "code" | "pinned" | "link" | "color");
-    let full_filters: [(IconKind, bool, bool, UiAction); 6] = [
-        (
-            IconKind::Clipboard,
+    let cat_budget = lay.max_fit.saturating_sub(3);
+    let shown_cats: Vec<(RailVisual, String)> = rail_cats.into_iter().take(cat_budget).collect();
+    let active_shown_on_rail =
+        active_cat == "all" || shown_cats.iter().any(|(_, id)| id == &active_cat);
+    let is_extra_cat = !active_shown_on_rail;
+
+    let mut items: Vec<(RailVisual, bool, bool, UiAction)> = Vec::with_capacity(8);
+    if lay.max_fit >= 2 {
+        items.push((
+            RailVisual::Icon(IconKind::Clipboard),
             in_clip && active_cat == "all",
             false,
             UiAction::SelectCategory("all".to_string()),
-        ),
-        (
-            IconKind::Note,
-            in_clip && active_cat == "text",
-            false,
-            UiAction::SelectCategory("text".to_string()),
-        ),
-        (
-            IconKind::Image,
-            in_clip && active_cat == "image",
-            false,
-            UiAction::SelectCategory("image".to_string()),
-        ),
-        (
-            IconKind::Folder,
-            in_clip && active_cat == "file",
-            false,
-            UiAction::SelectCategory("file".to_string()),
-        ),
-        (
-            IconKind::Tag,
+        ));
+    }
+    for (vis, id) in shown_cats {
+        let is_act = in_clip && active_cat == id;
+        items.push((vis, is_act, false, UiAction::SelectCategory(id)));
+    }
+    if lay.max_fit >= 3 {
+        items.push((
+            RailVisual::Icon(IconKind::Tag),
             in_clip && is_extra_cat,
             is_extra_cat,
             UiAction::OpenMinimalTagFilterMenu,
-        ),
-        (
-            IconKind::Star,
+        ));
+    }
+    if lay.max_fit >= 1 {
+        items.push((
+            RailVisual::Icon(IconKind::Star),
             in_snippets,
             false,
             UiAction::SwitchTab(SidebarView::Snippets),
-        ),
-    ];
+        ));
+    }
 
-    let avail_mid = (mid_limit - mid_top).max(0.0);
-    let max_fit = ((avail_mid + 2.0) / (bs + 2.0)).floor() as usize;
-    let indices: &[usize] = if max_fit >= 6 {
-        &[0, 1, 2, 3, 4, 5]
-    } else if max_fit >= 4 {
-        &[0, 2, 4, 5]
-    } else if max_fit >= 3 {
-        &[0, 4, 5]
-    } else if max_fit >= 2 {
-        &[0, 5]
-    } else if max_fit >= 1 {
-        &[5]
-    } else {
-        &[]
-    };
-    let n = indices.len();
+    let n = items.len();
+    let avail_mid = (lay.mid_limit - lay.mid_top).max(0.0);
     let step = if n <= 1 {
         bs
     } else {
-        let ideal = if rail_r.h >= 376.0 { bs + 6.0 } else { bs + 3.0 };
         let max_step = (avail_mid - bs) / (n - 1) as f32;
-        ideal.min(max_step).max(bs + 1.0)
+        lay.ideal_step.min(max_step).max(bs + 2.0)
     };
-    for (pos, &fi) in indices.iter().enumerate() {
-        let (icon, active, dot, ref act) = full_filters[fi];
-        let y = mid_top + pos as f32 * step;
-        if y + bs <= mid_limit + 1.0 {
-            draw_rail_btn(
+    for (pos, (visual, active, dot, act)) in items.into_iter().enumerate() {
+        let y = lay.mid_top + pos as f32 * step;
+        if y + bs <= lay.mid_limit + 1.0 {
+            draw_rail_visual_btn(
                 c,
                 st,
                 th,
                 RectF::new(bx, y, bs, bs),
-                icon,
+                visual,
                 active,
                 dot,
                 hover_pt,
-                act.clone(),
+                act,
             );
         }
     }
 
+    // 3. Bottom divider + calm 3-button system cluster: `⋯` More (Quick tools / Settings) + Pin + Exit Minimal
+    if lay.bot_div_y > lay.top_div_y + 12.0 {
+        c.draw_line(
+            rail_r.x + 11.0,
+            lay.bot_div_y,
+            rail_r.x + rail_r.w - 11.0,
+            lay.bot_div_y,
+            1.0,
+            th.border.with_alpha_override(125),
+        );
+    }
+
+    let any_tool_active = st
+        .settings_mgr
+        .settings
+        .search_toolbar_buttons
+        .iter()
+        .any(|id| {
+            matches!(
+                id.as_str(),
+                "multi_select"
+                    | "external_batch"
+                    | "scratchpad"
+                    | "pause_monitor"
+                    | "dnd_mode"
+            ) && toolbar_button_meta(st, id)
+                .map(|(_, act, _)| act)
+                .unwrap_or(false)
+        });
+    let more_r = RectF::new(bx, lay.more_y, bs, bs);
+    draw_rail_btn(
+        c,
+        st,
+        th,
+        more_r,
+        IconKind::More,
+        in_settings,
+        any_tool_active,
+        hover_pt,
+        UiAction::OpenMinimalQuickToolsMenu,
+    );
+
+    let pin_r = RectF::new(bx, lay.pin_y, bs, bs);
     draw_rail_btn(
         c,
         st,
@@ -644,6 +819,8 @@ fn draw_left_icon_rail(
         hover_pt,
         UiAction::TogglePinWindow,
     );
+
+    let exit_r = RectF::new(bx, lay.exit_y, bs, bs);
     draw_rail_btn(
         c,
         st,
@@ -655,6 +832,7 @@ fn draw_left_icon_rail(
         hover_pt,
         UiAction::ToggleMinimalUiMode,
     );
+    active_shown_on_rail
 }
 
 fn draw_minimal_settings_or_hotkeys(
@@ -722,8 +900,8 @@ fn draw_minimal_settings_or_hotkeys(
             UiAction::ResetAllHotkeys,
         );
     } else {
-        let ver_badge = format!("v{}", copybox_core::APP_VERSION);
-        let vw = (c.gfx.measure_text_width(&ver_badge, FontRole::Mono10) + 14.0).clamp(48.0, 68.0);
+        let ver_badge = format!("v{}", copybox_core::APP_DISPLAY_VERSION);
+        let vw = (c.gfx.measure_text_width(&ver_badge, FontRole::Mono10) + 14.0).clamp(52.0, 86.0);
         let ver_r = RectF::new(
             hdr_r.x + hdr_r.w - 10.0 - vw,
             hdr_r.y + (hdr_h - 22.0) * 0.5,
@@ -769,17 +947,17 @@ fn draw_minimal_clipboard_feed(
     th: &ThemeRuntime,
     area: RectF,
     hover_pt: Option<(f32, f32)>,
+    active_shown_on_rail: bool,
 ) {
-    let lang = st.lang().to_string();
+    let lang = st.lang();
     let is_floating = !st.settings_mgr.settings.is_sidebar_mode();
     let mut y = area.y + if is_floating { 4.0 } else { 0.0 };
 
-    // On-demand slim search strip (0px wasted when idle!)
+    // On-demand slim search strip + user-customized quick action buttons (0px wasted when idle!)
     let show_search = st.minimal_search_open
         || !st.search_input.text.is_empty()
         || st.focused == FocusedField::Search;
     if show_search {
-        let bar_h = 38.0;
         let search_r = RectF::new(area.x + 8.0, y + 5.0, (area.w - 16.0).max(80.0), 28.0);
         let search_state = st.search_input.clone();
         draw_text_input(
@@ -811,29 +989,64 @@ fn draw_minimal_clipboard_feed(
             close_h,
             close_act,
         );
+        y += 37.0;
+
+        // Show user-customized quick action buttons + inline `✎` customize trigger inside Minimal's
+        // expanded search drawer when vertical height allows (>= 380 DIP); tiny windows still have the rail ⚡ menu.
+        let quick_btns: Vec<String> = st.settings_mgr.settings.search_toolbar_buttons.clone();
+        if area.h >= 380.0 {
+            let bw = 24.0;
+            let bh = 23.0;
+            let gap = 4.0;
+            let mut bx = area.x + 8.0;
+            let max_x = area.x + area.w - 8.0;
+            for btn_id in &quick_btns {
+                if btn_id == "density" {
+                    continue;
+                }
+                if bx + bw > max_x + 0.5 && bx > area.x + 8.0 {
+                    bx = area.x + 8.0;
+                    y += bh + 3.0;
+                }
+                let br = RectF::new(bx, y + 1.0, bw, bh);
+                draw_custom_search_toolbar_btn(c, st, th, br, btn_id, hover_pt);
+                bx += bw + gap;
+            }
+            if bx + 22.0 > max_x + 0.5 && bx > area.x + 8.0 {
+                bx = area.x + 8.0;
+                y += bh + 3.0;
+            }
+            draw_inline_customize_btn(
+                c,
+                st,
+                th,
+                RectF::new(bx, y + 1.5, 22.0, bh - 1.0),
+                hover_pt,
+                UiAction::OpenManageToolbarButtonsOverlay,
+            );
+            y += bh + 6.0;
+        }
         c.draw_line(
             area.x + 6.0,
-            y + bar_h - 0.5,
+            y - 0.5,
             area.x + area.w - 6.0,
-            y + bar_h - 0.5,
+            y - 0.5,
             1.0,
             th.border.with_alpha_override(125),
         );
-        y += bar_h;
     }
 
-    // Active tag / extended category ribbon (inset rounded pill so floating top-right 12px R-corner stays crisp)
+    // Active tag / extended / custom category ribbon when selected filter isn't directly on the rail
     let active_cat = st.active_category.clone();
     let extra_filter_label = if let Some(tag) = active_cat.strip_prefix("tag:") {
         Some(format!("#{tag}"))
-    } else if active_cat == "code" {
-        Some(tr(&lang, "MinimalTagMenuCode").to_string())
-    } else if active_cat == "pinned" {
-        Some(tr(&lang, "MinimalTagMenuPinned").to_string())
-    } else if active_cat == "link" {
-        Some(tr(&lang, "MinimalTagMenuLink").to_string())
     } else if active_cat == "color" {
         Some(tr(&lang, "MinimalTagMenuColor").to_string())
+    } else if active_cat != "all" && !active_shown_on_rail {
+        st.settings_mgr
+            .settings
+            .resolve_category_label(lang, &active_cat)
+            .or_else(|| Some(active_cat.clone()))
     } else {
         None
     };
@@ -865,7 +1078,7 @@ fn draw_minimal_clipboard_feed(
         y += strip_h + 2.0;
     }
 
-    // On-demand action bars (External batch / In-app multi-select / Paste queue + step-back recovery) — 0px when idle
+    // On-demand action bars (External batch / In-app multi-select / Scratchpad / Paste queue) — 0px when idle
     let bar_w = (area.w - 12.0).max(80.0);
     if st.external_batch_active {
         let bh = external_batch_bar_height(bar_w);
@@ -878,6 +1091,69 @@ fn draw_minimal_clipboard_feed(
         let br = RectF::new(area.x + 6.0, y + 4.0, bar_w, bh);
         draw_multi_select_bar(c, st, th, br, hover_pt);
         y += bh + 6.0;
+    }
+    if st.scratchpad_expanded {
+        let sp_h = 76.0;
+        let sp_r = RectF::new(area.x + 6.0, y + 4.0, bar_w, sp_h);
+        c.fill_rounded(sp_r, 7.5, th.card_bg);
+        c.stroke_rounded(sp_r.inset(0.5), 7.0, 1.0, th.border);
+        let sp_hdr_r = RectF::new(sp_r.x, sp_r.y, (sp_r.w - 78.0).max(40.0), 22.0);
+        st.push_hit(sp_hdr_r, UiAction::ToggleScratchpad, true);
+        c.draw_text(
+            tr(&lang, "ScratchpadTitle"),
+            RectF::new(sp_r.x + 8.0, sp_r.y + 3.0, (sp_r.w - 86.0).max(40.0), 18.0),
+            FontRole::Ui105,
+            th.text_secondary,
+            TextAlign::Left,
+            true,
+        );
+        let copy_r = RectF::new(sp_r.x + sp_r.w - 74.0, sp_r.y + 2.0, 34.0, 18.0);
+        let clr_r = RectF::new(sp_r.x + sp_r.w - 37.0, sp_r.y + 2.0, 32.0, 18.0);
+        draw_pill_btn(
+            c,
+            st,
+            th,
+            copy_r,
+            tr(&lang, "ScratchpadCopy"),
+            false,
+            false,
+            false,
+            hover_pt.map(|(x, y)| copy_r.contains(x, y)).unwrap_or(false),
+            UiAction::CopyScratchpad,
+        );
+        draw_pill_btn(
+            c,
+            st,
+            th,
+            clr_r,
+            tr(&lang, "ScratchpadClear"),
+            false,
+            false,
+            true,
+            hover_pt.map(|(x, y)| clr_r.contains(x, y)).unwrap_or(false),
+            UiAction::ClearScratchpad,
+        );
+        let sp_state = st.scratchpad_input.clone();
+        draw_text_input(
+            c,
+            st,
+            th,
+            RectF::new(sp_r.x + 6.0, sp_r.y + 24.0, (sp_r.w - 12.0).max(40.0), sp_h - 30.0),
+            FocusedField::Scratchpad,
+            &sp_state,
+            tr(&lang, "ScratchpadPlaceholder"),
+            None,
+            true,
+        );
+        y += sp_h + 8.0;
+    }
+
+    // Linked cross-search hits from Snippets ("来自常用")
+    let linked_h = linked_snippets_strip_height(st, 3);
+    if linked_h > 0.0 {
+        let lr = RectF::new(area.x + 6.0, y + 4.0, bar_w, linked_h);
+        draw_linked_snippets_strip(c, st, th, lr, hover_pt, 3);
+        y += linked_h + 6.0;
     }
 
     let show_queue_bar = !st.paste_queue.is_empty() || st.paste_queue.can_step_back();
@@ -898,11 +1174,13 @@ fn draw_minimal_clipboard_feed(
     if st.cards.is_empty() {
         st.list_max_scroll = 0.0;
         st.list_scroll_y = 0.0;
-        c.push_clip(list_r);
-        st.push_hit_clip(list_r);
-        draw_clipboard_empty_state(c, st, th, list_r, hover_pt);
-        st.pop_hit_clip();
-        c.pop_clip();
+        if st.linked_snippet_hits.is_empty() {
+            c.push_clip(list_r);
+            st.push_hit_clip(list_r);
+            draw_clipboard_empty_state(c, st, th, list_r, hover_pt);
+            st.pop_hit_clip();
+            c.pop_clip();
+        }
     } else {
         // Reserve consistent scrollbar lane width across layout & paint so wrapping NEVER mismatches
         let layout_row_w = (list_r.w - MINIMAL_SB_RESERVE).max(80.0);
@@ -1023,6 +1301,20 @@ fn draw_minimal_clipboard_feed(
                 hover_pt,
                 st.has_right_resize_edge,
             );
+            let sb_scroll = st.list_scroll_y;
+            let sb_max = st.list_max_scroll;
+            let sb_res = st.has_right_resize_edge;
+            draw_scroll_to_top_btn(
+                c,
+                st,
+                th,
+                ScrollbarTarget::CardList,
+                list_r,
+                sb_scroll,
+                sb_max,
+                hover_pt,
+                sb_res,
+            );
         }
     }
 
@@ -1060,8 +1352,16 @@ fn draw_minimal_feed_row(
     let item_is_image = st.cards[idx].is_image();
     let item_is_code = st.cards[idx].is_code();
     let item_is_file = st.cards[idx].is_file();
-    let item_source_proc = st.cards[idx].source_process.clone();
-    let app_icon_path = st.resolve_app_icon_cached(&item_source_proc);
+    let item_has_rich = st.cards[idx].has_rich_formats();
+    let item_rich_badge = st.cards[idx].rich_format_badge();
+    let item_rich_bytes = st.cards[idx].rich_total_bytes;
+    let show_source_icon = st.settings_mgr.settings.minimal_show_source_icon;
+    let app_icon_path = if show_source_icon {
+        let item_source_proc = st.cards[idx].source_process.clone();
+        st.resolve_app_icon_cached(&item_source_proc)
+    } else {
+        None
+    };
 
     let is_selected = idx == st.selected_index;
     let multi_pos = st.multi_select_position(item_id);
@@ -1070,80 +1370,119 @@ fn draw_minimal_feed_row(
         && st.settings_mgr.settings.auto_mask_sensitive_data
         && !st.revealed_masks.contains(&item_id);
 
-    // Subtle inset rounded row highlight (zero card chrome, never bleeds past floating 12px R-corners)
-    let hl_r = RectF::new(
-        row_r.x + 4.0,
-        row_r.y + 1.5,
-        (row_r.w - 8.0).max(40.0),
-        (row_r.h - 3.5).max(16.0),
+    // Crisp compact rounded mini-card surface so every item is unmistakably distinct from neighbors
+    // while keeping minimal mode's zero-header / zero-footer ultra-clean content density!
+    let card_r = RectF::new(
+        row_r.x + 6.0,
+        row_r.y + 2.5,
+        (row_r.w - 10.0).max(40.0),
+        (row_r.h - 5.0).max(24.0),
     );
-    if multi_pos.is_some() {
-        c.fill_rounded(
-            hl_r,
-            6.0,
+    let base_card_bg = if th.spec.is_light {
+        th.card_bg
+    } else {
+        // Gentle luminance lift in dark themes so every minimal card separates crisply from canvas
+        Rgba::new(
+            th.card_bg.r.saturating_add(4),
+            th.card_bg.g.saturating_add(4),
+            th.card_bg.b.saturating_add(5),
+            th.card_bg.a,
+        )
+    };
+    let (card_fill, card_border, border_w) = if multi_pos.is_some() {
+        (
             th.accent_soft
-                .with_alpha_override(if th.spec.is_light { 42 } else { 54 }),
-        );
+                .with_alpha_override(if th.spec.is_light { 46 } else { 58 }),
+            th.accent.with_alpha_override(190),
+            1.2,
+        )
     } else if hovered {
-        c.fill_rounded(
-            hl_r,
-            6.0,
-            th.card_hover
-                .with_alpha_override(if th.spec.is_light { 155 } else { 145 }),
-        );
+        (
+            th.card_hover,
+            th.accent.with_alpha_override(if th.spec.is_light { 135 } else { 150 }),
+            1.1,
+        )
     } else if is_selected {
+        (
+            base_card_bg,
+            th.accent.with_alpha_override(if th.spec.is_light { 185 } else { 205 }),
+            1.2,
+        )
+    } else if item_is_pinned {
+        let pin_bd = if th.spec.is_light {
+            Rgba::new(0xD9, 0x77, 0x06, 130)
+        } else {
+            Rgba::new(0xFB, 0xBF, 0x24, 115)
+        };
+        (base_card_bg, pin_bd, 1.0)
+    } else {
+        let std_bd = if th.spec.is_light {
+            Rgba::new(
+                th.border.r.saturating_sub(14),
+                th.border.g.saturating_sub(14),
+                th.border.b.saturating_sub(12),
+                215,
+            )
+        } else {
+            Rgba::new(
+                th.border.r.saturating_add(14),
+                th.border.g.saturating_add(14),
+                th.border.b.saturating_add(16),
+                195,
+            )
+        };
+        (base_card_bg, std_bd, 1.0)
+    };
+    c.fill_rounded(card_r, 7.5, card_fill);
+    if is_selected && multi_pos.is_none() && !hovered {
         c.fill_rounded(
-            hl_r,
-            6.0,
+            card_r,
+            7.5,
             th.accent_soft
-                .with_alpha_override(if th.spec.is_light { 16 } else { 26 }),
+                .with_alpha_override(if th.spec.is_light { 20 } else { 30 }),
         );
     }
+    c.stroke_rounded(card_r.inset(0.5), 7.0, border_w, card_border);
 
-    // Whisper-thin left edge indicator for pinned or keyboard-selected item
+    // Crisp left accent bar tucked neatly inside the card for selected or pinned items
     if is_selected {
         c.fill_rounded(
-            RectF::new(row_r.x + 2.0, row_r.y + 6.0, 2.5, (row_r.h - 12.0).max(8.0)),
+            RectF::new(
+                card_r.x + 2.5,
+                card_r.y + 5.0,
+                2.5,
+                (card_r.h - 10.0).max(8.0),
+            ),
             1.25,
             th.accent,
         );
     } else if item_is_pinned {
         let pin_col = if th.spec.is_light {
-            Rgba::new(0xD9, 0x77, 0x06, 210)
+            Rgba::new(0xD9, 0x77, 0x06, 220)
         } else {
-            Rgba::new(0xFB, 0xBF, 0x24, 210)
+            Rgba::new(0xFB, 0xBF, 0x24, 220)
         };
         c.fill_rounded(
-            RectF::new(row_r.x + 2.0, row_r.y + 7.0, 2.0, (row_r.h - 14.0).max(8.0)),
-            1.0,
+            RectF::new(
+                card_r.x + 2.5,
+                card_r.y + 6.0,
+                2.2,
+                (card_r.h - 12.0).max(8.0),
+            ),
+            1.1,
             pin_col,
         );
     }
 
-    // Subtle 1px bottom hairline divider (matching ultra-clean stream aesthetic)
-    c.draw_line(
-        row_r.x + 12.0,
-        row_r.y + row_r.h - 0.5,
-        row_r.x + row_r.w - 8.0,
-        row_r.y + row_r.h - 0.5,
-        1.0,
-        th.border
-            .with_alpha_override(if th.spec.is_light { 120 } else { 105 }),
-    );
-
     // Base row hit zone (pushed first so inline buttons like 4-mode pills and `⋮` win hit-testing)
-    st.push_card_hit(row_r, idx);
+    st.push_card_hit(card_r, idx);
 
     let hl_bg = th
         .accent
         .with_alpha_override(if th.spec.is_light { 56 } else { 82 });
     let ui_sc = c.gfx.ui_font_scale;
     let body_x = row_r.x + ROW_PAD_L;
-    let right_reserve = if is_sensitive {
-        ROW_RIGHT_RESERVE + SENSITIVE_EYE_EXTRA_RESERVE
-    } else {
-        ROW_RIGHT_RESERVE
-    };
+    let right_reserve = minimal_right_reserve(show_source_icon, is_sensitive);
     let body_w = (row_r.w - ROW_PAD_L - right_reserve).max(70.0);
     let mut cy = row_r.y + ROW_PAD_V;
 
@@ -1360,25 +1699,46 @@ fn draw_minimal_feed_row(
         } else {
             (12.0 * c.gfx.font_scale * 1.42).max(12.0 * c.gfx.font_scale + 3.0)
         };
+        let rich_bar_reserve = if item_has_rich { file_bar_h + 5.0 } else { 0.0 };
+        let text_body_h = (body_h - rich_bar_reserve).max(16.0);
         // Only vertically center when row truly fits on a single line (never top/bottom clip multi-line wraps!)
-        let is_single_line = body_h <= line_h * 1.25 && !visual.preview_snippet.contains('\n');
+        let is_single_line = text_body_h <= line_h * 1.25 && !visual.preview_snippet.contains('\n');
         c.draw_text_highlighted(
             &visual.preview_snippet,
             search_q,
-            RectF::new(body_x, cy, body_w, body_h),
+            RectF::new(body_x, cy, body_w, text_body_h),
             role,
             fg,
             hl_bg,
             TextAlign::Left,
             is_single_line,
         );
+        if item_has_rich {
+            let rich_y = (row_r.y + row_r.h - ROW_PAD_V - file_bar_h).max(cy + 16.0);
+            draw_minimal_rich_mode_bar(
+                c,
+                st,
+                th,
+                lang,
+                item_id,
+                item_rich_badge,
+                item_rich_bytes,
+                RectF::new(
+                    body_x,
+                    rich_y,
+                    (row_r.w - ROW_PAD_L - 12.0).max(80.0),
+                    file_bar_h,
+                ),
+                hover_pt,
+            );
+        }
     }
 
-    // Top-right corner: [Optional Sensitive Eye] + [16x16 Source App Icon] + [`⋮` More Menu]
-    let more_r = RectF::new(row_r.x + row_r.w - 24.0, row_r.y + 6.0, 18.0, 22.0);
+    // Top-right corner inside the rounded mini-card: [Optional Sensitive Eye] + [16x16 Source App Icon] + [`⋮` More Menu]
+    let more_r = RectF::new(card_r.x + card_r.w - 22.0, card_r.y + 5.0, 18.0, 22.0);
     let more_h = hover_pt.map(|(hx, hy)| more_r.contains(hx, hy)).unwrap_or(false);
     if more_h {
-        c.fill_rounded(more_r, 4.5, th.card_bg);
+        c.fill_rounded(more_r, 4.5, th.input_bg);
     }
     draw_icon(
         c,
@@ -1394,34 +1754,26 @@ fn draw_minimal_feed_row(
     );
     st.push_hit(more_r, UiAction::CardContextMenu(item_id), true);
 
-    let app_icon_r = RectF::new(more_r.x - 19.0, row_r.y + 9.0, 16.0, 16.0);
-    let drew_app_icon = app_icon_path
-        .as_deref()
-        .map(|p| c.draw_icon_bitmap(p, app_icon_r))
-        .unwrap_or(false);
-    if !drew_app_icon {
-        let fallback_icon = if item_is_image {
-            IconKind::Image
-        } else if item_is_file {
-            IconKind::Folder
-        } else if item_is_code {
-            IconKind::Code
-        } else if visual.meta.extracted_url.is_some() {
-            IconKind::Link
-        } else {
-            IconKind::AppWindow
-        };
-        draw_icon(
+    let eye_anchor_x = if show_source_icon {
+        let app_icon_r = RectF::new(more_r.x - 19.0, card_r.y + 8.0, 16.0, 16.0);
+        draw_source_app_icon(
             c,
-            fallback_icon,
-            app_icon_r.inset(1.5),
-            th.text_secondary.with_alpha_override(145),
+            th,
+            app_icon_path.as_deref(),
+            app_icon_r,
+            item_is_image,
+            item_is_file,
+            item_is_code,
+            visual.meta.extracted_url.is_some(),
         );
-    }
+        app_icon_r.x
+    } else {
+        more_r.x
+    };
 
     // Sensitive quick peek toggle (safe inside reserved eye slot — zero overlap with text/pill)
     if is_sensitive && (hovered || !is_masked) {
-        let eye_r = RectF::new(app_icon_r.x - 21.0, row_r.y + 8.0, 18.0, 18.0);
+        let eye_r = RectF::new(eye_anchor_x - 21.0, row_r.y + 8.0, 18.0, 18.0);
         let eye_h = hover_pt.map(|(hx, hy)| eye_r.contains(hx, hy)).unwrap_or(false);
         draw_icon_btn(
             c,
@@ -1532,5 +1884,112 @@ fn draw_minimal_file_mode_bar(
         }
         c.draw_text(lbl, sr, FontRole::Ui10, fg, TextAlign::Center, true);
         st.push_hit(sr, UiAction::SetCardFileMode(item_id, *mode), true);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_minimal_rich_mode_bar(
+    c: &Canvas<'_>,
+    st: &mut AppState,
+    th: &ThemeRuntime,
+    lang: &str,
+    item_id: i64,
+    rich_badge: Option<&'static str>,
+    rich_bytes: i64,
+    area: RectF,
+    hover_pt: Option<(f32, f32)>,
+) {
+    let active_rm = st.effective_rich_mode(item_id);
+    let modes = [
+        (RichOutputMode::Rich, tr(lang, "RichModeRich")),
+        (RichOutputMode::Plain, tr(lang, "RichModePlain")),
+    ];
+    let max_lbl_w = modes
+        .iter()
+        .map(|(_, l)| c.gfx.measure_text_width(l, FontRole::Ui10))
+        .fold(30.0f32, f32::max);
+    let max_bar = area.w.clamp(76.0, 128.0);
+    let bar_w = ((max_lbl_w + 14.0) * 2.0 + 4.0).clamp(max_bar.min(88.0), max_bar);
+    let bar_r = RectF::new(area.x, area.y, bar_w, area.h);
+    c.fill_rounded(bar_r, 5.5, th.input_bg);
+    c.stroke_rounded(
+        bar_r.inset(0.5),
+        5.0,
+        1.0,
+        th.border.with_alpha_override(155),
+    );
+
+    let seg_w = (bar_w - 4.0) / 2.0;
+    for (mi, (mode, lbl)) in modes.iter().enumerate() {
+        let sr = RectF::new(
+            bar_r.x + 2.0 + mi as f32 * seg_w,
+            bar_r.y + 2.0,
+            seg_w,
+            (bar_r.h - 4.0).max(12.0),
+        );
+        let active = active_rm == *mode;
+        let hovered = hover_pt.map(|(hx, hy)| sr.contains(hx, hy)).unwrap_or(false);
+        let (bg, bd, fg) = if active {
+            match mode {
+                RichOutputMode::Rich => (
+                    Rgba::new(0x8B, 0x5C, 0xF6, if th.spec.is_light { 34 } else { 52 }),
+                    Rgba::new(0x8B, 0x5C, 0xF6, 150),
+                    if th.spec.is_light {
+                        Rgba::new(0x7C, 0x3A, 0xED, 255)
+                    } else {
+                        Rgba::new(0xA7, 0x8B, 0xFA, 255)
+                    },
+                ),
+                RichOutputMode::Plain => (
+                    Rgba::new(0x10, 0xB9, 0x81, if th.spec.is_light { 36 } else { 48 }),
+                    Rgba::new(0x10, 0xB9, 0x81, 145),
+                    if th.spec.is_light {
+                        Rgba::new(0x05, 0x96, 0x69, 255)
+                    } else {
+                        Rgba::new(0x34, 0xD3, 0x99, 255)
+                    },
+                ),
+            }
+        } else if hovered {
+            (
+                th.card_hover,
+                th.border.with_alpha_override(110),
+                th.text_primary,
+            )
+        } else {
+            (
+                Rgba::new(0, 0, 0, 0),
+                Rgba::new(0, 0, 0, 0),
+                th.text_secondary,
+            )
+        };
+        if bg.a > 0 {
+            c.fill_rounded(sr, 4.0, bg);
+        }
+        if bd.a > 0 {
+            c.stroke_rounded(sr.inset(0.5), 3.5, 1.0, bd);
+        }
+        c.draw_text(lbl, sr, FontRole::Ui10, fg, TextAlign::Center, true);
+        st.push_hit(sr, UiAction::SetCardRichMode(item_id, *mode), true);
+    }
+
+    if let Some(badge) = rich_badge {
+        let hx = bar_r.x + bar_r.w + 7.0;
+        let hw = (area.x + area.w - hx).max(0.0);
+        if hw >= 42.0 {
+            let txt = if rich_bytes > 0 && hw >= 84.0 {
+                format!("{badge} · {}", format_file_size(rich_bytes as u64))
+            } else {
+                badge.to_string()
+            };
+            c.draw_text(
+                &txt,
+                RectF::new(hx, area.y, hw, area.h),
+                FontRole::Ui10,
+                th.text_secondary,
+                TextAlign::Left,
+                true,
+            );
+        }
     }
 }

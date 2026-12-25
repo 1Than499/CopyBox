@@ -4,6 +4,57 @@ use chrono::{DateTime, Local, NaiveDateTime, TimeZone};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub const RICH_FMT_HTML: u32 = 1 << 0;
+pub const RICH_FMT_RTF: u32 = 1 << 1;
+pub const RICH_FORMAT_NAME_HTML: &str = "HTML Format";
+pub const RICH_FORMAT_NAME_RTF: &str = "Rich Text Format";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RichOutputMode {
+    /// Paste with original rich formats (CF_UNICODETEXT + HTML Format + Rich Text Format).
+    Rich,
+    /// Strip formatting and paste pure CF_UNICODETEXT only.
+    Plain,
+}
+
+impl RichOutputMode {
+    pub fn from_str_lossy(raw: &str) -> Self {
+        let t = raw.trim();
+        if t.eq_ignore_ascii_case("Plain") || t.eq_ignore_ascii_case("Text") {
+            Self::Plain
+        } else {
+            Self::Rich
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Rich => "Rich",
+            Self::Plain => "Plain",
+        }
+    }
+}
+
+/// Raw clipboard bytes for a single captured rich format (`HTML Format` or `Rich Text Format`).
+/// Only kept transiently during capture or on-demand paste — NEVER stored in UI list memory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RichFormatPayload {
+    pub format_name: String,
+    pub raw_bytes: Vec<u8>,
+}
+
+impl RichFormatPayload {
+    pub fn mask_bit(&self) -> u32 {
+        if self.format_name.eq_ignore_ascii_case(RICH_FORMAT_NAME_HTML) {
+            RICH_FMT_HTML
+        } else if self.format_name.eq_ignore_ascii_case(RICH_FORMAT_NAME_RTF) {
+            RICH_FMT_RTF
+        } else {
+            0
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FileOutputMode {
     File,
@@ -174,6 +225,291 @@ impl DoubleTapWakeMode {
     }
 }
 
+pub const DEFAULT_SEARCH_TOOLBAR_BUTTONS: &[&str] =
+    &["density", "multi_select", "external_batch", "scratchpad"];
+
+pub const ALL_SEARCH_TOOLBAR_BUTTONS: &[&str] = &[
+    "density",
+    "multi_select",
+    "external_batch",
+    "scratchpad",
+    "pause_monitor",
+    "rich_mode",
+    "auto_mask",
+    "source_display",
+    "window_mode",
+    "hover_preview",
+    "dnd_mode",
+    "link_search",
+    "sound_effects",
+    "clear_clipboard",
+];
+
+pub const ALL_CUSTOMIZABLE_CATEGORIES: &[&str] =
+    &["text", "link", "image", "file", "code", "pinned"];
+
+pub const ALL_RENAMABLE_BUILTIN_CATEGORIES: &[&str] =
+    &["all", "text", "link", "image", "file", "code", "pinned"];
+
+pub const CUSTOM_CATEGORY_PREFIX: &str = "custom:";
+
+pub fn default_search_toolbar_buttons() -> Vec<String> {
+    DEFAULT_SEARCH_TOOLBAR_BUTTONS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
+}
+
+pub const DEFAULT_MINIMAL_RAIL_CATEGORIES: &[&str] = &["image", "file"];
+
+pub fn default_visible_categories() -> Vec<String> {
+    ALL_CUSTOMIZABLE_CATEGORIES
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
+}
+
+pub fn default_minimal_rail_categories() -> Vec<String> {
+    DEFAULT_MINIMAL_RAIL_CATEGORIES
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
+}
+
+/// User-created custom category filter button shown alongside built-in categories
+/// (and synced into Minimal Mode's left rail & quick filter menu).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct CustomCategoryDef {
+    pub id: String,
+    pub name: String,
+    /// Optional base type constraint: `"all"`, `"text"`, `"link"`, `"image"`, `"file"`, `"code"`, `"pinned"`.
+    pub base_type: String,
+    /// Optional comma/semicolon-separated keywords (matches if ANY hits content/summary/OCR/source_app).
+    pub match_keywords: String,
+    /// Optional comma/semicolon-separated source app or process names (matches if ANY hits).
+    pub match_apps: String,
+    /// Optional exact custom tag name to match.
+    pub match_tag: String,
+}
+
+impl Default for CustomCategoryDef {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            base_type: "all".to_string(),
+            match_keywords: String::new(),
+            match_apps: String::new(),
+            match_tag: String::new(),
+        }
+    }
+}
+
+fn split_rule_terms(raw: &str) -> Vec<String> {
+    raw.split([',', '，', ';', '；', '|'])
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_lowercase())
+        .collect()
+}
+
+fn contains_case_insensitive_fast(haystack: &str, needle_lower: &str, needle_is_ascii: bool) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.is_empty() {
+        return false;
+    }
+    if needle_is_ascii {
+        let hb = haystack.as_bytes();
+        let nb = needle_lower.as_bytes();
+        if nb.len() > hb.len() {
+            return false;
+        }
+        return hb
+            .windows(nb.len())
+            .any(|w| w.iter().zip(nb.iter()).all(|(a, b)| a.to_ascii_lowercase() == *b));
+    }
+    if haystack.contains(needle_lower) {
+        return true;
+    }
+    haystack.to_lowercase().contains(needle_lower)
+}
+
+/// Pre-compiled custom category filter so filtering up to 4,000 candidate cards does O(1)
+/// rule parsing and zero-allocation short-circuiting for ASCII/CJK needles!
+pub struct CompiledCustomCategory {
+    base_type: &'static str,
+    tag_lower: String,
+    kw_terms: Vec<(String, bool)>,
+    app_terms: Vec<(String, bool)>,
+    smart_name: Option<(String, bool)>,
+}
+
+impl CompiledCustomCategory {
+    pub fn matches_item(&self, item: &ClipboardItem) -> bool {
+        let base_ok = match self.base_type {
+            "all" => true,
+            "pinned" => item.is_pinned,
+            "image" => item.is_image(),
+            "file" => item.is_file(),
+            "code" => item.is_code(),
+            "link" => item.is_link(),
+            "text" => item.item_type.eq_ignore_ascii_case("Text") && !item.is_link(),
+            _ => true,
+        };
+        if !base_ok {
+            return false;
+        }
+
+        if let Some((ref needle, is_ascii)) = self.smart_name {
+            if item.custom_tag.trim().to_lowercase() == *needle {
+                return true;
+            }
+            return contains_case_insensitive_fast(&item.source_app, needle, is_ascii)
+                || contains_case_insensitive_fast(&item.source_process, needle, is_ascii)
+                || contains_case_insensitive_fast(&item.summary, needle, is_ascii)
+                || contains_case_insensitive_fast(&item.content, needle, is_ascii)
+                || contains_case_insensitive_fast(&item.ocr_text, needle, is_ascii);
+        }
+
+        if !self.tag_lower.is_empty() && item.custom_tag.trim().to_lowercase() != self.tag_lower {
+            return false;
+        }
+
+        if !self.app_terms.is_empty()
+            && !self.app_terms.iter().any(|(t, is_ascii)| {
+                contains_case_insensitive_fast(&item.source_app, t, *is_ascii)
+                    || contains_case_insensitive_fast(&item.source_process, t, *is_ascii)
+            })
+        {
+            return false;
+        }
+
+        if !self.kw_terms.is_empty()
+            && !self.kw_terms.iter().any(|(t, is_ascii)| {
+                contains_case_insensitive_fast(&item.source_app, t, *is_ascii)
+                    || contains_case_insensitive_fast(&item.summary, t, *is_ascii)
+                    || contains_case_insensitive_fast(&item.content, t, *is_ascii)
+                    || contains_case_insensitive_fast(&item.ocr_text, t, *is_ascii)
+            })
+        {
+            return false;
+        }
+
+        true
+    }
+}
+
+impl CustomCategoryDef {
+    pub fn category_key(&self) -> String {
+        format!("{CUSTOM_CATEGORY_PREFIX}{}", self.id)
+    }
+
+    pub fn normalized_base_type(&self) -> &'static str {
+        let t = self.base_type.trim();
+        if t.eq_ignore_ascii_case("text") {
+            "text"
+        } else if t.eq_ignore_ascii_case("link") {
+            "link"
+        } else if t.eq_ignore_ascii_case("image") {
+            "image"
+        } else if t.eq_ignore_ascii_case("file") {
+            "file"
+        } else if t.eq_ignore_ascii_case("code") {
+            "code"
+        } else if t.eq_ignore_ascii_case("pinned") {
+            "pinned"
+        } else {
+            "all"
+        }
+    }
+
+    /// Concise 1-grapheme / 2-ASCII-char badge glyph used on Minimal Mode's slim 40px left icon rail.
+    /// Keeps emoji variation selectors (`\u{FE0F}`) and ZWJ sequences intact!
+    pub fn rail_glyph(&self) -> String {
+        let trimmed = self.name.trim();
+        let mut chars = trimmed.chars().peekable();
+        let Some(first) = chars.next() else {
+            return "#".to_string();
+        };
+        if first.is_ascii_alphanumeric() {
+            let mut out = first.to_ascii_uppercase().to_string();
+            if let Some(&second) = chars.peek() {
+                if second.is_ascii_alphanumeric() {
+                    out.push(second.to_ascii_lowercase());
+                }
+            }
+            out
+        } else {
+            let mut out = first.to_string();
+            while let Some(&next) = chars.peek() {
+                if next == '\u{FE0F}' || next == '\u{FE0E}' || ('\u{1F3FB}'..='\u{1F3FF}').contains(&next) {
+                    out.push(next);
+                    chars.next();
+                } else if next == '\u{200D}' {
+                    out.push(next);
+                    chars.next();
+                    if let Some(joined) = chars.next() {
+                        out.push(joined);
+                    }
+                } else {
+                    break;
+                }
+            }
+            out
+        }
+    }
+
+    /// Compiles this custom category definition once for fast O(1)-alloc filtering over large lists.
+    pub fn compile(&self) -> CompiledCustomCategory {
+        let base_type = self.normalized_base_type();
+        let tag_lower = self.match_tag.trim().to_lowercase();
+        let kw_terms: Vec<(String, bool)> = split_rule_terms(&self.match_keywords)
+            .into_iter()
+            .map(|t| {
+                let is_ascii = t.is_ascii();
+                (t, is_ascii)
+            })
+            .collect();
+        let app_terms: Vec<(String, bool)> = split_rule_terms(&self.match_apps)
+            .into_iter()
+            .map(|t| {
+                let is_ascii = t.is_ascii();
+                (t, is_ascii)
+            })
+            .collect();
+        let smart_name = if base_type == "all"
+            && tag_lower.is_empty()
+            && kw_terms.is_empty()
+            && app_terms.is_empty()
+        {
+            let needle = self.name.trim().to_lowercase();
+            if needle.is_empty() {
+                None
+            } else {
+                let is_ascii = needle.is_ascii();
+                Some((needle, is_ascii))
+            }
+        } else {
+            None
+        };
+        CompiledCustomCategory {
+            base_type,
+            tag_lower,
+            kw_terms,
+            app_terms,
+            smart_name,
+        }
+    }
+
+    /// Evaluates whether a clipboard item satisfies this custom category button's filter criteria.
+    pub fn matches_item(&self, item: &ClipboardItem) -> bool {
+        self.compile().matches_item(item)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct AppSettings {
@@ -195,6 +531,7 @@ pub struct AppSettings {
     pub cursor_custom_y: Option<i32>,
     pub prefer_text_caret: bool,
     pub auto_focus_search_on_open: bool,
+    pub reset_view_on_show: bool,
     pub enable_window_animations: bool,
     pub sidebar_width_dip: i32,
     pub centered_width_dip: i32,
@@ -238,6 +575,8 @@ pub struct AppSettings {
     pub auto_mask_sensitive_data: bool,
     pub enable_hover_preview: bool,
     pub minimal_ui_mode: bool,
+    pub minimal_show_source_icon: bool,
+    pub card_source_display_mode: String,
     pub compact_list_mode: bool,
     pub card_density: String,
     pub show_actions_module: bool,
@@ -252,6 +591,10 @@ pub struct AppSettings {
     pub custom_auto_rules: Vec<crate::auto_rules::AutoRuleItem>,
     pub default_file_output_mode: String,
     pub detect_text_file_paths: bool,
+    pub preserve_rich_text: bool,
+    pub default_rich_output_mode: String,
+    pub rich_text_max_item_mb: i32,
+    pub rich_text_max_items: i32,
     pub multi_copy_separator: String,
     pub external_batch_mode: String,
     pub queue_paste_reverse: bool,
@@ -270,6 +613,13 @@ pub struct AppSettings {
     pub enable_sound_effects: bool,
     pub scratchpad_content: String,
     pub lan_fixed_token: String,
+
+    pub search_toolbar_buttons: Vec<String>,
+    pub visible_categories: Vec<String>,
+    pub minimal_rail_categories: Vec<String>,
+    pub category_custom_labels: BTreeMap<String, String>,
+    pub custom_categories: Vec<CustomCategoryDef>,
+    pub link_clipboard_and_snippets_search: bool,
 
     pub custom_actions: Vec<CustomActionItem>,
 }
@@ -293,6 +643,7 @@ impl Default for AppSettings {
             cursor_custom_y: None,
             prefer_text_caret: true,
             auto_focus_search_on_open: false,
+            reset_view_on_show: false,
             enable_window_animations: true,
             sidebar_width_dip: 360,
             centered_width_dip: 860,
@@ -332,6 +683,8 @@ impl Default for AppSettings {
             auto_mask_sensitive_data: true,
             enable_hover_preview: true,
             minimal_ui_mode: false,
+            minimal_show_source_icon: true,
+            card_source_display_mode: "Text".to_string(),
             compact_list_mode: false,
             card_density: "Comfortable".to_string(),
             show_actions_module: false,
@@ -346,6 +699,10 @@ impl Default for AppSettings {
             custom_auto_rules: Vec::new(),
             default_file_output_mode: "File".to_string(),
             detect_text_file_paths: true,
+            preserve_rich_text: true,
+            default_rich_output_mode: "Rich".to_string(),
+            rich_text_max_item_mb: 4,
+            rich_text_max_items: 500,
             multi_copy_separator: "\n".to_string(),
             external_batch_mode: "Queue".to_string(),
             queue_paste_reverse: false,
@@ -363,6 +720,12 @@ impl Default for AppSettings {
             enable_sound_effects: false,
             scratchpad_content: String::new(),
             lan_fixed_token: String::new(),
+            search_toolbar_buttons: default_search_toolbar_buttons(),
+            visible_categories: default_visible_categories(),
+            minimal_rail_categories: default_minimal_rail_categories(),
+            category_custom_labels: BTreeMap::new(),
+            custom_categories: Vec::new(),
+            link_clipboard_and_snippets_search: true,
             custom_actions: vec![
                 CustomActionItem {
                     id: "screenclip".to_string(),
@@ -396,6 +759,22 @@ impl Default for AppSettings {
 impl AppSettings {
     pub fn effective_default_file_output_mode(&self) -> FileOutputMode {
         FileOutputMode::from_str_lossy(&self.default_file_output_mode)
+    }
+
+    pub fn effective_default_rich_output_mode(&self) -> RichOutputMode {
+        RichOutputMode::from_str_lossy(&self.default_rich_output_mode)
+    }
+
+    pub fn effective_rich_text_max_bytes(&self) -> usize {
+        (self.rich_text_max_item_mb.clamp(1, 16) as usize) * 1024 * 1024
+    }
+
+    pub fn effective_rich_text_max_items(&self) -> i32 {
+        if self.rich_text_max_items <= 0 {
+            0
+        } else {
+            self.rich_text_max_items.clamp(50, 10_000)
+        }
     }
 
     pub fn external_batch_auto_queue(&self) -> bool {
@@ -561,6 +940,28 @@ impl AppSettings {
         }
     }
 
+    /// Returns the normalized source-app display mode for regular (Sidebar / Centered / Cursor)
+    /// cards: `"Text"` (bottom metadata text, default) or `"Icon"` (right-side app icon).
+    pub fn effective_card_source_display_mode(&self) -> &'static str {
+        if self.card_source_display_mode.trim().eq_ignore_ascii_case("Icon") {
+            "Icon"
+        } else {
+            "Text"
+        }
+    }
+
+    pub fn is_card_source_icon_mode(&self) -> bool {
+        self.effective_card_source_display_mode() == "Icon"
+    }
+
+    pub fn set_card_source_display_mode(&mut self, mode: &str) {
+        self.card_source_display_mode = if mode.trim().eq_ignore_ascii_case("Icon") {
+            "Icon".to_string()
+        } else {
+            "Text".to_string()
+        };
+    }
+
     pub fn reset_window_sizes(&mut self) {
         self.sidebar_width_dip = 360;
         self.centered_width_dip = 860;
@@ -569,6 +970,201 @@ impl AppSettings {
         self.cursor_compact_height_dip = 560;
         self.cursor_wide_width_dip = 780;
         self.cursor_wide_height_dip = 500;
+    }
+
+    pub fn has_search_toolbar_button(&self, id: &str) -> bool {
+        self.search_toolbar_buttons.iter().any(|s| s == id)
+    }
+
+    pub fn toggle_search_toolbar_button(&mut self, id: &str) {
+        if !ALL_SEARCH_TOOLBAR_BUTTONS.contains(&id) {
+            return;
+        }
+        if let Some(pos) = self.search_toolbar_buttons.iter().position(|s| s == id) {
+            self.search_toolbar_buttons.remove(pos);
+        } else {
+            self.search_toolbar_buttons.push(id.to_string());
+        }
+    }
+
+    pub fn move_search_toolbar_button(&mut self, id: &str, delta: isize) -> bool {
+        let Some(pos) = self.search_toolbar_buttons.iter().position(|s| s == id) else {
+            return false;
+        };
+        let target = pos as isize + delta;
+        if target < 0 || target as usize >= self.search_toolbar_buttons.len() {
+            return false;
+        }
+        self.search_toolbar_buttons.swap(pos, target as usize);
+        true
+    }
+
+    pub fn reset_search_toolbar_buttons(&mut self) {
+        self.search_toolbar_buttons = default_search_toolbar_buttons();
+    }
+
+    pub fn is_category_visible(&self, id: &str) -> bool {
+        id == "all" || self.visible_categories.iter().any(|s| s == id)
+    }
+
+    pub fn is_valid_category_id(&self, id: &str) -> bool {
+        if ALL_CUSTOMIZABLE_CATEGORIES.contains(&id) {
+            return true;
+        }
+        if let Some(cid) = id.strip_prefix(CUSTOM_CATEGORY_PREFIX) {
+            return self.custom_categories.iter().any(|c| c.id == cid);
+        }
+        false
+    }
+
+    pub fn toggle_visible_category(&mut self, id: &str) {
+        if !self.is_valid_category_id(id) {
+            return;
+        }
+        if let Some(pos) = self.visible_categories.iter().position(|s| s == id) {
+            self.visible_categories.remove(pos);
+        } else {
+            self.visible_categories.push(id.to_string());
+        }
+    }
+
+    pub fn move_visible_category(&mut self, id: &str, delta: isize) -> bool {
+        let Some(pos) = self.visible_categories.iter().position(|s| s == id) else {
+            return false;
+        };
+        let target = pos as isize + delta;
+        if target < 0 || target as usize >= self.visible_categories.len() {
+            return false;
+        }
+        self.visible_categories.swap(pos, target as usize);
+        true
+    }
+
+    pub fn reset_visible_categories(&mut self) {
+        self.visible_categories = default_visible_categories();
+        self.minimal_rail_categories = default_minimal_rail_categories();
+        self.category_custom_labels.clear();
+        for cc in &self.custom_categories {
+            let key = cc.category_key();
+            if !self.visible_categories.contains(&key) {
+                self.visible_categories.push(key);
+            }
+        }
+    }
+
+    pub fn is_minimal_rail_category(&self, id: &str) -> bool {
+        self.minimal_rail_categories.iter().any(|s| s == id)
+    }
+
+    pub fn toggle_minimal_rail_category(&mut self, id: &str) {
+        if !self.is_valid_category_id(id) {
+            return;
+        }
+        if let Some(pos) = self.minimal_rail_categories.iter().position(|s| s == id) {
+            self.minimal_rail_categories.remove(pos);
+        } else {
+            self.minimal_rail_categories.push(id.to_string());
+        }
+    }
+
+    /// Returns valid categories pinned to Minimal Mode's left icon rail, following the user's
+    /// `visible_categories` order first so reordering categories naturally reorders the rail too.
+    pub fn effective_minimal_rail_categories(&self) -> Vec<String> {
+        let mut out = Vec::with_capacity(self.minimal_rail_categories.len());
+        for cat in &self.visible_categories {
+            if self.minimal_rail_categories.iter().any(|m| m == cat)
+                && self.is_valid_category_id(cat)
+                && !out.iter().any(|x: &String| x == cat)
+            {
+                out.push(cat.clone());
+            }
+        }
+        for cat in &self.minimal_rail_categories {
+            if self.is_valid_category_id(cat) && !out.iter().any(|x: &String| x == cat) {
+                out.push(cat.clone());
+            }
+        }
+        out
+    }
+
+    pub fn set_builtin_category_label(&mut self, id: &str, custom_name: &str) {
+        if !ALL_RENAMABLE_BUILTIN_CATEGORIES.contains(&id) {
+            return;
+        }
+        let cleaned: String = custom_name.trim().chars().take(24).collect();
+        if cleaned.is_empty() {
+            self.category_custom_labels.remove(id);
+        } else {
+            self.category_custom_labels.insert(id.to_string(), cleaned);
+        }
+    }
+
+    pub fn find_custom_category(&self, cat_key: &str) -> Option<&CustomCategoryDef> {
+        let cid = cat_key.strip_prefix(CUSTOM_CATEGORY_PREFIX)?;
+        self.custom_categories.iter().find(|c| c.id == cid)
+    }
+
+    pub fn upsert_custom_category(&mut self, mut def: CustomCategoryDef) -> Option<String> {
+        let name: String = def.name.trim().chars().take(24).collect();
+        if name.is_empty() {
+            return None;
+        }
+        def.name = name;
+        def.base_type = def.normalized_base_type().to_string();
+        def.match_keywords = def.match_keywords.trim().to_string();
+        def.match_apps = def.match_apps.trim().to_string();
+        def.match_tag = def.match_tag.trim().to_string();
+
+        def.id = def.id.trim().to_string();
+        if def.id.is_empty() {
+            let short = &Uuid::new_v4().simple().to_string()[..8];
+            def.id = format!("c_{short}");
+        }
+        let key = def.category_key();
+        if let Some(existing) = self.custom_categories.iter_mut().find(|c| c.id == def.id) {
+            *existing = def;
+        } else {
+            self.custom_categories.push(def);
+            if !self.visible_categories.contains(&key) {
+                self.visible_categories.push(key.clone());
+            }
+        }
+        Some(key)
+    }
+
+    pub fn delete_custom_category(&mut self, id: &str) -> bool {
+        let cid = id.strip_prefix(CUSTOM_CATEGORY_PREFIX).unwrap_or(id);
+        let before = self.custom_categories.len();
+        self.custom_categories.retain(|c| c.id != cid);
+        let key = format!("{CUSTOM_CATEGORY_PREFIX}{cid}");
+        self.visible_categories.retain(|v| v != &key);
+        self.minimal_rail_categories.retain(|v| v != &key);
+        self.custom_categories.len() != before
+    }
+
+    /// Resolves the localized display label for any category ID (built-in with optional user rename,
+    /// or a user-created `"custom:<id>"` category button).
+    pub fn resolve_category_label(&self, lang: &str, id: &str) -> Option<String> {
+        if let Some(cc) = self.find_custom_category(id) {
+            return Some(cc.name.clone());
+        }
+        if let Some(custom) = self.category_custom_labels.get(id) {
+            let trimmed = custom.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+        let key = match id {
+            "all" => "SidebarFilterAll",
+            "text" => "SidebarFilterText",
+            "link" => "SidebarFilterLink",
+            "image" => "SidebarFilterImage",
+            "file" => "SidebarFilterFile",
+            "code" => "SidebarFilterCode",
+            "pinned" => "SidebarFilterPinned",
+            _ => return None,
+        };
+        Some(crate::i18n::tr(lang, key).to_string())
     }
 
     /// Clamps numeric/enum/string settings into safe, valid bounds after load or backup import.
@@ -614,6 +1210,9 @@ impl AppSettings {
             }
         }
         self.sensitive_burn_after_mins = self.sensitive_burn_after_mins.clamp(0, 1440);
+        self.default_rich_output_mode = self.effective_default_rich_output_mode().as_str().to_string();
+        self.rich_text_max_item_mb = self.rich_text_max_item_mb.clamp(1, 16);
+        self.rich_text_max_items = self.effective_rich_text_max_items();
         self.lan_fixed_token = crate::lan_sync::validate_lan_fixed_token(&self.lan_fixed_token)
             .ok()
             .flatten()
@@ -621,6 +1220,7 @@ impl AppSettings {
         let norm_density = self.effective_card_density();
         self.card_density = norm_density.to_string();
         self.compact_list_mode = norm_density == "SingleLine";
+        self.card_source_display_mode = self.effective_card_source_display_mode().to_string();
         let pref = self.text_expander_prefix.trim();
         if pref.is_empty() || pref.len() > 8 || !pref.is_ascii() {
             self.text_expander_prefix = ";;".to_string();
@@ -633,6 +1233,94 @@ impl AppSettings {
                 rule.id = Uuid::new_v4().simple().to_string();
             }
         }
+        // Sanitize custom categories & custom built-in labels
+        let mut clean_custom_cats: Vec<CustomCategoryDef> =
+            Vec::with_capacity(self.custom_categories.len());
+        for mut cc in std::mem::take(&mut self.custom_categories) {
+            cc.name = cc.name.trim().chars().take(24).collect();
+            if cc.name.is_empty() {
+                continue;
+            }
+            cc.id = cc.id.trim().to_string();
+            if cc.id.is_empty() {
+                let short = &Uuid::new_v4().simple().to_string()[..8];
+                cc.id = format!("c_{short}");
+            }
+            cc.base_type = cc.normalized_base_type().to_string();
+            cc.match_keywords = cc.match_keywords.trim().to_string();
+            cc.match_apps = cc.match_apps.trim().to_string();
+            cc.match_tag = cc.match_tag.trim().to_string();
+            if !clean_custom_cats.iter().any(|x| x.id == cc.id) {
+                clean_custom_cats.push(cc);
+            }
+        }
+        self.custom_categories = clean_custom_cats;
+
+        let mut clean_labels = BTreeMap::new();
+        for (k, v) in std::mem::take(&mut self.category_custom_labels) {
+            let kn = k.trim().to_ascii_lowercase();
+            if ALL_RENAMABLE_BUILTIN_CATEGORIES.contains(&kn.as_str()) {
+                let trimmed: String = v.trim().chars().take(24).collect();
+                if !trimmed.is_empty() {
+                    clean_labels.insert(kn, trimmed);
+                }
+            }
+        }
+        self.category_custom_labels = clean_labels;
+
+        // Sanitize custom search-bar buttons & category pills (filter invalid IDs & dedup preserving order)
+        let mut clean_btns = Vec::with_capacity(self.search_toolbar_buttons.len());
+        for raw in &self.search_toolbar_buttons {
+            let norm = raw.trim().to_ascii_lowercase();
+            if let Some(&canon) = ALL_SEARCH_TOOLBAR_BUTTONS.iter().find(|&&c| c == norm) {
+                if !clean_btns.iter().any(|x: &String| x == canon) {
+                    clean_btns.push(canon.to_string());
+                }
+            }
+        }
+        self.search_toolbar_buttons = clean_btns;
+
+        let mut clean_cats = Vec::with_capacity(self.visible_categories.len());
+        for raw in &self.visible_categories {
+            let trimmed = raw.trim();
+            if let Some(cid) = trimmed.strip_prefix(CUSTOM_CATEGORY_PREFIX) {
+                if self.custom_categories.iter().any(|c| c.id == cid) {
+                    let key = format!("{CUSTOM_CATEGORY_PREFIX}{cid}");
+                    if !clean_cats.iter().any(|x: &String| x == &key) {
+                        clean_cats.push(key);
+                    }
+                }
+            } else {
+                let norm = trimmed.to_ascii_lowercase();
+                if let Some(&canon) = ALL_CUSTOMIZABLE_CATEGORIES.iter().find(|&&c| c == norm) {
+                    if !clean_cats.iter().any(|x: &String| x == canon) {
+                        clean_cats.push(canon.to_string());
+                    }
+                }
+            }
+        }
+        self.visible_categories = clean_cats;
+
+        let mut clean_min_cats = Vec::with_capacity(self.minimal_rail_categories.len());
+        for raw in &self.minimal_rail_categories {
+            let trimmed = raw.trim();
+            if let Some(cid) = trimmed.strip_prefix(CUSTOM_CATEGORY_PREFIX) {
+                if self.custom_categories.iter().any(|c| c.id == cid) {
+                    let key = format!("{CUSTOM_CATEGORY_PREFIX}{cid}");
+                    if !clean_min_cats.iter().any(|x: &String| x == &key) {
+                        clean_min_cats.push(key);
+                    }
+                }
+            } else {
+                let norm = trimmed.to_ascii_lowercase();
+                if let Some(&canon) = ALL_CUSTOMIZABLE_CATEGORIES.iter().find(|&&c| c == norm) {
+                    if !clean_min_cats.iter().any(|x: &String| x == canon) {
+                        clean_min_cats.push(canon.to_string());
+                    }
+                }
+            }
+        }
+        self.minimal_rail_categories = clean_min_cats;
     }
 }
 
@@ -683,6 +1371,12 @@ pub struct ClipboardItem {
     pub ocr_text: String,
     #[serde(default)]
     pub expires_at: String,
+    #[serde(default)]
+    pub rich_format_mask: u32,
+    #[serde(default)]
+    pub rich_total_bytes: i64,
+    #[serde(skip)]
+    pub pending_rich_formats: Vec<RichFormatPayload>,
     #[serde(skip)]
     pub full_image_path: String,
     #[serde(skip)]
@@ -707,6 +1401,9 @@ impl Default for ClipboardItem {
             custom_tag: String::new(),
             ocr_text: String::new(),
             expires_at: String::new(),
+            rich_format_mask: 0,
+            rich_total_bytes: 0,
+            pending_rich_formats: Vec::new(),
             full_image_path: String::new(),
             is_ocr_keyword_matched: false,
             content_truncated: false,
@@ -744,6 +1441,42 @@ impl ClipboardItem {
 
     pub fn is_file(&self) -> bool {
         self.item_type.eq_ignore_ascii_case("File")
+    }
+
+    pub fn has_rich_formats(&self) -> bool {
+        !self.is_image() && !self.is_file() && self.rich_format_mask != 0
+    }
+
+    pub fn has_rich_html(&self) -> bool {
+        (self.rich_format_mask & RICH_FMT_HTML) != 0
+    }
+
+    pub fn has_rich_rtf(&self) -> bool {
+        (self.rich_format_mask & RICH_FMT_RTF) != 0
+    }
+
+    pub fn rich_format_badge(&self) -> Option<&'static str> {
+        if !self.has_rich_formats() {
+            return None;
+        }
+        match (self.has_rich_html(), self.has_rich_rtf()) {
+            (true, true) => Some("HTML+RTF"),
+            (true, false) => Some("HTML"),
+            (false, true) => Some("RTF"),
+            (false, false) => None,
+        }
+    }
+
+    /// True if this card is a single-line URL link (either stored with `ItemType = "Link"`
+    /// or legacy `ItemType = "Text"` whose body matches `extract_single_line_url`).
+    pub fn is_link(&self) -> bool {
+        if self.item_type.eq_ignore_ascii_case("Link") {
+            return true;
+        }
+        !self.is_image()
+            && !self.is_file()
+            && !self.is_code()
+            && crate::card_meta::extract_single_line_url(&self.content).is_some()
     }
 
     pub fn has_custom_tag(&self) -> bool {
@@ -1028,10 +1761,8 @@ impl SnippetItem {
             "Image"
         } else if self.is_file() {
             "File"
-        } else if crate::card_meta::detect_is_code(&self.content) {
-            "Code"
         } else {
-            "Text"
+            crate::card_meta::classify_text_item_type(&self.content)
         };
         ClipboardItem {
             id: -self.id.abs().max(1),
@@ -1051,6 +1782,9 @@ impl SnippetItem {
             custom_tag: self.folder.clone(),
             ocr_text: String::new(),
             expires_at: String::new(),
+            rich_format_mask: 0,
+            rich_total_bytes: 0,
+            pending_rich_formats: Vec::new(),
             full_image_path: self.full_image_path.clone(),
             is_ocr_keyword_matched: false,
             content_truncated: false,
@@ -1202,5 +1936,106 @@ mod tests {
             s.max_history_count, 0,
             "negative max_history_count must normalize to 0 (unlimited), never clamp to 50!"
         );
+    }
+
+    #[test]
+    fn test_custom_categories_rename_matching_and_expanded_toolbar_buttons() {
+        let mut s = AppSettings::default();
+        // Default keeps original 4 buttons; all 14 options can be toggled & sanitized cleanly
+        assert_eq!(s.search_toolbar_buttons.len(), 4);
+        assert_eq!(ALL_SEARCH_TOOLBAR_BUTTONS.len(), 14);
+        for extra in [
+            "pause_monitor",
+            "rich_mode",
+            "auto_mask",
+            "source_display",
+            "clear_clipboard",
+        ] {
+            s.toggle_search_toolbar_button(extra);
+            assert!(s.has_search_toolbar_button(extra));
+        }
+
+        // Built-in category rename & restore
+        s.set_builtin_category_label("text", "笔记");
+        s.set_builtin_category_label("all", "主页");
+        assert_eq!(s.resolve_category_label("zh-CN", "text").as_deref(), Some("笔记"));
+        assert_eq!(s.resolve_category_label("zh-CN", "all").as_deref(), Some("主页"));
+
+        // Add custom category with app + keyword filter
+        let wechat_key = s
+            .upsert_custom_category(CustomCategoryDef {
+                id: String::new(),
+                name: "微信".to_string(),
+                base_type: "all".to_string(),
+                match_keywords: String::new(),
+                match_apps: "WeChat,微信".to_string(),
+                match_tag: String::new(),
+            })
+            .expect("custom category created");
+        assert!(s.is_category_visible(&wechat_key));
+        assert_eq!(s.resolve_category_label("zh-CN", &wechat_key).as_deref(), Some("微信"));
+
+        // Zero-config smart-match custom category (only name set)
+        let invoice_key = s
+            .upsert_custom_category(CustomCategoryDef {
+                id: String::new(),
+                name: "发票".to_string(),
+                ..Default::default()
+            })
+            .expect("smart custom category created");
+        let wechat_def = s.find_custom_category(&wechat_key).unwrap().clone();
+        let invoice_def = s.find_custom_category(&invoice_key).unwrap().clone();
+        assert_eq!(wechat_def.rail_glyph(), "微");
+
+        let it_wx = ClipboardItem {
+            item_type: "Text".to_string(),
+            content: "今晚 8 点开会".to_string(),
+            source_app: "WeChat".to_string(),
+            source_process: "WeChat.exe".to_string(),
+            ..Default::default()
+        };
+        let it_inv = ClipboardItem {
+            item_type: "Text".to_string(),
+            content: "电子发票抬头：示例科技有限公司".to_string(),
+            source_app: "Microsoft Edge".to_string(),
+            source_process: "msedge.exe".to_string(),
+            ..Default::default()
+        };
+        assert!(wechat_def.matches_item(&it_wx));
+        assert!(!wechat_def.matches_item(&it_inv));
+        assert!(invoice_def.matches_item(&it_inv));
+        assert!(!invoice_def.matches_item(&it_wx));
+
+        // Sanitize keeps valid custom category keys & strips dangling ones
+        s.visible_categories.push("custom:dangling_id".to_string());
+        s.minimal_rail_categories.push(wechat_key.clone());
+        s.minimal_rail_categories.push("custom:dangling_id".to_string());
+        s.sanitize();
+        assert!(s.visible_categories.contains(&wechat_key));
+        assert!(!s.visible_categories.iter().any(|k| k == "custom:dangling_id"));
+        assert!(s.minimal_rail_categories.contains(&wechat_key));
+        assert!(!s.minimal_rail_categories.iter().any(|k| k == "custom:dangling_id"));
+
+        // Minimal rail defaults strictly to ["image", "file"] and toggles independently from visible_categories
+        let mut def_s = AppSettings::default();
+        assert_eq!(def_s.minimal_rail_categories, vec!["image", "file"]);
+        def_s.toggle_minimal_rail_category("link");
+        assert!(def_s.is_minimal_rail_category("link"));
+        assert_eq!(
+            def_s.effective_minimal_rail_categories(),
+            vec!["link", "image", "file"],
+            "effective minimal rail order should respect visible_categories order"
+        );
+        def_s.toggle_minimal_rail_category("image");
+        assert!(!def_s.is_minimal_rail_category("image"));
+        assert!(def_s.is_category_visible("image"));
+        def_s.reset_visible_categories();
+        assert_eq!(def_s.minimal_rail_categories, vec!["image", "file"]);
+
+        // Delete removes definition, visible_categories entry AND minimal_rail_categories entry
+        assert!(s.delete_custom_category(&wechat_key));
+        assert!(s.find_custom_category(&wechat_key).is_none());
+        assert!(!s.is_category_visible(&wechat_key));
+        assert!(!s.is_minimal_rail_category(&wechat_key));
     }
 }
