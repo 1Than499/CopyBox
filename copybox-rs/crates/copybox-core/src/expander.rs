@@ -209,17 +209,67 @@ impl TextExpanderBuffer {
     }
 }
 
-/// Strips optional leading `/` or duplicate configured trigger prefix (e.g. user wrote `;;daily`
-/// or `/daily` in the alias box while prefix is `;;`).
+/// Normalizes a user-configured Text Expander trigger prefix (1..=6 visible ASCII chars).
+/// Gracefully converts common Chinese full-width punctuation (`；`->`;`, `：`->`:`, `、`->`,`,
+/// `，`->`,`, `。`->`.`, `／`->`/`, `＠`->`@`, `＃`->`#`) so users typing with Chinese IME
+/// can still customize the prefix effortlessly. Returns `None` if empty or invalid.
+pub fn normalize_expander_prefix(raw: &str) -> Option<String> {
+    let mut out = String::with_capacity(raw.len().min(8));
+    for ch in raw.trim().chars() {
+        let mapped = match ch {
+            '；' => ';',
+            '：' => ':',
+            '、' | '，' => ',',
+            '。' => '.',
+            '／' => '/',
+            '＠' => '@',
+            '＃' => '#',
+            '！' => '!',
+            '－' => '-',
+            '＿' => '_',
+            c if c.is_ascii_graphic() => c,
+            _ => return None,
+        };
+        out.push(mapped);
+    }
+    if out.is_empty() || out.len() > 6 {
+        return None;
+    }
+    Some(out)
+}
+
+/// Returns true if a normalized trigger alias can be typed via `WH_KEYBOARD_LL` (non-empty,
+/// printable ASCII with no whitespace).
+pub fn is_valid_expander_alias(alias: &str) -> bool {
+    !alias.is_empty() && alias.chars().all(|c| c.is_ascii_graphic())
+}
+
+/// Strips optional leading `/`, accidental full-width Chinese semicolons/colons (`；`/`：`),
+/// or duplicate configured trigger prefix (e.g. user wrote `;;daily`, `；；daily`, or `/daily`
+/// in the alias box while prefix is `;;`).
 pub fn normalize_alias<'a>(raw_alias: &'a str, prefix: &str) -> &'a str {
     let mut a = raw_alias.trim();
     let pref = prefix.trim();
-    if !pref.is_empty() && a.len() >= pref.len() && a.is_char_boundary(pref.len()) {
-        if a[..pref.len()].eq_ignore_ascii_case(pref) {
-            a = &a[pref.len()..];
+    loop {
+        let next = if !pref.is_empty()
+            && a.len() >= pref.len()
+            && a.is_char_boundary(pref.len())
+            && a[..pref.len()].eq_ignore_ascii_case(pref)
+        {
+            Some(&a[pref.len()..])
+        } else {
+            a.strip_prefix('/')
+                .or_else(|| a.strip_prefix('；'))
+                .or_else(|| a.strip_prefix('：'))
+                .or_else(|| a.strip_prefix('、'))
+        };
+        if let Some(rest) = next {
+            a = rest.trim();
+        } else {
+            break;
         }
     }
-    a.trim_start_matches('/').trim()
+    a
 }
 
 /// Safe, side-effect-free US/ASCII virtual-key decoder for `WH_KEYBOARD_LL` (never calls `ToUnicode`).
@@ -267,6 +317,7 @@ pub fn vk_to_expander_key(vk: u32, shift: bool) -> ExpanderKey {
         0xDC => ExpanderKey::Char(if shift { '|' } else { '\\' }), // VK_OEM_5
         0xDD => ExpanderKey::Char(if shift { '}' } else { ']' }), // VK_OEM_6
         0xDE => ExpanderKey::Char(if shift { '"' } else { '\'' }), // VK_OEM_7
+        0xE2 => ExpanderKey::Char(if shift { '|' } else { '\\' }), // VK_OEM_102 (ISO backslash)
         // Navigation, Enter, Tab, Escape, Delete, IME VK_PROCESSKEY (0xE5), and any other key -> Reset!
         _ => ExpanderKey::Reset,
     }

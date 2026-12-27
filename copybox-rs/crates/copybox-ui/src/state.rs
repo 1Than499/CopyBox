@@ -11,13 +11,15 @@ use copybox_core::database::{DatabaseService, DeletedCardBackup, StorageUsageSta
 use copybox_core::hotkeys::HotkeyAction;
 use copybox_core::lan_sync::LanSyncServer;
 use copybox_core::models::{
-    ClipboardItem, CustomTagItem, DbStats, DoubleTapWakeMode, FileOutputMode, RichOutputMode,
+    ClipboardItem, CustomTagItem, DbStats, DoubleTapWakeMode, FileOutputMode, MouseWakeMode,
+    RichOutputMode,
     SnippetItem, UiScaleMode,
 };
 use copybox_core::qrcode::QrMatrix;
 use copybox_core::queue::PasteQueueState;
 use copybox_core::sensitive::{inspect_if_sensitive, SensitiveInspection};
 use copybox_core::settings::SettingsManager;
+use copybox_core::updater::UpdateReleaseInfo;
 use copybox_win::clipboard::ClipboardGuard;
 use copybox_win::media::MediaInfo;
 use copybox_win::sys_ctrl::{diagnose_startup_status, StartupDiagnostics};
@@ -52,6 +54,7 @@ pub enum ActiveOverlay {
     ManageToolbarButtons,
     ManageCategories,
     EditCategory,
+    UpdateAvailable,
     CenteredSettings,
     CenteredHotkeys,
 }
@@ -81,6 +84,7 @@ pub enum FocusedField {
     SettingsSearch,
     Scratchpad,
     Blacklist,
+    ExpanderPrefix,
     AddTagName,
     AddTagIcon,
     AddTagTemplate,
@@ -113,6 +117,7 @@ pub enum ScrollbarTarget {
     Hotkeys,
     EditCardBody,
     ManageModal,
+    UpdateModal,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -279,6 +284,8 @@ pub enum UiAction {
     SetDoubleTapWakeMode(DoubleTapWakeMode),
     SetDoubleTapIntervalMs(i32),
     ToggleVvAutoEraseChar,
+    SetMouseWakeMode(MouseWakeMode),
+    SetMouseWakeHoldMs(i32),
     OpenHotkeysView,
     CloseHotkeysView,
     StartRecordHotkey(HotkeyAction),
@@ -297,6 +304,7 @@ pub enum UiAction {
     ToggleHidePinnedInList,
     ToggleTextExpander,
     SetTextExpanderPrefix(&'static str),
+    CycleTextExpanderPrefix,
     ToggleAutoCleanUrl,
     ToggleAutoMergePdf,
     ToggleAutoTagApp,
@@ -322,6 +330,7 @@ pub enum UiAction {
     SetResizeScalesUi(bool),
     SetBackdrop(&'static str),
     ToggleSoundEffects,
+    ToggleCopyCaptureSound,
     ToggleFullscreenDnd,
     ToggleManualDnd,
     ToggleAutoMask,
@@ -329,6 +338,7 @@ pub enum UiAction {
     ToggleDeduplicate,
     SetMaxHistory(i32),
     SetCloseAction(&'static str),
+    SetTrayIconMode(&'static str),
     ToggleShowTrayIcon,
     ToggleSingleClickPaste,
     SetDefaultFileOutputMode(&'static str),
@@ -383,6 +393,12 @@ pub enum UiAction {
     RestartAsAdmin,
     OpenGithubReleases,
     OpenGithubRepo,
+    ToggleAutoCheckUpdates,
+    CheckForUpdatesManual,
+    OpenUpdateOverlay,
+    DismissUpdateBanner,
+    SkipAvailableUpdate,
+    OpenUpdateDownloadUrl,
     ExitApp,
 
     // Undo Toast
@@ -629,6 +645,10 @@ pub struct AppState {
     pub minimal_row_offsets: Vec<f32>,
     pub minimal_row_measured: Vec<bool>,
     pub minimal_total_h: f32,
+    pub minimal_grid_cols: usize,
+    pub minimal_grid_row_heights: Vec<f32>,
+    pub minimal_grid_row_offsets: Vec<f32>,
+    pub minimal_grid_total_h: f32,
     pub minimal_search_open: bool,
     pub app_icon_local_cache: HashMap<String, (Option<Arc<str>>, Instant)>,
     pub wide_layout_ver: u64,
@@ -676,6 +696,7 @@ pub struct AppState {
     pub scratchpad_input: TextFieldState,
     pub scratchpad_expanded: bool,
     pub blacklist_input: TextFieldState,
+    pub expander_prefix_input: TextFieldState,
 
     // Add Tag modal fields
     pub add_tag_name: TextFieldState,
@@ -762,6 +783,11 @@ pub struct AppState {
     // Scroll offsets
     pub manage_modal_scroll_y: f32,
     pub manage_modal_max_scroll: f32,
+    pub update_modal_scroll_y: f32,
+    pub update_modal_max_scroll: f32,
+    pub update_modal_body_h: f32,
+    pub update_modal_line_heights: Vec<f32>,
+    pub update_modal_cache_key: (String, u32, u32),
     pub list_scroll_y: f32,
     pub list_max_scroll: f32,
     pub settings_scroll_y: f32,
@@ -807,6 +833,11 @@ pub struct AppState {
     pub lan_status: String,
     pub lan_token_input: TextFieldState,
 
+    // Software update checker
+    pub available_update: Option<UpdateReleaseInfo>,
+    pub update_checking: bool,
+    pub update_banner_dismissed: bool,
+
     // OCR backfill
     pub ocr_backfill_progress: Option<(usize, usize)>,
     pub ocr_backfill_cancel: Arc<AtomicBool>,
@@ -846,6 +877,14 @@ impl AppState {
         let scratch = settings_mgr.settings.scratchpad_content.clone();
         let scratch_expanded = !scratch.is_empty();
         let blacklist = settings_mgr.settings.custom_privacy_blacklist.clone();
+        let expander_prefix = {
+            let p = settings_mgr.settings.text_expander_prefix.trim();
+            if p.is_empty() {
+                ";;".to_string()
+            } else {
+                p.to_string()
+            }
+        };
         let q_rev = settings_mgr.settings.queue_paste_reverse;
         let q_loop = settings_mgr.settings.queue_loop_mode;
         let init_last_density = if settings_mgr.settings.is_compact_card_density() {
@@ -880,6 +919,10 @@ impl AppState {
             minimal_row_offsets: Vec::new(),
             minimal_row_measured: Vec::new(),
             minimal_total_h: 10.0,
+            minimal_grid_cols: 1,
+            minimal_grid_row_heights: Vec::new(),
+            minimal_grid_row_offsets: Vec::new(),
+            minimal_grid_total_h: 10.0,
             minimal_search_open: false,
             app_icon_local_cache: HashMap::new(),
             wide_layout_ver: 0,
@@ -922,6 +965,7 @@ impl AppState {
             scratchpad_input: TextFieldState::new(scratch),
             scratchpad_expanded: scratch_expanded,
             blacklist_input: TextFieldState::new(blacklist),
+            expander_prefix_input: TextFieldState::new(expander_prefix),
             add_tag_name: TextFieldState::new(""),
             add_tag_icon: TextFieldState::new("#"),
             add_tag_template: TextFieldState::new(""),
@@ -986,6 +1030,11 @@ impl AppState {
             edit_cat_tag: TextFieldState::new(""),
             manage_modal_scroll_y: 0.0,
             manage_modal_max_scroll: 0.0,
+            update_modal_scroll_y: 0.0,
+            update_modal_max_scroll: 0.0,
+            update_modal_body_h: 180.0,
+            update_modal_line_heights: Vec::new(),
+            update_modal_cache_key: (String::new(), 0, 0),
             list_scroll_y: 0.0,
             list_max_scroll: 0.0,
             settings_scroll_y: 0.0,
@@ -1022,6 +1071,9 @@ impl AppState {
             lan_qr: None,
             lan_status: String::new(),
             lan_token_input: TextFieldState::new(""),
+            available_update: None,
+            update_checking: false,
+            update_banner_dismissed: false,
             ocr_backfill_progress: None,
             ocr_backfill_cancel: Arc::new(AtomicBool::new(false)),
             target_hwnd: HWND::default(),
@@ -1203,6 +1255,11 @@ impl AppState {
         self.minimal_row_offsets.shrink_to_fit();
         self.minimal_row_measured.clear();
         self.minimal_row_measured.shrink_to_fit();
+        self.minimal_grid_row_heights.clear();
+        self.minimal_grid_row_heights.shrink_to_fit();
+        self.minimal_grid_row_offsets.clear();
+        self.minimal_grid_row_offsets.shrink_to_fit();
+        self.minimal_grid_cols = 1;
         self.minimal_layout_ver = 0;
     }
 
@@ -1275,21 +1332,10 @@ impl AppState {
     }
 
     /// Normalizes a user-typed snippet trigger alias by stripping whitespace, leading `/`,
-    /// or a accidentally duplicated expander prefix (e.g. `;;email` -> `email`).
+    /// accidental full-width Chinese punctuation (`；`/`：`), or a duplicated expander prefix.
     pub fn normalize_snippet_alias(&self, raw: &str) -> String {
         let prefix = self.effective_expander_prefix();
-        let mut s = raw.trim();
-        loop {
-            let next = s
-                .strip_prefix(prefix)
-                .or_else(|| s.strip_prefix('/'))
-                .map(str::trim);
-            match next {
-                Some(v) if v.len() < s.len() => s = v,
-                _ => break,
-            }
-        }
-        s.to_string()
+        copybox_core::expander::normalize_alias(raw, prefix).to_string()
     }
 
     /// Returns the display title of another snippet already claiming the same trigger alias
@@ -1367,6 +1413,7 @@ impl AppState {
     /// Invalidates Minimal Stream Mode row-height layout (e.g. when switching display modes).
     pub fn invalidate_minimal_layout(&mut self) {
         self.minimal_layout_ver = 0;
+        self.minimal_grid_cols = 0;
     }
 
     /// Marks ONLY the toggled card's cached row height dirty so clicking a sensitive eye button
@@ -1891,6 +1938,7 @@ impl AppState {
             FocusedField::SettingsSearch => Some(&self.settings_search_input),
             FocusedField::Scratchpad => Some(&self.scratchpad_input),
             FocusedField::Blacklist => Some(&self.blacklist_input),
+            FocusedField::ExpanderPrefix => Some(&self.expander_prefix_input),
             FocusedField::AddTagName => Some(&self.add_tag_name),
             FocusedField::AddTagIcon => Some(&self.add_tag_icon),
             FocusedField::AddTagTemplate => Some(&self.add_tag_template),
@@ -1923,6 +1971,7 @@ impl AppState {
             FocusedField::SettingsSearch => Some(&mut self.settings_search_input),
             FocusedField::Scratchpad => Some(&mut self.scratchpad_input),
             FocusedField::Blacklist => Some(&mut self.blacklist_input),
+            FocusedField::ExpanderPrefix => Some(&mut self.expander_prefix_input),
             FocusedField::AddTagName => Some(&mut self.add_tag_name),
             FocusedField::AddTagIcon => Some(&mut self.add_tag_icon),
             FocusedField::AddTagTemplate => Some(&mut self.add_tag_template),
@@ -2030,6 +2079,17 @@ impl AppState {
             .copied()
     }
 
+    pub fn should_show_update_banner(&self) -> bool {
+        if self.update_banner_dismissed {
+            return false;
+        }
+        let Some(ref info) = self.available_update else {
+            return false;
+        };
+        let ignored = self.settings_mgr.settings.ignored_update_version.trim();
+        ignored.is_empty() || !ignored.eq_ignore_ascii_case(&info.version)
+    }
+
     pub fn get_scroll_y(&self, target: ScrollbarTarget) -> f32 {
         match target {
             ScrollbarTarget::CardList => self.list_scroll_y,
@@ -2038,6 +2098,7 @@ impl AppState {
             ScrollbarTarget::Hotkeys => self.hotkeys_scroll_y,
             ScrollbarTarget::EditCardBody => self.edit_body_input.scroll_y,
             ScrollbarTarget::ManageModal => self.manage_modal_scroll_y,
+            ScrollbarTarget::UpdateModal => self.update_modal_scroll_y,
         }
     }
 
@@ -2060,6 +2121,9 @@ impl AppState {
             }
             ScrollbarTarget::ManageModal => {
                 self.manage_modal_scroll_y = val.clamp(0.0, self.manage_modal_max_scroll);
+            }
+            ScrollbarTarget::UpdateModal => {
+                self.update_modal_scroll_y = val.clamp(0.0, self.update_modal_max_scroll);
             }
         }
     }

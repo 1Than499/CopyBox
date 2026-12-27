@@ -181,6 +181,50 @@ pub fn draw_window_chrome(
     }
 }
 
+/// Top-docked Sidebar chrome: flush straight edge along screen top (`y=0`) + smooth bottom R-corners.
+pub fn draw_window_chrome_bottom_rounded(
+    c: &mut Canvas<'_>,
+    st: &AppState,
+    th: &ThemeRuntime,
+    bounds: RectF,
+    radius: f32,
+) {
+    let s = &st.settings_mgr.settings;
+    let is_custom = s.theme_mode.eq_ignore_ascii_case("Custom")
+        && !s.custom_background_image_path.trim().is_empty();
+    let op = normalize_window_opacity(s.window_opacity);
+
+    c.clear(Rgba::new(0, 0, 0, 0));
+
+    if is_custom {
+        c.push_clip(bounds);
+        let ext = RectF::new(bounds.x, bounds.y - radius, bounds.w, bounds.h + radius);
+        let drew_img = if radius > 0.5 {
+            c.draw_image_cover_rounded_alpha(
+                &s.custom_background_image_path,
+                ext,
+                radius,
+                1280,
+                op as f32,
+            )
+        } else {
+            c.draw_image_cover_alpha(&s.custom_background_image_path, bounds, 1280, op as f32)
+        };
+        c.pop_clip();
+        if !drew_img {
+            c.fill_bottom_rounded(bounds, radius, th.canvas_bg);
+        }
+        let ov_a = (s.background_overlay_opacity.clamp(0.15, 0.92) * op.powf(1.5) * 255.0)
+            .round()
+            .clamp(0.0, 255.0) as u8;
+        if ov_a > 0 {
+            c.fill_bottom_rounded(bounds, radius, Rgba::new(0x10, 0x10, 0x14, ov_a));
+        }
+    } else {
+        c.fill_bottom_rounded(bounds, radius, th.canvas_bg);
+    }
+}
+
 pub fn draw_icon_btn(
     c: &Canvas<'_>,
     st: &mut AppState,
@@ -3822,7 +3866,10 @@ pub fn draw_drop_hover_overlay(
     }
     let lang = st.lang();
     let tint = th.accent.with_alpha_override(28);
-    if radius > 0.5 {
+    if st.settings_mgr.settings.is_sidebar_top_dock() && radius > 0.5 {
+        c.fill_bottom_rounded(bounds, radius, tint);
+        c.stroke_bottom_rounded(bounds.inset(2.0), (radius - 2.0).max(2.0), 2.0, th.accent);
+    } else if radius > 0.5 {
         c.fill_rounded(bounds, radius, tint);
         c.stroke_rounded(bounds.inset(2.0), (radius - 2.0).max(2.0), 2.0, th.accent);
     } else {
@@ -4452,6 +4499,7 @@ pub fn tooltip_for_action(st: &AppState, action: &UiAction, zone_rect: RectF) ->
                 "TipToolDndOff"
             }
         }
+        UiAction::CycleTextExpanderPrefix => "TipCycleExpanderPrefix",
         UiAction::ToggleLinkClipboardSnippetsSearch => {
             if st
                 .settings_mgr
@@ -4626,10 +4674,117 @@ pub fn tooltip_for_action(st: &AppState, action: &UiAction, zone_rect: RectF) ->
         UiAction::ScrollToTop(_) => "TipScrollToTop",
         UiAction::OpenGithubReleases => "TipOpenGithubReleases",
         UiAction::OpenGithubRepo => "TipOpenGithubRepo",
+        UiAction::CheckForUpdatesManual => "TipCheckUpdates",
+        UiAction::OpenUpdateOverlay => "TipOpenUpdateSummary",
         UiAction::OverlayCancel if zone_rect.w <= 60.0 && zone_rect.h <= 60.0 => "TipCloseOverlay",
         _ => return None,
     };
     Some(tr(lang, key))
+}
+
+/// Renders a slim, non-intrusive new-version banner above the clipboard feed when a newer
+/// GitHub release has been detected. Clicking the banner or its pill opens the release summary modal.
+pub fn draw_update_available_banner(
+    c: &Canvas<'_>,
+    st: &mut AppState,
+    th: &ThemeRuntime,
+    rect: RectF,
+    hover_pt: Option<(f32, f32)>,
+) {
+    let Some(version) = st.available_update.as_ref().map(|u| u.version.clone()) else {
+        return;
+    };
+    let lang = st.lang().to_string();
+    let hovered = hover_pt.map(|(x, y)| rect.contains(x, y)).unwrap_or(false);
+    let bg_alpha = if th.spec.is_light {
+        if hovered { 36 } else { 24 }
+    } else if hovered {
+        56
+    } else {
+        38
+    };
+    let bg = th.accent.with_alpha_override(bg_alpha);
+    c.fill_rounded(rect, 7.0, bg);
+    c.stroke_rounded(
+        rect.inset(0.5),
+        7.0,
+        1.0,
+        th.accent.with_alpha_override(if hovered { 150 } else { 95 }),
+    );
+
+    let close_r = RectF::new(
+        rect.x + rect.w - 22.0,
+        rect.y + (rect.h - 18.0) * 0.5,
+        18.0,
+        18.0,
+    );
+    let btn_lbl = tr(&lang, "UpdateBannerBtn");
+    let show_btn = rect.w >= 230.0;
+    let btn_w = if show_btn {
+        (c.gfx.measure_text_width(btn_lbl, FontRole::Ui10) + 14.0).clamp(58.0, 96.0)
+    } else {
+        0.0
+    };
+    let btn_r = RectF::new(
+        close_r.x - 4.0 - btn_w,
+        rect.y + (rect.h - 20.0) * 0.5,
+        btn_w,
+        20.0,
+    );
+
+    // Whole left+middle area opens the release summary modal
+    let open_hit = RectF::new(rect.x, rect.y, (close_r.x - rect.x - 2.0).max(40.0), rect.h);
+    st.push_hit(open_hit, UiAction::OpenUpdateOverlay, true);
+
+    // Subtle accent indicator dot
+    let dot_cx = rect.x + 11.0;
+    let dot_cy = rect.y + rect.h * 0.5;
+    c.fill_circle(dot_cx, dot_cy, 3.2, th.accent);
+
+    let label = tr_fmt1(&lang, "UpdateBannerFmt", &version);
+    let text_right = if show_btn { btn_r.x - 6.0 } else { close_r.x - 4.0 };
+    c.draw_text(
+        &label,
+        RectF::new(rect.x + 19.0, rect.y, (text_right - rect.x - 19.0).max(40.0), rect.h),
+        FontRole::Ui105,
+        th.text_primary,
+        TextAlign::Left,
+        true,
+    );
+
+    if show_btn {
+        let bh = hover_pt.map(|(x, y)| btn_r.contains(x, y)).unwrap_or(false);
+        c.fill_rounded(
+            btn_r,
+            5.0,
+            if bh {
+                th.accent
+            } else {
+                th.accent.with_alpha_override(220)
+            },
+        );
+        c.draw_text(
+            btn_lbl,
+            btn_r,
+            FontRole::Ui10,
+            Rgba::new(255, 255, 255, 255),
+            TextAlign::Center,
+            true,
+        );
+    }
+
+    let ch = hover_pt.map(|(x, y)| close_r.contains(x, y)).unwrap_or(false);
+    draw_icon_btn(
+        c,
+        st,
+        th,
+        close_r,
+        IconKind::Close,
+        false,
+        false,
+        ch,
+        UiAction::DismissUpdateBanner,
+    );
 }
 
 /// Renders a crisp, edge-clamped hover tooltip for the top-most hovered icon/action button.

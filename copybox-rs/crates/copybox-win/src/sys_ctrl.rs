@@ -54,7 +54,7 @@ use windows::Win32::UI::Shell::{
     ShellExecuteExW, ShellExecuteW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW,
+    EnumWindows, GetClassNameW, GetWindow, GetWindowRect, GetWindowTextLengthW,
     GetWindowThreadProcessId, IsIconic, IsWindowVisible, SendMessageTimeoutW, GW_OWNER,
     GWL_EXSTYLE, HWND_BROADCAST, SMTO_ABORTIFHUNG, SW_HIDE, SW_SHOWNORMAL, WM_SETTINGCHANGE,
     WS_EX_TOOLWINDOW,
@@ -523,7 +523,7 @@ pub fn compat_flags_contain_runasadmin(flags: &str) -> bool {
 /// require UAC elevation (which causes Explorer to silently skip BOTH `Run` and `shell:startup`!).
 pub fn has_runasadmin_compat_flag(exe: &Path) -> bool {
     let raw = strip_verbatim_prefix(&exe.to_string_lossy()).to_string();
-    let subkey = w!(r"Software\Microsoft\Windows\CurrentVersion\AppCompatFlags\Layers");
+    let subkey = w!(r"Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers");
     for (root, wow64) in [
         (HKEY_CURRENT_USER, false),
         (HKEY_LOCAL_MACHINE, true),
@@ -856,6 +856,15 @@ fn startup_task_xml_file_path() -> PathBuf {
     let sys_root = std::env::var_os("SystemRoot")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    // Under WOW64 (32-bit process on 64-bit Windows), `System32\Tasks` redirects to
+    // `SysWOW64\Tasks`, missing 64-bit Task Scheduler XMLs. Check `Sysnative\Tasks` first!
+    #[cfg(target_pointer_width = "32")]
+    {
+        let sysnative = sys_root.join("Sysnative").join("Tasks").join(STARTUP_TASK_NAME);
+        if sysnative.exists() {
+            return sysnative;
+        }
+    }
     sys_root.join("System32").join("Tasks").join(STARTUP_TASK_NAME)
 }
 
@@ -1619,7 +1628,7 @@ fn try_activate_existing_window(raw: &str) -> bool {
         if GetWindow(hwnd, GW_OWNER).map(|o| !o.0.is_null()).unwrap_or(false) {
             return BOOL(1);
         }
-        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let ex = crate::window_fx::get_window_long_ptr(hwnd, GWL_EXSTYLE);
         if (ex & (WS_EX_TOOLWINDOW.0 as isize)) != 0 {
             return BOOL(1);
         }

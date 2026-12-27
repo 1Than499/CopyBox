@@ -1,6 +1,6 @@
-pub const APP_VERSION: &str = "5.2.1";
-/// User-facing festive display version shown in UI badges, Settings, and Tray header.
-pub const APP_DISPLAY_VERSION: &str = "5.2.🎄";
+pub const APP_VERSION: &str = "5.2.2";
+/// User-facing display version shown in UI badges, Settings, and Tray header.
+pub const APP_DISPLAY_VERSION: &str = "5.2.2";
 pub const GITHUB_REPO_URL: &str = "https://github.com/1Than499/CopyBox";
 pub const GITHUB_RELEASES_URL: &str = "https://github.com/1Than499/CopyBox/releases";
 
@@ -25,6 +25,7 @@ pub mod sensitive;
 pub mod settings;
 pub mod text_transform;
 pub mod theme;
+pub mod updater;
 
 #[cfg(test)]
 mod tests {
@@ -1424,6 +1425,31 @@ mod tests {
         assert!(buf.feed_char(' ', ";;", &aliases).is_none());
         assert_eq!(vk_to_expander_key(0xE5, false), ExpanderKey::Reset); // VK_PROCESSKEY
         assert_eq!(vk_to_expander_key(0x25, false), ExpanderKey::Reset); // VK_LEFT
+
+        // 5b. Issue #37: full-width Chinese punctuation prefix & alias normalization + custom prefix trigger
+        use expander::{is_valid_expander_alias, normalize_alias, normalize_expander_prefix};
+        assert_eq!(normalize_expander_prefix("；；").as_deref(), Some(";;"));
+        assert_eq!(normalize_expander_prefix("：：").as_deref(), Some("::"));
+        assert_eq!(normalize_expander_prefix("、、").as_deref(), Some(",,"));
+        assert_eq!(normalize_expander_prefix("＠＠").as_deref(), Some("@@"));
+        assert_eq!(normalize_expander_prefix("  /s  ").as_deref(), Some("/s"));
+        assert_eq!(normalize_expander_prefix(""), None);
+        assert_eq!(normalize_expander_prefix("a b"), None);
+        assert_eq!(normalize_expander_prefix("1234567"), None);
+        assert_eq!(normalize_alias("；；daily", ";;"), "daily");
+        assert_eq!(normalize_alias(";;daily", ";;"), "daily");
+        assert_eq!(normalize_alias("/fp", ";;"), "fp");
+        assert!(is_valid_expander_alias("daily_1"));
+        assert!(!is_valid_expander_alias("日报"));
+        assert!(!is_valid_expander_alias("a b"));
+
+        let custom_aliases = vec![(9i64, "；；fp".to_string())];
+        for ch in ",,fp".chars() {
+            assert!(buf.feed_char(ch, ",,", &custom_aliases).is_none());
+        }
+        let trig2 = buf.feed_char(' ', ",,", &custom_aliases).expect("custom ,, prefix must trigger");
+        assert_eq!(trig2.snippet_id, 9);
+        assert_eq!(trig2.backspace_count, 5);
 
         // 6. Database: old-image cleanup protects Snippets images; toggle_pin cancels burn; scoped snippet move
         let dir = temp_dir("v500_audit_db");

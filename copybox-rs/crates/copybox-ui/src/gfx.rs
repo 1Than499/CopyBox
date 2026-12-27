@@ -1285,6 +1285,27 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    /// Zero-layer anti-aliased bottom-only rounded border (top edge sits flush against screen top).
+    pub fn stroke_bottom_rounded(&self, rect: RectF, radius: f32, width: f32, color: Rgba) {
+        if radius <= 0.5 {
+            self.stroke_rounded(rect, 0.0, width, color);
+            return;
+        }
+        self.push_clip(RectF::new(
+            rect.x - width,
+            rect.y - width,
+            rect.w + width * 2.0,
+            rect.h + width * 2.0,
+        ));
+        self.stroke_rounded(
+            RectF::new(rect.x, rect.y - radius, rect.w, rect.h + radius),
+            radius,
+            width,
+            color,
+        );
+        self.pop_clip();
+    }
+
     pub fn fill_circle(&self, cx: f32, cy: f32, r: f32, color: Rgba) {
         if let Some(b) = self.brush(color) {
             let el = D2D1_ELLIPSE {
@@ -1365,12 +1386,11 @@ impl<'a> Canvas<'a> {
         }
         let Some(b) = self.brush(color) else { return };
         let fmt = self.gfx.format(role);
-        unsafe {
-            let wide: Vec<u16> = text.encode_utf16().collect();
+        with_utf16_stack(text, |wide| unsafe {
             if let Ok(layout) = self
                 .gfx
                 .dwrite
-                .CreateTextLayout(&wide, fmt, rect.w.max(100_000.0), rect.h)
+                .CreateTextLayout(wide, fmt, rect.w.max(100_000.0), rect.h)
             {
                 let _ = layout.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
                 let no_trim = DWRITE_TRIMMING {
@@ -1400,7 +1420,7 @@ impl<'a> Canvas<'a> {
                     TEXT_DRAW_OPTS,
                 );
             }
-        }
+        });
     }
 
     fn draw_text_ex(
@@ -1486,7 +1506,8 @@ impl<'a> Canvas<'a> {
             return;
         }
         unsafe {
-            let mut buf = vec![DWRITE_HIT_TEST_METRICS::default(); 8];
+            let mut stack_buf = [DWRITE_HIT_TEST_METRICS::default(); 8];
+            let mut heap_buf: Vec<DWRITE_HIT_TEST_METRICS> = Vec::new();
             for &(start, len) in ranges {
                 if len == 0 {
                     continue;
@@ -1497,21 +1518,25 @@ impl<'a> Canvas<'a> {
                     len,
                     origin_x,
                     origin_y,
-                    Some(&mut buf),
+                    Some(&mut stack_buf),
                     &mut actual,
                 );
-                if hr.is_err() && actual as usize > buf.len() {
-                    buf.resize(actual as usize, DWRITE_HIT_TEST_METRICS::default());
-                    let _ = layout.HitTestTextRange(
-                        start,
-                        len,
-                        origin_x,
-                        origin_y,
-                        Some(&mut buf),
-                        &mut actual,
-                    );
-                }
-                for m in buf.iter().take(actual as usize) {
+                let metrics: &[DWRITE_HIT_TEST_METRICS] =
+                    if hr.is_err() && actual as usize > stack_buf.len() {
+                        heap_buf.resize(actual as usize, DWRITE_HIT_TEST_METRICS::default());
+                        let _ = layout.HitTestTextRange(
+                            start,
+                            len,
+                            origin_x,
+                            origin_y,
+                            Some(&mut heap_buf),
+                            &mut actual,
+                        );
+                        &heap_buf[..(actual as usize).min(heap_buf.len())]
+                    } else {
+                        &stack_buf[..(actual as usize).min(stack_buf.len())]
+                    };
+                for m in metrics {
                     if m.width <= 0.5 || m.height <= 0.5 {
                         continue;
                     }
@@ -1552,9 +1577,8 @@ impl<'a> Canvas<'a> {
             return;
         }
         let fmt = self.gfx.format(role);
-        unsafe {
-            let wide: Vec<u16> = text.encode_utf16().collect();
-            if let Ok(layout) = self.gfx.dwrite.CreateTextLayout(&wide, fmt, rect.w, rect.h) {
+        with_utf16_stack(text, |wide| unsafe {
+            if let Ok(layout) = self.gfx.dwrite.CreateTextLayout(wide, fmt, rect.w, rect.h) {
                 let ta = match align {
                     TextAlign::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
                     TextAlign::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
@@ -1587,7 +1611,7 @@ impl<'a> Canvas<'a> {
                     );
                 }
             }
-        }
+        });
     }
 
     pub fn draw_colored_runs(&self, runs: &[(&str, Rgba)], rect: RectF, role: FontRole) {

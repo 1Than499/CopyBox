@@ -738,7 +738,7 @@ pub fn encode_bgra_to_dibv5_bytes(w: i32, h: i32, bgra: &[u8]) -> Option<Vec<u8>
         ..Default::default()
     };
     unsafe {
-        ptr::write(out.as_mut_ptr() as *mut BITMAPV5HEADER, bv5);
+        ptr::write_unaligned(out.as_mut_ptr() as *mut BITMAPV5HEADER, bv5);
         let pix_dst = out.as_mut_ptr().add(hdr_sz);
         for row in 0..(h as usize) {
             let src_row = (h as usize - 1 - row) * stride;
@@ -784,7 +784,7 @@ pub fn encode_bgra_to_dib_bytes(w: i32, h: i32, bgra: &[u8]) -> Option<Vec<u8>> 
     };
     let has_transparency = bgra[..pixel_bytes].chunks_exact(4).any(|px| px[3] < 255);
     unsafe {
-        ptr::write(out.as_mut_ptr() as *mut BITMAPINFOHEADER, bih);
+        ptr::write_unaligned(out.as_mut_ptr() as *mut BITMAPINFOHEADER, bih);
         let pix_dst = out.as_mut_ptr().add(hdr_sz);
         if !has_transparency {
             for row in 0..(h as usize) {
@@ -2042,7 +2042,7 @@ mod tests {
             ..Default::default()
         };
         unsafe {
-            ptr::write(dib32.as_mut_ptr() as *mut BITMAPINFOHEADER, bih32);
+            ptr::write_unaligned(dib32.as_mut_ptr() as *mut BITMAPINFOHEADER, bih32);
         }
         for px in dib32[hdr_sz..].chunks_exact_mut(4) {
             px.copy_from_slice(&[0x10, 0x80, 0xFF, 0x00]);
@@ -2063,7 +2063,7 @@ mod tests {
             ..Default::default()
         };
         unsafe {
-            ptr::write(dib24.as_mut_ptr() as *mut BITMAPINFOHEADER, bih24);
+            ptr::write_unaligned(dib24.as_mut_ptr() as *mut BITMAPINFOHEADER, bih24);
         }
         let png24 = dib_bytes_to_png(&dib24).expect("24bpp DIB should encode to PNG");
         assert_png_2x2(&png24);
@@ -2081,7 +2081,7 @@ mod tests {
             ..Default::default()
         };
         unsafe {
-            ptr::write(dib8.as_mut_ptr() as *mut BITMAPINFOHEADER, bih8);
+            ptr::write_unaligned(dib8.as_mut_ptr() as *mut BITMAPINFOHEADER, bih8);
         }
         dib8[hdr_sz..hdr_sz + 4].copy_from_slice(&[0x22, 0x66, 0xCC, 0x00]);
         let png8 = dib_bytes_to_png(&dib8).expect("8bpp DIB should encode to PNG via WIC");

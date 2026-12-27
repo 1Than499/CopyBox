@@ -4,6 +4,7 @@ use std::sync::Once;
 use copybox_core::i18n::tr;
 use copybox_core::macros::TemplateInputPrompt;
 use copybox_core::theme::{get_spec, PaletteSpec, Rgba};
+use copybox_win::window_fx::{get_window_long_ptr, set_window_long_ptr};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U;
@@ -16,8 +17,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
-    GetWindowLongPtrW, IsWindow, LoadCursorW, PostQuitMessage, RegisterClassW, SendMessageW,
-    SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
+    IsWindow, LoadCursorW, PostQuitMessage, RegisterClassW, SendMessageW,
+    SetForegroundWindow, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
     GWLP_USERDATA, HTCAPTION, IDC_ARROW, MSG, SW_SHOW, WM_CHAR, WM_CLOSE, WM_DESTROY,
     WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_NCLBUTTONDOWN, WM_PAINT,
     WM_SIZE, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
@@ -130,7 +131,7 @@ pub fn show_template_input_dialog(
         });
 
         let raw_ptr = &mut *data as *mut TplDialogData;
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw_ptr as isize);
+        set_window_long_ptr(hwnd, GWLP_USERDATA, raw_ptr as isize);
 
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
@@ -152,7 +153,7 @@ pub fn show_template_input_dialog(
         }
 
         if IsWindow(hwnd).as_bool() {
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            set_window_long_ptr(hwnd, GWLP_USERDATA, 0);
             data.rt = None;
             let _ = DestroyWindow(hwnd);
         } else {
@@ -172,7 +173,7 @@ pub fn show_template_input_dialog(
 }
 
 unsafe fn get_tpl_data(hwnd: HWND) -> Option<&'static mut TplDialogData> {
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TplDialogData;
+    let ptr = get_window_long_ptr(hwnd, GWLP_USERDATA) as *mut TplDialogData;
     if ptr.is_null() {
         None
     } else {
@@ -226,6 +227,7 @@ unsafe extern "system" fn tpl_wnd_proc(
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
+            let mut should_drag_header = false;
             if let Some(d) = get_tpl_data(hwnd) {
                 let px = (lparam.0 & 0xFFFF) as i16 as f32 / d.dpi_scale;
                 let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / d.dpi_scale;
@@ -247,11 +249,14 @@ unsafe extern "system" fn tpl_wnd_proc(
                     }
                 }
                 if d.header_rect.contains(px, py) {
-                    let _ = ReleaseCapture();
-                    let _ =
-                        SendMessageW(hwnd, WM_NCLBUTTONDOWN, WPARAM(HTCAPTION as usize), LPARAM(0));
-                    return LRESULT(0);
+                    should_drag_header = true;
                 }
+            }
+            // Drop `&mut TplDialogData` BEFORE synchronous `SendMessageW(HTCAPTION)` to avoid re-entrant aliasing UB!
+            if should_drag_header {
+                let _ = ReleaseCapture();
+                let _ =
+                    SendMessageW(hwnd, WM_NCLBUTTONDOWN, WPARAM(HTCAPTION as usize), LPARAM(0));
             }
             LRESULT(0)
         }
@@ -328,7 +333,7 @@ unsafe extern "system" fn tpl_wnd_proc(
             if let Some(d) = get_tpl_data(hwnd) {
                 d.done = true;
             }
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            set_window_long_ptr(hwnd, GWLP_USERDATA, 0);
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),

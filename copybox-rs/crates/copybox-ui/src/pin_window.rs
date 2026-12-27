@@ -11,6 +11,7 @@ use copybox_core::models::{ClipboardItem, SnippetItem, UiScaleMode};
 use copybox_core::sensitive::inspect_if_sensitive;
 use copybox_core::theme::{get_spec, PaletteSpec, Rgba};
 use copybox_win::clipboard::{set_clipboard_image_file, set_clipboard_text, ClipboardSuppressor};
+use copybox_win::window_fx::{get_window_long_ptr, set_window_long_ptr};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
@@ -34,8 +35,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetCursorPos,
-    GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, IsWindow, KillTimer, LoadCursorW,
-    RegisterClassW, SendMessageW, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    GetForegroundWindow, GetWindowRect, IsWindow, KillTimer, LoadCursorW,
+    RegisterClassW, SendMessageW, SetCursor, SetTimer, SetWindowPos, ShowWindow,
     CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
     HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_TOPMOST, IDC_ARROW,
     IDC_HAND, IDC_SIZEALL, MINMAXINFO, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
@@ -1045,7 +1046,7 @@ pub fn spawn_pin_window(mut spec: PinCardSpec) -> bool {
         // Paint & commit the initial ULW_ALPHA frame BEFORE ShowWindow so frame 0 has crisp R-corners
         render_and_present_pin(hwnd, &mut data, Some(POINT { x: cx, y: cy }), false);
 
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(data) as isize);
+        set_window_long_ptr(hwnd, GWLP_USERDATA, Box::into_raw(data) as isize);
         ACTIVE_PINS.with(|list| {
             list.borrow_mut().push(ActivePinEntry {
                 hwnd,
@@ -1137,7 +1138,7 @@ fn probe_image_size(gfx: &GfxContext, path: &Path) -> Option<(u32, u32)> {
 }
 
 unsafe fn get_pin_data(hwnd: HWND) -> Option<&'static mut PinWindowData> {
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PinWindowData;
+    let ptr = get_window_long_ptr(hwnd, GWLP_USERDATA) as *mut PinWindowData;
     if ptr.is_null() {
         None
     } else {
@@ -1942,9 +1943,9 @@ unsafe extern "system" fn pin_wnd_proc(
             ACTIVE_PINS.with(|list| {
                 list.borrow_mut().retain(|e| e.hwnd != hwnd);
             });
-            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PinWindowData;
+            let ptr = get_window_long_ptr(hwnd, GWLP_USERDATA) as *mut PinWindowData;
             if !ptr.is_null() {
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                set_window_long_ptr(hwnd, GWLP_USERDATA, 0);
                 // Drop D2D layout, bitmap, thumbs, and LayeredSurface cleanly to reclaim VRAM/RAM.
                 // Also dismiss any active popup menu spawned by this pin window immediately.
                 let mut boxed = Box::from_raw(ptr);

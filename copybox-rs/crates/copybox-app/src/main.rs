@@ -192,12 +192,12 @@ fn main() {
         }
     };
 
-    unsafe {
-        let _ = OleInitialize(None);
-    }
+    let ole_ok = unsafe { OleInitialize(None).is_ok() };
     let res = run_app(settings_mgr, db, self_test, start_silent);
-    unsafe {
-        OleUninitialize();
+    if ole_ok {
+        unsafe {
+            OleUninitialize();
+        }
     }
 
     if let Err(err) = res {

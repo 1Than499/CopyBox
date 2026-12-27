@@ -4,12 +4,13 @@ use copybox_core::hotkeys::{
 };
 use copybox_core::i18n::{tr, tr_fmt1, tr_fmt2, tr_fmt3};
 use copybox_core::models::{
-    ClipboardItem, DoubleTapWakeMode, FileOutputMode, RichOutputMode, SnippetItem,
+    ClipboardItem, DoubleTapWakeMode, FileOutputMode, MouseWakeMode, RichOutputMode, SnippetItem,
     ALL_CUSTOMIZABLE_CATEGORIES, ALL_SEARCH_TOOLBAR_BUTTONS,
 };
 use copybox_core::qrcode::truncate_utf8_bytes;
 use copybox_core::sensitive::inspect_if_sensitive;
 use copybox_core::theme::Rgba;
+use copybox_core::updater::UpdateLineKind;
 use copybox_win::sys_ctrl::StartupHealth;
 
 use crate::gfx::{Canvas, FontRole, RectF, TextAlign};
@@ -25,9 +26,9 @@ use crate::widgets::{
     draw_hover_tooltip, draw_icon_btn, draw_linked_snippets_strip, draw_multi_select_bar,
     draw_multiline_editor, draw_paste_queue_bar, draw_pill_btn, draw_resize_badge,
     draw_scroll_to_top_btn, draw_scrollbar, draw_segmented, draw_slider_row, draw_text_input,
-    draw_toast, draw_toggle_row, draw_toolbar_icon_btn, draw_window_chrome,
-    external_batch_bar_height, linked_snippets_strip_height, multi_select_bar_height,
-    paste_queue_bar_height, tag_chip_colors, RgbaAlphaExt, ThemeRuntime,
+    draw_toast, draw_toggle_row, draw_toolbar_icon_btn, draw_update_available_banner,
+    draw_window_chrome, external_batch_bar_height, linked_snippets_strip_height,
+    multi_select_bar_height, paste_queue_bar_height, tag_chip_colors, RgbaAlphaExt, ThemeRuntime,
 };
 
 pub fn card_height_sidebar(
@@ -561,6 +562,13 @@ fn draw_sidebar_clipboard(
     let tags_r = RectF::new(area.x + pad, y, area.w - pad * 2.0, 22.0);
     draw_tag_group_bar(c, st, th, tags_r, hover_pt);
     y += 29.0;
+
+    // Non-intrusive new-version update banner (0px when up to date or dismissed)
+    if st.should_show_update_banner() {
+        let up_r = RectF::new(area.x + pad, y, area.w - pad * 2.0, 28.0);
+        draw_update_available_banner(c, st, th, up_r, hover_pt);
+        y += 34.0;
+    }
 
     // External Batch Copy active status banner
     if st.external_batch_active {
@@ -2670,15 +2678,42 @@ pub fn draw_sidebar_actions(
     c.pop_clip();
 }
 
-/// Matches a multi-word settings search query against localized labels & bilingual aliases.
+fn str_contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let nb = needle.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    if nb.len() > hb.len() {
+        return false;
+    }
+    hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb))
+}
+
+fn str_contains_case_insensitive(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if needle.is_ascii() {
+        return str_contains_ascii_ignore_case(haystack, needle);
+    }
+    if haystack.contains(needle) {
+        return true;
+    }
+    // Non-ASCII letters with case variants (e.g. accented Latin) fall back to lowercase
+    let nl = needle.to_lowercase();
+    haystack.contains(&nl) || haystack.to_lowercase().contains(&nl)
+}
+
+/// Matches a multi-word settings search query against localized labels & bilingual aliases
+/// without concatenating or allocating lowercased haystacks on every frame.
 pub fn settings_match(query: &str, terms: &[&str]) -> bool {
     let q = query.trim();
     if q.is_empty() {
         return true;
     }
-    let haystack = terms.join(" ").to_lowercase();
     q.split_whitespace()
-        .all(|tok| haystack.contains(&tok.to_lowercase()))
+        .all(|tok| terms.iter().any(|t| str_contains_case_insensitive(t, tok)))
 }
 
 /// Shared Settings scroll view used by both SidebarWindow and CenteredWindow overlay.
@@ -2909,6 +2944,20 @@ pub fn draw_settings_content(
             "快捷键 热键 双击 快唤 vv v+v ctrl alt 连按 前导 清理 仿 zsclip double tap wake hotkey",
         ],
     );
+    let m_mouse_wake = settings_match(
+        &q,
+        &[
+            tr(&lang, "MouseWakeTitle"),
+            tr(&lang, "MouseWakeMiddleHold"),
+            tr(&lang, "MouseWakeMiddleDouble"),
+            tr(&lang, "MouseWakeX1Hold"),
+            tr(&lang, "MouseWakeX2Hold"),
+            tr(&lang, "MouseWakeHoldFast"),
+            tr(&lang, "MouseWakeHoldNormal"),
+            tr(&lang, "MouseWakeHoldSteady"),
+            "鼠标 快捷键 快唤 长按 中键 滚轮 双击 侧键 后退 前进 单手 呼出 250ms 350ms 500ms 触发时长 灵敏度 mouse wake middle hold xbutton side duration sensitivity",
+        ],
+    );
     let m_lang = settings_match(
         &q,
         &[
@@ -2925,8 +2974,9 @@ pub fn draw_settings_content(
                 tr(&lang, "DockEdgeLabel"),
                 tr(&lang, "DockEdgeLeft"),
                 tr(&lang, "DockEdgeRight"),
+                tr(&lang, "DockEdgeTop"),
                 tr(&lang, "DockEdgeAuto"),
-                "贴边 方向 左侧 右侧 边缘 dock edge left right auto",
+                "贴边 方向 左侧 右侧 顶部 边缘 dock edge left right top auto",
             ],
         );
     let m_sb_edge_delay = (s.is_sidebar_mode() || searching)
@@ -2952,10 +3002,13 @@ pub fn draw_settings_content(
             &q,
             &[
                 tr(&lang, "SidebarHeightLabel"),
+                tr(&lang, "SidebarTopWidthLabel"),
                 tr(&lang, "SidebarAlignTop"),
                 tr(&lang, "SidebarAlignCenter"),
                 tr(&lang, "SidebarAlignBottom"),
-                "侧边栏 高度 长度 对齐 顶部 底部 sidebar height align",
+                tr(&lang, "SidebarAlignLeft"),
+                tr(&lang, "SidebarAlignRight"),
+                "侧边栏 顶部栏 高度 宽度 长度 对齐 顶部 底部 靠左 靠右 sidebar height width align",
             ],
         );
     let m_hover_preview = settings_match(
@@ -3009,7 +3062,7 @@ pub fn draw_settings_content(
             tr(&lang, "TextExpanderCheck"),
             tr(&lang, "TextExpanderHint"),
             tr(&lang, "TextExpanderPrefixTitle"),
-            "快输 缩写 展开 片段 前缀 ;; // :: text expander alias prefix trigger",
+            "分号 短语 常用 触发词 别名 替换 自动展开 快捷键 快输 缩写 展开 片段 前缀 ;; // :: ,, semicolon snippet phrase trigger alias prefix text expander",
         ],
     );
     let m_auto_clean_url = settings_match(
@@ -3058,10 +3111,15 @@ pub fn draw_settings_content(
         ],
     ) || (!q.is_empty()
         && s.custom_auto_rules.iter().any(|r| {
-            r.name.to_lowercase().contains(&q)
-                || r.match_process.to_lowercase().contains(&q)
-                || r.match_keyword.to_lowercase().contains(&q)
-                || r.action_tag.to_lowercase().contains(&q)
+            settings_match(
+                &q,
+                &[
+                    r.name.as_str(),
+                    r.match_process.as_str(),
+                    r.match_keyword.as_str(),
+                    r.action_tag.as_str(),
+                ],
+            )
         }));
     let any_auto_rules = m_text_expander
         || m_auto_clean_url
@@ -3156,6 +3214,13 @@ pub fn draw_settings_content(
         &[
             tr(&lang, "ChkSoundEffects"),
             "音效 声音 提示音 sound audio cue",
+        ],
+    );
+    let m_copy_sound = settings_match(
+        &q,
+        &[
+            tr(&lang, "ChkCopyCaptureSound"),
+            "复制 成功 提示音 捕获 音效 声音 copy capture sound audio chime",
         ],
     );
     let m_anim = settings_match(
@@ -3274,8 +3339,14 @@ pub fn draw_settings_content(
         &q,
         &[
             tr(&lang, "ShowTrayIconCheck"),
+            tr(&lang, "TrayIconModeTitle"),
+            tr(&lang, "TrayIconModeAlways"),
+            tr(&lang, "TrayIconModeBgOnly"),
+            tr(&lang, "TrayIconModeHide"),
+            tr(&lang, "TrayIconHintAlways"),
+            tr(&lang, "TrayIconHintBgOnly"),
             tr(&lang, "ShowTrayIconHint"),
-            "系统托盘 托盘图标 隐藏托盘 通知区 show hide tray icon taskbar notification",
+            "系统托盘 状态栏 托盘图标 隐藏托盘 仅后台 前台 后台 自动隐藏 最小化 通知区 show hide tray icon statusbar taskbar notification background foreground auto",
         ],
     );
     let m_deactivate = settings_match(
@@ -3375,7 +3446,9 @@ pub fn draw_settings_content(
             tr(&lang, "AboutOfflineHint"),
             tr(&lang, "BtnGithubReleases"),
             tr(&lang, "BtnGithubRepo"),
-            "github 更新 下载 版本 发布 反馈 开源 离线 官网 update download release about version issue repo",
+            tr(&lang, "BtnCheckUpdates"),
+            tr(&lang, "ChkAutoCheckUpdates"),
+            "github 更新 检测 摘要 新版本 下载 版本 发布 反馈 开源 离线 官网 update check summary download release about version issue repo",
         ],
     );
     let m_clear_exit = settings_match(
@@ -3394,6 +3467,7 @@ pub fn draw_settings_content(
         || m_caret
         || m_hotkeys
         || m_double_tap
+        || m_mouse_wake
         || m_lang
         || m_dock
         || m_sb_edge_delay
@@ -3411,7 +3485,8 @@ pub fn draw_settings_content(
         || m_link_search
         || m_startup
         || m_reset_size;
-    let any_appearance = m_theme || m_font || m_opacity || m_backdrop || m_sound || m_anim;
+    let any_appearance =
+        m_theme || m_font || m_opacity || m_backdrop || m_sound || m_copy_sound || m_anim;
     let any_privacy = m_fs_dnd || m_manual_dnd || m_auto_mask || m_ignore_pwd || m_blacklist;
     let any_storage = m_dedup
         || m_max_hist
@@ -3848,6 +3923,124 @@ pub fn draw_settings_content(
         }
     }
 
+    if m_mouse_wake {
+        let mw_mode = s.effective_mouse_wake_mode();
+        c.draw_text(
+            tr(&lang, "MouseWakeTitle"),
+            RectF::new(scroll_area.x + pad + 2.0, y, w, 16.0),
+            FontRole::Ui10,
+            th.text_secondary,
+            TextAlign::Left,
+            true,
+        );
+        y += 18.0;
+        // Row 1 (3 generous cells): Off | Hold Middle | Double-Click Middle
+        draw_segmented(
+            c,
+            st,
+            th,
+            RectF::new(scroll_area.x + pad, y, w, 28.0),
+            &[
+                (
+                    tr(&lang, "MouseWakeOff"),
+                    mw_mode == MouseWakeMode::Off,
+                    UiAction::SetMouseWakeMode(MouseWakeMode::Off),
+                ),
+                (
+                    tr(&lang, "MouseWakeMiddleHold"),
+                    mw_mode == MouseWakeMode::MiddleHold,
+                    UiAction::SetMouseWakeMode(MouseWakeMode::MiddleHold),
+                ),
+                (
+                    tr(&lang, "MouseWakeMiddleDouble"),
+                    mw_mode == MouseWakeMode::MiddleDouble,
+                    UiAction::SetMouseWakeMode(MouseWakeMode::MiddleDouble),
+                ),
+            ],
+            hover_in,
+        );
+        y += 31.0;
+        // Row 2 (2 generous cells): Hold Side 1 (Back) | Hold Side 2 (Forward)
+        draw_segmented(
+            c,
+            st,
+            th,
+            RectF::new(scroll_area.x + pad, y, w, 28.0),
+            &[
+                (
+                    tr(&lang, "MouseWakeX1Hold"),
+                    mw_mode == MouseWakeMode::XButton1Hold,
+                    UiAction::SetMouseWakeMode(MouseWakeMode::XButton1Hold),
+                ),
+                (
+                    tr(&lang, "MouseWakeX2Hold"),
+                    mw_mode == MouseWakeMode::XButton2Hold,
+                    UiAction::SetMouseWakeMode(MouseWakeMode::XButton2Hold),
+                ),
+            ],
+            hover_in,
+        );
+        y += 32.0;
+
+        if mw_mode.is_enabled() {
+            let hint_key = match mw_mode {
+                MouseWakeMode::MiddleHold => "MouseWakeHintMiddleHold",
+                MouseWakeMode::MiddleDouble => "MouseWakeHintMiddleDouble",
+                MouseWakeMode::XButton1Hold => "MouseWakeHintX1Hold",
+                MouseWakeMode::XButton2Hold => "MouseWakeHintX2Hold",
+                MouseWakeMode::Off => "MouseWakeHintMiddleHold",
+            };
+            let hint_txt = tr(&lang, hint_key);
+            let hint_w = (w - 8.0).max(40.0);
+            let hint_h = c
+                .gfx
+                .measure_text_height(hint_txt, FontRole::Ui10, hint_w)
+                .ceil()
+                .max(16.0);
+            c.draw_text_wrapped(
+                hint_txt,
+                RectF::new(scroll_area.x + pad + 4.0, y, hint_w, hint_h),
+                FontRole::Ui10,
+                th.text_secondary,
+                TextAlign::Left,
+                false,
+            );
+            y += hint_h + 6.0;
+
+            if mw_mode.is_hold_mode() {
+                let hold_ms = s.effective_mouse_wake_hold_ms();
+                let is_fast = hold_ms <= 280;
+                let is_steady = hold_ms >= 440;
+                let is_normal = !is_fast && !is_steady;
+                draw_segmented(
+                    c,
+                    st,
+                    th,
+                    RectF::new(scroll_area.x + pad, y, w, 26.0),
+                    &[
+                        (
+                            tr(&lang, "MouseWakeHoldFast"),
+                            is_fast,
+                            UiAction::SetMouseWakeHoldMs(250),
+                        ),
+                        (
+                            tr(&lang, "MouseWakeHoldNormal"),
+                            is_normal,
+                            UiAction::SetMouseWakeHoldMs(350),
+                        ),
+                        (
+                            tr(&lang, "MouseWakeHoldSteady"),
+                            is_steady,
+                            UiAction::SetMouseWakeHoldMs(500),
+                        ),
+                    ],
+                    hover_in,
+                );
+                y += 32.0;
+            }
+        }
+    }
+
     if m_lang {
         draw_segmented(
             c,
@@ -3874,8 +4067,9 @@ pub fn draw_settings_content(
         );
         y += 18.0;
         let is_left = s.dock_edge.eq_ignore_ascii_case("Left");
+        let is_top = s.dock_edge.eq_ignore_ascii_case("Top");
         let is_auto = s.dock_edge.eq_ignore_ascii_case("Auto");
-        let is_right = !is_left && !is_auto;
+        let is_right = !is_left && !is_top && !is_auto;
         draw_segmented(
             c,
             st,
@@ -3884,6 +4078,7 @@ pub fn draw_settings_content(
             &[
                 (tr(&lang, "DockEdgeLeft"), is_left, UiAction::SetDockEdge("Left")),
                 (tr(&lang, "DockEdgeRight"), is_right, UiAction::SetDockEdge("Right")),
+                (tr(&lang, "DockEdgeTop"), is_top, UiAction::SetDockEdge("Top")),
                 (tr(&lang, "DockEdgeAuto"), is_auto, UiAction::SetDockEdge("Auto")),
             ],
             hover_in,
@@ -3959,6 +4154,7 @@ pub fn draw_settings_content(
     }
 
     if m_sb_height {
+        let is_top_dock = s.is_sidebar_top_dock();
         let sb_h_pct = s.sidebar_height_percent.clamp(45, 100);
         let _ = draw_slider_row(
             c,
@@ -3966,7 +4162,14 @@ pub fn draw_settings_content(
             th,
             RectF::new(scroll_area.x + pad, y, w, 38.0),
             None,
-            tr(&lang, "SidebarHeightLabel"),
+            tr(
+                &lang,
+                if is_top_dock {
+                    "SidebarTopWidthLabel"
+                } else {
+                    "SidebarHeightLabel"
+                },
+            ),
             &format!("{sb_h_pct}%"),
             ((sb_h_pct - 45) as f32 / 55.0).clamp(0.0, 1.0),
             UiAction::SliderSidebarHeight,
@@ -3997,7 +4200,14 @@ pub fn draw_settings_content(
             RectF::new(scroll_area.x + pad, y, w, 26.0),
             &[
                 (
-                    tr(&lang, "SidebarAlignTop"),
+                    tr(
+                        &lang,
+                        if is_top_dock {
+                            "SidebarAlignLeft"
+                        } else {
+                            "SidebarAlignTop"
+                        },
+                    ),
                     is_align_top,
                     UiAction::SetSidebarVerticalAlign("Top"),
                 ),
@@ -4007,7 +4217,14 @@ pub fn draw_settings_content(
                     UiAction::SetSidebarVerticalAlign("Center"),
                 ),
                 (
-                    tr(&lang, "SidebarAlignBottom"),
+                    tr(
+                        &lang,
+                        if is_top_dock {
+                            "SidebarAlignRight"
+                        } else {
+                            "SidebarAlignBottom"
+                        },
+                    ),
                     is_align_bottom,
                     UiAction::SetSidebarVerticalAlign("Bottom"),
                 ),
@@ -4603,6 +4820,20 @@ pub fn draw_settings_content(
         y += 30.0;
     }
 
+    if m_copy_sound {
+        draw_toggle_row(
+            c,
+            st,
+            th,
+            RectF::new(scroll_area.x + pad, y, w, 28.0),
+            tr(&lang, "ChkCopyCaptureSound"),
+            s.copy_capture_sound,
+            hover_in,
+            UiAction::ToggleCopyCaptureSound,
+        );
+        y += 30.0;
+    }
+
     if m_anim {
         draw_toggle_row(
             c,
@@ -4720,40 +4951,79 @@ pub fn draw_settings_content(
             );
             y += 32.0;
 
-            if s.enable_text_expander || searching {
-                c.draw_text(
-                    tr(&lang, "TextExpanderPrefixTitle"),
-                    RectF::new(scroll_area.x + pad, y, w, 18.0),
-                    FontRole::Ui105,
-                    th.text_secondary,
-                    TextAlign::Left,
-                    true,
+            // Always keep prefix selector + custom input visible so users can immediately find & change `;;`!
+            c.draw_text(
+                tr(&lang, "TextExpanderPrefixTitle"),
+                RectF::new(scroll_area.x + pad, y, w, 18.0),
+                FontRole::Ui105,
+                th.text_secondary,
+                TextAlign::Left,
+                true,
+            );
+            y += 20.0;
+            let cur_pref = if s.text_expander_prefix.trim().is_empty() {
+                ";;"
+            } else {
+                s.text_expander_prefix.trim()
+            };
+            let pref_input_state = st.expander_prefix_input.clone();
+            if w >= 250.0 {
+                // Wide/normal pane: place the 4 preset buttons and custom prefix input side-by-side
+                // so the Rules section stays compact while always exposing custom prefix editing!
+                let seg_w = (w * 0.50).clamp(136.0, 168.0);
+                let gap = 6.0;
+                let inp_w = (w - seg_w - gap).max(76.0);
+                draw_segmented(
+                    c,
+                    st,
+                    th,
+                    RectF::new(scroll_area.x + pad, y, seg_w, 26.0),
+                    &[
+                        (";;", cur_pref == ";;", UiAction::SetTextExpanderPrefix(";;")),
+                        ("//", cur_pref == "//", UiAction::SetTextExpanderPrefix("//")),
+                        ("::", cur_pref == "::", UiAction::SetTextExpanderPrefix("::")),
+                        (",,", cur_pref == ",,", UiAction::SetTextExpanderPrefix(",,")),
+                    ],
+                    hover_in,
                 );
-                y += 20.0;
+                draw_text_input(
+                    c,
+                    st,
+                    th,
+                    RectF::new(scroll_area.x + pad + seg_w + gap, y, inp_w, 26.0),
+                    FocusedField::ExpanderPrefix,
+                    &pref_input_state,
+                    tr(&lang, "ExpanderPrefixCustomPlaceholder"),
+                    None,
+                    false,
+                );
+                y += 32.0;
+            } else {
+                // Narrow pane (e.g. Minimal Settings): wrap cleanly into two rows
                 draw_segmented(
                     c,
                     st,
                     th,
                     RectF::new(scroll_area.x + pad, y, w, 26.0),
                     &[
-                        (
-                            ";;",
-                            s.text_expander_prefix == ";;"
-                                || s.text_expander_prefix.trim().is_empty(),
-                            UiAction::SetTextExpanderPrefix(";;"),
-                        ),
-                        (
-                            "//",
-                            s.text_expander_prefix == "//",
-                            UiAction::SetTextExpanderPrefix("//"),
-                        ),
-                        (
-                            "::",
-                            s.text_expander_prefix == "::",
-                            UiAction::SetTextExpanderPrefix("::"),
-                        ),
+                        (";;", cur_pref == ";;", UiAction::SetTextExpanderPrefix(";;")),
+                        ("//", cur_pref == "//", UiAction::SetTextExpanderPrefix("//")),
+                        ("::", cur_pref == "::", UiAction::SetTextExpanderPrefix("::")),
+                        (",,", cur_pref == ",,", UiAction::SetTextExpanderPrefix(",,")),
                     ],
                     hover_in,
+                );
+                y += 30.0;
+                draw_text_input(
+                    c,
+                    st,
+                    th,
+                    RectF::new(scroll_area.x + pad, y, w, 26.0),
+                    FocusedField::ExpanderPrefix,
+                    &pref_input_state,
+                    tr(&lang, "ExpanderPrefixCustomPlaceholder"),
+                    None,
+                    false,
                 );
                 y += 32.0;
             }
@@ -5527,26 +5797,61 @@ pub fn draw_settings_content(
     }
 
     if m_show_tray {
-        draw_toggle_row(
-            c,
-            st,
-            th,
-            RectF::new(scroll_area.x + pad, y, w, 28.0),
-            tr(&lang, "ShowTrayIconCheck"),
-            s.show_tray_icon,
-            hover_in,
-            UiAction::ToggleShowTrayIcon,
-        );
-        y += 28.0;
+        let tray_mode = s.effective_tray_icon_mode();
         c.draw_text(
-            tr(&lang, "ShowTrayIconHint"),
-            RectF::new(scroll_area.x + pad + 2.0, y, w - 4.0, 16.0),
-            FontRole::Ui10,
+            tr(&lang, "TrayIconModeTitle"),
+            RectF::new(scroll_area.x + pad, y, w, 18.0),
+            FontRole::Ui105,
             th.text_secondary,
             TextAlign::Left,
             true,
         );
         y += 20.0;
+        draw_segmented(
+            c,
+            st,
+            th,
+            RectF::new(scroll_area.x + pad, y, w, 28.0),
+            &[
+                (
+                    tr(&lang, "TrayIconModeAlways"),
+                    tray_mode == "Always",
+                    UiAction::SetTrayIconMode("Always"),
+                ),
+                (
+                    tr(&lang, "TrayIconModeBgOnly"),
+                    tray_mode == "HideWhenForeground",
+                    UiAction::SetTrayIconMode("HideWhenForeground"),
+                ),
+                (
+                    tr(&lang, "TrayIconModeHide"),
+                    tray_mode == "Hide",
+                    UiAction::SetTrayIconMode("Hide"),
+                ),
+            ],
+            hover_in,
+        );
+        y += 31.0;
+        let tray_hint_key = match tray_mode {
+            "HideWhenForeground" => "TrayIconHintBgOnly",
+            "Hide" => "ShowTrayIconHint",
+            _ => "TrayIconHintAlways",
+        };
+        let tray_hint_txt = tr(&lang, tray_hint_key);
+        let hint_h = (c
+            .gfx
+            .measure_text_height(tray_hint_txt, FontRole::Ui10, (w - 4.0).max(60.0))
+            + 4.0)
+            .max(18.0);
+        c.draw_text_wrapped(
+            tray_hint_txt,
+            RectF::new(scroll_area.x + pad + 2.0, y, w - 4.0, hint_h),
+            FontRole::Ui10,
+            th.text_secondary,
+            TextAlign::Left,
+            false,
+        );
+        y += hint_h + 4.0;
     }
 
     if m_deactivate {
@@ -5852,7 +6157,16 @@ pub fn draw_settings_content(
             st.settings_section_offsets[5] = (y - start_y).max(0.0);
         }
         section_title(c, &mut y, tr(&lang, "AboutSectionTitle"));
-        let card_r = RectF::new(scroll_area.x + pad, y, w, 84.0);
+        let has_update_ver = st.available_update.as_ref().map(|u| u.version.clone());
+        let extra_up_h = if has_update_ver.is_some() { 30.0 } else { 0.0 };
+        let offline_hint = tr(&lang, "AboutOfflineHint");
+        let offline_hint_h = (c
+            .gfx
+            .measure_text_height(offline_hint, FontRole::Ui10, (w - 20.0).max(80.0))
+            + 2.0)
+            .max(16.0);
+        let card_h = 128.0 + offline_hint_h + extra_up_h;
+        let card_r = RectF::new(scroll_area.x + pad, y, w, card_h);
         c.fill_rounded(card_r, 8.0, th.card_bg);
         c.stroke_rounded(card_r.inset(0.5), 8.0, 1.0, th.border);
 
@@ -5880,18 +6194,73 @@ pub fn draw_settings_content(
             true,
         );
 
-        c.draw_text(
-            tr(&lang, "AboutOfflineHint"),
-            RectF::new(card_r.x + 10.0, card_r.y + 28.0, card_r.w - 20.0, 16.0),
+        c.draw_text_wrapped(
+            offline_hint,
+            RectF::new(card_r.x + 10.0, card_r.y + 28.0, card_r.w - 20.0, offline_hint_h),
             FontRole::Ui10,
             th.text_secondary,
             TextAlign::Left,
-            true,
+            false,
         );
 
+        let mut cy = card_r.y + 31.0 + offline_hint_h;
+        draw_toggle_row(
+            c,
+            st,
+            th,
+            RectF::new(card_r.x + 8.0, cy, card_r.w - 16.0, 26.0),
+            tr(&lang, "ChkAutoCheckUpdates"),
+            s.auto_check_updates,
+            hover_in,
+            UiAction::ToggleAutoCheckUpdates,
+        );
+        cy += 29.0;
+
+        if let Some(ref up_ver) = has_update_ver {
+            let up_row = RectF::new(card_r.x + 10.0, cy, card_r.w - 20.0, 24.0);
+            let up_h = hover_in.map(|(x, y)| up_row.contains(x, y)).unwrap_or(false);
+            let up_alpha = if th.spec.is_light {
+                if up_h { 38 } else { 24 }
+            } else if up_h {
+                56
+            } else {
+                38
+            };
+            c.fill_rounded(up_row, 6.0, th.accent.with_alpha_override(up_alpha));
+            c.stroke_rounded(up_row.inset(0.5), 6.0, 1.0, th.accent.with_alpha_override(115));
+            c.draw_text(
+                &tr_fmt1(&lang, "UpdateAboutFoundFmt", up_ver),
+                RectF::new(up_row.x + 8.0, up_row.y, up_row.w - 16.0, up_row.h),
+                FontRole::Ui105,
+                th.accent,
+                TextAlign::Center,
+                true,
+            );
+            st.push_hit(up_row, UiAction::OpenUpdateOverlay, true);
+            cy += 30.0;
+        }
+
         let btn_inner_w = ((card_r.w - 20.0 - 6.0) * 0.5).max(60.0);
-        let dl_r = RectF::new(card_r.x + 10.0, card_r.y + 49.0, btn_inner_w, 26.0);
-        let repo_r = RectF::new(dl_r.x + btn_inner_w + 6.0, card_r.y + 49.0, btn_inner_w, 26.0);
+        let chk_r = RectF::new(card_r.x + 10.0, cy + 2.0, btn_inner_w, 26.0);
+        let dl_r = RectF::new(chk_r.x + btn_inner_w + 6.0, cy + 2.0, btn_inner_w, 26.0);
+        let repo_r = RectF::new(card_r.x + 10.0, cy + 34.0, card_r.w - 20.0, 24.0);
+        let chk_lbl = if st.update_checking {
+            tr(&lang, "BtnCheckingUpdates")
+        } else {
+            tr(&lang, "BtnCheckUpdates")
+        };
+        draw_pill_btn(
+            c,
+            st,
+            th,
+            chk_r,
+            chk_lbl,
+            st.update_checking,
+            false,
+            false,
+            hover_in.map(|(x, y)| chk_r.contains(x, y)).unwrap_or(false),
+            UiAction::CheckForUpdatesManual,
+        );
         draw_pill_btn(
             c,
             st,
@@ -5916,7 +6285,7 @@ pub fn draw_settings_content(
             hover_in.map(|(x, y)| repo_r.contains(x, y)).unwrap_or(false),
             UiAction::OpenGithubRepo,
         );
-        y += 92.0;
+        y += card_h + 8.0;
     }
 
     if m_admin {
@@ -6915,8 +7284,11 @@ pub fn draw_active_overlay(
         return;
     }
 
-    // Dim backdrop (catches clicks outside modal; respects 12px rounded corners on Centered/Cursor)
-    if st.settings_mgr.settings.is_sidebar_mode() {
+    // Dim backdrop (catches clicks outside modal; respects 12px rounded corners on Centered/Cursor
+    // and bottom-only 12px corners on Top-Docked Sidebar so no dark square corners bleed out).
+    if st.settings_mgr.settings.is_sidebar_top_dock() {
+        c.fill_bottom_rounded(bounds, 12.0, Rgba::new(0, 0, 0, 140));
+    } else if st.settings_mgr.settings.is_sidebar_mode() {
         c.fill_rect(bounds, Rgba::new(0, 0, 0, 140));
     } else {
         c.fill_rounded(bounds, 12.0, Rgba::new(0, 0, 0, 140));
@@ -6924,7 +7296,7 @@ pub fn draw_active_overlay(
     st.push_hit(bounds, UiAction::OverlayCancel, false);
 
     let clamp_modal = |avail: f32, pad: f32, pref_min: f32, max_v: f32| -> f32 {
-        let hard_max = (avail - 8.0).max(160.0);
+        let hard_max = (avail - 8.0).max(120.0);
         let hi = max_v.min(hard_max);
         let lo = pref_min.min(hi);
         (avail - pad).clamp(lo, hi)
@@ -7859,10 +8231,70 @@ pub fn draw_active_overlay(
                 false,
             );
 
-            // Live alias conflict warning / trigger expansion preview strip
+            // Live alias conflict warning / expander status + 1-click Enable or Prefix switch!
             let hint_y = r2_y + 31.0;
             let norm_alias = st.normalize_snippet_alias(&alias_s.text);
             let prefix = st.effective_expander_prefix().to_string();
+            let expander_on = st.settings_mgr.settings.enable_text_expander;
+            let non_ascii_alias = !norm_alias.is_empty()
+                && !copybox_core::expander::is_valid_expander_alias(&norm_alias);
+
+            // Right-side compact action pill: "Enable Now" when expander is off, or "Prefix ;;" quick switcher when on
+            let right_pill_text = if !expander_on {
+                tr(&lang, "SnippetExpanderEnableNow").to_string()
+            } else {
+                tr_fmt1(&lang, "SnippetExpanderPrefixCycleFmt", &prefix)
+            };
+            let right_pill_w =
+                (c.gfx.measure_text_width(&right_pill_text, FontRole::Ui10) + 14.0).clamp(52.0, 96.0);
+            let right_pill_r = RectF::new(mr.x + mw - pad - right_pill_w, hint_y - 1.0, right_pill_w, 18.0);
+            let right_pill_hov = hover_pt
+                .map(|(x, y)| right_pill_r.contains(x, y))
+                .unwrap_or(false);
+            let (rp_bg, rp_border, rp_fg, rp_act) = if !expander_on {
+                (
+                    if right_pill_hov {
+                        th.accent
+                    } else {
+                        th.accent_soft
+                    },
+                    th.accent,
+                    if right_pill_hov {
+                        Rgba::new(255, 255, 255, 255)
+                    } else {
+                        th.accent
+                    },
+                    UiAction::ToggleTextExpander,
+                )
+            } else {
+                (
+                    if right_pill_hov {
+                        th.card_hover
+                    } else {
+                        th.card_bg
+                    },
+                    th.border,
+                    th.text_secondary,
+                    UiAction::CycleTextExpanderPrefix,
+                )
+            };
+            c.fill_rounded(right_pill_r, 5.0, rp_bg);
+            c.stroke_rounded(right_pill_r.inset(0.5), 4.5, 1.0, rp_border);
+            c.draw_text(
+                &right_pill_text,
+                right_pill_r,
+                FontRole::Ui10,
+                rp_fg,
+                TextAlign::Center,
+                true,
+            );
+            st.push_hit(right_pill_r, rp_act, true);
+
+            let warn_col = if th.spec.is_light {
+                Rgba::new(0xB4, 0x53, 0x09, 255)
+            } else {
+                Rgba::new(0xFB, 0xBF, 0x24, 255)
+            };
             let (hint_text, hint_col) = if let Some(conflict_name) =
                 st.find_conflicting_snippet_alias(&alias_s.text, st.edit_snippet_id)
             {
@@ -7870,6 +8302,20 @@ pub fn draw_active_overlay(
                     tr_fmt1(&lang, "SnippetAliasConflictLiveFmt", conflict_name),
                     th.danger,
                 )
+            } else if non_ascii_alias {
+                (tr(&lang, "SnippetAliasNonAsciiWarn").to_string(), warn_col)
+            } else if !expander_on {
+                if !norm_alias.is_empty() {
+                    (
+                        tr_fmt2(&lang, "SnippetExpanderOffWarnFmt", &prefix, &norm_alias),
+                        warn_col,
+                    )
+                } else {
+                    (
+                        tr(&lang, "SnippetExpanderOffEmptyWarn").to_string(),
+                        warn_col,
+                    )
+                }
             } else if !norm_alias.is_empty() {
                 (
                     tr_fmt2(&lang, "SnippetAliasPreviewFmt", &prefix, &norm_alias),
@@ -7883,7 +8329,12 @@ pub fn draw_active_overlay(
             };
             c.draw_text(
                 &hint_text,
-                RectF::new(mr.x + pad + 2.0, hint_y, iw - 4.0, 16.0),
+                RectF::new(
+                    mr.x + pad + 2.0,
+                    hint_y,
+                    (right_pill_r.x - (mr.x + pad + 6.0)).max(60.0),
+                    16.0,
+                ),
                 FontRole::Ui10,
                 hint_col,
                 TextAlign::Left,
@@ -9075,6 +9526,380 @@ pub fn draw_active_overlay(
                 false,
                 hover_pt.map(|(x, y)| save_r.contains(x, y)).unwrap_or(false),
                 UiAction::CategoryModalSave,
+            );
+        }
+        ActiveOverlay::UpdateAvailable => {
+            let Some(info) = st.available_update.clone() else {
+                return;
+            };
+            let mw = clamp_modal(bounds.w, 24.0, 260.0, 480.0);
+            let mh = clamp_modal(bounds.h, 16.0, 196.0, 440.0);
+            let mr = RectF::new(
+                bounds.x + (bounds.w - mw) * 0.5,
+                bounds.y + (bounds.h - mh) * 0.5,
+                mw,
+                mh,
+            );
+            let compact_h = mh < 248.0;
+            let pad = if compact_h || mw < 280.0 { 12.0 } else { 16.0 };
+            // Opaque surface backdrop matches all other modals so underlying cards never bleed through
+            c.fill_rounded(mr, 12.0, th.spec.surface.with_alpha(252));
+            c.stroke_rounded(mr.inset(0.5), 11.5, 1.0, th.border);
+            st.push_hit(mr, UiAction::FocusField(FocusedField::None), false);
+
+            // Header: title + close button
+            let hdr_y = mr.y + if compact_h { 8.0 } else { 12.0 };
+            let close_r = RectF::new(mr.x + mw - pad - 24.0, hdr_y, 24.0, 24.0);
+            draw_icon_btn(
+                c,
+                st,
+                th,
+                close_r,
+                IconKind::Close,
+                false,
+                false,
+                hover_pt.map(|(x, y)| close_r.contains(x, y)).unwrap_or(false),
+                UiAction::OverlayCancel,
+            );
+
+            let title_text = format!("{} · v{}", tr(&lang, "UpdateModalTitle"), info.version);
+            c.draw_text(
+                &title_text,
+                RectF::new(mr.x + pad, hdr_y, (close_r.x - mr.x - pad - 6.0).max(80.0), 22.0),
+                FontRole::Title13Semi,
+                th.text_primary,
+                TextAlign::Left,
+                true,
+            );
+
+            // Sub-meta row: version transition pill + published date
+            let ver_line = tr_fmt2(
+                &lang,
+                "UpdateModalVersionFmt",
+                copybox_core::APP_DISPLAY_VERSION,
+                &info.version,
+            );
+            let mut sub_y = hdr_y + if compact_h { 24.0 } else { 26.0 };
+            let pill_w = (c.gfx.measure_text_width(&ver_line, FontRole::Mono10) + 16.0)
+                .min((mw - pad * 2.0).max(90.0));
+            let pill_r = RectF::new(mr.x + pad, sub_y, pill_w, 20.0);
+            c.fill_rounded(pill_r, 6.0, th.accent_soft);
+            c.stroke_rounded(pill_r.inset(0.5), 6.0, 1.0, th.accent.with_alpha_override(115));
+            c.draw_text(
+                &ver_line,
+                pill_r,
+                FontRole::Mono10,
+                th.accent,
+                TextAlign::Center,
+                true,
+            );
+            if !info.published_date.is_empty() && pill_r.x + pill_r.w + 78.0 < mr.x + mw - pad {
+                let date_str = tr_fmt1(&lang, "UpdateModalPublishedFmt", &info.published_date);
+                c.draw_text(
+                    &date_str,
+                    RectF::new(
+                        pill_r.x + pill_r.w + 8.0,
+                        sub_y,
+                        (mr.x + mw - pad - pill_r.x - pill_r.w - 8.0).max(40.0),
+                        20.0,
+                    ),
+                    FontRole::Ui10,
+                    th.text_secondary,
+                    TextAlign::Left,
+                    true,
+                );
+            }
+            sub_y += if compact_h { 24.0 } else { 26.0 };
+
+            if !compact_h
+                && !info.title.is_empty()
+                && !info.title.eq_ignore_ascii_case(&format!("CopyBox v{}", info.version))
+                && !info.title.eq_ignore_ascii_case(&info.tag_name)
+            {
+                c.draw_text(
+                    &info.title,
+                    RectF::new(mr.x + pad, sub_y, mw - pad * 2.0, 18.0),
+                    FontRole::Ui115Med,
+                    th.text_primary,
+                    TextAlign::Left,
+                    true,
+                );
+                sub_y += 22.0;
+            }
+
+            if !compact_h {
+                c.draw_text(
+                    tr(&lang, "UpdateModalSummaryTitle"),
+                    RectF::new(mr.x + pad, sub_y, mw - pad * 2.0, 16.0),
+                    FontRole::Ui10,
+                    th.text_secondary,
+                    TextAlign::Left,
+                    true,
+                );
+                sub_y += 19.0;
+            }
+
+            // Pre-compute bottom button layout (1-row proportional or 2-row stacked on ultra-narrow windows)
+            // so `body_r` ALWAYS stops cleanly above buttons and buttons NEVER overlap each other.
+            let btn_avail = (mw - pad * 2.0).max(120.0);
+            let btn_gap = 6.0;
+            let raw_dl_w = (c
+                .gfx
+                .measure_text_width(tr(&lang, "UpdateBtnDownload"), FontRole::Ui115Med)
+                + 22.0)
+                .clamp(68.0, 118.0);
+            let raw_later_w = (c
+                .gfx
+                .measure_text_width(tr(&lang, "UpdateBtnLater"), FontRole::Ui115)
+                + 16.0)
+                .clamp(56.0, 96.0);
+            let raw_skip_w = (c
+                .gfx
+                .measure_text_width(tr(&lang, "UpdateBtnSkip"), FontRole::Ui115)
+                + 16.0)
+                .clamp(56.0, 98.0);
+            let stack_two_rows = btn_avail < 210.0;
+            let btn_area_h = if stack_two_rows { 68.0 } else { 38.0 };
+
+            let want_asset = info.asset_hint.is_some();
+            let show_asset = want_asset && (mr.y + mh - btn_area_h - 22.0 - sub_y) >= 48.0;
+            let asset_h = if show_asset { 22.0 } else { 0.0 };
+            let footer_h = btn_area_h + asset_h + 6.0;
+            let body_h = (mr.y + mh - footer_h - sub_y).max(36.0);
+            let body_r = RectF::new(mr.x + pad, sub_y, mw - pad * 2.0, body_h);
+            st.update_modal_body_h = body_r.h;
+            c.fill_rounded(body_r, 8.0, th.input_bg);
+            c.stroke_rounded(body_r.inset(0.5), 8.0, 1.0, th.border.with_alpha_override(120));
+
+            let inner_pad = if compact_h { 8.0 } else { 10.0 };
+            let sb_w = 10.0;
+            let text_w = (body_r.w - inner_pad * 2.0 - sb_w).max(80.0);
+
+            // Single-pass cached DirectWrite height measurement (zero per-frame re-measurement!)
+            let cache_key = (
+                info.tag_name.clone(),
+                text_w.round() as u32,
+                c.gfx.font_scale.to_bits(),
+            );
+            if st.update_modal_cache_key != cache_key
+                || st.update_modal_line_heights.len() != info.summary_lines.len()
+            {
+                st.update_modal_line_heights.clear();
+                st.update_modal_line_heights.reserve(info.summary_lines.len());
+                for line in &info.summary_lines {
+                    let h = match line.kind {
+                        UpdateLineKind::Heading => c
+                            .gfx
+                            .measure_text_height(&line.text, FontRole::Ui115Med, text_w)
+                            .max(18.0),
+                        UpdateLineKind::Bullet => {
+                            let bw = (text_w - 12.0).max(60.0);
+                            c.gfx
+                                .measure_text_height(&line.text, FontRole::Ui115, bw)
+                                .max(17.0)
+                        }
+                        UpdateLineKind::Text => c
+                            .gfx
+                            .measure_text_height(&line.text, FontRole::Ui115, text_w)
+                            .max(17.0),
+                    };
+                    st.update_modal_line_heights.push(h);
+                }
+                st.update_modal_cache_key = cache_key;
+            }
+
+            let mut total_h = inner_pad;
+            if info.summary_lines.is_empty() {
+                let h = c
+                    .gfx
+                    .measure_text_height(tr(&lang, "UpdateModalNoSummary"), FontRole::Ui115, text_w)
+                    .max(18.0);
+                total_h += h + 6.0;
+            } else {
+                for (idx, line) in info.summary_lines.iter().enumerate() {
+                    let h = st.update_modal_line_heights[idx];
+                    match line.kind {
+                        UpdateLineKind::Heading => {
+                            total_h += if total_h > inner_pad + 1.0 { 6.0 } else { 0.0 } + h + 4.0;
+                        }
+                        UpdateLineKind::Bullet | UpdateLineKind::Text => {
+                            total_h += h + 4.0;
+                        }
+                    }
+                }
+            }
+            total_h += inner_pad;
+
+            st.update_modal_max_scroll = (total_h - body_r.h).max(0.0);
+            st.update_modal_scroll_y = st
+                .update_modal_scroll_y
+                .clamp(0.0, st.update_modal_max_scroll);
+
+            c.push_clip(body_r.inset(1.0));
+            let mut cy = body_r.y + inner_pad - st.update_modal_scroll_y;
+            if info.summary_lines.is_empty() {
+                let msg = tr(&lang, "UpdateModalNoSummary");
+                let h = c.gfx.measure_text_height(msg, FontRole::Ui115, text_w).max(18.0);
+                c.draw_text_wrapped(
+                    msg,
+                    RectF::new(body_r.x + inner_pad, cy, text_w, h + 4.0),
+                    FontRole::Ui115,
+                    th.text_secondary,
+                    TextAlign::Left,
+                    false,
+                );
+            } else {
+                for (idx, line) in info.summary_lines.iter().enumerate() {
+                    let h = st.update_modal_line_heights[idx];
+                    match line.kind {
+                        UpdateLineKind::Heading => {
+                            if idx > 0 {
+                                cy += 6.0;
+                            }
+                            if cy + h >= body_r.y - 4.0 && cy <= body_r.y + body_r.h + 4.0 {
+                                c.draw_text_wrapped(
+                                    &line.text,
+                                    RectF::new(body_r.x + inner_pad, cy, text_w, h + 2.0),
+                                    FontRole::Ui115Med,
+                                    th.accent,
+                                    TextAlign::Left,
+                                    false,
+                                );
+                            }
+                            cy += h + 4.0;
+                        }
+                        UpdateLineKind::Bullet => {
+                            let bw = (text_w - 12.0).max(60.0);
+                            if cy + h >= body_r.y - 4.0 && cy <= body_r.y + body_r.h + 4.0 {
+                                c.fill_circle(body_r.x + inner_pad + 3.5, cy + 8.5, 2.2, th.accent);
+                                c.draw_text_wrapped(
+                                    &line.text,
+                                    RectF::new(body_r.x + inner_pad + 12.0, cy, bw, h + 2.0),
+                                    FontRole::Ui115,
+                                    th.text_primary,
+                                    TextAlign::Left,
+                                    false,
+                                );
+                            }
+                            cy += h + 4.0;
+                        }
+                        UpdateLineKind::Text => {
+                            if cy + h >= body_r.y - 4.0 && cy <= body_r.y + body_r.h + 4.0 {
+                                c.draw_text_wrapped(
+                                    &line.text,
+                                    RectF::new(body_r.x + inner_pad, cy, text_w, h + 2.0),
+                                    FontRole::Ui115,
+                                    th.text_secondary,
+                                    TextAlign::Left,
+                                    false,
+                                );
+                            }
+                            cy += h + 4.0;
+                        }
+                    }
+                }
+            }
+            c.pop_clip();
+
+            let up_scroll = st.update_modal_scroll_y;
+            let up_max = st.update_modal_max_scroll;
+            let sb_track_r = RectF::new(
+                body_r.x,
+                body_r.y + 4.0,
+                body_r.w,
+                (body_r.h - 8.0).max(20.0),
+            );
+            draw_scrollbar(
+                c,
+                st,
+                th,
+                ScrollbarTarget::UpdateModal,
+                sb_track_r,
+                up_scroll,
+                up_max,
+                hover_pt,
+                false,
+            );
+
+            if show_asset {
+                if let Some(ref asset) = info.asset_hint {
+                    let asset_y = body_r.y + body_r.h + 5.0;
+                    c.draw_text(
+                        &tr_fmt1(&lang, "UpdateModalAssetFmt", asset),
+                        RectF::new(mr.x + pad, asset_y, mw - pad * 2.0, 17.0),
+                        FontRole::Mono10,
+                        th.text_secondary,
+                        TextAlign::Left,
+                        true,
+                    );
+                }
+            }
+
+            // Bottom action buttons: [Skip version]  [Later]  [Download (primary)]
+            let (skip_r, later_r, dl_r) = if stack_two_rows {
+                let row1_y = mr.y + mh - 64.0;
+                let row2_y = mr.y + mh - 34.0;
+                let half_w = ((btn_avail - btn_gap) * 0.5).max(52.0);
+                (
+                    RectF::new(mr.x + pad, row2_y, half_w, 26.0),
+                    RectF::new(mr.x + pad + half_w + btn_gap, row2_y, half_w, 26.0),
+                    RectF::new(mr.x + pad, row1_y, btn_avail, 26.0),
+                )
+            } else {
+                let by = mr.y + mh - 34.0;
+                let sum_w = raw_skip_w + raw_later_w + raw_dl_w + btn_gap * 2.0;
+                let (skip_w, later_w, dl_w) = if sum_w <= btn_avail {
+                    (raw_skip_w, raw_later_w, raw_dl_w)
+                } else {
+                    let target_sum = (btn_avail - btn_gap * 2.0).max(150.0);
+                    let raw_sum = (raw_skip_w + raw_later_w + raw_dl_w).max(1.0);
+                    let scale = target_sum / raw_sum;
+                    let dl = (raw_dl_w * scale).floor().max(54.0);
+                    let later = (raw_later_w * scale).floor().max(48.0);
+                    let skip = (target_sum - dl - later).floor().max(48.0);
+                    (skip, later, dl)
+                };
+                let dl_r = RectF::new(mr.x + mw - pad - dl_w, by, dl_w, 26.0);
+                let later_r = RectF::new(dl_r.x - btn_gap - later_w, by, later_w, 26.0);
+                let skip_r = RectF::new(mr.x + pad, by, skip_w, 26.0);
+                (skip_r, later_r, dl_r)
+            };
+
+            draw_pill_btn(
+                c,
+                st,
+                th,
+                skip_r,
+                tr(&lang, "UpdateBtnSkip"),
+                false,
+                false,
+                false,
+                hover_pt.map(|(x, y)| skip_r.contains(x, y)).unwrap_or(false),
+                UiAction::SkipAvailableUpdate,
+            );
+            draw_pill_btn(
+                c,
+                st,
+                th,
+                later_r,
+                tr(&lang, "UpdateBtnLater"),
+                false,
+                false,
+                false,
+                hover_pt.map(|(x, y)| later_r.contains(x, y)).unwrap_or(false),
+                UiAction::OverlayCancel,
+            );
+            draw_pill_btn(
+                c,
+                st,
+                th,
+                dl_r,
+                tr(&lang, "UpdateBtnDownload"),
+                false,
+                true,
+                false,
+                hover_pt.map(|(x, y)| dl_r.contains(x, y)).unwrap_or(false),
+                UiAction::OpenUpdateDownloadUrl,
             );
         }
         ActiveOverlay::None

@@ -16,7 +16,8 @@ use crate::widgets::{
     draw_cursor_custom_pos_picker_overlay, draw_drop_hover_overlay, draw_external_batch_bar,
     draw_hover_tooltip, draw_icon_btn, draw_linked_snippets_strip, draw_multi_select_bar,
     draw_paste_queue_bar, draw_pill_btn, draw_resize_badge, draw_scroll_to_top_btn,
-    draw_scrollbar, draw_source_app_icon, draw_text_input, draw_toast, draw_window_chrome,
+    draw_scrollbar, draw_source_app_icon, draw_text_input, draw_toast,
+    draw_update_available_banner, draw_window_chrome, draw_window_chrome_bottom_rounded,
     external_batch_bar_height, linked_snippets_strip_height, multi_select_bar_height,
     paste_queue_bar_height, RgbaAlphaExt, ThemeRuntime,
 };
@@ -274,12 +275,128 @@ fn ensure_minimal_layout_estimated(c: &Canvas<'_>, st: &mut AppState, row_w: f32
         y += h;
     }
     st.minimal_total_h = y + 6.0;
+    st.minimal_grid_cols = 0; // force multi-column prefix cache rebuild if active
     st.minimal_layout_ver = st.cards_version;
     st.minimal_layout_w_bits = w_bucket;
     st.minimal_layout_fs_bits = fs_bits;
     st.minimal_layout_ui_fs_bits = ui_fs_bits;
     st.minimal_layout_auto_mask = auto_mask;
     st.minimal_layout_show_source_icon = show_source_icon;
+}
+
+/// Cached multi-column row-height & prefix-sum builder for Top-Docked Minimal Grid.
+/// Reuses existing `Vec` storage so steady-state frames do ZERO O(N) heap allocations!
+fn ensure_minimal_grid_layout(st: &mut AppState, cols: usize) {
+    let count = st.cards.len();
+    let rows = (count + cols - 1) / cols;
+    if st.minimal_grid_cols == cols
+        && st.minimal_grid_row_heights.len() == rows
+        && st.minimal_grid_row_offsets.len() == rows
+    {
+        return;
+    }
+    st.minimal_grid_row_heights.clear();
+    st.minimal_grid_row_offsets.clear();
+    if st.minimal_grid_row_heights.capacity() < rows {
+        st.minimal_grid_row_heights
+            .reserve(rows - st.minimal_grid_row_heights.capacity());
+    }
+    if st.minimal_grid_row_offsets.capacity() < rows {
+        st.minimal_grid_row_offsets
+            .reserve(rows - st.minimal_grid_row_offsets.capacity());
+    }
+    let mut acc_y = 2.0f32;
+    for r_idx in 0..rows {
+        let start = r_idx * cols;
+        let end = (start + cols).min(count);
+        let mut max_h = 44.0f32;
+        for i in start..end {
+            let h = st.minimal_row_heights[i];
+            if h > max_h {
+                max_h = h;
+            }
+        }
+        st.minimal_grid_row_offsets.push(acc_y);
+        st.minimal_grid_row_heights.push(max_h);
+        acc_y += max_h;
+    }
+    st.minimal_grid_total_h = acc_y + 6.0;
+    st.minimal_grid_cols = cols;
+}
+
+/// Lazily refines exact DirectWrite & file-meta heights ONLY for visible rows in Top-Docked
+/// multi-column Minimal mode, updating `minimal_grid_row_*` in place with scroll compensation.
+fn refine_visible_minimal_grid_rows(
+    c: &Canvas<'_>,
+    st: &mut AppState,
+    cols: usize,
+    col_w: f32,
+    viewport_h: f32,
+) {
+    let count = st.cards.len();
+    let rows = st.minimal_grid_row_offsets.len();
+    if count == 0 || rows == 0 {
+        return;
+    }
+    let visible_top = st.list_scroll_y;
+    let visible_bot = st.list_scroll_y + viewport_h;
+    let first_row = st
+        .minimal_grid_row_offsets
+        .partition_point(|&off| off < visible_top)
+        .saturating_sub(1);
+    let mut last_row = first_row;
+    while last_row < rows && st.minimal_grid_row_offsets[last_row] <= visible_bot + 120.0 {
+        last_row += 1;
+    }
+    let row_start = first_row.saturating_sub(1);
+    let row_end = (last_row + 2).min(rows);
+
+    let mut any_row_changed = false;
+    let mut above_delta = 0.0f32;
+    for r_idx in row_start..row_end {
+        let start = r_idx * cols;
+        let end = (start + cols).min(count);
+        for idx in start..end {
+            if st.minimal_row_measured[idx] {
+                continue;
+            }
+            let exact_h = measure_minimal_row_height_exact(c, st, idx, col_w);
+            st.minimal_row_measured[idx] = true;
+            st.minimal_row_heights[idx] = exact_h;
+        }
+        let mut new_max = 44.0f32;
+        for idx in start..end {
+            if st.minimal_row_heights[idx] > new_max {
+                new_max = st.minimal_row_heights[idx];
+            }
+        }
+        let old_max = st.minimal_grid_row_heights[r_idx];
+        let diff = new_max - old_max;
+        if diff.abs() > 0.5 {
+            st.minimal_grid_row_heights[r_idx] = new_max;
+            any_row_changed = true;
+            if r_idx < first_row {
+                above_delta += diff;
+            }
+        }
+    }
+    if any_row_changed {
+        let mut acc = if row_start == 0 {
+            2.0
+        } else {
+            st.minimal_grid_row_offsets[row_start - 1] + st.minimal_grid_row_heights[row_start - 1]
+        };
+        for r_idx in row_start..rows {
+            st.minimal_grid_row_offsets[r_idx] = acc;
+            acc += st.minimal_grid_row_heights[r_idx];
+        }
+        st.minimal_grid_total_h = acc + 6.0;
+        if above_delta.abs() > 0.5 && st.list_scroll_y > 0.0 {
+            st.list_scroll_y = (st.list_scroll_y + above_delta).max(0.0);
+        }
+    }
+    // Keep layout version synchronized when lazy file-meta inspection bumps `cards_version`
+    st.minimal_layout_ver = st.cards_version;
 }
 
 /// Lazily refines row heights ONLY for rows intersecting the live viewport (+ small prefetch margin),
@@ -368,9 +485,14 @@ pub fn render_minimal(
     let th = ThemeRuntime::from_state(st);
     let bounds = RectF::new(0.0, 0.0, dip_w, dip_h);
     let is_floating = !st.settings_mgr.settings.is_sidebar_mode();
-    let corner_r = if is_floating { 12.0 } else { 0.0 };
+    let is_top_dock = st.settings_mgr.settings.is_sidebar_top_dock();
+    let corner_r = if is_floating || is_top_dock { 12.0 } else { 0.0 };
 
-    draw_window_chrome(c, st, &th, bounds, corner_r);
+    if is_top_dock {
+        draw_window_chrome_bottom_rounded(c, st, &th, bounds, corner_r);
+    } else {
+        draw_window_chrome(c, st, &th, bounds, corner_r);
+    }
 
     let rail_r = RectF::new(0.0, 0.0, MINIMAL_RAIL_W, dip_h);
     let right_r = RectF::new(
@@ -380,7 +502,7 @@ pub fn render_minimal(
         dip_h,
     );
 
-    // Subtle left rail fill clipped cleanly to left slice so floating 12px R-corners stay razor sharp
+    // Subtle left rail fill clipped cleanly to left slice so floating / top-docked 12px R-corners stay razor sharp
     c.push_clip(rail_r);
     let rail_bg = if th.spec.is_light {
         th.header_bg
@@ -392,7 +514,13 @@ pub fn render_minimal(
             th.header_bg.a,
         )
     };
-    if corner_r > 0.5 {
+    if is_top_dock {
+        c.fill_bottom_rounded(
+            RectF::new(0.0, 0.0, MINIMAL_RAIL_W + corner_r, dip_h),
+            corner_r,
+            rail_bg,
+        );
+    } else if corner_r > 0.5 {
         c.fill_rounded(
             RectF::new(0.0, 0.0, MINIMAL_RAIL_W + corner_r, dip_h),
             corner_r,
@@ -429,13 +557,13 @@ pub fn render_minimal(
             draw_minimal_settings_or_hotkeys(c, st, &th, right_r, corner_r, base_hover);
         }
         SidebarView::Snippets => {
-            // Keep bottom safe breathing inset so floating 12px bottom-right R-corner is never clipped
+            // Keep bottom safe breathing inset so floating/top-docked 12px bottom-right R-corner is never clipped
             let sn_r = if corner_r > 0.5 {
                 RectF::new(right_r.x, right_r.y + 2.0, right_r.w, (right_r.h - 8.0).max(40.0))
             } else {
                 right_r
             };
-            draw_snippets_view(c, st, &th, sn_r, base_hover, false);
+            draw_snippets_view(c, st, &th, sn_r, base_hover, is_top_dock && right_r.w >= 580.0);
         }
         SidebarView::Clipboard | SidebarView::Actions => {
             draw_minimal_clipboard_feed(c, st, &th, right_r, base_hover, active_shown_on_rail);
@@ -452,7 +580,17 @@ pub fn render_minimal(
     draw_toast(c, st, &th, bounds, hover_pt);
     draw_hover_tooltip(c, st, &th, bounds, hover_pt);
 
-    if is_floating {
+    if is_top_dock {
+        let grip_w = 36.0;
+        let grip_r = RectF::new(
+            right_r.x + (right_r.w - grip_w) * 0.5,
+            dip_h - 5.5,
+            grip_w,
+            3.0,
+        );
+        c.fill_rounded(grip_r, 1.5, th.text_secondary.with_alpha_override(95));
+        c.stroke_bottom_rounded(bounds.inset(0.5), corner_r - 0.5, 1.0, th.border);
+    } else if is_floating {
         c.stroke_rounded(bounds.inset(0.5), corner_r - 0.5, 1.0, th.border);
     }
 }
@@ -845,9 +983,10 @@ fn draw_minimal_settings_or_hotkeys(
 ) {
     let lang = st.lang().to_string();
     let is_hotkeys = st.sidebar_view == SidebarView::Hotkeys;
+    let is_floating = !st.settings_mgr.settings.is_sidebar_mode();
     let hdr_h = 40.0;
     let hdr_r = RectF::new(right_r.x, right_r.y, right_r.w, hdr_h);
-    if corner_r > 0.5 {
+    if is_floating && corner_r > 0.5 {
         c.push_clip(hdr_r);
         c.fill_top_rounded(
             RectF::new(right_r.x - corner_r, right_r.y, right_r.w + corner_r, hdr_h),
@@ -866,7 +1005,7 @@ fn draw_minimal_settings_or_hotkeys(
         1.0,
         th.border,
     );
-    if corner_r > 0.5 {
+    if is_floating && corner_r > 0.5 {
         st.push_hit(hdr_r, UiAction::DragWindowHeader, false);
     }
 
@@ -1078,8 +1217,13 @@ fn draw_minimal_clipboard_feed(
         y += strip_h + 2.0;
     }
 
-    // On-demand action bars (External batch / In-app multi-select / Scratchpad / Paste queue) — 0px when idle
+    // On-demand action bars (Update banner / External batch / In-app multi-select / Scratchpad / Paste queue) — 0px when idle
     let bar_w = (area.w - 12.0).max(80.0);
+    if st.should_show_update_banner() {
+        let ur = RectF::new(area.x + 6.0, y + 4.0, bar_w, 26.0);
+        draw_update_available_banner(c, st, th, ur, hover_pt);
+        y += 32.0;
+    }
     if st.external_batch_active {
         let bh = external_batch_bar_height(bar_w);
         let br = RectF::new(area.x + 6.0, y + 4.0, bar_w, bh);
@@ -1162,16 +1306,28 @@ fn draw_minimal_clipboard_feed(
     } else {
         0.0
     };
-    let bot_pad = if is_floating { 6.0 } else { 0.0 };
+    let is_top_dock = st.settings_mgr.settings.is_sidebar_top_dock();
+    let bot_pad = if is_top_dock {
+        12.0
+    } else if is_floating {
+        6.0
+    } else {
+        0.0
+    };
     let list_r = RectF::new(
         area.x,
         y,
         area.w,
-        (area.y + area.h - bot_pad - y - queue_h).max(40.0),
+        (area.y + area.h - bot_pad - y - queue_h).max(0.0),
     );
     st.list_viewport = list_r;
 
-    if st.cards.is_empty() {
+    if list_r.h <= 1.0 {
+        st.list_max_scroll = 0.0;
+        st.list_scroll_y = 0.0;
+    } else if st.cards.is_empty() {
+        st.wide_cols = 1;
+        st.minimal_grid_cols = 1;
         st.list_max_scroll = 0.0;
         st.list_scroll_y = 0.0;
         if st.linked_snippet_hits.is_empty() {
@@ -1181,7 +1337,147 @@ fn draw_minimal_clipboard_feed(
             st.pop_hit_clip();
             c.pop_clip();
         }
+    } else if is_top_dock && list_r.w >= 580.0 {
+        // Multi-column horizontal Minimal grid for Top-Docked Sidebar (2..4 crisp columns)
+        let cols: usize = if list_r.w >= 1320.0 {
+            4
+        } else if list_r.w >= 940.0 {
+            3
+        } else {
+            2
+        };
+        st.wide_cols = cols;
+        let layout_col_w = ((list_r.w - MINIMAL_SB_RESERVE) / cols as f32).max(180.0);
+        ensure_minimal_layout_estimated(c, st, layout_col_w);
+        ensure_minimal_grid_layout(st, cols);
+        st.list_max_scroll = (st.minimal_grid_total_h - list_r.h).max(0.0);
+        st.list_scroll_y = st.list_scroll_y.clamp(0.0, st.list_max_scroll);
+
+        // Lazily refine ONLY visible rows (exact DirectWrite wrapping + file-meta hydration)
+        refine_visible_minimal_grid_rows(c, st, cols, layout_col_w, list_r.h);
+        st.list_max_scroll = (st.minimal_grid_total_h - list_r.h).max(0.0);
+        st.list_scroll_y = st.list_scroll_y.clamp(0.0, st.list_max_scroll);
+
+        let count = st.cards.len();
+        let rows = st.minimal_grid_row_offsets.len();
+        let sb_reserve = if st.list_max_scroll > 1.0 {
+            MINIMAL_SB_RESERVE
+        } else {
+            2.0
+        };
+        let col_w = ((list_r.w - sb_reserve) / cols as f32).max(160.0);
+        let visible_top = st.list_scroll_y;
+        let visible_bot = st.list_scroll_y + list_r.h;
+        let first_row = st
+            .minimal_grid_row_offsets
+            .partition_point(|&off| off < visible_top)
+            .saturating_sub(1);
+
+        let reorder_dragging_id = st.card_reorder.as_ref().map(|d| d.item_id);
+        let search_q = extract_highlight_keyword(&st.search_input.text);
+        let ui_sc = c.gfx.ui_font_scale;
+        let file_bar_h = minimal_file_mode_bar_h(ui_sc);
+        let max_file_lbl_w = [
+            tr(&lang, "FileModeFile"),
+            tr(&lang, "FileModePath"),
+            tr(&lang, "FileModeBoth"),
+            tr(&lang, "FileModeSequential"),
+        ]
+        .iter()
+        .map(|l| c.gfx.measure_text_width(l, FontRole::Ui10))
+        .fold(24.0f32, f32::max);
+
+        c.push_clip(list_r);
+        st.push_hit_clip(list_r);
+        for r_idx in first_row..rows {
+            let off_y = st.minimal_grid_row_offsets[r_idx];
+            if off_y > visible_bot + 16.0 {
+                break;
+            }
+            let rh = st.minimal_grid_row_heights[r_idx];
+            if off_y + rh < visible_top - 16.0 {
+                continue;
+            }
+            let start = r_idx * cols;
+            let end = (start + cols).min(count);
+            let cy = list_r.y + off_y - st.list_scroll_y;
+            for idx in start..end {
+                let col = idx - start;
+                let cell_r = RectF::new(list_r.x + col as f32 * col_w, cy, col_w, rh);
+                let hovered = hover_pt
+                    .filter(|&(hx, hy)| list_r.contains(hx, hy))
+                    .map(|(hx, hy)| cell_r.contains(hx, hy))
+                    .unwrap_or(false);
+                if hovered {
+                    st.hovered_card_idx = Some(idx);
+                    let vis_top = cell_r.y.max(list_r.y);
+                    let vis_bot = (cell_r.y + cell_r.h).min(list_r.y + list_r.h);
+                    st.hovered_card_rect = Some(RectF::new(
+                        cell_r.x,
+                        vis_top,
+                        cell_r.w,
+                        (vis_bot - vis_top).max(12.0),
+                    ));
+                }
+                st.card_rects.push((idx, cell_r));
+                if reorder_dragging_id == Some(st.cards[idx].id) {
+                    let slot_r = RectF::new(
+                        cell_r.x + 4.0,
+                        cell_r.y + 1.5,
+                        (cell_r.w - 8.0).max(40.0),
+                        (cell_r.h - 3.5).max(16.0),
+                    );
+                    c.fill_rounded(slot_r, 6.0, th.accent_soft.with_alpha_override(42));
+                    continue;
+                }
+                draw_minimal_feed_row(
+                    c,
+                    st,
+                    th,
+                    &lang,
+                    idx,
+                    cell_r,
+                    hovered,
+                    hover_pt,
+                    &search_q,
+                    file_bar_h,
+                    max_file_lbl_w,
+                );
+            }
+        }
+        st.pop_hit_clip();
+        c.pop_clip();
+
+        if st.list_max_scroll > 1.0 {
+            draw_scrollbar(
+                c,
+                st,
+                th,
+                ScrollbarTarget::CardList,
+                list_r,
+                st.list_scroll_y,
+                st.list_max_scroll,
+                hover_pt,
+                st.has_right_resize_edge,
+            );
+            let sb_scroll = st.list_scroll_y;
+            let sb_max = st.list_max_scroll;
+            let sb_res = st.has_right_resize_edge;
+            draw_scroll_to_top_btn(
+                c,
+                st,
+                th,
+                ScrollbarTarget::CardList,
+                list_r,
+                sb_scroll,
+                sb_max,
+                hover_pt,
+                sb_res,
+            );
+        }
     } else {
+        st.wide_cols = 1;
+        st.minimal_grid_cols = 1;
         // Reserve consistent scrollbar lane width across layout & paint so wrapping NEVER mismatches
         let layout_row_w = (list_r.w - MINIMAL_SB_RESERVE).max(80.0);
         ensure_minimal_layout_estimated(c, st, layout_row_w);

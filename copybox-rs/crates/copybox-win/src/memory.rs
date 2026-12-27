@@ -1,7 +1,7 @@
 use std::mem::{size_of, zeroed};
 
 use windows::Win32::Foundation::{BOOL, HANDLE};
-use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
+use windows::Win32::System::ProcessStatus::{EmptyWorkingSet, PROCESS_MEMORY_COUNTERS_EX};
 use windows::Win32::System::Threading::GetCurrentProcess;
 
 #[repr(C)]
@@ -84,9 +84,9 @@ pub fn get_private_working_set_bytes() -> u64 {
             return vm.private_working_set_size as u64;
         }
 
-        // Legacy Win10 (e.g. LTSC 2019 / 17763) fallback: retry with standard PROCESS_MEMORY_COUNTERS_EX size
-        // (excluding the 2 Win11/20H1 fields) so memory usage never reports 0.0 MB on older builds.
-        let legacy_cb = (size_of::<ProcessMemoryCountersEx2>() - size_of::<usize>() * 2) as u32;
+        // Legacy Win10 (e.g. LTSC 2019 / 17763) fallback: retry with exact PROCESS_MEMORY_COUNTERS_EX
+        // struct size (44 bytes on 32-bit x86, 72 bytes on 64-bit x64) so memory never reads 0.0 MB.
+        let legacy_cb = size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
         let mut legacy_pmc: ProcessMemoryCountersEx2 = zeroed();
         legacy_pmc.cb = legacy_cb;
         if GetProcessMemoryInfo(hproc, &mut legacy_pmc, legacy_cb).as_bool() {
@@ -110,5 +110,26 @@ pub fn get_formatted_memory_usage() -> String {
 pub fn trim_working_set() {
     unsafe {
         let _ = EmptyWorkingSet(GetCurrentProcess());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memory_counter_struct_sizes_match_win32_abi_on_both_x86_and_x64() {
+        let ex_sz = size_of::<PROCESS_MEMORY_COUNTERS_EX>();
+        let ex2_sz = size_of::<ProcessMemoryCountersEx2>();
+        #[cfg(target_pointer_width = "32")]
+        {
+            assert_eq!(ex_sz, 44);
+            assert_eq!(ex2_sz, 56);
+        }
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(ex_sz, 80);
+            assert_eq!(ex2_sz, 96);
+        }
     }
 }

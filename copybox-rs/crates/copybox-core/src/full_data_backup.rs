@@ -29,12 +29,15 @@ pub fn merge_imported_full_data_settings(target: &mut AppSettings, incoming: &Ap
     let local_custom_cats = target.custom_categories.clone();
     let local_custom_rules = target.custom_auto_rules.clone();
     let local_custom_actions = target.custom_actions.clone();
+    let local_persisted_queue_ids = target.persisted_queue_ids.clone();
 
     *target = incoming.clone();
     target.storage_directory = local_storage_dir;
     target.follow_app_directory = local_follow_app_dir;
     target.portable_mode = local_portable_mode;
     target.start_with_windows = local_start_with_windows;
+    // Never overwrite local SQLite row IDs with foreign machine IDs from another DB!
+    target.persisted_queue_ids = local_persisted_queue_ids;
     if target.custom_background_image_path.trim().is_empty()
         || !Path::new(&target.custom_background_image_path).exists()
     {
@@ -349,12 +352,14 @@ fn is_safe_archive_path(name: &str) -> bool {
 }
 
 fn read_u16_le(buf: &[u8], off: usize) -> Option<u16> {
-    let s = buf.get(off..off + 2)?;
+    let end = off.checked_add(2)?;
+    let s = buf.get(off..end)?;
     Some(u16::from_le_bytes([s[0], s[1]]))
 }
 
 fn read_u32_le(buf: &[u8], off: usize) -> Option<u32> {
-    let s = buf.get(off..off + 4)?;
+    let end = off.checked_add(4)?;
+    let s = buf.get(off..end)?;
     Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
 }
 
@@ -396,10 +401,13 @@ fn read_zip_store_entries<'a>(bytes: &'a [u8]) -> Result<HashMap<String, &'a [u8
 
     let mut map: HashMap<String, &'a [u8]> = HashMap::with_capacity(total_entries.min(4096));
     let mut seen_offsets: HashSet<usize> = HashSet::with_capacity(total_entries.min(4096));
+    let mut occupied_spans: Vec<(usize, usize)> = Vec::with_capacity(total_entries.min(4096));
     let mut total_uncomp: u64 = 0;
     let mut cur = cd_offset;
     for _ in 0..total_entries {
-        if cur + 46 > cd_end || read_u32_le(bytes, cur) != Some(0x0201_4B50) {
+        if cur.checked_add(46).is_none_or(|e| e > cd_end)
+            || read_u32_le(bytes, cur) != Some(0x0201_4B50)
+        {
             return Err("Corrupt ZIP central directory entry".to_string());
         }
         let method = read_u16_le(bytes, cur + 10).unwrap_or(0);
@@ -440,8 +448,10 @@ fn read_zip_store_entries<'a>(bytes: &'a [u8]) -> Result<HashMap<String, &'a [u8
             return Err(format!("Unsafe archive path rejected: {raw_name}"));
         }
 
-        // Parse local file header and verify payload + CRC-32
-        if local_off + 30 > bytes.len() || read_u32_le(bytes, local_off) != Some(0x0403_4B50) {
+        // Parse local file header and verify payload + CRC-32 (checked_add prevents 32-bit wrap!)
+        if local_off.checked_add(30).is_none_or(|e| e > bytes.len())
+            || read_u32_le(bytes, local_off) != Some(0x0403_4B50)
+        {
             return Err("Corrupt ZIP local file header".to_string());
         }
         let lh_name_len = read_u16_le(bytes, local_off + 26).unwrap_or(0) as usize;
@@ -457,6 +467,7 @@ fn read_zip_store_entries<'a>(bytes: &'a [u8]) -> Result<HashMap<String, &'a [u8
         if data_end > bytes.len() {
             return Err("ZIP entry payload truncated".to_string());
         }
+        occupied_spans.push((local_off, data_end));
         let payload = &bytes[data_start..data_end];
         if crc32_ieee(payload) != expected_crc {
             return Err(format!("CRC-32 checksum mismatch for {norm_name}"));
@@ -467,6 +478,13 @@ fn read_zip_store_entries<'a>(bytes: &'a [u8]) -> Result<HashMap<String, &'a [u8
             .checked_add(extra_len)
             .and_then(|v| v.checked_add(comment_len))
             .ok_or_else(|| "Corrupt ZIP central directory stride".to_string())?;
+    }
+    // Verify no two entry byte spans [local_off, data_end) overlap (blocks nested Zip-Bomb reuse)
+    occupied_spans.sort_unstable_by_key(|&(start, _)| start);
+    for w in occupied_spans.windows(2) {
+        if w[0].1 > w[1].0 {
+            return Err("Overlapping ZIP entry byte range rejected".to_string());
+        }
     }
     Ok(map)
 }
@@ -491,7 +509,19 @@ fn read_file_delete_safe(path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>
             "File exceeds safety limit",
         ));
     }
-    let mut buf = Vec::with_capacity(len as usize);
+    let cap = usize::try_from(len).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::OutOfMemory,
+            "Archive too large for process address space",
+        )
+    })?;
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(cap).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::OutOfMemory,
+            "Insufficient contiguous memory to read archive",
+        )
+    })?;
     f.take(max_bytes).read_to_end(&mut buf)?;
     Ok(buf)
 }
@@ -608,34 +638,11 @@ pub fn export_full_data_archive(
     db.create_consistent_snapshot(&tmp_db.0)
         .map_err(|e| format!("Failed to snapshot database: {e}"))?;
 
-    // Collect metadata & referenced image paths (streamed one-by-one into ZIP to keep RAM flat!)
-    let items = db
-        .get_all_items_for_export()
-        .map_err(|e| format!("Failed to read clipboard items: {e}"))?;
-    let snippets = db
-        .get_all_snippets()
-        .map_err(|e| format!("Failed to read snippets: {e}"))?;
-    let tags = db
-        .get_custom_tags()
-        .map_err(|e| format!("Failed to read custom tags: {e}"))?;
-    let mut image_files = collect_referenced_image_filenames(&storage_dir, &items, &snippets);
-    // Also include any image referenced inside the snapshot DB itself (guarantees 100% consistency)
-    if let Ok(snap_imgs) = DatabaseService::list_snapshot_referenced_image_names(&tmp_db.0) {
-        let images_dir = storage_dir.join("images");
-        let mut seen_lower: HashSet<String> = image_files
-            .iter()
-            .map(|(n, _)| n.to_ascii_lowercase())
-            .collect();
-        for fname in snap_imgs {
-            let key = fname.to_ascii_lowercase();
-            if seen_lower.insert(key) && is_allowed_image_filename(&fname) {
-                let full = images_dir.join(&fname);
-                if full.is_file() {
-                    image_files.push((fname, full));
-                }
-            }
-        }
-    }
+    // Read items/snippets/tags directly from the consistent point-in-time snapshot DB so
+    // `clipboard.db`, `readable/*.json`, `readable/*.csv`, and `manifest` match 100% atomically!
+    let (items, snippets, tags) = DatabaseService::read_snapshot_export_bundle(&tmp_db.0, &storage_dir)
+        .map_err(|e| format!("Failed to read database snapshot contents: {e}"))?;
+    let image_files = collect_referenced_image_filenames(&storage_dir, &items, &snippets);
 
     let db_bytes = read_file_delete_safe(&tmp_db.0, MAX_SINGLE_ENTRY_BYTES as u64)
         .map_err(|e| format!("Failed to read database snapshot: {e}"))?;

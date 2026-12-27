@@ -63,16 +63,16 @@ pub struct TrayIcon {
 
 impl TrayIcon {
     pub fn add(hwnd: HWND, icon: Option<HICON>, tooltip: &str) -> Self {
-        let mut nid = NOTIFYICONDATAW {
+        let nid = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: hwnd,
             uID: 1,
             uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
             uCallbackMessage: WM_TRAY_ICON,
             hIcon: icon.unwrap_or_else(|| unsafe { LoadIconW(None, IDI_APPLICATION).unwrap_or_default() }),
+            szTip: build_tip(tooltip),
             ..Default::default()
         };
-        write_tip(&mut nid.szTip, tooltip);
         let ok = unsafe { Shell_NotifyIconW(NIM_ADD, &nid).as_bool() };
         Self {
             hwnd,
@@ -89,14 +89,14 @@ impl TrayIcon {
         if !self.active {
             return;
         }
-        let mut nid = NOTIFYICONDATAW {
+        let nid = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: self.hwnd,
             uID: self.id,
             uFlags: NIF_TIP,
+            szTip: build_tip(tooltip),
             ..Default::default()
         };
-        write_tip(&mut nid.szTip, tooltip);
         unsafe {
             let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
         }
@@ -104,7 +104,7 @@ impl TrayIcon {
 
     /// Re-registers the tray icon after Windows Explorer restarts (`TaskbarCreated` message).
     pub fn re_add(&mut self, icon: Option<HICON>, tooltip: &str) {
-        let mut nid = NOTIFYICONDATAW {
+        let nid = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: self.hwnd,
             uID: self.id,
@@ -112,9 +112,9 @@ impl TrayIcon {
             uCallbackMessage: WM_TRAY_ICON,
             hIcon: icon
                 .unwrap_or_else(|| unsafe { LoadIconW(None, IDI_APPLICATION).unwrap_or_default() }),
+            szTip: build_tip(tooltip),
             ..Default::default()
         };
-        write_tip(&mut nid.szTip, tooltip);
         self.active = unsafe { Shell_NotifyIconW(NIM_ADD, &nid).as_bool() };
     }
 
@@ -213,8 +213,10 @@ impl Drop for TrayIcon {
     }
 }
 
-fn write_tip(dst: &mut [u16; 128], text: &str) {
+fn build_tip(text: &str) -> [u16; 128] {
+    let mut dst = [0u16; 128];
     for (i, ch) in text.encode_utf16().take(127).enumerate() {
         dst[i] = ch;
     }
+    dst
 }

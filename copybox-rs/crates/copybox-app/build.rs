@@ -34,13 +34,21 @@ fn main() {
     let generated_rc = out_dir.join("copybox_app_versioned.rc");
     let res_obj = out_dir.join("copybox_res.o");
 
-    // Note: rustc automatically embeds a clean `asInvoker` + `longPathAware` Win32 manifest;
-    // adding a second `RT_MANIFEST` resource here triggers MinGW ld `.rsrc merge failure`.
+    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    // MinGW-w64 GCC on x86_64 links `default-manifest.o` implicitly (embedding a second RT_MANIFEST
+    // triggers `.rsrc merge failure`), whereas 32-bit x86 Zig LLD builds do NOT link
+    // `default-manifest.o` — embed `assets/app.manifest` explicitly on x86 so 32-bit binaries get
+    // `asInvoker`, `PerMonitorV2`, `longPathAware`, and never trigger UAC VirtualStore!
+    let manifest_rc_line = if target_arch == "x86" {
+        "1 24 \"assets/app.manifest\"\n"
+    } else {
+        ""
+    };
     let rc_content = format!(
         "#include <winver.h>\n\
 \n\
 1 ICON \"assets/app.ico\"\n\
-\n\
+{manifest_rc_line}\n\
 VS_VERSION_INFO VERSIONINFO\n\
 FILEVERSION     {major},{minor},{patch},0\n\
 PRODUCTVERSION  {major},{minor},{patch},0\n\
@@ -71,7 +79,17 @@ END\n"
     );
     fs::write(&generated_rc, rc_content).expect("write generated versioned .rc");
 
-    let status = Command::new("windres")
+    let windres_target = match target_arch.as_str() {
+        "x86" => Some("pe-i386"),
+        "x86_64" => Some("pe-x86-64"),
+        _ => None,
+    };
+
+    let mut windres_cmd = Command::new("windres");
+    if let Some(fmt) = windres_target {
+        windres_cmd.args(["-F", fmt]);
+    }
+    let status = windres_cmd
         .args([
             "-I",
             manifest_dir.to_str().expect("manifest_dir"),

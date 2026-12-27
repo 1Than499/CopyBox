@@ -49,10 +49,52 @@ pub fn should_call_set_foreground_for_paste(
     has_target
 }
 
+/// Pure policy deciding `(need_set_foreground, use_fast_20ms_delay)` right after `on_hide()` runs:
+/// - When `!was_self_fg` (CopyBox never took foreground focus, e.g. `WS_EX_NOACTIVATE` over Excel
+///   AutoFilter or File Explorer Search/Address/Rename): preserves zero-disturbance behavior —
+///   NEVER calls `SetForegroundWindow` if an external process already owns foreground, and uses the
+///   crisp 20ms fast path.
+/// - When `was_self_fg == true` (CopyBox DID hold foreground before `on_hide()`, e.g. user searched
+///   in normal IME mode or dismissed from Centered/Settings): Windows may have activated the wrong
+///   Z-order window or left the target mid-`WM_ACTIVATE` (e.g. `CabinetWClass` still restoring
+///   child focus to `SearchEditBox`). Force `SetForegroundWindow(target)` whenever the post-hide
+///   foreground isn't already `target`, and ALWAYS use the full 60ms settle delay!
+pub fn should_restore_foreground_after_hide(
+    was_self_fg: bool,
+    post_hide_fg_hwnd: isize,
+    post_hide_fg_pid: u32,
+    current_pid: u32,
+    target_hwnd: isize,
+) -> (bool, bool) {
+    let has_target = target_hwnd != 0;
+    if !was_self_fg {
+        let external_already_fg = post_hide_fg_pid != 0 && post_hide_fg_pid != current_pid;
+        let need_sf = should_call_set_foreground_for_paste(post_hide_fg_pid, current_pid, has_target);
+        return (need_sf, !need_sf && external_already_fg);
+    }
+    let need_sf = has_target
+        && (post_hide_fg_hwnd != target_hwnd
+            || post_hide_fg_pid == 0
+            || post_hide_fg_pid == current_pid);
+    (need_sf, false)
+}
+
+pub fn is_current_process_foreground() -> bool {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return false;
+        }
+        let mut fg_pid = 0u32;
+        GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+        fg_pid != 0 && fg_pid == GetCurrentProcessId()
+    }
+}
+
 /// Ensures an external window is foreground before sending `Ctrl+V`, WITHOUT calling
-/// `SetForegroundWindow` if an external process ALREADY holds foreground focus.
-/// Returns `true` when an external window was already foreground (20ms fast path).
-fn ensure_external_foreground_for_paste(target_hwnd: HWND) -> bool {
+/// `SetForegroundWindow` if an external process ALREADY held foreground focus before hiding.
+/// Returns `true` when it is safe to use the 20ms fast path (external window was continuously fg).
+fn ensure_external_foreground_for_paste_ex(target_hwnd: HWND, was_self_fg: bool) -> bool {
     unsafe {
         let fg = GetForegroundWindow();
         let cur_pid = GetCurrentProcessId();
@@ -60,9 +102,15 @@ fn ensure_external_foreground_for_paste(target_hwnd: HWND) -> bool {
         if !fg.0.is_null() {
             GetWindowThreadProcessId(fg, Some(&mut fg_pid));
         }
-        let external_already_fg = fg_pid != 0 && fg_pid != cur_pid;
-        if !should_call_set_foreground_for_paste(fg_pid, cur_pid, !target_hwnd.0.is_null()) {
-            return external_already_fg;
+        let (need_sf, use_fast_delay) = should_restore_foreground_after_hide(
+            was_self_fg,
+            fg.0 as isize,
+            fg_pid,
+            cur_pid,
+            target_hwnd.0 as isize,
+        );
+        if !need_sf {
+            return use_fast_delay;
         }
         let restore = if IsWindow(target_hwnd).as_bool() && IsWindowVisible(target_hwnd).as_bool() {
             target_hwnd
@@ -77,6 +125,10 @@ fn ensure_external_foreground_for_paste(target_hwnd: HWND) -> bool {
         let _ = SetForegroundWindow(restore);
         false
     }
+}
+
+fn ensure_external_foreground_for_paste(target_hwnd: HWND) -> bool {
+    ensure_external_foreground_for_paste_ex(target_hwnd, false)
 }
 
 /// Injects an unassigned dummy virtual key (`0xE8`, PowerToys/AHK `#MenuMaskKey` standard)
@@ -562,8 +614,9 @@ pub fn paste_queue_item_serial(
     auto_advance: QueueAutoAdvance,
     on_hide: impl FnOnce(),
 ) -> bool {
+    let was_self_fg = is_current_process_foreground();
     on_hide();
-    let already_fg = ensure_external_foreground_for_paste(target_hwnd);
+    let already_fg = ensure_external_foreground_for_paste_ex(target_hwnd, was_self_fg);
     let job = SerialQueuePasteJob {
         item,
         target_raw: target_hwnd.0 as isize,
@@ -1151,9 +1204,10 @@ pub fn paste_item_to_target_with_mode_and_rich_ex(
         return false;
     }
 
+    let was_self_fg = is_current_process_foreground();
     on_hide();
 
-    let already_fg = ensure_external_foreground_for_paste(target_hwnd);
+    let already_fg = ensure_external_foreground_for_paste_ex(target_hwnd, was_self_fg);
 
     let delay_ms = if already_fg { 20 } else { 60 };
     let settings_clone = settings.clone();
@@ -1195,6 +1249,24 @@ pub fn paste_plain_text_direct_to_target(
     settings: &AppSettings,
     guard: &ClipboardGuard,
 ) -> bool {
+    paste_plain_text_direct_to_target_ex(
+        raw_text,
+        target_hwnd,
+        is_current_process_foreground(),
+        settings,
+        guard,
+    )
+}
+
+/// Same as `paste_plain_text_direct_to_target`, accepting `was_self_fg` sampled BEFORE hiding
+/// CopyBox so foreground restoration never mis-routes when OS focus shifted on hide.
+pub fn paste_plain_text_direct_to_target_ex(
+    raw_text: &str,
+    target_hwnd: HWND,
+    was_self_fg: bool,
+    settings: &AppSettings,
+    guard: &ClipboardGuard,
+) -> bool {
     let plain = normalize_plain_text(raw_text);
     if plain.is_empty() {
         return false;
@@ -1204,7 +1276,7 @@ pub fn paste_plain_text_direct_to_target(
         return false;
     }
 
-    let already_fg = ensure_external_foreground_for_paste(target_hwnd);
+    let already_fg = ensure_external_foreground_for_paste_ex(target_hwnd, was_self_fg);
     let delay_ms = if already_fg { 20 } else { 60 };
     let settings_clone = settings.clone();
     std::thread::spawn(move || {
@@ -1390,8 +1462,9 @@ pub fn paste_multiple_items_to_target_with_mode(
     if !ok {
         return (false, as_files);
     }
+    let was_self_fg = is_current_process_foreground();
     on_hide();
-    let already_fg = ensure_external_foreground_for_paste(target_hwnd);
+    let already_fg = ensure_external_foreground_for_paste_ex(target_hwnd, was_self_fg);
     let delay_ms = if already_fg { 20 } else { 60 };
     let settings_clone = settings.clone();
     let suppressor = guard.suppressor();
@@ -1436,10 +1509,21 @@ pub fn paste_queue_all_sequentially(
     {
         return false;
     }
+    // Sample self-foreground BEFORE hiding so focus recovery targets `target_hwnd` accurately
+    let was_self_fg = is_current_process_foreground();
     on_hide();
-    let already_fg = ensure_external_foreground_for_paste(target_hwnd);
+    let already_fg = ensure_external_foreground_for_paste_ex(target_hwnd, was_self_fg);
     let initial_delay_ms = if already_fg { 25 } else { 70 };
     let target_raw = target_hwnd.0 as isize;
+    let target_expected_pid = if !target_hwnd.0.is_null() && unsafe { IsWindow(target_hwnd).as_bool() } {
+        let mut p = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(target_hwnd, Some(&mut p));
+        }
+        p
+    } else {
+        0
+    };
     let settings_clone = settings.clone();
     std::thread::spawn(move || {
         let _active_guard = BatchActiveGuard;
@@ -1450,15 +1534,19 @@ pub fn paste_queue_all_sequentially(
         let self_pid = unsafe { GetCurrentProcessId() };
         let mut initial_pid = current_foreground_pid();
         let target = HWND(target_raw as *mut _);
-        if (initial_pid == 0 || initial_pid == self_pid)
+        let pid_mismatch = target_expected_pid != 0 && initial_pid != target_expected_pid;
+        if (initial_pid == 0 || initial_pid == self_pid || pid_mismatch)
             && !target.0.is_null()
             && unsafe { IsWindow(target).as_bool() }
         {
-            let _ = ensure_external_foreground_for_paste(target);
+            let _ = ensure_external_foreground_for_paste_ex(target, true);
             std::thread::sleep(Duration::from_millis(45));
             initial_pid = current_foreground_pid();
         }
-        if initial_pid == 0 || initial_pid == self_pid {
+        if initial_pid == 0
+            || initial_pid == self_pid
+            || (target_expected_pid != 0 && initial_pid != target_expected_pid)
+        {
             on_done(0, BatchAbortReason::FocusChanged, items);
             return;
         }
@@ -1685,5 +1773,46 @@ mod tests {
         assert_eq!(QueueAutoAdvance::from_setting("Tab"), QueueAutoAdvance::Tab);
         assert_eq!(QueueAutoAdvance::from_setting("Enter"), QueueAutoAdvance::Enter);
         assert_eq!(QueueAutoAdvance::from_setting("None"), QueueAutoAdvance::None);
+    }
+
+    #[test]
+    fn paste_restore_after_hide_distinguishes_noactivate_vs_self_foreground() {
+        let my_pid = 4200;
+        let exp_pid = 8800;
+        let other_pid = 9900;
+        let exp_hwnd = 0x1000isize;
+        let other_hwnd = 0x2000isize;
+
+        // 1. CopyBox stayed WS_EX_NOACTIVATE (!was_self_fg) while Explorer / Excel owned popup is fg:
+        //    NEVER call SetForegroundWindow, and take the crisp 20ms fast path!
+        assert_eq!(
+            should_restore_foreground_after_hide(false, other_hwnd, exp_pid, my_pid, exp_hwnd),
+            (false, true)
+        );
+
+        // 2. CopyBox HAD foreground (was_self_fg=true) before on_hide(), and Windows auto-activated
+        //    a DIFFERENT Z-order window after SW_HIDE -> MUST call SetForegroundWindow(target) + 60ms!
+        assert_eq!(
+            should_restore_foreground_after_hide(true, other_hwnd, other_pid, my_pid, exp_hwnd),
+            (true, false)
+        );
+
+        // 3. CopyBox HAD foreground (was_self_fg=true) before on_hide(), and Windows auto-activated
+        //    target Explorer right back -> no redundant SetForegroundWindow, but STILL wait full 60ms
+        //    so CabinetWClass finishes WM_ACTIVATE child focus restoration to SearchEditBox!
+        assert_eq!(
+            should_restore_foreground_after_hide(true, exp_hwnd, exp_pid, my_pid, exp_hwnd),
+            (false, false)
+        );
+
+        // 4. CopyBox HAD foreground (Centered SW_SHOWMINNOACTIVE left self or null fg) -> MUST restore target + 60ms!
+        assert_eq!(
+            should_restore_foreground_after_hide(true, 0x3000, my_pid, my_pid, exp_hwnd),
+            (true, false)
+        );
+        assert_eq!(
+            should_restore_foreground_after_hide(true, 0, 0, my_pid, exp_hwnd),
+            (true, false)
+        );
     }
 }

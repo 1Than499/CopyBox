@@ -3081,22 +3081,36 @@ mod tests {
                 .iter()
                 .any(|z| z.action == UiAction::SetCursorAnchor("CenterOnCursor")));
 
-            // 2. Settings search "托盘" -> exposes ShowTrayIcon toggle + hint cleanly at 320 DIP
-            st.settings_search_input.set_text("托盘");
-            gfx.render_offscreen_png(
-                320,
-                420,
-                1.5,
-                &preview_dir.join("v500_settings_tray_320_dark.png"),
-                |c| {
-                    render_sidebar(c, &mut st, 320.0, 420.0, None);
-                },
-            )
-            .unwrap();
-            assert!(st
-                .hit_zones
-                .iter()
-                .any(|z| z.action == UiAction::ToggleShowTrayIcon));
+            // 2. Settings search "托盘" & "状态栏" -> exposes 3-way TrayIconMode segmented control
+            //    (Always / HideWhenForeground / Hide) cleanly even at narrow 320 DIP (#25 + #38)
+            st.settings_mgr
+                .settings
+                .set_tray_icon_mode("HideWhenForeground");
+            for q in ["托盘", "状态栏"] {
+                st.settings_search_input.set_text(q);
+                gfx.render_offscreen_png(
+                    320,
+                    420,
+                    1.5,
+                    &preview_dir.join(format!("v500_settings_tray_320_{q}_dark.png")),
+                    |c| {
+                        render_sidebar(c, &mut st, 320.0, 420.0, None);
+                    },
+                )
+                .unwrap();
+                assert!(st
+                    .hit_zones
+                    .iter()
+                    .any(|z| z.action == UiAction::SetTrayIconMode("Always")));
+                assert!(st
+                    .hit_zones
+                    .iter()
+                    .any(|z| z.action == UiAction::SetTrayIconMode("HideWhenForeground")));
+                assert!(st
+                    .hit_zones
+                    .iter()
+                    .any(|z| z.action == UiAction::SetTrayIconMode("Hide")));
+            }
 
             // 3. Tiny scrollbar height clamp regression (24..36 DIP must never panic!)
             let sb = crate::widgets::compute_scrollbar_layout(
@@ -8037,8 +8051,8 @@ mod tests {
         use crate::state::{ActiveOverlay, AppState, SidebarView, UiAction};
         use crate::widgets::ThemeRuntime;
 
-        assert_eq!(copybox_core::APP_VERSION, "5.2.1");
-        assert_eq!(copybox_core::APP_DISPLAY_VERSION, "5.2.🎄");
+        assert_eq!(copybox_core::APP_VERSION, "5.2.2");
+        assert_eq!(copybox_core::APP_DISPLAY_VERSION, "5.2.2");
 
         unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -8063,10 +8077,10 @@ mod tests {
             let mut st = AppState::new(mgr, db.clone(), Arc::new(ClipboardGuard::new()));
             let mut gfx = GfxContext::new().unwrap();
 
-            // 1. Seeded welcome card & JSON snippet carry `5.2.🎄`
+            // 1. Seeded welcome card & JSON snippet carry `5.2.2`
             assert!(
-                st.cards.iter().any(|it| it.content.contains("5.2.🎄")),
-                "seeded items should mention 5.2.🎄"
+                st.cards.iter().any(|it| it.content.contains("5.2.2")),
+                "seeded items should mention 5.2.2"
             );
 
             // 2. Sidebar Settings (header version pill + About card) at 100% and 140% scale
@@ -8148,10 +8162,10 @@ mod tests {
                 .iter()
                 .any(|z| z.action == UiAction::OpenGithubReleases));
 
-            // 5. Tray Popup Menu header displays `v5.2.🎄`
+            // 5. Tray Popup Menu header displays `v5.2.2`
             let (tray_hdr, tray_entries) =
                 build_tray_context_menu("zh-CN", false, false, false, false);
-            assert_eq!(tray_hdr.version, "v5.2.🎄");
+            assert_eq!(tray_hdr.version, "v5.2.2");
             let tray_metrics = measure_popup_menu(&gfx, Some(&tray_hdr), &tray_entries, 700.0);
             let th = ThemeRuntime::from_state(&st);
             gfx.render_offscreen_png(
@@ -9217,6 +9231,670 @@ mod tests {
                     "trailing delete button {:?} must leave >=13 DIP clearance for scrollbar",
                     del_z.rect
                 );
+            }
+
+            drop(st);
+            drop(db);
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
+        unsafe {
+            CoUninitialize();
+        }
+    }
+
+    #[test]
+    fn test_issue37_expander_prefix_discoverability_and_edit_snippet_inline_controls() {
+        let _mem_guard = TEST_MEM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use crate::gfx::GfxContext;
+        use crate::sidebar_view::render_sidebar;
+        use crate::state::{ActiveOverlay, AppState, FocusedField, SidebarView, UiAction};
+        use copybox_core::database::DatabaseService;
+        use copybox_core::settings::SettingsManager;
+        use copybox_win::clipboard::ClipboardGuard;
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        {
+            let tmp_dir = std::env::temp_dir().join(format!(
+                "copybox_issue37_ui_{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            std::fs::create_dir_all(&tmp_dir).unwrap();
+            let db = std::sync::Arc::new(DatabaseService::open(&tmp_dir).unwrap());
+            let sm = SettingsManager::load_with_root(tmp_dir.clone());
+            let mut st = AppState::new(sm, db.clone(), std::sync::Arc::new(ClipboardGuard::new()));
+            let gfx = GfxContext::new().unwrap();
+            let out_dir = tmp_dir.join("renders");
+            std::fs::create_dir_all(&out_dir).unwrap();
+
+            // 1. Even with enable_text_expander == false, searching "分号" or "短语" in Settings
+            //    IMMEDIATELY reveals the toggle, all 4 prefix presets (including `,,`), AND custom input!
+            assert!(!st.settings_mgr.settings.enable_text_expander);
+            st.sidebar_view = SidebarView::Settings;
+            for q in ["分号", "短语", "触发词"] {
+                st.settings_search_input.set_text(q);
+                st.settings_scroll_y = 0.0;
+                gfx.render_offscreen_png(380, 620, 1.0, &out_dir.join(format!("set_{q}.png")), |c| {
+                    render_sidebar(c, &mut st, 380.0, 620.0, None);
+                })
+                .unwrap();
+                assert!(
+                    st.hit_zones.iter().any(|z| z.action == UiAction::ToggleTextExpander),
+                    "settings search '{q}' must match ToggleTextExpander"
+                );
+                assert!(
+                    st.hit_zones.iter().any(|z| z.action == UiAction::SetTextExpanderPrefix(";;")),
+                    "settings search '{q}' must show ;; prefix preset even when disabled"
+                );
+                assert!(
+                    st.hit_zones.iter().any(|z| z.action == UiAction::SetTextExpanderPrefix(",,")),
+                    "settings search '{q}' must show ,, prefix preset"
+                );
+                assert!(
+                    st.hit_zones
+                        .iter()
+                        .any(|z| z.action == UiAction::FocusField(FocusedField::ExpanderPrefix)),
+                    "settings search '{q}' must expose custom expander prefix input field"
+                );
+            }
+
+            // 2. EditSnippet modal shows 1-click "Enable Now" when expander is OFF, and switches to
+            //    quick "Prefix ;;" cycler when expander is ON!
+            st.sidebar_view = SidebarView::Snippets;
+            st.overlay = ActiveOverlay::EditSnippet;
+            st.edit_snippet_alias.set_text("daily");
+            gfx.render_offscreen_png(420, 520, 1.0, &out_dir.join("edit_snip_off.png"), |c| {
+                render_sidebar(c, &mut st, 420.0, 520.0, None);
+            })
+            .unwrap();
+            assert!(
+                st.hit_zones.iter().any(|z| z.action == UiAction::ToggleTextExpander),
+                "EditSnippet modal must show 1-click Enable button when global expander is OFF"
+            );
+
+            st.settings_mgr.settings.enable_text_expander = true;
+            gfx.render_offscreen_png(420, 520, 1.0, &out_dir.join("edit_snip_on.png"), |c| {
+                render_sidebar(c, &mut st, 420.0, 520.0, None);
+            })
+            .unwrap();
+            assert!(
+                st.hit_zones.iter().any(|z| z.action == UiAction::CycleTextExpanderPrefix),
+                "EditSnippet modal must show quick prefix switcher when global expander is ON"
+            );
+
+            drop(st);
+            drop(db);
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
+        unsafe {
+            CoUninitialize();
+        }
+    }
+
+    #[test]
+    fn test_top_dock_sidebar_wide_minimal_and_copy_capture_sound_ui() {
+        let _mem_guard = TEST_MEM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use crate::centered_view::render_centered;
+        use crate::gfx::GfxContext;
+        use crate::minimal_view::render_minimal;
+        use crate::state::{ActiveOverlay, AppState, SidebarView, UiAction};
+        use copybox_core::database::DatabaseService;
+        use copybox_core::models::ClipboardItem;
+        use copybox_core::settings::SettingsManager;
+        use copybox_win::clipboard::ClipboardGuard;
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        {
+            let tmp_dir = std::env::temp_dir().join(format!(
+                "copybox_top_dock_ui_{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            std::fs::create_dir_all(&tmp_dir).unwrap();
+            let db = std::sync::Arc::new(DatabaseService::open(&tmp_dir).unwrap());
+            for i in 1..=10 {
+                let mut it = ClipboardItem::default();
+                it.item_type = if i % 3 == 0 {
+                    "Link".to_string()
+                } else {
+                    "Text".to_string()
+                };
+                it.content = if i % 3 == 0 {
+                    format!("https://github.com/Ethan499/CopyBox/issues/{i}")
+                } else {
+                    format!("CopyBox 顶部停靠多列卡片测试样本 #{i}\n支持 2~5 列自适应宽屏与复制成功提示音")
+                };
+                it.summary = it.default_auto_summary();
+                it.source_app = "Explorer".to_string();
+                it.source_process = "explorer".to_string();
+                it.sha256 = format!("topdock_hash_{i}");
+                let _ = db.insert_item(&mut it);
+            }
+            let mut sm = SettingsManager::load_with_root(tmp_dir.clone());
+            sm.settings.window_mode = "Sidebar".to_string();
+            sm.settings.dock_edge = "Top".to_string();
+            sm.settings.theme_mode = "Light".to_string();
+            sm.settings.copy_capture_sound = true;
+            let mut st = AppState::new(sm, db.clone(), std::sync::Arc::new(ClipboardGuard::new()));
+            let gfx = GfxContext::new().unwrap();
+            let out_dir = tmp_dir.join("renders");
+            std::fs::create_dir_all(&out_dir).unwrap();
+
+            // 1. Standard Top-Docked wide drawer (1480x320 -> 5 columns, no Minimize button!)
+            gfx.render_offscreen_png(1480, 320, 1.0, &out_dir.join("top_wide.png"), |c| {
+                render_centered(c, &mut st, 1480.0, 320.0, None);
+            })
+            .unwrap();
+            assert_eq!(st.wide_cols, 5);
+            assert!(
+                !st.hit_zones.iter().any(|z| z.action == UiAction::MinimizeWindow),
+                "top-docked sidebar must omit Minimize button"
+            );
+            assert!(st.card_rects.len() >= 5, "should render at least a full 5-column row");
+
+            // 2. Settings drawer inside Top-Docked sidebar exposes Top dock option & CopyCaptureSound toggle
+            st.overlay = ActiveOverlay::CenteredSettings;
+            st.settings_search_input.set_text("顶部");
+            gfx.render_offscreen_png(1280, 340, 1.0, &out_dir.join("top_set_dock.png"), |c| {
+                render_centered(c, &mut st, 1280.0, 340.0, None);
+            })
+            .unwrap();
+            assert!(
+                st.hit_zones.iter().any(|z| z.action == UiAction::SetDockEdge("Top")),
+                "Settings must expose Top dock edge option"
+            );
+
+            st.settings_search_input.set_text("复制成功提示音");
+            gfx.render_offscreen_png(1280, 340, 1.0, &out_dir.join("top_set_sound.png"), |c| {
+                render_centered(c, &mut st, 1280.0, 340.0, None);
+            })
+            .unwrap();
+            assert!(
+                st.hit_zones.iter().any(|z| z.action == UiAction::ToggleCopyCaptureSound),
+                "Settings must expose CopyCaptureSound toggle"
+            );
+
+            // 3. Minimal mode in Top-Docked wide drawer (1200x300 -> multi-column minimal grid!)
+            st.overlay = ActiveOverlay::None;
+            st.sidebar_view = SidebarView::Clipboard;
+            st.settings_mgr.settings.minimal_ui_mode = true;
+            gfx.render_offscreen_png(1200, 300, 1.0, &out_dir.join("top_minimal.png"), |c| {
+                render_minimal(c, &mut st, 1200.0, 300.0, None);
+            })
+            .unwrap();
+            assert_eq!(st.wide_cols, 3);
+            assert!(st.card_rects.len() >= 3);
+
+            drop(st);
+            drop(db);
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
+        unsafe {
+            CoUninitialize();
+        }
+    }
+
+    #[test]
+    fn test_update_banner_summary_modal_and_settings_controls() {
+        let _mem_guard = TEST_MEM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use crate::centered_view::render_centered;
+        use crate::gfx::GfxContext;
+        use crate::minimal_view::render_minimal;
+        use crate::sidebar_view::render_sidebar;
+        use crate::state::{ActiveOverlay, AppState, SidebarView, UiAction};
+        use copybox_core::database::DatabaseService;
+        use copybox_core::settings::SettingsManager;
+        use copybox_core::updater::{parse_github_release_json, UpdateCheckOutcome};
+        use copybox_win::clipboard::ClipboardGuard;
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        {
+            let tmp_dir = std::env::temp_dir().join(format!(
+                "copybox_update_ui_{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            std::fs::create_dir_all(&tmp_dir).unwrap();
+            let db = std::sync::Arc::new(DatabaseService::open(&tmp_dir).unwrap());
+            let mut sm = SettingsManager::load_with_root(tmp_dir.clone());
+            sm.settings.theme_mode = "Light".to_string();
+            let mut st = AppState::new(sm, db.clone(), std::sync::Arc::new(ClipboardGuard::new()));
+            let gfx = GfxContext::new().unwrap();
+            let out_dir = tmp_dir.join("renders");
+            std::fs::create_dir_all(&out_dir).unwrap();
+
+            let sample_json = r###"{
+                "tag_name": "v5.3.0",
+                "name": "CopyBox v5.3.0 — 顶部停靠与复制提示音",
+                "published_at": "2026-12-28T09:00:00Z",
+                "html_url": "https://github.com/1Than499/CopyBox/releases/tag/v5.3.0",
+                "body": "## ✨ 核心新增\n- **顶部屏幕停靠**：支持 1~5 列宽屏与极简多列网格\n- **复制成功提示音**：清脆双音确认并支持独立开关\n- **更新检测与摘要**：弹窗预览下版本更新内容\n### 🐛 修复优化\n- 修复 Win10 文件管理器搜索框与路径栏失焦问题\n- 完整适配 Windows 10/11 32 位系统",
+                "assets": [
+                    {"name": "CopyBox-v5.3.0-Windows-x64-Portable.zip", "size": 2550000},
+                    {"name": "CopyBox-v5.3.0-Windows-x86-Portable.zip", "size": 2440000}
+                ]
+            }"###;
+            let UpdateCheckOutcome::UpdateAvailable(info) =
+                parse_github_release_json(sample_json, "5.2.1", false).unwrap()
+            else {
+                panic!("expected UpdateAvailable");
+            };
+            st.available_update = Some(info);
+            assert!(st.should_show_update_banner());
+
+            // 1. Sidebar feed renders non-intrusive update banner with click-to-open & dismiss
+            gfx.render_offscreen_png(380, 560, 1.25, &out_dir.join("sb_update_banner.png"), |c| {
+                render_sidebar(c, &mut st, 380.0, 560.0, None);
+            })
+            .unwrap();
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::OpenUpdateOverlay));
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::DismissUpdateBanner));
+
+            // 2. Centered / Wide view renders update summary modal cleanly with Download / Skip / Cancel
+            st.settings_mgr.settings.window_mode = "Centered".to_string();
+            st.overlay = ActiveOverlay::UpdateAvailable;
+            gfx.render_offscreen_png(760, 520, 1.25, &out_dir.join("centered_update_modal.png"), |c| {
+                render_centered(c, &mut st, 760.0, 520.0, None);
+            })
+            .unwrap();
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::OpenUpdateDownloadUrl));
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::SkipAvailableUpdate));
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::OverlayCancel));
+
+            // 3. Top-Docked compact height (320 DIP) also fits UpdateAvailable modal cleanly!
+            st.settings_mgr.settings.window_mode = "Sidebar".to_string();
+            st.settings_mgr.settings.dock_edge = "Top".to_string();
+            gfx.render_offscreen_png(1120, 320, 1.0, &out_dir.join("top_update_modal.png"), |c| {
+                render_centered(c, &mut st, 1120.0, 320.0, None);
+            })
+            .unwrap();
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::OpenUpdateDownloadUrl));
+
+            // 4. Settings About card exposes AutoCheck toggle, Check Updates button, AND found-update entry
+            st.overlay = ActiveOverlay::None;
+            st.settings_mgr.settings.dock_edge = "Right".to_string();
+            st.sidebar_view = SidebarView::Settings;
+            st.settings_search_input.set_text("更新");
+            gfx.render_offscreen_png(380, 560, 1.0, &out_dir.join("settings_about_update.png"), |c| {
+                render_sidebar(c, &mut st, 380.0, 560.0, None);
+            })
+            .unwrap();
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::ToggleAutoCheckUpdates));
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::CheckForUpdatesManual));
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::OpenUpdateOverlay));
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::OpenGithubReleases));
+
+            // 5. Minimal mode displays update banner too; ignoring version suppresses banner cleanly
+            st.sidebar_view = SidebarView::Clipboard;
+            st.settings_mgr.settings.minimal_ui_mode = true;
+            gfx.render_offscreen_png(340, 500, 1.0, &out_dir.join("minimal_update_banner.png"), |c| {
+                render_minimal(c, &mut st, 340.0, 500.0, None);
+            })
+            .unwrap();
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::OpenUpdateOverlay));
+
+            st.settings_mgr.settings.ignored_update_version = "5.3.0".to_string();
+            assert!(!st.should_show_update_banner());
+
+            if let Ok(preview_dir) = std::env::var("COPYBOX_SAVE_UPDATE_PREVIEW") {
+                let dst = std::path::PathBuf::from(preview_dir);
+                let _ = std::fs::create_dir_all(&dst);
+                for f in [
+                    "sb_update_banner.png",
+                    "centered_update_modal.png",
+                    "settings_about_update.png",
+                ] {
+                    let _ = std::fs::copy(out_dir.join(f), dst.join(f));
+                }
+            }
+
+            drop(st);
+            drop(db);
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
+        unsafe {
+            CoUninitialize();
+        }
+    }
+
+    #[test]
+    fn test_mouse_wake_settings_render_and_hit_zones() {
+        use std::sync::Arc;
+        use copybox_core::database::DatabaseService;
+        use copybox_core::models::MouseWakeMode;
+        use copybox_core::settings::SettingsManager;
+        use copybox_win::clipboard::ClipboardGuard;
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+
+        use crate::gfx::GfxContext;
+        use crate::sidebar_view::render_sidebar;
+        use crate::state::{AppState, SidebarView, UiAction};
+
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        {
+            let tmp_dir = std::env::temp_dir().join(format!(
+                "copybox_mouse_wake_ui_{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            std::fs::create_dir_all(&tmp_dir).unwrap();
+            let out_dir = tmp_dir.join("renders");
+            std::fs::create_dir_all(&out_dir).unwrap();
+
+            let db = Arc::new(DatabaseService::open(&tmp_dir).unwrap());
+            let mut mgr = SettingsManager::load_with_root(tmp_dir.clone());
+            mgr.settings.language = "zh-CN".to_string();
+            mgr.settings.theme_mode = "Light".to_string();
+            mgr.settings.mouse_wake_mode = "MiddleHold".to_string();
+            mgr.settings.mouse_wake_hold_ms = 350;
+            let mut st = AppState::new(mgr, db.clone(), Arc::new(ClipboardGuard::new()));
+            let mut gfx = GfxContext::new().unwrap();
+
+            st.sidebar_view = SidebarView::Settings;
+            st.settings_search_input.set_text("鼠标快唤");
+
+            // 1. Standard 360px Sidebar Settings with Hold-Middle active -> all 5 modes + 3 hold presets hit-testable
+            gfx.render_offscreen_png(
+                360,
+                540,
+                1.5,
+                &out_dir.join("mouse_wake_settings_100.png"),
+                |c| render_sidebar(c, &mut st, 360.0, 540.0, None),
+            )
+            .unwrap();
+            for expected in [
+                UiAction::SetMouseWakeMode(MouseWakeMode::Off),
+                UiAction::SetMouseWakeMode(MouseWakeMode::MiddleHold),
+                UiAction::SetMouseWakeMode(MouseWakeMode::MiddleDouble),
+                UiAction::SetMouseWakeMode(MouseWakeMode::XButton1Hold),
+                UiAction::SetMouseWakeMode(MouseWakeMode::XButton2Hold),
+                UiAction::SetMouseWakeHoldMs(250),
+                UiAction::SetMouseWakeHoldMs(350),
+                UiAction::SetMouseWakeHoldMs(500),
+            ] {
+                let z = st
+                    .hit_zones
+                    .iter()
+                    .find(|h| h.action == expected)
+                    .unwrap_or_else(|| panic!("missing mouse wake control {expected:?}"));
+                assert!(
+                    z.rect.w >= 70.0 && z.rect.x >= 0.0 && z.rect.x + z.rect.w <= 360.0,
+                    "mouse wake button rect out of bounds: {expected:?} -> {:?}",
+                    z.rect
+                );
+            }
+
+            // 2. Dark 140% large-font stress check
+            st.settings_mgr.settings.theme_mode = "Dark".to_string();
+            st.settings_mgr.settings.font_size_percent = 140;
+            gfx.set_font_size_percent(140);
+            gfx.render_offscreen_png(
+                360,
+                540,
+                1.5,
+                &out_dir.join("mouse_wake_settings_140_dark.png"),
+                |c| render_sidebar(c, &mut st, 360.0, 540.0, None),
+            )
+            .unwrap();
+            assert!(st
+                .hit_zones
+                .iter()
+                .any(|h| h.action == UiAction::SetMouseWakeHoldMs(350)));
+
+            // 3. Double-Click Middle hides Hold duration row cleanly
+            st.settings_mgr.settings.font_size_percent = 100;
+            gfx.set_font_size_percent(100);
+            st.settings_mgr.settings.mouse_wake_mode = "MiddleDouble".to_string();
+            gfx.render_offscreen_png(
+                360,
+                540,
+                1.0,
+                &out_dir.join("mouse_wake_settings_double.png"),
+                |c| render_sidebar(c, &mut st, 360.0, 540.0, None),
+            )
+            .unwrap();
+            assert!(!st
+                .hit_zones
+                .iter()
+                .any(|h| matches!(h.action, UiAction::SetMouseWakeHoldMs(_))));
+
+            if let Ok(preview_dir) = std::env::var("COPYBOX_SAVE_MOUSE_WAKE_PREVIEW") {
+                let dst = std::path::PathBuf::from(preview_dir);
+                let _ = std::fs::create_dir_all(&dst);
+                for f in [
+                    "mouse_wake_settings_100.png",
+                    "mouse_wake_settings_140_dark.png",
+                ] {
+                    let _ = std::fs::copy(out_dir.join(f), dst.join(f));
+                }
+            }
+
+            drop(st);
+            drop(db);
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
+        unsafe {
+            CoUninitialize();
+        }
+    }
+
+    #[test]
+    fn test_v522_audit_update_modal_top_dock_and_search_match() {
+        let _mem_guard = TEST_MEM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use std::sync::Arc;
+        use copybox_core::database::DatabaseService;
+        use copybox_core::models::ClipboardItem;
+        use copybox_core::settings::SettingsManager;
+        use copybox_core::updater::{UpdateLineKind, UpdateReleaseInfo, UpdateSummaryLine};
+        use copybox_win::clipboard::ClipboardGuard;
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+
+        use crate::centered_view::render_centered;
+        use crate::gfx::{GfxContext, RectF};
+        use crate::minimal_view::render_minimal;
+        use crate::sidebar_view::{render_sidebar, settings_match};
+        use crate::state::{ActiveOverlay, AppState, UiAction};
+
+        // 1. Zero-allocation case-insensitive multi-word settings_match checks
+        assert!(settings_match("250MS 长按", &["长按中键", "250ms 触发时长"]));
+        assert!(settings_match("mouse   HOLD", &["Mouse Wake", "Middle Hold"]));
+        assert!(!settings_match("mouse bluetooth", &["Mouse Wake", "Middle Hold"]));
+
+        let rects_overlap = |a: RectF, b: RectF| -> bool {
+            a.x + 0.5 < b.x + b.w
+                && a.x + a.w > b.x + 0.5
+                && a.y + 0.5 < b.y + b.h
+                && a.y + a.h > b.y + 0.5
+        };
+
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        {
+            let tmp_dir = std::env::temp_dir().join(format!(
+                "copybox_v522_audit_ui_{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            std::fs::create_dir_all(&tmp_dir).unwrap();
+            let out_dir = tmp_dir.join("renders");
+            std::fs::create_dir_all(&out_dir).unwrap();
+
+            let db = Arc::new(DatabaseService::open(&tmp_dir).unwrap());
+            for i in 0..9 {
+                let mut it = ClipboardItem::default();
+                it.item_type = if i % 3 == 0 { "Code" } else { "Text" }.to_string();
+                it.content = format!(
+                    "条目 #{i} — 极简顶部停靠多列精准测高回归验证，确保多行中文与 English 文本不截断、不重叠。"
+                );
+                it.summary = format!("条目 #{i}");
+                it.sha256 = format!("v522_audit_hash_{i}");
+                let _ = db.insert_item(&mut it);
+            }
+
+            let mut mgr = SettingsManager::load_with_root(tmp_dir.clone());
+            mgr.settings.language = "zh-CN".to_string();
+            mgr.settings.theme_mode = "Dark".to_string();
+            mgr.settings.window_mode = "Sidebar".to_string();
+            mgr.settings.dock_edge = "Top".to_string();
+            mgr.settings.window_opacity = 0.72;
+            let mut st = AppState::new(mgr, db.clone(), Arc::new(ClipboardGuard::new()));
+            let mut gfx = GfxContext::new().unwrap();
+
+            let mock_update = UpdateReleaseInfo {
+                tag_name: "v5.2.3".to_string(),
+                version: "5.2.3".to_string(),
+                title: "CopyBox v5.2.3 性能优化".to_string(),
+                published_date: "2026-12-28".to_string(),
+                html_url: "https://github.com/1Than499/CopyBox/releases/tag/v5.2.3".to_string(),
+                asset_hint: Some("CopyBox-v5.2.3-Windows-x64-Portable.zip".to_string()),
+                summary_lines: vec![
+                    UpdateSummaryLine {
+                        kind: UpdateLineKind::Heading,
+                        text: "核心稳定性与性能".to_string(),
+                    },
+                    UpdateSummaryLine {
+                        kind: UpdateLineKind::Bullet,
+                        text: "修复鼠标快唤极速松手竞态与 32 位 PE Manifest 嵌入。".to_string(),
+                    },
+                    UpdateSummaryLine {
+                        kind: UpdateLineKind::Bullet,
+                        text: "新增多列网格行高缓存与更新摘要单次 DirectWrite 测高缓存。".to_string(),
+                    },
+                ],
+            };
+            st.available_update = Some(mock_update);
+            st.overlay = ActiveOverlay::UpdateAvailable;
+
+            // 2. Ultra-short Top-Docked Sidebar (960 x 220 DIP, 140% font scale) UpdateAvailable modal
+            st.settings_mgr.settings.font_size_percent = 140;
+            gfx.set_font_size_percent(140);
+            gfx.render_offscreen_png(
+                960,
+                220,
+                1.0,
+                &out_dir.join("v522_topdock_220_update_modal.png"),
+                |c| render_centered(c, &mut st, 960.0, 220.0, None),
+            )
+            .unwrap();
+            assert!(
+                st.update_modal_body_h >= 36.0 && st.update_modal_body_h < 200.0,
+                "update_modal_body_h out of range: {}",
+                st.update_modal_body_h
+            );
+            assert_eq!(st.update_modal_line_heights.len(), 3);
+            let skip_r = st
+                .hit_zones
+                .iter()
+                .find(|z| z.action == UiAction::SkipAvailableUpdate)
+                .expect("SkipAvailableUpdate hit zone")
+                .rect;
+            let later_r = st
+                .hit_zones
+                .iter()
+                .rev()
+                .find(|z| z.action == UiAction::OverlayCancel && z.rect.w < 160.0 && z.rect.h < 40.0 && z.rect.y > 100.0)
+                .expect("Later button hit zone")
+                .rect;
+            let dl_r = st
+                .hit_zones
+                .iter()
+                .find(|z| z.action == UiAction::OpenUpdateDownloadUrl)
+                .expect("OpenUpdateDownloadUrl hit zone")
+                .rect;
+            for r in [skip_r, later_r, dl_r] {
+                assert!(
+                    r.x >= 0.0 && r.y >= 0.0 && r.x + r.w <= 960.0 && r.y + r.h <= 220.0,
+                    "button out of 960x220 bounds: {r:?}"
+                );
+            }
+            assert!(!rects_overlap(skip_r, later_r), "skip & later overlap: {skip_r:?} vs {later_r:?}");
+            assert!(!rects_overlap(later_r, dl_r), "later & dl overlap: {later_r:?} vs {dl_r:?}");
+            assert!(!rects_overlap(skip_r, dl_r), "skip & dl overlap: {skip_r:?} vs {dl_r:?}");
+
+            // 3. Ultra-narrow 240px Sidebar (140% font scale) -> auto 2-row button stack with zero overlap!
+            st.settings_mgr.settings.dock_edge = "Right".to_string();
+            gfx.render_offscreen_png(
+                240,
+                380,
+                1.0,
+                &out_dir.join("v522_narrow_240_update_modal.png"),
+                |c| render_sidebar(c, &mut st, 240.0, 380.0, None),
+            )
+            .unwrap();
+            let n_skip = st
+                .hit_zones
+                .iter()
+                .find(|z| z.action == UiAction::SkipAvailableUpdate)
+                .expect("narrow skip")
+                .rect;
+            let n_later = st
+                .hit_zones
+                .iter()
+                .rev()
+                .find(|z| z.action == UiAction::OverlayCancel && z.rect.w < 140.0 && z.rect.h < 40.0 && z.rect.y > 180.0)
+                .expect("narrow later")
+                .rect;
+            let n_dl = st
+                .hit_zones
+                .iter()
+                .find(|z| z.action == UiAction::OpenUpdateDownloadUrl)
+                .expect("narrow dl")
+                .rect;
+            for r in [n_skip, n_later, n_dl] {
+                assert!(
+                    r.x >= 0.0 && r.y >= 0.0 && r.x + r.w <= 240.0 && r.y + r.h <= 380.0,
+                    "narrow button out of bounds: {r:?}"
+                );
+            }
+            assert!(!rects_overlap(n_skip, n_later));
+            assert!(!rects_overlap(n_later, n_dl));
+            assert!(!rects_overlap(n_skip, n_dl));
+
+            // 4. Minimal Top-Docked 3-column cached grid + lazy exact row measurement
+            st.overlay = ActiveOverlay::None;
+            st.settings_mgr.settings.font_size_percent = 100;
+            gfx.set_font_size_percent(100);
+            st.settings_mgr.settings.dock_edge = "Top".to_string();
+            st.settings_mgr.settings.minimal_ui_mode = true;
+            gfx.render_offscreen_png(
+                1080,
+                260,
+                1.0,
+                &out_dir.join("v522_minimal_topdock_grid.png"),
+                |c| render_minimal(c, &mut st, 1080.0, 260.0, None),
+            )
+            .unwrap();
+            let expected_rows = (st.cards.len() + 2) / 3;
+            assert_eq!(st.minimal_grid_cols, 3);
+            assert_eq!(st.minimal_grid_row_heights.len(), expected_rows);
+            assert_eq!(st.minimal_grid_row_offsets.len(), expected_rows);
+            assert!(
+                st.minimal_row_measured.first().copied().unwrap_or(false),
+                "visible top-dock minimal grid rows must trigger exact DirectWrite refinement"
+            );
+
+            if let Ok(preview_dir) = std::env::var("COPYBOX_SAVE_V522_AUDIT_PREVIEW") {
+                let dst = std::path::PathBuf::from(preview_dir);
+                let _ = std::fs::create_dir_all(&dst);
+                for f in [
+                    "v522_topdock_220_update_modal.png",
+                    "v522_narrow_240_update_modal.png",
+                    "v522_minimal_topdock_grid.png",
+                ] {
+                    let _ = std::fs::copy(out_dir.join(f), dst.join(f));
+                }
             }
 
             drop(st);

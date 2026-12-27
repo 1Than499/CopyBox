@@ -50,6 +50,11 @@ pub struct ProfileBackupPackage {
     pub theme_mode: Option<String>,
     pub backdrop_material: Option<String>,
     pub enable_sound_effects: Option<bool>,
+    pub copy_capture_sound: Option<bool>,
+    pub auto_check_updates: Option<bool>,
+    pub ignored_update_version: Option<String>,
+    pub dock_edge: Option<String>,
+    pub sidebar_top_height_dip: Option<i32>,
     pub auto_mask_sensitive_data: Option<bool>,
     pub show_actions_module: Option<bool>,
     pub enable_legacy_system_actions: Option<bool>,
@@ -63,6 +68,7 @@ pub struct ProfileBackupPackage {
     pub default_file_output_mode: Option<String>,
     pub detect_text_file_paths: Option<bool>,
     pub show_tray_icon: Option<bool>,
+    pub tray_icon_mode: Option<String>,
     pub cursor_anchor: Option<String>,
     pub cursor_custom_x: Option<i32>,
     pub cursor_custom_y: Option<i32>,
@@ -78,6 +84,8 @@ pub struct ProfileBackupPackage {
     pub double_tap_wake_mode: Option<String>,
     pub double_tap_interval_ms: Option<i32>,
     pub vv_auto_erase_char: Option<bool>,
+    pub mouse_wake_mode: Option<String>,
+    pub mouse_wake_hold_ms: Option<i32>,
     pub reset_view_on_show: Option<bool>,
     pub preserve_rich_text: Option<bool>,
     pub default_rich_output_mode: Option<String>,
@@ -244,6 +252,11 @@ pub fn build_backup_package(
         theme_mode: Some(s.theme_mode.clone()),
         backdrop_material: Some(s.backdrop_material.clone()),
         enable_sound_effects: Some(s.enable_sound_effects),
+        copy_capture_sound: Some(s.copy_capture_sound),
+        auto_check_updates: Some(s.auto_check_updates),
+        ignored_update_version: Some(s.ignored_update_version.clone()),
+        dock_edge: Some(s.dock_edge.clone()),
+        sidebar_top_height_dip: Some(s.sidebar_top_height_dip.clamp(220, 640)),
         auto_mask_sensitive_data: Some(s.auto_mask_sensitive_data),
         show_actions_module: Some(s.show_actions_module),
         enable_legacy_system_actions: Some(s.enable_legacy_system_actions),
@@ -257,6 +270,7 @@ pub fn build_backup_package(
         default_file_output_mode: Some(s.default_file_output_mode.clone()),
         detect_text_file_paths: Some(s.detect_text_file_paths),
         show_tray_icon: Some(s.show_tray_icon),
+        tray_icon_mode: Some(s.effective_tray_icon_mode().to_string()),
         cursor_anchor: Some(s.cursor_anchor.clone()),
         cursor_custom_x: s.cursor_custom_x,
         cursor_custom_y: s.cursor_custom_y,
@@ -272,6 +286,8 @@ pub fn build_backup_package(
         double_tap_wake_mode: Some(s.effective_double_tap_wake_mode().as_str().to_string()),
         double_tap_interval_ms: Some(s.double_tap_interval_ms.clamp(150, 550)),
         vv_auto_erase_char: Some(s.vv_auto_erase_char),
+        mouse_wake_mode: Some(s.effective_mouse_wake_mode().as_str().to_string()),
+        mouse_wake_hold_ms: Some(s.mouse_wake_hold_ms.clamp(200, 700)),
         reset_view_on_show: Some(s.reset_view_on_show),
         preserve_rich_text: Some(s.preserve_rich_text),
         default_rich_output_mode: Some(s.effective_default_rich_output_mode().as_str().to_string()),
@@ -311,7 +327,7 @@ pub fn read_and_decrypt_backup_package(
     password: Option<&str>,
 ) -> Result<ProfileBackupPackage, std::io::Error> {
     const MAX_BACKUP_FILE_BYTES: u64 = 64 * 1024 * 1024;
-    let mut f = open_read_delete_safe(file_path)?;
+    let f = open_read_delete_safe(file_path)?;
     if let Ok(meta) = f.metadata() {
         if meta.len() > MAX_BACKUP_FILE_BYTES {
             return Err(std::io::Error::new(
@@ -321,7 +337,14 @@ pub fn read_and_decrypt_backup_package(
         }
     }
     let mut raw = String::new();
-    f.read_to_string(&mut raw)?;
+    use std::io::Read as _;
+    let read_bytes = f.take(MAX_BACKUP_FILE_BYTES + 1).read_to_string(&mut raw)?;
+    if read_bytes as u64 > MAX_BACKUP_FILE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Backup file exceeds 64 MiB safety limit",
+        ));
+    }
     let trimmed = raw.trim_start_matches('\u{feff}');
 
     // Pre-check JSON envelope format so unknown future `CopyBoxEncryptedBackupV2` or arbitrary JSON
@@ -518,6 +541,23 @@ pub fn apply_backup_package(
     if let Some(v) = pkg.enable_sound_effects {
         settings_mgr.settings.enable_sound_effects = v;
     }
+    if let Some(v) = pkg.copy_capture_sound {
+        settings_mgr.settings.copy_capture_sound = v;
+    }
+    if let Some(v) = pkg.auto_check_updates {
+        settings_mgr.settings.auto_check_updates = v;
+    }
+    if let Some(v) = pkg.ignored_update_version {
+        settings_mgr.settings.ignored_update_version = v.trim().chars().take(32).collect();
+    }
+    if let Some(v) = pkg.dock_edge {
+        if !v.trim().is_empty() {
+            settings_mgr.settings.dock_edge = v;
+        }
+    }
+    if let Some(v) = pkg.sidebar_top_height_dip {
+        settings_mgr.settings.sidebar_top_height_dip = v.clamp(220, 640);
+    }
     if let Some(v) = pkg.auto_mask_sensitive_data {
         settings_mgr.settings.auto_mask_sensitive_data = v;
     }
@@ -558,8 +598,17 @@ pub fn apply_backup_package(
     if let Some(v) = pkg.detect_text_file_paths {
         settings_mgr.settings.detect_text_file_paths = v;
     }
-    if let Some(v) = pkg.show_tray_icon {
-        settings_mgr.settings.show_tray_icon = v;
+    if let Some(v) = pkg
+        .tray_icon_mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        settings_mgr.settings.set_tray_icon_mode(v);
+    } else if let Some(v) = pkg.show_tray_icon {
+        settings_mgr
+            .settings
+            .set_tray_icon_mode(if v { "Always" } else { "Hide" });
     }
     if let Some(v) = pkg.cursor_anchor {
         if !v.trim().is_empty() {
@@ -618,6 +667,14 @@ pub fn apply_backup_package(
     }
     if let Some(v) = pkg.vv_auto_erase_char {
         settings_mgr.settings.vv_auto_erase_char = v;
+    }
+    if let Some(v) = pkg.mouse_wake_mode {
+        if !v.trim().is_empty() {
+            settings_mgr.settings.mouse_wake_mode = v;
+        }
+    }
+    if let Some(v) = pkg.mouse_wake_hold_ms {
+        settings_mgr.settings.mouse_wake_hold_ms = v.clamp(200, 700);
     }
     if let Some(v) = pkg.reset_view_on_show {
         settings_mgr.settings.reset_view_on_show = v;
@@ -738,6 +795,8 @@ mod tests {
         src_mgr.settings.double_tap_wake_mode = "DoubleV".to_string();
         src_mgr.settings.double_tap_interval_ms = 220;
         src_mgr.settings.vv_auto_erase_char = false;
+        src_mgr.settings.mouse_wake_mode = "MiddleHold".to_string();
+        src_mgr.settings.mouse_wake_hold_ms = 250;
         let src_db = DatabaseService::open(&src_dir).unwrap();
 
         let backup_file = dir.join("prefs.copybox.json");
@@ -778,6 +837,11 @@ mod tests {
         );
         assert_eq!(dst_mgr.settings.double_tap_interval_ms, 220);
         assert!(!dst_mgr.settings.vv_auto_erase_char);
+        assert_eq!(
+            dst_mgr.settings.effective_mouse_wake_mode(),
+            crate::models::MouseWakeMode::MiddleHold
+        );
+        assert_eq!(dst_mgr.settings.mouse_wake_hold_ms, 250);
         assert_eq!(dst_mgr.settings.lan_fixed_token, "Studio_Key-2026");
         assert_eq!(dst_mgr.settings.effective_card_density(), "Compact");
 
@@ -789,6 +853,21 @@ mod tests {
         )
         .unwrap();
         import_package(&legacy_file, &mut dst_mgr, &dst_db).unwrap();
+        assert!(!dst_mgr.settings.show_tray_icon);
+        assert_eq!(dst_mgr.settings.effective_tray_icon_mode(), "Hide");
+
+        // Issue #38: HideWhenForeground roundtrips through profile backup cleanly
+        src_mgr.settings.set_tray_icon_mode("HideWhenForeground");
+        let bg_tray_file = dir.join("bg_tray.json");
+        export_package(&bg_tray_file, &src_mgr, &src_db).unwrap();
+        import_package(&bg_tray_file, &mut dst_mgr, &dst_db).unwrap();
+        assert_eq!(
+            dst_mgr.settings.effective_tray_icon_mode(),
+            "HideWhenForeground"
+        );
+        assert!(dst_mgr.settings.show_tray_icon);
+        // Restore legacy hidden state for remaining assertions below
+        dst_mgr.settings.set_tray_icon_mode("Hide");
         assert!(!dst_mgr.settings.show_tray_icon);
         assert_eq!(dst_mgr.settings.cursor_anchor, "CustomPosition");
         assert_eq!(dst_mgr.settings.cursor_custom_pos(), Some((1180, 260)));
@@ -816,6 +895,11 @@ mod tests {
         );
         assert_eq!(dst_mgr.settings.double_tap_interval_ms, 220);
         assert!(!dst_mgr.settings.vv_auto_erase_char);
+        assert_eq!(
+            dst_mgr.settings.effective_mouse_wake_mode(),
+            crate::models::MouseWakeMode::MiddleHold
+        );
+        assert_eq!(dst_mgr.settings.mouse_wake_hold_ms, 250);
         assert_eq!(dst_mgr.settings.lan_fixed_token, "Studio_Key-2026");
 
         let _ = fs::remove_dir_all(&dir);

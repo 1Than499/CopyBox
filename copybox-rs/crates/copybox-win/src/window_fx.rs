@@ -25,13 +25,46 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, BringWindowToTop, EnumChildWindows, GetAncestor, GetClassNameW,
-    GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetParent, GetWindow, GetWindowLongPtrW,
+    GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetParent, GetWindow,
     GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed,
-    SetForegroundWindow, SetWindowLongPtrW, ShowWindow, SystemParametersInfoW, ASFW_ANY, GA_ROOT,
+    SetForegroundWindow, ShowWindow, SystemParametersInfoW, ASFW_ANY, GA_ROOT,
     GUITHREADINFO, GUI_INMENUMODE, GUI_POPUPMENUMODE, GWL_EXSTYLE, GWL_STYLE, GW_HWNDPREV,
-    SPI_GETWHEELSCROLLLINES, SW_RESTORE, SW_SHOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WS_CAPTION,
-    WS_EX_NOACTIVATE, WS_THICKFRAME,
+    SPI_GETWHEELSCROLLLINES, SW_RESTORE, SW_SHOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    WINDOW_LONG_PTR_INDEX, WS_CAPTION, WS_EX_NOACTIVATE, WS_THICKFRAME,
 };
+
+/// Cross-architecture `GetWindowLongPtrW` wrapper for x64 and x86 (32-bit Windows).
+/// On 32-bit Windows, Win32 defines `GetWindowLongPtrW` as a C macro alias to `GetWindowLongW`,
+/// so the `windows` crate only exports `GetWindowLongW` on `target_pointer_width = "32"`.
+#[inline]
+pub unsafe fn get_window_long_ptr(hwnd: HWND, index: WINDOW_LONG_PTR_INDEX) -> isize {
+    #[cfg(target_pointer_width = "64")]
+    {
+        windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(hwnd, index)
+    }
+    #[cfg(target_pointer_width = "32")]
+    {
+        windows::Win32::UI::WindowsAndMessaging::GetWindowLongW(hwnd, index) as isize
+    }
+}
+
+/// Cross-architecture `SetWindowLongPtrW` wrapper for x64 and x86 (32-bit Windows).
+#[inline]
+pub unsafe fn set_window_long_ptr(
+    hwnd: HWND,
+    index: WINDOW_LONG_PTR_INDEX,
+    new_long: isize,
+) -> isize {
+    #[cfg(target_pointer_width = "64")]
+    {
+        windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(hwnd, index, new_long)
+    }
+    #[cfg(target_pointer_width = "32")]
+    {
+        windows::Win32::UI::WindowsAndMessaging::SetWindowLongW(hwnd, index, new_long as i32)
+            as isize
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct MonitorBounds {
@@ -613,7 +646,7 @@ pub fn is_foreground_fullscreen_or_game() -> bool {
 
         // Exclude ordinary titled resizable windows (e.g. maximized browsers/IDEs on secondary
         // monitors or auto-hide taskbar setups) — real fullscreen games/players drop WS_CAPTION/THICKFRAME.
-        let style = GetWindowLongPtrW(fg, GWL_STYLE) as u32;
+        let style = get_window_long_ptr(fg, GWL_STYLE) as u32;
         if (style & WS_CAPTION.0) == WS_CAPTION.0 && (style & WS_THICKFRAME.0) != 0 {
             return false;
         }
@@ -766,8 +799,8 @@ pub fn apply_window_backdrop(hwnd: HWND, backdrop_mode: &str, is_dark: bool, rou
 
 pub fn set_no_activate(hwnd: HWND) {
     unsafe {
-        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | (WS_EX_NOACTIVATE.0 as isize));
+        let ex = get_window_long_ptr(hwnd, GWL_EXSTYLE);
+        set_window_long_ptr(hwnd, GWL_EXSTYLE, ex | (WS_EX_NOACTIVATE.0 as isize));
     }
 }
 
@@ -879,6 +912,32 @@ pub fn get_foreground_window_info() -> (String, String) {
     }
 }
 
+/// Lightweight process-stem query for a specific `HWND` without `GetWindowTextW` or touching
+/// the global icon path cache — ideal for fast blacklist checks in Mouse/Keyboard wake paths.
+pub fn get_window_process_name_only(hwnd: HWND) -> String {
+    if hwnd.0.is_null() {
+        return String::new();
+    }
+    unsafe {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return String::new();
+        }
+        if let Some((stem, _)) = query_process_stem_and_path(pid) {
+            if stem.eq_ignore_ascii_case("ApplicationFrameHost") {
+                if let Some(child_pid) = resolve_uwp_child_pid(hwnd, pid) {
+                    if let Some((uwp_stem, _)) = query_process_stem_and_path(child_pid) {
+                        return uwp_stem;
+                    }
+                }
+            }
+            return stem;
+        }
+        String::new()
+    }
+}
+
 pub fn bring_window_to_front(target: HWND) {
     if target.0.is_null() {
         return;
@@ -972,6 +1031,128 @@ pub fn is_explorer_shell_root_class(cls: &str) -> bool {
         || t.eq_ignore_ascii_case("WorkerW")
 }
 
+/// Pure classifier for File Explorer / `#32770` File Open/Save Dialog root windows that host
+/// fragile shell Address Bars (`Address Band Root`) and Search Boxes (`SearchEditBoxWrapperClass`).
+fn is_explorer_or_file_dialog_root_class(cls: &str) -> bool {
+    let t = cls.trim();
+    t.eq_ignore_ascii_case("CabinetWClass")
+        || t.eq_ignore_ascii_case("ExploreWClass")
+        || t == "#32770"
+}
+
+/// Pure classifier for Windows 10 File Explorer (and `#32770` common file dialog) Search Box:
+/// `DirectUIHWND` / `Edit` / `RichEdit*` hosted under `SearchEditBoxWrapperClass` / `Search Box` /
+/// `UniversalSearchBand` / `ModernSearchBox`.
+pub fn is_explorer_search_box_chain(
+    root_cls: &str,
+    focus_cls: &str,
+    ancestor_classes: &[&str],
+) -> bool {
+    if !is_explorer_or_file_dialog_root_class(root_cls) {
+        return false;
+    }
+    let f = focus_cls.trim();
+    let focus_ok = f.eq_ignore_ascii_case("DirectUIHWND")
+        || f.eq_ignore_ascii_case("Edit")
+        || f.eq_ignore_ascii_case("RichEdit20W")
+        || f.eq_ignore_ascii_case("RichEditD2DPT")
+        || f.eq_ignore_ascii_case("Windows.UI.Core.CoreWindow")
+        || f.eq_ignore_ascii_case("SearchEditBoxWrapperClass")
+        || f.eq_ignore_ascii_case("ModernSearchBox");
+    if !focus_ok {
+        return false;
+    }
+    if f.eq_ignore_ascii_case("SearchEditBoxWrapperClass")
+        || f.eq_ignore_ascii_case("ModernSearchBox")
+    {
+        return true;
+    }
+    ancestor_classes.iter().any(|anc| {
+        let a = anc.trim();
+        a.eq_ignore_ascii_case("SearchEditBoxWrapperClass")
+            || a.eq_ignore_ascii_case("Search Box")
+            || a.eq_ignore_ascii_case("UniversalSearchBand")
+            || a.eq_ignore_ascii_case("ModernSearchBox")
+    })
+}
+
+/// Pure classifier for Windows 10 File Explorer (and `#32770` common file dialog) Address Bar:
+/// `Edit` / `ComboBox` hosted under `Address Band Root` (or `ComboBoxEx32` inside Explorer).
+/// Stealing foreground focus while editing the Address Bar immediately collapses it back to
+/// breadcrumb buttons, permanently breaking subsequent `Ctrl+V` paste!
+pub fn is_explorer_address_bar_chain(
+    root_cls: &str,
+    focus_cls: &str,
+    ancestor_classes: &[&str],
+) -> bool {
+    if !is_explorer_or_file_dialog_root_class(root_cls) {
+        return false;
+    }
+    let f = focus_cls.trim();
+    if !(f.eq_ignore_ascii_case("Edit")
+        || f.eq_ignore_ascii_case("ComboBox")
+        || f.eq_ignore_ascii_case("ComboBoxEx32"))
+    {
+        return false;
+    }
+    let is_explorer = root_cls.trim().eq_ignore_ascii_case("CabinetWClass")
+        || root_cls.trim().eq_ignore_ascii_case("ExploreWClass");
+    ancestor_classes.iter().any(|anc| {
+        let a = anc.trim();
+        a.eq_ignore_ascii_case("Address Band Root")
+            || (is_explorer && a.eq_ignore_ascii_case("ComboBoxEx32"))
+    })
+}
+
+/// Pure classifier for Win11 22H2+ File Explorer XAML Islands Address Bar / Search Box.
+fn is_explorer_win11_xaml_input_chain(
+    root_cls: &str,
+    focus_cls: &str,
+    ancestor_classes: &[&str],
+) -> bool {
+    let r = root_cls.trim();
+    if !(r.eq_ignore_ascii_case("CabinetWClass") || r.eq_ignore_ascii_case("ExploreWClass")) {
+        return false;
+    }
+    let f = focus_cls.trim();
+    if !(f.eq_ignore_ascii_case("Windows.UI.Input.InputSite.WindowClass")
+        || f.eq_ignore_ascii_case("Microsoft.UI.Content.DesktopChildSiteBridge"))
+    {
+        return false;
+    }
+    if ancestor_classes
+        .iter()
+        .any(|c| c.trim().eq_ignore_ascii_case("SHELLDLL_DefView"))
+    {
+        return false;
+    }
+    ancestor_classes.iter().any(|c| {
+        let low = c.trim().to_ascii_lowercase();
+        low.contains("address")
+            || low.contains("search")
+            || low.contains("travelband")
+            || low.contains("rebar")
+            || low.contains("navigation")
+            || low.contains("desktopchildsitebridge")
+            || low.contains("xaml")
+    }) || ancestor_classes.is_empty()
+}
+
+/// Pure classifier for ANY fragile text input inside File Explorer / Desktop / `#32770` file
+/// dialogs (F2 inline rename, Win10/11 Address Bar, Win10/11 Search Box) that must NEVER lose
+/// foreground focus when CopyBox opens or enters Search mode. Strictly excludes folder file lists
+/// (`SHELLDLL_DefView`) and navigation trees (`SysTreeView32`).
+pub fn is_explorer_fragile_text_input_chain(
+    root_cls: &str,
+    focus_cls: &str,
+    ancestor_classes: &[&str],
+) -> bool {
+    is_explorer_rename_edit_chain(root_cls, focus_cls, ancestor_classes)
+        || is_explorer_address_bar_chain(root_cls, focus_cls, ancestor_classes)
+        || is_explorer_search_box_chain(root_cls, focus_cls, ancestor_classes)
+        || is_explorer_win11_xaml_input_chain(root_cls, focus_cls, ancestor_classes)
+}
+
 /// Pure classifier for an active inline file-rename editor inside Windows File Explorer or Desktop.
 /// Matches `Edit` / `UIRenameEdit` hosted under the shell file list (`SysListView32`, `DirectUIHWND`,
 /// `CtrlNotifySink`, `SHELLDLL_DefView`, `UIRenameControl`) while explicitly excluding Explorer's
@@ -1040,8 +1221,11 @@ fn hwnd_matches_transient_popup_class(hwnd: HWND) -> bool {
     is_transient_popup_class_name(&get_window_class_name(hwnd))
 }
 
-fn is_foreground_explorer_inline_rename_with_root(fg: HWND, root_cls: &str) -> bool {
-    if fg.0.is_null() || !is_explorer_shell_root_class(root_cls) {
+fn probe_foreground_focus_chain_with_root<F>(fg: HWND, root_cls: &str, predicate: F) -> bool
+where
+    F: FnOnce(&str, &str, &[&str]) -> bool,
+{
+    if fg.0.is_null() {
         return false;
     }
     unsafe {
@@ -1089,8 +1273,22 @@ fn is_foreground_explorer_inline_rename_with_root(fg: HWND, root_cls: &str) -> b
         for i in 0..anc_count {
             anc_refs[i] = std::str::from_utf8(&anc_bufs[i][..anc_lens[i]]).unwrap_or("");
         }
-        is_explorer_rename_edit_chain(root_cls, focus_cls, &anc_refs[..anc_count])
+        predicate(root_cls, focus_cls, &anc_refs[..anc_count])
     }
+}
+
+fn is_foreground_explorer_inline_rename_with_root(fg: HWND, root_cls: &str) -> bool {
+    if !is_explorer_shell_root_class(root_cls) {
+        return false;
+    }
+    probe_foreground_focus_chain_with_root(fg, root_cls, is_explorer_rename_edit_chain)
+}
+
+fn is_foreground_explorer_text_input_with_root(fg: HWND, root_cls: &str) -> bool {
+    if !(is_explorer_shell_root_class(root_cls) || is_explorer_or_file_dialog_root_class(root_cls)) {
+        return false;
+    }
+    probe_foreground_focus_chain_with_root(fg, root_cls, is_explorer_fragile_text_input_chain)
 }
 
 /// Fast (<0.05ms), zero-heap-allocation probe for whether Windows File Explorer or Desktop currently
@@ -1105,6 +1303,21 @@ pub fn is_foreground_explorer_inline_rename(fg: HWND) -> bool {
     }
     let root_cls = get_window_class_name(fg);
     is_foreground_explorer_inline_rename_with_root(fg, &root_cls)
+}
+
+/// Fast (<0.05ms), zero-heap-allocation probe for whether File Explorer / Desktop / `#32770` file
+/// dialog currently has keyboard focus inside a fragile text input (F2 inline rename, Win10/11
+/// Address Bar, or Win10/11 Search Box) rather than a folder file list.
+pub fn is_foreground_explorer_text_input(fg: HWND) -> bool {
+    if fg.0.is_null() {
+        return false;
+    }
+    let mut root_stack = [0u8; 128];
+    if let Some(root_cls) = get_window_class_ascii_stack(fg, &mut root_stack) {
+        return is_foreground_explorer_text_input_with_root(fg, root_cls);
+    }
+    let root_cls = get_window_class_name(fg);
+    is_foreground_explorer_text_input_with_root(fg, &root_cls)
 }
 
 /// Pure classifier deciding whether a focus control inside Explorer / Desktop / `#32770` file dialog
@@ -1128,10 +1341,18 @@ pub fn is_shell_or_dialog_text_input_chain(
     {
         return true;
     }
-    // Win11 22H2+ Explorer Address Bar & Search Box are hosted inside XAML Islands
+    // Win11 22H2+ Explorer Address Bar & Search Box are hosted inside XAML Islands.
+    // Strictly require an address/search/navigation ancestor and reject file-list views so
+    // non-text XAML areas (tabs/command bar) in Win11 Explorer never receive a stray Backspace!
     if f.eq_ignore_ascii_case("Windows.UI.Input.InputSite.WindowClass")
         || f.eq_ignore_ascii_case("Microsoft.UI.Content.DesktopChildSiteBridge")
     {
+        if ancestor_classes
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case("SHELLDLL_DefView"))
+        {
+            return false;
+        }
         return ancestor_classes.iter().any(|c| {
             let low = c.to_ascii_lowercase();
             low.contains("address")
@@ -1140,9 +1361,10 @@ pub fn is_shell_or_dialog_text_input_chain(
                 || low.contains("rebar")
                 || low.contains("navigation")
                 || low.contains("desktopchildsitebridge")
-        }) || root_cls.eq_ignore_ascii_case("CabinetWClass");
+        });
     }
     is_explorer_rename_edit_chain(root_cls, focus_cls, ancestor_classes)
+        || is_explorer_search_box_chain(root_cls, focus_cls, ancestor_classes)
 }
 
 /// Fast (<0.05ms), zero-heap-allocation check for whether sending 1 leading `Backspace` before
@@ -1246,7 +1468,7 @@ pub fn is_foreground_transient_popup(fg: HWND) -> bool {
     if is_transient_popup_class_name(fg_cls) {
         return true;
     }
-    if is_foreground_explorer_inline_rename_with_root(fg, fg_cls) {
+    if is_foreground_explorer_text_input_with_root(fg, fg_cls) {
         return true;
     }
     unsafe {
@@ -1473,6 +1695,99 @@ mod tests {
             "Notepad",
             "Edit",
             &["SysListView32"]
+        ));
+    }
+
+    #[test]
+    fn explorer_fragile_text_input_covers_win10_search_address_win11_xaml_and_excludes_file_list() {
+        // 1. Win10 File Explorer Search Box (real Build 19045 control chain: DirectUIHWND -> SearchEditBoxWrapperClass -> ...)
+        assert!(is_explorer_fragile_text_input_chain(
+            "CabinetWClass",
+            "DirectUIHWND",
+            &[
+                "SearchEditBoxWrapperClass",
+                "Search Box",
+                "UniversalSearchBand",
+                "ReBarWindow32",
+                "WorkerW"
+            ]
+        ));
+        assert!(is_shell_or_dialog_text_input_chain(
+            "CabinetWClass",
+            "DirectUIHWND",
+            &["SearchEditBoxWrapperClass", "Search Box", "UniversalSearchBand"]
+        ));
+
+        // 2. Win10 File Explorer Address Bar (real Build 19045 control chain)
+        assert!(is_explorer_fragile_text_input_chain(
+            "CabinetWClass",
+            "Edit",
+            &[
+                "ComboBox",
+                "ComboBoxEx32",
+                "msctls_progress32",
+                "Address Band Root",
+                "ReBarWindow32"
+            ]
+        ));
+
+        // 3. Win10 #32770 Open/Save file dialog Address Bar & Search Box
+        assert!(is_explorer_fragile_text_input_chain(
+            "#32770",
+            "Edit",
+            &["ComboBox", "ComboBoxEx32", "msctls_progress32", "Address Band Root"]
+        ));
+        assert!(is_explorer_fragile_text_input_chain(
+            "#32770",
+            "DirectUIHWND",
+            &["SearchEditBoxWrapperClass", "Search Box", "UniversalSearchBand"]
+        ));
+        // Standard #32770 File Name Edit (NOT under Address Band Root) stays false so normal IME search still works
+        assert!(!is_explorer_fragile_text_input_chain(
+            "#32770",
+            "Edit",
+            &["ComboBox", "ComboBoxEx32"]
+        ));
+
+        // 4. Win11 22H2+ XAML Islands Address Bar / Search Box
+        assert!(is_explorer_fragile_text_input_chain(
+            "CabinetWClass",
+            "Windows.UI.Input.InputSite.WindowClass",
+            &["Microsoft.UI.Content.DesktopChildSiteBridge", "ReBarWindow32"]
+        ));
+
+        // 5. F2 inline rename still matches
+        assert!(is_explorer_fragile_text_input_chain(
+            "CabinetWClass",
+            "Edit",
+            &["CtrlNotifySink", "DirectUIHWND", "SHELLDLL_DefView"]
+        ));
+
+        // 6. Strict negative cases: normal file list, navigation tree, desktop icons, ordinary apps MUST return false!
+        assert!(!is_explorer_fragile_text_input_chain(
+            "CabinetWClass",
+            "DirectUIHWND",
+            &["DUIViewWndClassName", "SHELLDLL_DefView", "ShellTabWindowClass"]
+        ));
+        assert!(!is_shell_or_dialog_text_input_chain(
+            "CabinetWClass",
+            "DirectUIHWND",
+            &["DUIViewWndClassName", "SHELLDLL_DefView", "ShellTabWindowClass"]
+        ));
+        assert!(!is_explorer_fragile_text_input_chain(
+            "CabinetWClass",
+            "SysTreeView32",
+            &["NamespaceTreeControl", "CtrlNotifySink", "DirectUIHWND"]
+        ));
+        assert!(!is_explorer_fragile_text_input_chain(
+            "Progman",
+            "SysListView32",
+            &["SHELLDLL_DefView"]
+        ));
+        assert!(!is_explorer_fragile_text_input_chain(
+            "Chrome_WidgetWin_1",
+            "DirectUIHWND",
+            &["SearchEditBoxWrapperClass"]
         ));
     }
 

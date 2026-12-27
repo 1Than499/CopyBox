@@ -80,6 +80,21 @@ pub fn dismiss_active_popup_menu() {
     }
 }
 
+/// Synchronously tears down any open CopyBox popup menu before the host drops its `GfxContext`
+/// during `WM_DESTROY`, preventing `PopupSession::gfx()` from dereferencing a dangling pointer.
+pub fn dismiss_active_popup_menu_sync() {
+    if let Some(hwnd) = active_root_hwnd() {
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::SendMessageW(
+                hwnd,
+                WM_POPUP_DISMISS,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+}
+
 /// Consumes the one-shot click-through guard set when the user dismissed a popup by clicking
 /// somewhere else on CopyBox's own main window, preventing accidental card activation.
 pub fn take_suppressed_outside_click() -> bool {

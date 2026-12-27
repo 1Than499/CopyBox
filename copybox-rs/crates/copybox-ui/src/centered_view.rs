@@ -18,9 +18,52 @@ use crate::widgets::{
     draw_cursor_custom_pos_picker_overlay, draw_drop_hover_overlay, draw_external_batch_bar,
     draw_hover_tooltip, draw_icon_btn, draw_linked_snippets_strip, draw_multi_select_bar,
     draw_paste_queue_bar, draw_pill_btn, draw_resize_badge, draw_scroll_to_top_btn,
-    draw_scrollbar, draw_text_input, draw_toast, draw_window_chrome, external_batch_bar_height,
-    linked_snippets_strip_height, multi_select_bar_height, paste_queue_bar_height, ThemeRuntime,
+    draw_scrollbar, draw_text_input, draw_toast, draw_update_available_banner, draw_window_chrome,
+    draw_window_chrome_bottom_rounded, external_batch_bar_height, linked_snippets_strip_height,
+    multi_select_bar_height, paste_queue_bar_height, ThemeRuntime,
 };
+
+/// Single source of truth for responsive multi-column card grids in Centered, Cursor Wide, and
+/// Top-Docked Sidebar modes. Top-docked horizontal drawers scale smoothly up to 5 columns on wide displays!
+pub fn compute_wide_grid_cols(dip_w: f32, is_single_line: bool, is_top_dock: bool) -> usize {
+    if is_top_dock {
+        if is_single_line {
+            if dip_w >= 1320.0 {
+                4
+            } else if dip_w >= 960.0 {
+                3
+            } else if dip_w >= 640.0 {
+                2
+            } else {
+                1
+            }
+        } else if dip_w >= 1440.0 {
+            5
+        } else if dip_w >= 1120.0 {
+            4
+        } else if dip_w >= 820.0 {
+            3
+        } else if dip_w >= 540.0 {
+            2
+        } else {
+            1
+        }
+    } else if is_single_line {
+        if dip_w < 680.0 {
+            1
+        } else if dip_w >= 1100.0 {
+            3
+        } else {
+            2
+        }
+    } else if dip_w < 540.0 {
+        1
+    } else if dip_w >= 960.0 {
+        3
+    } else {
+        2
+    }
+}
 
 /// Computes and caches O(1) prefix-sum row offsets for the Wide / Centered grid where
 /// each row adapts cleanly to the tallest card in that row (1, 2, or 3 columns!).
@@ -101,20 +144,38 @@ pub fn render_centered(
     let bounds = RectF::new(0.0, 0.0, dip_w, dip_h);
     let lang = st.lang();
     let corner_r = 12.0;
-
-    // `draw_window_chrome` clears outside R-corners to alpha=0 once per frame (zero redundant full-frame clear).
-    draw_window_chrome(c, st, &th, bounds, corner_r);
-
     let is_cursor = st.settings_mgr.settings.is_cursor_mode();
+    let is_top_dock = st.settings_mgr.settings.is_sidebar_top_dock();
 
-    // 1. Header bar (46px)
-    let header_h = 46.0;
-    c.fill_top_rounded(RectF::new(0.0, 0.0, dip_w, header_h), corner_r, th.header_bg);
+    // Top-docked Sidebar sits flush against screen top with smooth bottom R-corners;
+    // Centered & Cursor Wide use full 4-corner 12px R-corners.
+    if is_top_dock {
+        draw_window_chrome_bottom_rounded(c, st, &th, bounds, corner_r);
+    } else {
+        draw_window_chrome(c, st, &th, bounds, corner_r);
+    }
+
+    // Suppress hover feedback on all underlying controls whenever a modal/drawer overlay is active
+    let base_hover = if st.overlay != ActiveOverlay::None {
+        None
+    } else {
+        hover_pt
+    };
+
+    // 1. Header bar (compact 38px in top-docked horizontal drawer to maximize card visibility; 46px in Centered/Cursor)
+    let header_h = if is_top_dock { 38.0 } else { 46.0 };
+    if is_top_dock {
+        c.fill_rect(RectF::new(0.0, 0.0, dip_w, header_h), th.header_bg);
+    } else {
+        c.fill_top_rounded(RectF::new(0.0, 0.0, dip_w, header_h), corner_r, th.header_bg);
+    }
     c.draw_line(0.0, header_h - 0.5, dip_w, header_h - 0.5, 1.0, th.border);
 
-    // Full header blank area draggable (all buttons pushed after this cleanly override their own rects)
-    let drag_r = RectF::new(0.0, 0.0, dip_w, header_h);
-    st.push_hit(drag_r, UiAction::DragWindowHeader, false);
+    // Full header blank area draggable ONLY for floating modes (Top-docked drawer stays anchored at screen top)
+    if !is_top_dock {
+        let drag_r = RectF::new(0.0, 0.0, dip_w, header_h);
+        st.push_hit(drag_r, UiAction::DragWindowHeader, false);
+    }
 
     // Unified v5.0.0 Top Segmented Tabs ([Clipboard | Snippets] + optional legacy [Actions]).
     // ALWAYS visible across ALL legal Wide widths (down to 420 DIP in Cursor Wide mode!):
@@ -122,7 +183,7 @@ pub fn render_centered(
     // so the segmented capsule still gets its full comfortable width with zero overlap.
     let show_legacy = st.settings_mgr.settings.enable_legacy_system_actions;
     let ultra_narrow_hdr = dip_w < 380.0;
-    let compact_hdr_btns = dip_w < 520.0;
+    let compact_hdr_btns = dip_w < 520.0 || is_top_dock;
     let bs = if ultra_narrow_hdr {
         20.0
     } else if compact_hdr_btns {
@@ -132,6 +193,8 @@ pub fn render_centered(
     };
     let b_gap = if ultra_narrow_hdr {
         1.5
+    } else if is_top_dock {
+        3.0
     } else if compact_hdr_btns {
         2.0
     } else {
@@ -139,7 +202,7 @@ pub fn render_centered(
     };
     let r_margin = if ultra_narrow_hdr { 8.0 } else { 12.0 };
     let by = (header_h - bs) * 0.5;
-    let right_ctrl_count = 7.0;
+    let right_ctrl_count = if is_top_dock { 6.0 } else { 7.0 };
     let right_ctrl_left = dip_w
         - r_margin
         - (right_ctrl_count * bs + (right_ctrl_count - 1.0) * b_gap)
@@ -152,7 +215,7 @@ pub fn render_centered(
 
     // Unified Concept-A layered glass clipboard logo mark (+ title when header has comfortable room)
     if show_logo {
-        draw_app_logo_mark(c, if show_title { 14.0 } else { 12.0 }, 13.0);
+        draw_app_logo_mark(c, if show_title { 14.0 } else { 12.0 }, (header_h - 20.0) * 0.5);
     }
     if show_title {
         c.draw_text(
@@ -174,11 +237,14 @@ pub fn render_centered(
     };
     let seg_avail = (right_ctrl_left - seg_x).max(52.0);
     let seg_w = seg_avail.min(seg_pref_w);
-    draw_main_tab_switcher(c, st, &th, RectF::new(seg_x, 7.0, seg_w, 32.0), hover_pt);
+    let seg_h = if is_top_dock { 28.0 } else { 32.0 };
+    let seg_y = (header_h - seg_h) * 0.5;
+    draw_main_tab_switcher(c, st, &th, RectF::new(seg_x, seg_y, seg_w, seg_h), base_hover);
 
     // Right controls (100% consistent left-to-right order between Compact & Wide!):
     // - Centered:      [MinimalMode] [LAN] [Theme] [Pin] [Settings] [Minimize] [Close]
     // - Cursor (Wide): [LayoutSwitch] [MinimalMode] [LAN] [Theme] [Pin] [Settings] [Close]
+    // - Sidebar (Top): [MinimalMode] [LAN] [Theme] [Pin] [Settings] [Close]
     let mut rx = dip_w - r_margin;
     let close_r = RectF::new(rx - bs, by, bs, bs);
     rx -= bs + b_gap;
@@ -203,7 +269,7 @@ pub fn render_centered(
             IconKind::LayoutSwitch,
             false,
             false,
-            hover_pt.map(|(x, y)| lay_r.contains(x, y)).unwrap_or(false),
+            base_hover.map(|(x, y)| lay_r.contains(x, y)).unwrap_or(false),
             UiAction::ToggleCursorPanelStyle,
         );
         draw_icon_btn(
@@ -214,7 +280,7 @@ pub fn render_centered(
             IconKind::MinimalMode,
             st.settings_mgr.settings.minimal_ui_mode,
             false,
-            hover_pt.map(|(x, y)| min_r.contains(x, y)).unwrap_or(false),
+            base_hover.map(|(x, y)| min_r.contains(x, y)).unwrap_or(false),
             UiAction::ToggleMinimalUiMode,
         );
         draw_icon_btn(
@@ -225,7 +291,7 @@ pub fn render_centered(
             IconKind::Phone,
             st.lan_server.is_some(),
             false,
-            hover_pt.map(|(x, y)| lan_r.contains(x, y)).unwrap_or(false),
+            base_hover.map(|(x, y)| lan_r.contains(x, y)).unwrap_or(false),
             UiAction::ToggleLanOverlay,
         );
         draw_icon_btn(
@@ -240,7 +306,7 @@ pub fn render_centered(
             },
             false,
             false,
-            hover_pt.map(|(x, y)| thm_r.contains(x, y)).unwrap_or(false),
+            base_hover.map(|(x, y)| thm_r.contains(x, y)).unwrap_or(false),
             UiAction::QuickToggleTheme,
         );
         draw_icon_btn(
@@ -251,7 +317,7 @@ pub fn render_centered(
             IconKind::Pin,
             st.is_pinned,
             false,
-            hover_pt.map(|(x, y)| pin_r.contains(x, y)).unwrap_or(false),
+            base_hover.map(|(x, y)| pin_r.contains(x, y)).unwrap_or(false),
             UiAction::TogglePinWindow,
         );
         draw_icon_btn(
@@ -263,7 +329,7 @@ pub fn render_centered(
             st.overlay == ActiveOverlay::CenteredSettings
                 || st.overlay == ActiveOverlay::CenteredHotkeys,
             false,
-            hover_pt.map(|(x, y)| set_r.contains(x, y)).unwrap_or(false),
+            base_hover.map(|(x, y)| set_r.contains(x, y)).unwrap_or(false),
             UiAction::OpenSettings,
         );
         draw_icon_btn(
@@ -274,7 +340,89 @@ pub fn render_centered(
             IconKind::Close,
             false,
             true,
-            hover_pt.map(|(x, y)| close_r.contains(x, y)).unwrap_or(false),
+            base_hover.map(|(x, y)| close_r.contains(x, y)).unwrap_or(false),
+            UiAction::CloseWindow,
+        );
+    } else if is_top_dock {
+        let set_r = RectF::new(rx - bs, by, bs, bs);
+        rx -= bs + b_gap;
+        let pin_r = RectF::new(rx - bs, by, bs, bs);
+        rx -= bs + b_gap;
+        let thm_r = RectF::new(rx - bs, by, bs, bs);
+        rx -= bs + b_gap;
+        let lan_r = RectF::new(rx - bs, by, bs, bs);
+        rx -= bs + b_gap;
+        let minimal_r = RectF::new(rx - bs, by, bs, bs);
+
+        draw_icon_btn(
+            c,
+            st,
+            &th,
+            minimal_r,
+            IconKind::MinimalMode,
+            st.settings_mgr.settings.minimal_ui_mode,
+            false,
+            base_hover.map(|(x, y)| minimal_r.contains(x, y)).unwrap_or(false),
+            UiAction::ToggleMinimalUiMode,
+        );
+        draw_icon_btn(
+            c,
+            st,
+            &th,
+            lan_r,
+            IconKind::Phone,
+            st.lan_server.is_some(),
+            false,
+            base_hover.map(|(x, y)| lan_r.contains(x, y)).unwrap_or(false),
+            UiAction::ToggleLanOverlay,
+        );
+        draw_icon_btn(
+            c,
+            st,
+            &th,
+            thm_r,
+            if th.spec.is_light {
+                IconKind::Moon
+            } else {
+                IconKind::Sun
+            },
+            false,
+            false,
+            base_hover.map(|(x, y)| thm_r.contains(x, y)).unwrap_or(false),
+            UiAction::QuickToggleTheme,
+        );
+        draw_icon_btn(
+            c,
+            st,
+            &th,
+            pin_r,
+            IconKind::Pin,
+            st.is_pinned,
+            false,
+            base_hover.map(|(x, y)| pin_r.contains(x, y)).unwrap_or(false),
+            UiAction::TogglePinWindow,
+        );
+        draw_icon_btn(
+            c,
+            st,
+            &th,
+            set_r,
+            IconKind::Settings,
+            st.overlay == ActiveOverlay::CenteredSettings
+                || st.overlay == ActiveOverlay::CenteredHotkeys,
+            false,
+            base_hover.map(|(x, y)| set_r.contains(x, y)).unwrap_or(false),
+            UiAction::OpenSettings,
+        );
+        draw_icon_btn(
+            c,
+            st,
+            &th,
+            close_r,
+            IconKind::Close,
+            false,
+            true,
+            base_hover.map(|(x, y)| close_r.contains(x, y)).unwrap_or(false),
             UiAction::CloseWindow,
         );
     } else {
@@ -298,7 +446,7 @@ pub fn render_centered(
             IconKind::MinimalMode,
             st.settings_mgr.settings.minimal_ui_mode,
             false,
-            hover_pt.map(|(x, y)| minimal_r.contains(x, y)).unwrap_or(false),
+            base_hover.map(|(x, y)| minimal_r.contains(x, y)).unwrap_or(false),
             UiAction::ToggleMinimalUiMode,
         );
         draw_icon_btn(
@@ -309,7 +457,7 @@ pub fn render_centered(
             IconKind::Phone,
             st.lan_server.is_some(),
             false,
-            hover_pt.map(|(x, y)| lan_r.contains(x, y)).unwrap_or(false),
+            base_hover.map(|(x, y)| lan_r.contains(x, y)).unwrap_or(false),
             UiAction::ToggleLanOverlay,
         );
         draw_icon_btn(
@@ -324,7 +472,7 @@ pub fn render_centered(
             },
             false,
             false,
-            hover_pt.map(|(x, y)| thm_r.contains(x, y)).unwrap_or(false),
+            base_hover.map(|(x, y)| thm_r.contains(x, y)).unwrap_or(false),
             UiAction::QuickToggleTheme,
         );
         draw_icon_btn(
@@ -335,7 +483,7 @@ pub fn render_centered(
             IconKind::Pin,
             st.is_pinned,
             false,
-            hover_pt.map(|(x, y)| pin_r.contains(x, y)).unwrap_or(false),
+            base_hover.map(|(x, y)| pin_r.contains(x, y)).unwrap_or(false),
             UiAction::TogglePinWindow,
         );
         draw_icon_btn(
@@ -347,7 +495,7 @@ pub fn render_centered(
             st.overlay == ActiveOverlay::CenteredSettings
                 || st.overlay == ActiveOverlay::CenteredHotkeys,
             false,
-            hover_pt.map(|(x, y)| set_r.contains(x, y)).unwrap_or(false),
+            base_hover.map(|(x, y)| set_r.contains(x, y)).unwrap_or(false),
             UiAction::OpenSettings,
         );
         draw_icon_btn(
@@ -358,7 +506,7 @@ pub fn render_centered(
             IconKind::Minimize,
             false,
             false,
-            hover_pt.map(|(x, y)| min_r.contains(x, y)).unwrap_or(false),
+            base_hover.map(|(x, y)| min_r.contains(x, y)).unwrap_or(false),
             UiAction::MinimizeWindow,
         );
         draw_icon_btn(
@@ -369,18 +517,13 @@ pub fn render_centered(
             IconKind::Close,
             false,
             true,
-            hover_pt.map(|(x, y)| close_r.contains(x, y)).unwrap_or(false),
+            base_hover.map(|(x, y)| close_r.contains(x, y)).unwrap_or(false),
             UiAction::CloseWindow,
         );
     }
 
     // 2. Main Body routed by unified top-level tab (Clipboard / Snippets / legacy Actions)
-    let base_hover = if st.overlay != ActiveOverlay::None {
-        None
-    } else {
-        hover_pt
-    };
-    let footer_h = 30.0;
+    let footer_h = if is_top_dock { 24.0 } else { 30.0 };
     let body_r = RectF::new(0.0, header_h, dip_w, (dip_h - header_h - footer_h).max(60.0));
     if st.sidebar_view == SidebarView::Snippets {
         draw_snippets_view(c, st, &th, body_r, base_hover, true);
@@ -392,19 +535,38 @@ pub fn render_centered(
         draw_sidebar_actions(c, st, &th, ar, base_hover);
     } else {
     // 2a. Toolbar: Search + Category Pills + User-customized quick action buttons + inline right-end edit button (`✎`)
-    let pad = if dip_w < 340.0 { 10.0 } else { 16.0 };
-    let mut y = header_h + 12.0;
-    let btn_w = if dip_w < 340.0 { 24.0 } else { 29.0 };
+    let pad = if dip_w < 340.0 {
+        10.0
+    } else if is_top_dock {
+        14.0
+    } else {
+        16.0
+    };
+    let mut y = header_h + if is_top_dock { 7.0 } else { 12.0 };
+    let row_h = if is_top_dock { 28.0 } else { 32.0 };
+    let btn_w = if dip_w < 340.0 {
+        24.0
+    } else if is_top_dock {
+        26.0
+    } else {
+        29.0
+    };
     let edit_btn_w = if dip_w < 340.0 { 21.0 } else { 24.0 };
-    let btn_gap = if dip_w < 340.0 { 3.0 } else { 5.0 };
+    let btn_gap = if dip_w < 340.0 {
+        3.0
+    } else if is_top_dock {
+        4.0
+    } else {
+        5.0
+    };
     let visible_btns: Vec<String> = st.settings_mgr.settings.search_toolbar_buttons.clone();
     let btn_count = visible_btns.len();
     let avail_w = (dip_w - pad * 2.0).max(120.0);
 
-    // Keep Search + Categories + <=4 buttons + edit trigger on 1 ultra-clean row on wide windows (>=760 DIP);
-    // when user picks >4 tools or window is narrower, fit inline buttons cleanly beside Search
-    // and wrap overflow tools (plus the trailing edit trigger) onto a crisp secondary strip directly below Search.
-    let wide_toolbar = dip_w >= 760.0 && btn_count <= 4;
+    // Keep Search + Categories + quick buttons + edit trigger on 1 ultra-clean row on wide windows;
+    // in Top-Docked wide drawers (>=900 DIP) allow up to 6 buttons on the same row to maximize vertical card height!
+    let wide_toolbar =
+        (dip_w >= 760.0 && btn_count <= 4) || (is_top_dock && dip_w >= 900.0 && btn_count <= 6);
     let tools_lead = if dip_w < 340.0 { 6.0 } else { 8.0 };
     let min_search_w = if dip_w >= 560.0 {
         210.0
@@ -442,7 +604,7 @@ pub fn render_centered(
     } else {
         (tools_left_x - tools_lead - pad).max(80.0)
     };
-    let search_r = RectF::new(pad, y, search_w, 32.0);
+    let search_r = RectF::new(pad, y, search_w, row_h);
     let search_state = st.search_input.clone();
     draw_text_input(
         c,
@@ -456,8 +618,13 @@ pub fn render_centered(
         false,
     );
     if !search_state.text.is_empty() {
-        let clr_r = RectF::new(search_r.x + search_r.w - 24.0, search_r.y + 5.0, 20.0, 22.0);
-        let h = hover_pt.map(|(x, y)| clr_r.contains(x, y)).unwrap_or(false);
+        let clr_r = RectF::new(
+            search_r.x + search_r.w - 24.0,
+            search_r.y + (row_h - 22.0) * 0.5,
+            20.0,
+            22.0,
+        );
+        let h = base_hover.map(|(x, y)| clr_r.contains(x, y)).unwrap_or(false);
         draw_icon_btn(c, st, &th, clr_r, IconKind::Close, false, false, h, UiAction::ClearSearch);
     }
 
@@ -466,9 +633,9 @@ pub fn render_centered(
             tools_left_x + bi as f32 * (btn_w + btn_gap),
             y,
             btn_w,
-            32.0,
+            row_h,
         );
-        draw_custom_search_toolbar_btn(c, st, &th, br, btn_id, hover_pt);
+        draw_custom_search_toolbar_btn(c, st, &th, br, btn_id, base_hover);
     }
     if edit_is_inline {
         let ex = if inline_cnt == 0 {
@@ -480,8 +647,8 @@ pub fn render_centered(
             c,
             st,
             &th,
-            RectF::new(ex, y + 3.0, edit_btn_w, 26.0),
-            hover_pt,
+            RectF::new(ex, y + (row_h - 24.0) * 0.5, edit_btn_w, 24.0),
+            base_hover,
             UiAction::OpenManageToolbarButtonsOverlay,
         );
     }
@@ -489,14 +656,21 @@ pub fn render_centered(
     if wide_toolbar {
         let pills_x = search_r.x + search_r.w + 12.0;
         let pills_right = tools_left_x - 10.0;
-        let pills_r = RectF::new(pills_x, y + 4.0, (pills_right - pills_x).max(80.0), 24.0);
-        draw_category_pills(c, st, &th, pills_r, hover_pt);
-        y += 38.0;
-        let tags_r = RectF::new(pad, y, (dip_w - pad * 2.0).max(100.0), 22.0);
-        draw_tag_group_bar(c, st, &th, tags_r, hover_pt);
-        y += 30.0;
+        let pills_r = RectF::new(
+            pills_x,
+            y + (row_h - 24.0) * 0.5,
+            (pills_right - pills_x).max(80.0),
+            24.0,
+        );
+        draw_category_pills(c, st, &th, pills_r, base_hover);
+        y += row_h + if is_top_dock { 5.0 } else { 6.0 };
+        if !is_top_dock || !st.custom_tags.is_empty() || dip_h >= 290.0 {
+            let tags_r = RectF::new(pad, y, (dip_w - pad * 2.0).max(100.0), 20.0);
+            draw_tag_group_bar(c, st, &th, tags_r, base_hover);
+            y += if is_top_dock { 24.0 } else { 30.0 };
+        }
     } else {
-        y += 38.0;
+        y += row_h + 6.0;
         if !edit_is_inline {
             let wrap_btn_w = if dip_w < 340.0 { 24.0 } else { 28.0 };
             let wrap_btn_h = 26.0;
@@ -509,7 +683,7 @@ pub fn render_centered(
                     y += wrap_btn_h + 4.0;
                 }
                 let br = RectF::new(bx, y, wrap_btn_w, wrap_btn_h);
-                draw_custom_search_toolbar_btn(c, st, &th, br, btn_id, hover_pt);
+                draw_custom_search_toolbar_btn(c, st, &th, br, btn_id, base_hover);
                 bx += wrap_btn_w + wrap_gap;
             }
             if bx + edit_btn_w > max_x + 0.5 && bx > pad {
@@ -521,17 +695,24 @@ pub fn render_centered(
                 st,
                 &th,
                 RectF::new(bx, y + 1.0, edit_btn_w, wrap_btn_h - 2.0),
-                hover_pt,
+                base_hover,
                 UiAction::OpenManageToolbarButtonsOverlay,
             );
             y += wrap_btn_h + 7.0;
         }
         let pills_r = RectF::new(pad, y, (dip_w - pad * 2.0).max(100.0), 24.0);
-        draw_category_pills(c, st, &th, pills_r, hover_pt);
+        draw_category_pills(c, st, &th, pills_r, base_hover);
         y += 29.0;
         let tags_r = RectF::new(pad, y, (dip_w - pad * 2.0).max(100.0), 22.0);
-        draw_tag_group_bar(c, st, &th, tags_r, hover_pt);
+        draw_tag_group_bar(c, st, &th, tags_r, base_hover);
         y += 29.0;
+    }
+
+    // Non-intrusive new-version update banner (0px when up to date or dismissed)
+    if st.should_show_update_banner() {
+        let up_r = RectF::new(pad, y, dip_w - pad * 2.0, if is_top_dock { 26.0 } else { 28.0 });
+        draw_update_available_banner(c, st, &th, up_r, base_hover);
+        y += up_r.h + if is_top_dock { 5.0 } else { 7.0 };
     }
 
     // External Batch Copy active status banner
@@ -539,7 +720,7 @@ pub fn render_centered(
         let bar_w = dip_w - pad * 2.0;
         let eb_h = external_batch_bar_height(bar_w);
         let eb_r = RectF::new(pad, y, bar_w, eb_h);
-        draw_external_batch_bar(c, st, &th, eb_r, hover_pt);
+        draw_external_batch_bar(c, st, &th, eb_r, base_hover);
         y += eb_h + 8.0;
     }
 
@@ -548,7 +729,7 @@ pub fn render_centered(
         let bar_w = dip_w - pad * 2.0;
         let ms_h = multi_select_bar_height(bar_w);
         let ms_r = RectF::new(pad, y, bar_w, ms_h);
-        draw_multi_select_bar(c, st, &th, ms_r, hover_pt);
+        draw_multi_select_bar(c, st, &th, ms_r, base_hover);
         y += ms_h + 8.0;
     }
 
@@ -579,7 +760,7 @@ pub fn render_centered(
             false,
             false,
             false,
-            hover_pt.map(|(x, y)| copy_r.contains(x, y)).unwrap_or(false),
+            base_hover.map(|(x, y)| copy_r.contains(x, y)).unwrap_or(false),
             UiAction::CopyScratchpad,
         );
         draw_pill_btn(
@@ -591,7 +772,7 @@ pub fn render_centered(
             false,
             false,
             false,
-            hover_pt.map(|(x, y)| clr_r.contains(x, y)).unwrap_or(false),
+            base_hover.map(|(x, y)| clr_r.contains(x, y)).unwrap_or(false),
             UiAction::ClearScratchpad,
         );
         let sp_state = st.scratchpad_input.clone();
@@ -615,7 +796,7 @@ pub fn render_centered(
         let q_h = paste_queue_bar_height(st, bar_w);
         if q_h > 0.0 {
             let q_r = RectF::new(pad, y, bar_w, q_h);
-            draw_paste_queue_bar(c, st, &th, q_r, hover_pt);
+            draw_paste_queue_bar(c, st, &th, q_r, base_hover);
             y += q_h + 8.0;
         }
     }
@@ -624,30 +805,16 @@ pub fn render_centered(
     let linked_h = linked_snippets_strip_height(st, 3);
     if linked_h > 0.0 {
         let lr = RectF::new(pad, y, dip_w - pad * 2.0, linked_h);
-        draw_linked_snippets_strip(c, st, &th, lr, hover_pt, 3);
+        draw_linked_snippets_strip(c, st, &th, lr, base_hover, 3);
         y += linked_h + 8.0;
     }
 
     // 3. Responsive 1/2/3-Column Virtualized Row-Adaptive Card Grid (or High-Density Single-Line Strip List)
-    let grid_r = RectF::new(0.0, y, dip_w, (dip_h - footer_h - y).max(60.0));
+    let grid_r = RectF::new(0.0, y, dip_w, (dip_h - footer_h - y).max(0.0));
     st.list_viewport = grid_r;
     let density_code = st.settings_mgr.settings.card_density_code();
     let is_single_line = density_code == 2;
-    let cols = if is_single_line {
-        if dip_w < 680.0 {
-            1usize
-        } else if dip_w >= 1100.0 {
-            3usize
-        } else {
-            2usize
-        }
-    } else if dip_w < 540.0 {
-        1usize
-    } else if dip_w >= 960.0 {
-        3usize
-    } else {
-        2usize
-    };
+    let cols = compute_wide_grid_cols(dip_w, is_single_line, is_top_dock);
     st.wide_cols = cols;
     let gap = match density_code {
         2 => 5.0,
@@ -730,32 +897,36 @@ pub fn render_centered(
     let sb_scroll = st.list_scroll_y;
     let sb_max = st.list_max_scroll;
     let sb_reserve = st.has_right_resize_edge;
-    draw_scrollbar(
-        c,
-        st,
-        &th,
-        ScrollbarTarget::CardList,
-        grid_r,
-        sb_scroll,
-        sb_max,
-        hover_pt,
-        sb_reserve,
-    );
-    draw_scroll_to_top_btn(
-        c,
-        st,
-        &th,
-        ScrollbarTarget::CardList,
-        grid_r,
-        sb_scroll,
-        sb_max,
-        hover_pt,
-        sb_reserve,
-    );
+    if grid_r.h > 20.0 {
+        draw_scrollbar(
+            c,
+            st,
+            &th,
+            ScrollbarTarget::CardList,
+            grid_r,
+            sb_scroll,
+            sb_max,
+            base_hover,
+            sb_reserve,
+        );
+        draw_scroll_to_top_btn(
+            c,
+            st,
+            &th,
+            ScrollbarTarget::CardList,
+            grid_r,
+            sb_scroll,
+            sb_max,
+            base_hover,
+            sb_reserve,
+        );
+    }
     }
 
-    // 4. Footer Bar (30px)
+    // 4. Footer Bar (24px top-docked / 30px floating)
     let footer_r = RectF::new(0.0, dip_h - footer_h, dip_w, footer_h);
+    // Lift top-docked footer text by 2px so centered bottom grip pill never touches text baselines
+    let footer_text_h = if is_top_dock { footer_h - 4.0 } else { footer_h };
     c.fill_bottom_rounded(footer_r, corner_r, th.header_bg);
     c.draw_line(0.0, footer_r.y + 0.5, dip_w, footer_r.y + 0.5, 1.0, th.border);
 
@@ -769,7 +940,7 @@ pub fn render_centered(
     let hk_x = dip_w - 16.0 - hk_w;
     c.draw_text(
         &hk_display,
-        RectF::new(hk_x, footer_r.y, hk_w, footer_h),
+        RectF::new(hk_x, footer_r.y, hk_w, footer_text_h),
         FontRole::Mono10,
         th.text_secondary,
         TextAlign::Right,
@@ -778,7 +949,7 @@ pub fn render_centered(
     let sep_x = hk_x - 10.0;
     c.draw_text(
         "·",
-        RectF::new(sep_x, footer_r.y, 10.0, footer_h),
+        RectF::new(sep_x, footer_r.y, 10.0, footer_text_h),
         FontRole::Ui105,
         th.text_secondary,
         TextAlign::Center,
@@ -787,8 +958,10 @@ pub fn render_centered(
 
     let mem_str = st.memory_text.clone();
     let mem_w = c.gfx.measure_text_width(&mem_str, FontRole::Mono10) + 12.0;
-    let mem_r = RectF::new(sep_x - 2.0 - mem_w, footer_r.y + 4.0, mem_w, footer_h - 8.0);
-    let mem_h = hover_pt.map(|(x, y)| mem_r.contains(x, y)).unwrap_or(false);
+    let mem_y = footer_r.y + if is_top_dock { 2.0 } else { 4.0 };
+    let mem_h_px = (footer_text_h - if is_top_dock { 4.0 } else { 8.0 }).max(14.0);
+    let mem_r = RectF::new(sep_x - 2.0 - mem_w, mem_y, mem_w, mem_h_px);
+    let mem_h = base_hover.map(|(x, y)| mem_r.contains(x, y)).unwrap_or(false);
     if mem_h {
         c.fill_rounded(mem_r, 4.0, th.card_hover);
     }
@@ -809,7 +982,7 @@ pub fn render_centered(
     };
     c.draw_text(
         &count_str,
-        RectF::new(mem_r.x - 86.0, footer_r.y, 82.0, footer_h),
+        RectF::new(mem_r.x - 86.0, footer_r.y, 82.0, footer_text_h),
         FontRole::Ui105,
         th.text_secondary,
         TextAlign::Right,
@@ -820,11 +993,21 @@ pub fn render_centered(
     if tips_w >= 88.0 {
         c.draw_text(
             tr(&lang, "BottomTips"),
-            RectF::new(16.0, footer_r.y, tips_w, footer_h),
+            RectF::new(16.0, footer_r.y, tips_w, footer_text_h),
             FontRole::Ui105,
             th.text_secondary,
             TextAlign::Left,
             true,
+        );
+    }
+    if is_top_dock {
+        // Subtle centered bottom grip bar signaling that the bottom edge can be dragged vertically to resize
+        let grip_w = 38.0;
+        let grip_r = RectF::new((dip_w - grip_w) * 0.5, dip_h - 4.5, grip_w, 2.5);
+        c.fill_rounded(
+            grip_r,
+            1.25,
+            Rgba::new(th.text_secondary.r, th.text_secondary.g, th.text_secondary.b, 95),
         );
     }
 
@@ -834,7 +1017,11 @@ pub fn render_centered(
         let op = copybox_core::theme::normalize_window_opacity(st.settings_mgr.settings.window_opacity);
         let dim_a = (36.0 + op * 79.0).round().clamp(36.0, 115.0) as u8;
         let drawer_a = (176.0 + op * 74.0).round().clamp(176.0, 250.0) as u8;
-        c.fill_rounded(bounds, 12.0, Rgba::new(0, 0, 0, dim_a));
+        if is_top_dock {
+            c.fill_bottom_rounded(bounds, 12.0, Rgba::new(0, 0, 0, dim_a));
+        } else {
+            c.fill_rounded(bounds, 12.0, Rgba::new(0, 0, 0, dim_a));
+        }
         st.push_hit(bounds, UiAction::CloseSettings, false);
 
         let base_dw: f32 = if is_hotkeys { 430.0 } else { 386.0 };
@@ -960,6 +1147,10 @@ pub fn render_centered(
     draw_toast(c, st, &th, bounds, hover_pt);
     draw_hover_tooltip(c, st, &th, bounds, hover_pt);
 
-    // Crisp anti-aliased 1px outer border along the true 12px R-corner perimeter (concentric radius = corner_r - 0.5)
-    c.stroke_rounded(bounds.inset(0.5), corner_r - 0.5, 1.0, th.border);
+    // Crisp anti-aliased 1px outer border (top-flush bottom-rounded for top-docked drawer; full 12px R-corner otherwise)
+    if is_top_dock {
+        c.stroke_bottom_rounded(bounds.inset(0.5), corner_r - 0.5, 1.0, th.border);
+    } else {
+        c.stroke_rounded(bounds.inset(0.5), corner_r - 0.5, 1.0, th.border);
+    }
 }

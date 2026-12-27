@@ -385,24 +385,24 @@ impl DatabaseService {
             {
                 let tag_name = cat.get(4..).unwrap_or("").trim().to_string();
                 let idx = bind_vals.len() + 1;
-                conditions.push(format!("LOWER(CustomTag) = LOWER(?{idx})"));
+                conditions.push(format!("CustomTag = ?{idx} COLLATE NOCASE"));
                 bind_vals.push(tag_name);
             } else if cat_is_link {
                 // Tight SQL pre-filter aligned strictly with `extract_single_line_url` (.trim() removes
-                // leading/trailing CR/LF/tabs/spaces so legacy URLs copied with trailing newlines never
-                // vanish from both Link and Text categories!).
+                // leading/trailing CR/LF/tabs/spaces). Leading `CharCount <= 1024` short-circuits
+                // multi-megabyte Excel payloads in O(1) before SQLite touches `Content`!
                 conditions.push(
-                    "(LOWER(ItemType) = 'link' OR (LOWER(ItemType) = 'text' AND LENGTH(TRIM(Content, CHAR(9) || CHAR(10) || CHAR(13) || ' ')) <= 1024 AND INSTR(TRIM(Content, CHAR(9) || CHAR(10) || CHAR(13) || ' '), CHAR(10)) = 0 AND INSTR(TRIM(Content, CHAR(9) || CHAR(10) || CHAR(13) || ' '), CHAR(13)) = 0 AND (INSTR(LOWER(Content), 'http://') > 0 OR INSTR(LOWER(Content), 'https://') > 0)))"
+                    "(ItemType = 'link' COLLATE NOCASE OR (ItemType = 'text' COLLATE NOCASE AND CharCount <= 1024 AND LENGTH(TRIM(Content, CHAR(9) || CHAR(10) || CHAR(13) || ' ')) <= 1024 AND INSTR(TRIM(Content, CHAR(9) || CHAR(10) || CHAR(13) || ' '), CHAR(10)) = 0 AND INSTR(TRIM(Content, CHAR(9) || CHAR(10) || CHAR(13) || ' '), CHAR(13)) = 0 AND (INSTR(LOWER(Content), 'http://') > 0 OR INSTR(LOWER(Content), 'https://') > 0)))"
                         .to_string(),
                 );
             } else if cat_is_color {
                 conditions.push(
-                    "(LOWER(ItemType) = 'color' OR (LOWER(ItemType) = 'text' AND LENGTH(Content) <= 64 AND SUBSTR(LTRIM(Content), 1, 1) IN ('#', 'r', 'R')))"
+                    "(ItemType = 'color' COLLATE NOCASE OR (ItemType = 'text' COLLATE NOCASE AND CharCount <= 64 AND LENGTH(Content) <= 64 AND SUBSTR(LTRIM(Content), 1, 1) IN ('#', 'r', 'R')))"
                         .to_string(),
                 );
             } else {
                 let idx = bind_vals.len() + 1;
-                conditions.push(format!("LOWER(ItemType) = LOWER(?{idx})"));
+                conditions.push(format!("ItemType = ?{idx} COLLATE NOCASE"));
                 bind_vals.push(cat.to_string());
             }
         } else if hide_pinned_in_all && !has_search {
@@ -1137,7 +1137,8 @@ impl DatabaseService {
         let mut stmt = guard.conn.prepare(
             "SELECT Id, ItemType, Content, Summary, SourceApp, SourceProcess, CreatedAt, IsPinned, CharCount, Sha256, CustomTag, OcrText, COALESCE(ExpiresAt, ''), COALESCE(RichFormatMask, 0), COALESCE(RichBytes, 0)
              FROM ClipboardItems
-             WHERE ItemType != 'Image' AND (IsPinned = 1 OR (CustomTag IS NOT NULL AND CustomTag != ''))
+             WHERE ItemType != 'Image'
+               AND (IsPinned = 1 OR (CustomTag IS NOT NULL AND CustomTag != '' AND COALESCE(ExpiresAt, '') = ''))
              ORDER BY CreatedAt DESC, Id DESC",
         )?;
         let rows = stmt.query_map([], |r| read_item_row(r, &guard.storage_dir))?;
@@ -1942,17 +1943,24 @@ impl DatabaseService {
             if s.content.is_empty() || s.is_image() {
                 continue;
             }
-            if !s.sha256.trim().is_empty() {
-                let exists: i64 = tx.query_row(
-                    "SELECT COUNT(*) FROM ClipboardItems WHERE Sha256 = ?1 AND Content = ?2",
-                    params![s.sha256, s.content],
-                    |r| r.get(0),
-                )?;
-                if exists > 0 {
-                    continue;
-                }
-            }
             let itype = if s.item_type.trim().is_empty() { "Text" } else { s.item_type.as_str() };
+            let norm_sha = if s.sha256.trim().is_empty() {
+                let mut hasher = Sha256::new();
+                hasher.update(itype.as_bytes());
+                hasher.update(b":");
+                hasher.update(s.content.as_bytes());
+                format!("{:x}", hasher.finalize())
+            } else {
+                s.sha256.clone()
+            };
+            let exists: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM ClipboardItems WHERE (Sha256 = ?1 AND Sha256 != '') OR (ItemType = ?2 AND Content = ?3)",
+                params![norm_sha, itype, s.content],
+                |r| r.get(0),
+            )?;
+            if exists > 0 {
+                continue;
+            }
             let app = if s.source_app.trim().is_empty() { "BackupImport" } else { s.source_app.as_str() };
             let created = if s.created_at.trim().is_empty() { now_iso_string() } else { s.created_at.clone() };
             let chars = if s.char_count > 0 { s.char_count } else { s.content.chars().count() as i64 };
@@ -1962,7 +1970,7 @@ impl DatabaseService {
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, '', ?11)",
                 params![
                     itype, s.content, s.summary, app, s.source_process, created,
-                    if s.is_pinned { 1 } else { 0 }, chars, s.sha256, s.custom_tag, next_item_sort,
+                    if s.is_pinned { 1 } else { 0 }, chars, norm_sha, s.custom_tag, next_item_sort,
                 ],
             )?;
             added += 1;
@@ -2145,6 +2153,58 @@ impl DatabaseService {
     /// Inspects a standalone SQLite snapshot (`clipboard.db`) and returns the set of bare image
     /// filenames referenced by `Image` items or `Image` snippets (used to whitelist archive image
     /// extraction so stray non-image payloads in untrusted ZIPs can never land on disk).
+    /// Reads `(items, snippets, tags)` directly from an already-created SQLite snapshot so
+    /// exported `clipboard.db`, `readable/*.json`, `readable/*.csv`, and manifest counts are
+    /// guaranteed to reflect the exact same point-in-time state.
+    pub fn read_snapshot_export_bundle(
+        snapshot_db_path: &Path,
+        storage_dir: &Path,
+    ) -> rusqlite::Result<(Vec<ClipboardItem>, Vec<SnippetItem>, Vec<CustomTagItem>)> {
+        let conn = Connection::open_with_flags(
+            snapshot_db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        let items = {
+            let mut stmt = conn.prepare(
+                "SELECT Id, ItemType, Content, Summary, SourceApp, SourceProcess, CreatedAt,
+                        IsPinned, CharCount, Sha256, CustomTag, OcrText, COALESCE(ExpiresAt, ''),
+                        COALESCE(RichFormatMask, 0), COALESCE(RichBytes, 0)
+                 FROM ClipboardItems
+                 ORDER BY IsPinned DESC, SortOrder DESC, CreatedAt DESC, Id DESC",
+            )?;
+            let rows = stmt.query_map([], |r| read_item_row(r, storage_dir))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let snippets = {
+            let mut stmt = conn.prepare(
+                "SELECT Id, COALESCE(SnippetType, 'Text'), Title, Content, Folder, ShortcutAlias,
+                        IsPinned, UseCount, SortOrder, CreatedAt, UpdatedAt
+                 FROM Snippets
+                 ORDER BY IsPinned DESC, SortOrder DESC, Id DESC",
+            )?;
+            let rows = stmt.query_map([], |r| read_snippet_row(r, storage_dir))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let tags = {
+            let mut stmt = conn.prepare(
+                "SELECT Id, TagName, TagIcon, SortOrder, CreatedAt
+                 FROM CustomTags
+                 ORDER BY SortOrder ASC, Id ASC",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok(CustomTagItem {
+                    id: r.get(0)?,
+                    tag_name: r.get(1)?,
+                    tag_icon: r.get(2)?,
+                    sort_order: r.get(3)?,
+                    created_at: r.get(4)?,
+                })
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        Ok((items, snippets, tags))
+    }
+
     pub fn list_snapshot_referenced_image_names(
         snapshot_db_path: &Path,
     ) -> rusqlite::Result<HashSet<String>> {
@@ -2261,7 +2321,7 @@ impl DatabaseService {
         }
 
         // 3. Read all clipboard items from snapshot (NULL-safe across legacy v3/v4 schemas,
-        //    preserving relative SortOrder, and surfacing corrupt ClipboardItems table errors!).
+        //    preserving relative SortOrder + ExpiresAt burn-after-reading timestamps).
         #[allow(clippy::type_complexity)]
         let mut src_items: Vec<(
             i64,
@@ -2276,6 +2336,7 @@ impl DatabaseService {
             String,
             String,
             String,
+            String,
             i64,
             i64,
         )> = Vec::new();
@@ -2286,21 +2347,29 @@ impl DatabaseService {
             let has_sort_col = src_conn
                 .prepare("SELECT SortOrder FROM ClipboardItems LIMIT 1")
                 .is_ok();
+            let has_expires_col = src_conn
+                .prepare("SELECT ExpiresAt FROM ClipboardItems LIMIT 1")
+                .is_ok();
             let order_clause = if has_sort_col {
                 "ORDER BY SortOrder ASC, CreatedAt ASC, Id ASC"
             } else {
                 "ORDER BY CreatedAt ASC, Id ASC"
             };
+            let expires_expr = if has_expires_col {
+                "COALESCE(ExpiresAt, '')"
+            } else {
+                "''"
+            };
             let sql = if has_rich_cols {
                 format!(
                     "SELECT Id, ItemType, Content, Summary, SourceApp, SourceProcess, CreatedAt,
-                            IsPinned, CharCount, Sha256, CustomTag, OcrText, RichFormatMask, RichBytes
+                            IsPinned, CharCount, Sha256, CustomTag, OcrText, {expires_expr}, RichFormatMask, RichBytes
                      FROM ClipboardItems {order_clause}"
                 )
             } else {
                 format!(
                     "SELECT Id, ItemType, Content, Summary, SourceApp, SourceProcess, CreatedAt,
-                            IsPinned, CharCount, Sha256, CustomTag, OcrText, 0, 0
+                            IsPinned, CharCount, Sha256, CustomTag, OcrText, {expires_expr}, 0, 0
                      FROM ClipboardItems {order_clause}"
                 )
             };
@@ -2320,8 +2389,9 @@ impl DatabaseService {
                     r.get::<_, Option<String>>(9)?.unwrap_or_default(),
                     r.get::<_, Option<String>>(10)?.unwrap_or_default(),
                     r.get::<_, Option<String>>(11)?.unwrap_or_default(),
-                    r.get::<_, Option<i64>>(12)?.unwrap_or(0),
+                    r.get::<_, Option<String>>(12)?.unwrap_or_default(),
                     r.get::<_, Option<i64>>(13)?.unwrap_or(0),
+                    r.get::<_, Option<i64>>(14)?.unwrap_or(0),
                 ))
             })?;
             for row in rows {
@@ -2426,12 +2496,13 @@ impl DatabaseService {
             0
         };
 
+        let now_local_naive = Local::now().naive_local();
         {
             let mut ins_item = tx.prepare(
                 "INSERT INTO ClipboardItems
                  (ItemType, Content, Summary, SourceApp, SourceProcess, CreatedAt, IsPinned,
-                  CharCount, Sha256, CustomTag, OcrText, SortOrder, RichFormatMask, RichBytes)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                  CharCount, Sha256, CustomTag, OcrText, SortOrder, ExpiresAt, RichFormatMask, RichBytes)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             )?;
             let mut ins_rich = tx.prepare(
                 "INSERT OR REPLACE INTO ClipboardRichFormats (ItemId, FormatName, Payload, RawSize)
@@ -2454,12 +2525,26 @@ impl DatabaseService {
                 sha256,
                 custom_tag,
                 ocr_text,
+                expires_at,
                 rich_mask,
                 rich_bytes,
             ) in src_items
             {
                 if content.is_empty() {
                     continue;
+                }
+                // Never resurrect expired burn-after-reading secrets from an older snapshot!
+                let exp_trim = expires_at.trim();
+                if is_pinned == 0 && !exp_trim.is_empty() {
+                    let is_expired = chrono::NaiveDateTime::parse_from_str(
+                        exp_trim,
+                        "%Y-%m-%dT%H:%M:%S",
+                    )
+                    .map(|dt| dt <= now_local_naive)
+                    .unwrap_or(true);
+                    if is_expired {
+                        continue;
+                    }
                 }
                 // Deterministic SHA-256 fallback when legacy rows have empty Sha256 (prevents infinite dupes!)
                 let norm_sha = if sha256.trim().is_empty() {
@@ -2500,6 +2585,7 @@ impl DatabaseService {
                     custom_tag,
                     ocr_text,
                     next_sort,
+                    exp_trim,
                     eff_mask,
                     eff_bytes,
                 ])?;
@@ -2790,6 +2876,14 @@ fn ensure_v5_columns(conn: &Connection) -> rusqlite::Result<()> {
         "CREATE INDEX IF NOT EXISTS idx_snippets_folder_nocase ON Snippets(Folder COLLATE NOCASE)",
         [],
     )?;
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_items_type_nocase ON ClipboardItems(ItemType COLLATE NOCASE)",
+        [],
+    )?;
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_items_custom_tag_nocase ON ClipboardItems(CustomTag COLLATE NOCASE)",
+        [],
+    )?;
     Ok(())
 }
 
@@ -2802,15 +2896,15 @@ fn seed_if_empty(conn: &Connection) -> rusqlite::Result<()> {
     let seeds = [
         (
             "Code",
-            "{\n  \"app\": \"CopyBox\",\n  \"version\": \"5.2.🎄\",\n  \"engine\": \"Rust + Direct2D\"\n}",
+            "{\n  \"app\": \"CopyBox\",\n  \"version\": \"5.2.2\",\n  \"engine\": \"Rust + Direct2D\"\n}",
             "[代码] JSON Config",
             "VS Code",
             "Code.exe",
         ),
         (
             "Text",
-            "欢迎使用 CopyBox v5.2.🎄 圣诞特别版：全新富文本原格式持久化、卡片原格式/纯文本一键切换、独立链接分类与本地离线隐私守护。",
-            "欢迎使用 CopyBox v5.2.🎄 圣诞特别版",
+            "欢迎使用 CopyBox v5.2.2：纯 Rust 原生极速离线剪贴板，支持顶部屏幕停靠、复制提示音、32/64 位双架构、富文本双态与本地隐私守护。",
+            "欢迎使用 CopyBox v5.2.2",
             "CopyBox",
             "CopyBox.exe",
         ),

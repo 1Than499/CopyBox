@@ -225,6 +225,75 @@ impl DoubleTapWakeMode {
     }
 }
 
+/// Optional one-handed mouse quick-wake trigger (lightweight & precision-tuned).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MouseWakeMode {
+    Off,
+    /// Hold middle mouse button stationary (>= hold_ms, <= deadzone px); short clicks & drags replay cleanly.
+    MiddleHold,
+    /// Double-click middle mouse button rapidly (zero latency on single click).
+    MiddleDouble,
+    /// Hold mouse side button 1 (Back / XBUTTON1) stationary.
+    XButton1Hold,
+    /// Hold mouse side button 2 (Forward / XBUTTON2) stationary.
+    XButton2Hold,
+}
+
+impl MouseWakeMode {
+    pub fn from_str_lossy(raw: &str) -> Self {
+        let t = raw.trim();
+        if t.eq_ignore_ascii_case("MiddleHold") || t.eq_ignore_ascii_case("HoldMiddle") {
+            Self::MiddleHold
+        } else if t.eq_ignore_ascii_case("MiddleDouble") || t.eq_ignore_ascii_case("DoubleMiddle") {
+            Self::MiddleDouble
+        } else if t.eq_ignore_ascii_case("XButton1Hold") || t.eq_ignore_ascii_case("X1Hold") {
+            Self::XButton1Hold
+        } else if t.eq_ignore_ascii_case("XButton2Hold") || t.eq_ignore_ascii_case("X2Hold") {
+            Self::XButton2Hold
+        } else {
+            Self::Off
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::MiddleHold => "MiddleHold",
+            Self::MiddleDouble => "MiddleDouble",
+            Self::XButton1Hold => "XButton1Hold",
+            Self::XButton2Hold => "XButton2Hold",
+        }
+    }
+
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::Off => 0,
+            Self::MiddleHold => 1,
+            Self::MiddleDouble => 2,
+            Self::XButton1Hold => 3,
+            Self::XButton2Hold => 4,
+        }
+    }
+
+    pub const fn from_u8(code: u8) -> Self {
+        match code {
+            1 => Self::MiddleHold,
+            2 => Self::MiddleDouble,
+            3 => Self::XButton1Hold,
+            4 => Self::XButton2Hold,
+            _ => Self::Off,
+        }
+    }
+
+    pub const fn is_enabled(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    pub const fn is_hold_mode(self) -> bool {
+        matches!(self, Self::MiddleHold | Self::XButton1Hold | Self::XButton2Hold)
+    }
+}
+
 pub const DEFAULT_SEARCH_TOOLBAR_BUTTONS: &[&str] =
     &["density", "multi_select", "external_batch", "scratchpad"];
 
@@ -523,6 +592,8 @@ pub struct AppSettings {
     pub double_tap_wake_mode: String,
     pub double_tap_interval_ms: i32,
     pub vv_auto_erase_char: bool,
+    pub mouse_wake_mode: String,
+    pub mouse_wake_hold_ms: i32,
 
     pub window_mode: String,
     pub cursor_panel_style: String,
@@ -534,6 +605,7 @@ pub struct AppSettings {
     pub reset_view_on_show: bool,
     pub enable_window_animations: bool,
     pub sidebar_width_dip: i32,
+    pub sidebar_top_height_dip: i32,
     pub centered_width_dip: i32,
     pub centered_height_dip: i32,
     pub cursor_compact_width_dip: i32,
@@ -542,6 +614,7 @@ pub struct AppSettings {
     pub cursor_wide_height_dip: i32,
     pub close_action: String,
     pub show_tray_icon: bool,
+    pub tray_icon_mode: String,
     pub single_click_paste: bool,
     pub double_click_action: String,
     pub hide_on_deactivate: bool,
@@ -611,6 +684,9 @@ pub struct AppSettings {
 
     pub backdrop_material: String,
     pub enable_sound_effects: bool,
+    pub copy_capture_sound: bool,
+    pub auto_check_updates: bool,
+    pub ignored_update_version: String,
     pub scratchpad_content: String,
     pub lan_fixed_token: String,
 
@@ -636,6 +712,8 @@ impl Default for AppSettings {
             double_tap_wake_mode: "Off".to_string(),
             double_tap_interval_ms: 300,
             vv_auto_erase_char: true,
+            mouse_wake_mode: "Off".to_string(),
+            mouse_wake_hold_ms: 350,
             window_mode: "Sidebar".to_string(),
             cursor_panel_style: "Compact".to_string(),
             cursor_anchor: "NearCursor".to_string(),
@@ -646,6 +724,7 @@ impl Default for AppSettings {
             reset_view_on_show: false,
             enable_window_animations: true,
             sidebar_width_dip: 360,
+            sidebar_top_height_dip: 320,
             centered_width_dip: 860,
             centered_height_dip: 580,
             cursor_compact_width_dip: 360,
@@ -654,6 +733,7 @@ impl Default for AppSettings {
             cursor_wide_height_dip: 500,
             close_action: "MinimizeToTray".to_string(),
             show_tray_icon: true,
+            tray_icon_mode: String::new(),
             single_click_paste: true,
             double_click_action: "CopyOnly".to_string(),
             hide_on_deactivate: false,
@@ -718,6 +798,9 @@ impl Default for AppSettings {
             persisted_queue_ids: Vec::new(),
             backdrop_material: "Default".to_string(),
             enable_sound_effects: false,
+            copy_capture_sound: true,
+            auto_check_updates: true,
+            ignored_update_version: String::new(),
             scratchpad_content: String::new(),
             lan_fixed_token: String::new(),
             search_toolbar_buttons: default_search_toolbar_buttons(),
@@ -809,6 +892,10 @@ impl AppSettings {
         self.window_mode.eq_ignore_ascii_case("Sidebar")
     }
 
+    pub fn is_sidebar_top_dock(&self) -> bool {
+        self.is_sidebar_mode() && self.dock_edge.eq_ignore_ascii_case("Top")
+    }
+
     pub fn is_centered_mode(&self) -> bool {
         self.window_mode.eq_ignore_ascii_case("Centered")
     }
@@ -839,6 +926,14 @@ impl AppSettings {
 
     pub fn effective_double_tap_interval_ms(&self) -> u32 {
         self.double_tap_interval_ms.clamp(150, 550) as u32
+    }
+
+    pub fn effective_mouse_wake_mode(&self) -> MouseWakeMode {
+        MouseWakeMode::from_str_lossy(&self.mouse_wake_mode)
+    }
+
+    pub fn effective_mouse_wake_hold_ms(&self) -> u32 {
+        self.mouse_wake_hold_ms.clamp(200, 700) as u32
     }
 
     pub fn effective_scale_mode(&self) -> UiScaleMode {
@@ -879,7 +974,7 @@ impl AppSettings {
 
     pub fn uses_compact_layout(&self) -> bool {
         self.minimal_ui_mode
-            || self.is_sidebar_mode()
+            || (self.is_sidebar_mode() && !self.is_sidebar_top_dock())
             || (self.is_cursor_mode() && !self.cursor_uses_wide())
     }
 
@@ -962,8 +1057,54 @@ impl AppSettings {
         };
     }
 
+    /// Returns the normalized system tray icon policy (#25 + #38):
+    /// - `"Always"`: always keep the tray icon visible (default)
+    /// - `"HideWhenForeground"`: hide tray icon while CopyBox is in active foreground/topmost use,
+    ///   and automatically show it when hidden, minimized, unfocused, or occluded
+    /// - `"Hide"`: always hide the tray icon (with automatic anti-lockout fallback)
+    pub fn effective_tray_icon_mode(&self) -> &'static str {
+        let trimmed = self.tray_icon_mode.trim();
+        if trimmed.eq_ignore_ascii_case("HideWhenForeground")
+            || trimmed.eq_ignore_ascii_case("BackgroundOnly")
+            || trimmed.eq_ignore_ascii_case("Auto")
+        {
+            if self.show_tray_icon {
+                return "HideWhenForeground";
+            }
+            return "Hide";
+        }
+        if trimmed.eq_ignore_ascii_case("Hide") || trimmed.eq_ignore_ascii_case("Never") {
+            return "Hide";
+        }
+        if trimmed.eq_ignore_ascii_case("Always") {
+            return if self.show_tray_icon { "Always" } else { "Hide" };
+        }
+        if self.show_tray_icon {
+            "Always"
+        } else {
+            "Hide"
+        }
+    }
+
+    pub fn set_tray_icon_mode(&mut self, mode: &str) {
+        let trimmed = mode.trim();
+        let norm = if trimmed.eq_ignore_ascii_case("HideWhenForeground")
+            || trimmed.eq_ignore_ascii_case("BackgroundOnly")
+            || trimmed.eq_ignore_ascii_case("Auto")
+        {
+            "HideWhenForeground"
+        } else if trimmed.eq_ignore_ascii_case("Hide") || trimmed.eq_ignore_ascii_case("Never") {
+            "Hide"
+        } else {
+            "Always"
+        };
+        self.tray_icon_mode = norm.to_string();
+        self.show_tray_icon = norm != "Hide";
+    }
+
     pub fn reset_window_sizes(&mut self) {
         self.sidebar_width_dip = 360;
+        self.sidebar_top_height_dip = 320;
         self.centered_width_dip = 860;
         self.centered_height_dip = 580;
         self.cursor_compact_width_dip = 360;
@@ -1176,6 +1317,8 @@ impl AppSettings {
         self.background_overlay_opacity = self.background_overlay_opacity.clamp(0.0, 1.0);
         self.double_tap_wake_mode = self.effective_double_tap_wake_mode().as_str().to_string();
         self.double_tap_interval_ms = self.double_tap_interval_ms.clamp(150, 550);
+        self.mouse_wake_mode = self.effective_mouse_wake_mode().as_str().to_string();
+        self.mouse_wake_hold_ms = self.mouse_wake_hold_ms.clamp(200, 700);
         self.font_size_percent = self.font_size_percent.clamp(85, 140);
         if !self.ui_scale_mode.trim().is_empty() {
             if let Some(m) = UiScaleMode::from_str_lossy(&self.ui_scale_mode) {
@@ -1193,6 +1336,7 @@ impl AppSettings {
         self.sidebar_height_percent = self.sidebar_height_percent.clamp(45, 100);
         self.sidebar_edge_delay_ms = self.sidebar_edge_delay_ms.clamp(0, 2000);
         self.sidebar_width_dip = self.sidebar_width_dip.clamp(300, 560);
+        self.sidebar_top_height_dip = self.sidebar_top_height_dip.clamp(220, 640);
         self.centered_width_dip = self.centered_width_dip.clamp(420, 1400);
         self.centered_height_dip = self.centered_height_dip.clamp(380, 1050);
         self.cursor_compact_width_dip = self.cursor_compact_width_dip.clamp(300, 560);
@@ -1221,12 +1365,12 @@ impl AppSettings {
         self.card_density = norm_density.to_string();
         self.compact_list_mode = norm_density == "SingleLine";
         self.card_source_display_mode = self.effective_card_source_display_mode().to_string();
-        let pref = self.text_expander_prefix.trim();
-        if pref.is_empty() || pref.len() > 8 || !pref.is_ascii() {
-            self.text_expander_prefix = ";;".to_string();
-        } else if pref != self.text_expander_prefix {
-            self.text_expander_prefix = pref.to_string();
-        }
+        let norm_tray = self.effective_tray_icon_mode();
+        self.tray_icon_mode = norm_tray.to_string();
+        self.show_tray_icon = norm_tray != "Hide";
+        self.text_expander_prefix = crate::expander::normalize_expander_prefix(&self.text_expander_prefix)
+            .unwrap_or_else(|| ";;".to_string());
+        self.ignored_update_version = self.ignored_update_version.trim().chars().take(32).collect();
         for rule in &mut self.custom_auto_rules {
             rule.action_burn_mins = rule.action_burn_mins.clamp(0, 1440);
             if rule.id.trim().is_empty() {
@@ -2037,5 +2181,125 @@ mod tests {
         assert!(s.find_custom_category(&wechat_key).is_none());
         assert!(!s.is_category_visible(&wechat_key));
         assert!(!s.is_minimal_rail_category(&wechat_key));
+    }
+
+    #[test]
+    fn test_issue38_tray_icon_mode_normalization_and_legacy_compat() {
+        // Default -> Always
+        let mut s = AppSettings::default();
+        assert_eq!(s.effective_tray_icon_mode(), "Always");
+        assert!(s.show_tray_icon);
+
+        // Legacy JSON with only ShowTrayIcon=false migrates seamlessly to "Hide"
+        let mut legacy_hide: AppSettings =
+            serde_json::from_str(r#"{"ShowTrayIcon":false}"#).unwrap();
+        assert_eq!(legacy_hide.effective_tray_icon_mode(), "Hide");
+        legacy_hide.sanitize();
+        assert_eq!(legacy_hide.tray_icon_mode, "Hide");
+        assert!(!legacy_hide.show_tray_icon);
+
+        // Legacy JSON with ShowTrayIcon=true migrates to "Always"
+        let mut legacy_show: AppSettings =
+            serde_json::from_str(r#"{"ShowTrayIcon":true}"#).unwrap();
+        legacy_show.sanitize();
+        assert_eq!(legacy_show.tray_icon_mode, "Always");
+        assert!(legacy_show.show_tray_icon);
+
+        // New HideWhenForeground mode & aliases normalize cleanly and keep show_tray_icon=true
+        s.set_tray_icon_mode("HideWhenForeground");
+        assert_eq!(s.effective_tray_icon_mode(), "HideWhenForeground");
+        assert!(s.show_tray_icon);
+        s.sanitize();
+        assert_eq!(s.tray_icon_mode, "HideWhenForeground");
+        assert!(s.show_tray_icon);
+
+        let mut alias_json: AppSettings =
+            serde_json::from_str(r#"{"TrayIconMode":"backgroundonly"}"#).unwrap();
+        alias_json.sanitize();
+        assert_eq!(alias_json.tray_icon_mode, "HideWhenForeground");
+        assert!(alias_json.show_tray_icon);
+
+        // Setting mode to Hide synchronizes show_tray_icon=false
+        s.set_tray_icon_mode("Hide");
+        assert_eq!(s.effective_tray_icon_mode(), "Hide");
+        assert!(!s.show_tray_icon);
+    }
+
+    #[test]
+    fn test_top_dock_sidebar_and_copy_capture_sound_settings() {
+        let mut s = AppSettings::default();
+        // Copy capture chime defaults ON and survives legacy JSON lacking the key
+        assert!(s.copy_capture_sound);
+        let legacy: AppSettings = serde_json::from_str(r#"{"WindowMode":"Sidebar"}"#).unwrap();
+        assert!(legacy.copy_capture_sound);
+        assert_eq!(legacy.sidebar_top_height_dip, 320);
+
+        // Left / Right Sidebar -> compact layout; Top Sidebar -> wide horizontal layout!
+        s.window_mode = "Sidebar".to_string();
+        s.dock_edge = "Right".to_string();
+        assert!(!s.is_sidebar_top_dock());
+        assert!(s.uses_compact_layout());
+        assert!(!s.uses_wide_layout());
+
+        s.dock_edge = "Top".to_string();
+        assert!(s.is_sidebar_top_dock());
+        assert!(!s.uses_compact_layout());
+        assert!(s.uses_wide_layout());
+
+        // Minimal mode still routes to minimal layout even when Top-docked
+        s.minimal_ui_mode = true;
+        assert!(s.is_sidebar_top_dock());
+        assert!(s.uses_minimal_layout());
+        assert!(s.uses_compact_layout());
+
+        // Sanitize clamps sidebar_top_height_dip cleanly into [220, 640]
+        s.sidebar_top_height_dip = 120;
+        s.sanitize();
+        assert_eq!(s.sidebar_top_height_dip, 220);
+        s.sidebar_top_height_dip = 999;
+        s.sanitize();
+        assert_eq!(s.sidebar_top_height_dip, 640);
+        s.reset_window_sizes();
+        assert_eq!(s.sidebar_top_height_dip, 320);
+    }
+
+    #[test]
+    fn test_mouse_wake_settings_parsing_clamping_and_compat() {
+        // Legacy settings.json missing MouseWakeMode / MouseWakeHoldMs falls back cleanly
+        let legacy: AppSettings = serde_json::from_str(r#"{"WindowMode":"Cursor"}"#).unwrap();
+        assert_eq!(legacy.effective_mouse_wake_mode(), MouseWakeMode::Off);
+        assert_eq!(legacy.effective_mouse_wake_hold_ms(), 350);
+
+        // Round-trip all MouseWakeMode variants (str + u8 + hold classification)
+        for m in [
+            MouseWakeMode::Off,
+            MouseWakeMode::MiddleHold,
+            MouseWakeMode::MiddleDouble,
+            MouseWakeMode::XButton1Hold,
+            MouseWakeMode::XButton2Hold,
+        ] {
+            assert_eq!(MouseWakeMode::from_str_lossy(m.as_str()), m);
+            assert_eq!(MouseWakeMode::from_u8(m.as_u8()), m);
+        }
+        assert!(MouseWakeMode::MiddleHold.is_hold_mode());
+        assert!(MouseWakeMode::XButton1Hold.is_hold_mode());
+        assert!(MouseWakeMode::XButton2Hold.is_hold_mode());
+        assert!(!MouseWakeMode::MiddleDouble.is_hold_mode());
+        assert!(MouseWakeMode::MiddleDouble.is_enabled());
+        assert!(!MouseWakeMode::Off.is_enabled());
+
+        // Sanitize normalizes aliases and clamps hold duration into [200, 700]
+        let mut s = AppSettings::default();
+        s.mouse_wake_mode = "holdmiddle".to_string();
+        s.mouse_wake_hold_ms = 50;
+        s.sanitize();
+        assert_eq!(s.mouse_wake_mode, "MiddleHold");
+        assert_eq!(s.mouse_wake_hold_ms, 200);
+
+        s.mouse_wake_mode = "x2hold".to_string();
+        s.mouse_wake_hold_ms = 1200;
+        s.sanitize();
+        assert_eq!(s.mouse_wake_mode, "XButton2Hold");
+        assert_eq!(s.mouse_wake_hold_ms, 700);
     }
 }
