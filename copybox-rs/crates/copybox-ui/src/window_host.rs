@@ -3682,6 +3682,17 @@ impl WindowHost {
         self.window_mode() == HostWindowMode::Centered
     }
 
+    #[inline]
+    fn target_hwnd(&self) -> HWND {
+        HWND(self.state.target_window.raw() as usize as *mut _)
+    }
+
+    #[inline]
+    fn set_target_hwnd(&mut self, hwnd: HWND) {
+        self.state.target_window =
+            copybox_platform::types::NativeWindowHandle(hwnd.0 as usize as u64);
+    }
+
     /// True when Centered mode is configured to display a Windows Taskbar icon (`WS_EX_APPWINDOW`).
     /// When `false`, Centered mode uses `WS_EX_TOOLWINDOW` and hides directly to background like Sidebar/Cursor.
     fn centered_uses_taskbar(&self) -> bool {
@@ -4794,7 +4805,7 @@ impl WindowHost {
                 if !self.visible {
                     let fg = record_foreground_window();
                     if !fg.0.is_null() && fg != self.hwnd {
-                        self.state.target_hwnd = fg;
+                        self.set_target_hwnd(fg);
                     }
                 }
                 if self.db_dirty {
@@ -4804,7 +4815,7 @@ impl WindowHost {
                 // Priority 1: Strip formatting from live Windows clipboard text right now!
                 // (Works even if you just copied formatted text in WPS/Chrome/Word and have pinned cards or active filters!)
                 if let Some(live_txt) = get_clipboard_text().filter(|t| !t.trim().is_empty()) {
-                    let target = self.state.target_hwnd;
+                    let target = self.target_hwnd();
                     let settings = self.state.settings_mgr.settings.clone();
                     let guard = self.state.clip_guard.clone();
                     let keep_open = self.state.is_pinned;
@@ -5352,7 +5363,7 @@ impl WindowHost {
     }
 
     fn dispatch_serial_queue_paste(&mut self, item: &ClipboardItem) {
-        let target = self.state.target_hwnd;
+        let target = self.target_hwnd();
         let live_uipi_target = unsafe {
             let fg = GetForegroundWindow();
             if !fg.0.is_null() {
@@ -5465,7 +5476,7 @@ impl WindowHost {
         if !self.is_effectively_visible() {
             let fg = record_foreground_window();
             if !fg.0.is_null() && fg != self.hwnd {
-                self.state.target_hwnd = fg;
+                self.set_target_hwnd(fg);
             }
         }
         if let Some(res) = self.state.paste_queue.take_next() {
@@ -5524,7 +5535,7 @@ impl WindowHost {
         if !self.is_effectively_visible() {
             let fg = record_foreground_window();
             if !fg.0.is_null() && fg != self.hwnd {
-                self.state.target_hwnd = fg;
+                self.set_target_hwnd(fg);
             }
         }
         let items: Vec<ClipboardItem> = self
@@ -5539,7 +5550,7 @@ impl WindowHost {
             self.state.queue_expanded = false;
         }
         self.sync_queue_runtime_state();
-        let target = self.state.target_hwnd;
+        let target = self.target_hwnd();
         let settings = self.state.settings_mgr.settings.clone();
         let guard = self.state.clip_guard.clone();
         let keep_open = self.state.is_pinned;
@@ -8197,12 +8208,12 @@ impl WindowHost {
             && !is_same_process_hwnd(self.centered_open_fg)
         {
             self.centered_open_fg
-        } else if !self.state.target_hwnd.0.is_null()
-            && self.state.target_hwnd != self.hwnd
-            && !is_taskbar_window(self.state.target_hwnd)
-            && !is_same_process_hwnd(self.state.target_hwnd)
+        } else if !self.target_hwnd().0.is_null()
+            && self.target_hwnd() != self.hwnd
+            && !is_taskbar_window(self.target_hwnd())
+            && !is_same_process_hwnd(self.target_hwnd())
         {
-            self.state.target_hwnd
+            self.target_hwnd()
         } else {
             HWND::default()
         };
@@ -8244,7 +8255,7 @@ impl WindowHost {
             {
                 cur_fg
             } else {
-                self.state.target_hwnd
+                self.target_hwnd()
             };
             // Only raise UIPI toast when an external window ACTUALLY still sits above us after SetWindowPos!
             if let Some(blocker) = is_external_window_covering(self.hwnd, target) {
@@ -8334,7 +8345,7 @@ impl WindowHost {
             self.state.is_pinned || self.state.overlay != ActiveOverlay::None
         };
         let same_target_fg =
-            cur_fg == self.state.target_hwnd || cur_fg == self.centered_open_fg;
+            cur_fg == self.target_hwnd() || cur_fg == self.centered_open_fg;
         if !persistent_topmost && !same_target_fg {
             return;
         }
@@ -9330,7 +9341,7 @@ impl WindowHost {
 
         let fg = record_foreground_window();
         if !fg.0.is_null() && fg != self.hwnd {
-            self.state.target_hwnd = fg;
+            self.set_target_hwnd(fg);
         }
         self.last_zorder_fg = 0;
         self.last_zorder_fg_reasserts = 0;
@@ -11052,7 +11063,7 @@ impl WindowHost {
         let Some(inputs) = self.resolve_template_inputs(item) else {
             return;
         };
-        let target = self.state.target_hwnd;
+        let target = self.target_hwnd();
         // Prefer live external foreground window for UIPI check (important in Pinned mode or owned popups!)
         let live_uipi_target = unsafe {
             let fg = GetForegroundWindow();
@@ -12771,6 +12782,23 @@ impl WindowHost {
     }
 
     fn dispatch_action(&mut self, action: UiAction, click_x: f32) {
+        let pure = crate::controller::try_dispatch_pure_action(&mut self.state, &action);
+        if pure.handled {
+            if pure.save_settings {
+                let _ = self.state.settings_mgr.save();
+            }
+            if pure.cancel_hover_preview {
+                self.cancel_hover_preview();
+            }
+            if pure.refresh_persistent_queue_hud {
+                self.refresh_persistent_queue_hud();
+            }
+            if pure.play_pop_cue {
+                play_pop_cue(&self.state.settings_mgr.settings);
+            }
+            self.invalidate();
+            return;
+        }
         let lang = self.state.lang().to_string();
         match action {
             UiAction::SwitchTab(view) => {
@@ -12952,17 +12980,30 @@ impl WindowHost {
                     }
                 }
             }
-            UiAction::ClearSearch => {
-                self.state.search_input.clear();
-                self.state.list_scroll_y = 0.0;
-                if self.state.settings_mgr.settings.link_clipboard_and_snippets_search {
-                    self.state.snippet_search_input.clear();
-                    self.state.snippet_scroll_y = 0.0;
-                    self.state.linked_snippet_hits.clear();
-                    self.state.linked_clipboard_hits.clear();
-                }
-                self.state.refresh_cards();
-            }
+            UiAction::ClearSearch
+            | UiAction::DeleteCustomTag(_)
+            | UiAction::ToggleCompactListMode
+            | UiAction::SetCardDensity(_)
+            | UiAction::SetCardSourceDisplayMode(_)
+            | UiAction::ClearScratchpad
+            | UiAction::ToggleMultiSelectMode
+            | UiAction::ToggleCardMultiSelect(_)
+            | UiAction::MultiToggleSelectAll
+            | UiAction::MultiAddToQueue
+            | UiAction::ClearMultiSelect
+            | UiAction::CycleMultiCopySeparator
+            | UiAction::ToggleQueueExpanded
+            | UiAction::ToggleQueueOrder
+            | UiAction::ToggleQueueLoop
+            | UiAction::ToggleQueueBatchSep
+            | UiAction::QueueMoveSlot(_, _)
+            | UiAction::QueueRemoveSlot(_)
+            | UiAction::QueueDrawerPage(_)
+            | UiAction::ClearQueue
+            | UiAction::CardToggleMask(_)
+            | UiAction::ClearSnippetSearch
+            | UiAction::SelectSnippetFilter(_)
+            | UiAction::ToggleMinimalShowSourceIcon => {}
             UiAction::SelectCategory(cat) => {
                 if self.uses_minimal_layout() && self.state.sidebar_view != SidebarView::Clipboard {
                     if matches!(
@@ -12981,13 +13022,6 @@ impl WindowHost {
                 self.state.selected_index = 0;
                 self.state.refresh_cards();
             }
-            UiAction::DeleteCustomTag(tag) => {
-                let _ = self.state.db.delete_custom_tag(&tag);
-                if self.state.active_category == format!("tag:{tag}") {
-                    self.state.active_category = "all".to_string();
-                }
-                self.state.reload_all();
-            }
             UiAction::OpenAddTagOverlay => {
                 self.state.add_tag_name.clear();
                 self.state.add_tag_icon.set_text("#");
@@ -12995,60 +13029,6 @@ impl WindowHost {
                 self.state.overlay = ActiveOverlay::AddTag;
                 self.state.focused = FocusedField::AddTagName;
                 self.activate_for_input();
-            }
-            UiAction::ToggleCompactListMode => {
-                let next = self.state.settings_mgr.settings.next_card_density();
-                self.state.settings_mgr.settings.set_card_density(next);
-                if next != "SingleLine" {
-                    self.state.last_card_density = next;
-                }
-                let _ = self.state.settings_mgr.save();
-                self.cancel_hover_preview();
-                self.state.bump_cards_version();
-                self.state.list_scroll_y = 0.0;
-                let lbl_key = match next {
-                    "Compact" => "CardDensityCompact",
-                    "SingleLine" => "CardDensitySingleLine",
-                    _ => "CardDensityComfortable",
-                };
-                self.state
-                    .set_toast(tr_fmt1(&lang, "ToastCardDensityFmt", tr(&lang, lbl_key)));
-                play_pop_cue(&self.state.settings_mgr.settings);
-            }
-            UiAction::SetCardDensity(density) => {
-                if !density.eq_ignore_ascii_case("SingleLine") {
-                    self.state.last_card_density = if density.eq_ignore_ascii_case("Compact") {
-                        "Compact"
-                    } else {
-                        "Comfortable"
-                    };
-                }
-                self.state.settings_mgr.settings.set_card_density(density);
-                let _ = self.state.settings_mgr.save();
-                self.cancel_hover_preview();
-                self.state.bump_cards_version();
-                self.state.list_scroll_y = 0.0;
-                play_pop_cue(&self.state.settings_mgr.settings);
-            }
-            UiAction::SetCardSourceDisplayMode(mode) => {
-                self.state
-                    .settings_mgr
-                    .settings
-                    .set_card_source_display_mode(mode);
-                let _ = self.state.settings_mgr.save();
-                self.state.bump_cards_version();
-                let key = if self
-                    .state
-                    .settings_mgr
-                    .settings
-                    .is_card_source_icon_mode()
-                {
-                    "ToastCardSourceIcon"
-                } else {
-                    "ToastCardSourceText"
-                };
-                self.state.set_toast(tr(&lang, key));
-                play_pop_cue(&self.state.settings_mgr.settings);
             }
             UiAction::ToggleScratchpad => {
                 self.state.scratchpad_expanded = !self.state.scratchpad_expanded;
@@ -13068,24 +13048,6 @@ impl WindowHost {
                     play_copy_cue(&self.state.settings_mgr.settings);
                     self.state.set_toast(tr(&lang, "ToastCopied"));
                 }
-            }
-            UiAction::ClearScratchpad => {
-                self.state.scratchpad_input.clear();
-                self.state.settings_mgr.settings.scratchpad_content.clear();
-                let _ = self.state.settings_mgr.save();
-            }
-            UiAction::ToggleMultiSelectMode => {
-                if self.state.multi_select_mode || !self.state.selected_card_ids.is_empty() {
-                    self.state.clear_multi_select();
-                } else {
-                    self.state.multi_select_mode = true;
-                }
-            }
-            UiAction::ToggleCardMultiSelect(idx) => {
-                self.state.toggle_multi_select_card(idx);
-            }
-            UiAction::MultiToggleSelectAll => {
-                self.state.toggle_select_all_visible_cards();
             }
             UiAction::MultiCopyMerged => {
                 let items = self.state.selected_multi_items();
@@ -13117,7 +13079,7 @@ impl WindowHost {
                 let items = self.state.selected_multi_items();
                 if !items.is_empty() {
                     let count = items.len();
-                    let target = self.state.target_hwnd;
+                    let target = self.target_hwnd();
                     let settings = self.state.settings_mgr.settings.clone();
                     let guard = self.state.clip_guard.clone();
                     let keep_open = self.state.is_pinned;
@@ -13147,35 +13109,11 @@ impl WindowHost {
                     }
                 }
             }
-            UiAction::MultiAddToQueue => {
-                let items = self.state.selected_multi_items();
-                let added = items.len();
-                for it in items {
-                    self.state.paste_queue.push_back(it);
-                }
-                if added > 0 {
-                    self.state.set_toast(tr_fmt1(&lang, "MultiQueuedToast", added));
-                }
-                self.state.clear_multi_select();
-            }
             UiAction::MultiDeleteSelected => {
                 let ids = self.state.selected_card_ids.clone();
                 if !ids.is_empty() {
                     self.request_delete_multi_cards(ids);
                 }
-            }
-            UiAction::ClearMultiSelect => {
-                self.state.clear_multi_select();
-            }
-            UiAction::CycleMultiCopySeparator => {
-                let next = match self.state.settings_mgr.settings.multi_copy_separator.as_str() {
-                    "\n" => " ",
-                    " " => "\t",
-                    "\t" => ", ",
-                    _ => "\n",
-                };
-                self.state.settings_mgr.settings.multi_copy_separator = next.to_string();
-                let _ = self.state.settings_mgr.save();
             }
             UiAction::ToggleExternalBatch => {
                 self.toggle_external_batch();
@@ -13260,10 +13198,6 @@ impl WindowHost {
                 self.update_tray_tooltip();
                 self.state.set_toast(tr(&lang, "ExtBatchOffToast"));
             }
-            UiAction::ToggleQueueExpanded => {
-                self.state.queue_expanded = !self.state.queue_expanded;
-                self.state.queue_drawer_offset = 0;
-            }
             UiAction::PasteNextQueue => {
                 self.execute_paste_next_queue(false);
                 return;
@@ -13304,72 +13238,17 @@ impl WindowHost {
                     self.refresh_persistent_queue_hud();
                 }
             }
-            UiAction::ToggleQueueOrder => {
-                let rev = self.state.paste_queue.toggle_reverse();
-                self.state.settings_mgr.settings.queue_paste_reverse = rev;
-                let _ = self.state.settings_mgr.save();
-                self.refresh_persistent_queue_hud();
-            }
-            UiAction::ToggleQueueLoop => {
-                let lp = self.state.paste_queue.toggle_loop_mode();
-                self.state.settings_mgr.settings.queue_loop_mode = lp;
-                if lp && self.state.settings_mgr.settings.queue_persist_in_loop {
-                    self.state.settings_mgr.settings.persisted_queue_ids =
-                        self.state.paste_queue.persisted_ids();
-                }
-                let _ = self.state.settings_mgr.save();
-                self.refresh_persistent_queue_hud();
-            }
-            UiAction::ToggleQueueBatchSep => {
-                let next = if self.state.settings_mgr.settings.queue_batch_uses_enter() {
-                    "Tab"
-                } else {
-                    "Enter"
-                };
-                self.state.settings_mgr.settings.queue_batch_paste_separator = next.to_string();
-                let _ = self.state.settings_mgr.save();
-            }
-            UiAction::QueueMoveSlot(disp_idx, delta) => {
-                let _ = self.state.paste_queue.move_display_slot(disp_idx, delta);
-                self.refresh_persistent_queue_hud();
-            }
-            UiAction::QueueRemoveSlot(disp_idx) => {
-                let _ = self.state.paste_queue.remove_display_slot(disp_idx);
-                if self.state.paste_queue.is_empty() {
-                    self.state.queue_expanded = false;
-                }
-                self.refresh_persistent_queue_hud();
-            }
             UiAction::QueueJumpPasteSlot(disp_idx) => {
                 self.execute_jump_paste_queue_slot(disp_idx);
                 return;
-            }
-            UiAction::QueueDrawerPage(delta) => {
-                let total = self.state.paste_queue.len();
-                let max_off = total.saturating_sub(6);
-                let cur = self.state.queue_drawer_offset as isize;
-                let next = (cur + delta * 6).clamp(0, max_off as isize) as usize;
-                self.state.queue_drawer_offset = next;
             }
             UiAction::SaveQueueAsSnippetGroup => {
                 self.save_current_queue_as_snippet_group();
                 return;
             }
-            UiAction::ClearQueue => {
-                self.state.paste_queue.clear();
-                self.state.queue_expanded = false;
-                self.state.queue_drawer_offset = 0;
-                self.refresh_persistent_queue_hud();
-            }
             UiAction::SelectCard(idx) => {
                 self.state.selected_index = idx;
                 self.exit_search_and_focus();
-            }
-            UiAction::CardToggleMask(id) => {
-                if !self.state.revealed_masks.remove(&id) {
-                    self.state.revealed_masks.insert(id);
-                }
-                self.state.invalidate_minimal_row_by_id(id);
             }
             UiAction::CardExtractOcr(id) => {
                 if let Some(it) = self.find_card_by_id(id) {
@@ -13505,23 +13384,6 @@ impl WindowHost {
             }
             UiAction::CardDelete(id) => {
                 self.request_delete_card(id);
-            }
-            UiAction::ClearSnippetSearch => {
-                self.state.snippet_search_input.clear();
-                self.state.snippet_scroll_y = 0.0;
-                if self.state.settings_mgr.settings.link_clipboard_and_snippets_search {
-                    self.state.search_input.clear();
-                    self.state.list_scroll_y = 0.0;
-                    self.state.linked_snippet_hits.clear();
-                    self.state.linked_clipboard_hits.clear();
-                    self.state.refresh_cards();
-                }
-                self.state.refresh_snippets();
-            }
-            UiAction::SelectSnippetFilter(f) => {
-                self.state.snippet_filter = f;
-                self.state.snippet_scroll_y = 0.0;
-                self.state.refresh_snippets();
             }
             UiAction::OpenNewSnippetOverlay => {
                 self.open_snippet_editor(None);
@@ -13846,21 +13708,6 @@ impl WindowHost {
             UiAction::ToggleMinimalUiMode => {
                 self.toggle_minimal_ui_mode_live();
                 return;
-            }
-            UiAction::ToggleMinimalShowSourceIcon => {
-                let next = !self.state.settings_mgr.settings.minimal_show_source_icon;
-                self.state.settings_mgr.settings.minimal_show_source_icon = next;
-                let _ = self.state.settings_mgr.save();
-                self.state.invalidate_minimal_layout();
-                self.state.set_toast(tr(
-                    &lang,
-                    if next {
-                        "ToastMinimalSourceIconOn"
-                    } else {
-                        "ToastMinimalSourceIconOff"
-                    },
-                ));
-                play_pop_cue(&self.state.settings_mgr.settings);
             }
             UiAction::ToggleCenteredShowInTaskbar => {
                 let next = !self.state.settings_mgr.settings.centered_show_in_taskbar;
@@ -19160,7 +19007,7 @@ unsafe extern "system" fn main_wnd_proc(
                             let erase_target = if !orig_fg.0.is_null() && orig_fg != h.hwnd {
                                 orig_fg
                             } else {
-                                h.state.target_hwnd
+                                h.target_hwnd()
                             };
                             if !erase_target.0.is_null() && erase_target != h.hwnd {
                                 h.pending_vv_erase = Some((erase_target, Instant::now()));

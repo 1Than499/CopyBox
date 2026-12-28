@@ -3,15 +3,18 @@ use std::fs;
 use std::mem::size_of;
 use std::path::Path;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use copybox_core::card_meta::{classify_text_item_type, extract_existing_local_file_paths};
 use copybox_core::lan_crypto::sha256_hex;
 use copybox_core::models::{
     now_iso_string, AppSettings, ClipboardItem, RichFormatPayload, RICH_FORMAT_NAME_HTML,
     RICH_FORMAT_NAME_RTF, RICH_FMT_HTML, RICH_FMT_RTF,
+};
+pub use copybox_platform::clipboard::{
+    is_process_blacklisted, ClipboardCaptureResult, ClipboardGuard, ClipboardSuppressor,
+    MAX_CAPTURE_TEXT_BYTES,
 };
 use windows::core::w;
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
@@ -41,91 +44,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::window_fx::get_foreground_window_info;
 
-const PASSWORD_MANAGERS: &[&str] = &[
-    "1password",
-    "bitwarden",
-    "keepass",
-    "keepassxc",
-    "lastpass",
-    "dashlane",
-    "enpass",
-    "roboform",
-    "nordpass",
-    "proton pass",
-];
-
-static START_EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-
-fn now_ms() -> u64 {
-    START_EPOCH
-        .get_or_init(Instant::now)
-        .elapsed()
-        .as_millis() as u64
-}
-
-#[derive(Debug, Clone)]
-pub struct ClipboardSuppressor(Arc<AtomicU64>);
-
-impl ClipboardSuppressor {
-    pub fn suppress_internal(&self, duration_ms: u64) {
-        let deadline = now_ms().saturating_add(duration_ms);
-        self.0.fetch_max(deadline, Ordering::SeqCst);
-    }
-}
-
-pub struct ClipboardGuard {
-    pub is_paused: AtomicBool,
-    suppress_until_ms: Arc<AtomicU64>,
-    last_img_w: AtomicI32,
-    last_img_h: AtomicI32,
-    last_img_until_ms: AtomicU64,
-}
-
-impl Default for ClipboardGuard {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl ClipboardGuard {
-    pub fn new() -> Self {
-        Self {
-            is_paused: AtomicBool::new(false),
-            suppress_until_ms: Arc::new(AtomicU64::new(0)),
-            last_img_w: AtomicI32::new(0),
-            last_img_h: AtomicI32::new(0),
-            last_img_until_ms: AtomicU64::new(0),
-        }
-    }
-
-    pub fn suppressor(&self) -> ClipboardSuppressor {
-        ClipboardSuppressor(Arc::clone(&self.suppress_until_ms))
-    }
-
-    pub fn suppress_internal(&self, duration_ms: u64) {
-        let deadline = now_ms().saturating_add(duration_ms);
-        self.suppress_until_ms.fetch_max(deadline, Ordering::SeqCst);
-    }
-
-    pub fn notify_internal_image(&self, w: i32, h: i32, duration_ms: u64) {
-        self.suppress_internal(duration_ms);
-        self.last_img_w.store(w, Ordering::SeqCst);
-        self.last_img_h.store(h, Ordering::SeqCst);
-        let deadline = now_ms().saturating_add(duration_ms);
-        self.last_img_until_ms.fetch_max(deadline, Ordering::SeqCst);
-    }
-
-    pub fn is_suppressed(&self) -> bool {
-        now_ms() < self.suppress_until_ms.load(Ordering::SeqCst)
-    }
-
-    pub fn matches_recent_internal_image(&self, w: i32, h: i32) -> bool {
-        now_ms() < self.last_img_until_ms.load(Ordering::SeqCst)
-            && self.last_img_w.load(Ordering::SeqCst) == w
-            && self.last_img_h.load(Ordering::SeqCst) == h
-    }
-}
-
 pub fn attach_clipboard_listener(hwnd: HWND) -> bool {
     unsafe { AddClipboardFormatListener(hwnd).is_ok() }
 }
@@ -134,29 +52,6 @@ pub fn detach_clipboard_listener(hwnd: HWND) {
     unsafe {
         let _ = RemoveClipboardFormatListener(hwnd);
     }
-}
-
-pub fn is_process_blacklisted(proc_name: &str, settings: &AppSettings) -> bool {
-    let lower = proc_name.trim().to_ascii_lowercase();
-    if lower.is_empty() {
-        return false;
-    }
-    if settings.ignore_password_managers && PASSWORD_MANAGERS.iter().any(|&p| p == lower) {
-        return true;
-    }
-    for tok in settings
-        .custom_privacy_blacklist
-        .split([',', ';', '，', '；', '\r', '\n'])
-    {
-        let mut c = tok.trim().to_ascii_lowercase();
-        if let Some(stripped) = c.strip_suffix(".exe") {
-            c = stripped.to_string();
-        }
-        if !c.is_empty() && c == lower {
-            return true;
-        }
-    }
-    false
 }
 
 struct ThreadClipOwner(HWND);
@@ -233,21 +128,9 @@ pub fn clear_system_clipboard() -> bool {
     }
 }
 
-/// Hard cap on single clipboard text payload captured into history (4 MiB UTF-8, ~1.3M–4M chars).
-/// Covers ~15,000+ row everyday Excel tables while safely skipping massive multi-tens-of-MB sheet dumps
-/// so CopyBox never OOMs or stalls Excel delayed rendering / SQLite storage.
-pub const MAX_CAPTURE_TEXT_BYTES: usize = 4 * 1024 * 1024;
-
 /// Maximum pixel count for real-time clipboard DIB capture (36 MP — supports full 8K 7680×4320
 /// screenshots while blocking runaway 250MB+ spreadsheet bitmap renders).
 const MAX_CLIPBOARD_IMAGE_PIXELS: u64 = 36_000_000;
-
-/// Outcome of inspecting the live Windows clipboard on `WM_CLIPBOARDUPDATE`.
-pub enum ClipboardCaptureResult {
-    Captured(ClipboardItem),
-    SkippedTooLarge { utf16_bytes: usize },
-    None,
-}
 
 #[derive(Debug, PartialEq, Eq)]
 enum UnicodeReadOutcome {
@@ -1676,7 +1559,7 @@ pub fn fix_dib_zero_alpha(bgra: &mut [u8]) {
 pub(crate) static CLIPBOARD_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
-static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+static TMP_FILE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 #[cfg(test)]
 fn unique_temp_file(prefix: &str, ext: &str) -> std::path::PathBuf {

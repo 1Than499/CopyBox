@@ -1220,46 +1220,7 @@ pub fn set_start_with_windows(enable: bool) -> bool {
     set_start_with_windows_for(HWND::default(), enable)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StartupHealth {
-    /// Autostart is off in settings and nothing active targets this executable.
-    Disabled,
-    /// Healthy Task Scheduler logon trigger (`highest_available = true` supports Admin without UAC).
-    TaskSchedulerOk { highest_available: bool },
-    /// Healthy `HKCU\...\Run` entry and not disabled in `StartupApproved\Run`.
-    RegistryRunOk,
-    /// `Run` entry exists, but Windows Task Manager / optimizer marked `StartupApproved\Run` disabled!
-    BlockedByStartupApproved,
-    /// Executable has `RUNASADMIN` compat flag under UAC Split-Token while using Registry `Run`
-    /// (or a `LeastPrivilege` task) — Windows Explorer silently skips it at logon!
-    BlockedByRunAsAdmin,
-    /// Registered path points to a different location or Scheduled Task is disabled.
-    PathMismatchOrTaskDisabled,
-    /// Settings expects autostart ON, but neither Registry nor Task Scheduler has an active entry
-    /// (e.g. blocked by security software).
-    NotRegistered,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StartupDiagnostics {
-    pub health: StartupHealth,
-    pub is_task_scheduler: bool,
-    pub task_highest: bool,
-    pub has_runasadmin_compat: bool,
-    pub startup_approved_disabled: bool,
-}
-
-impl Default for StartupDiagnostics {
-    fn default() -> Self {
-        Self {
-            health: StartupHealth::Disabled,
-            is_task_scheduler: false,
-            task_highest: false,
-            has_runasadmin_compat: false,
-            startup_approved_disabled: false,
-        }
-    }
-}
+pub use copybox_platform::startup::{StartupDiagnostics, StartupHealth};
 
 /// Pure classifier for startup diagnostics (fully unit-testable without mutating Windows state).
 /// Respects UAC Split-Token (`uac_split_token`), `PresentUnreadable` ACL edge cases, and multi-copy
@@ -2081,14 +2042,7 @@ pub fn get_process_integrity_rid(pid: u32) -> Result<u32, bool> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UipiMismatch {
-    None,
-    /// CopyBox is Medium and target is High (Admin) — Windows blocks drop upward.
-    TargetHigher,
-    /// CopyBox is High (Admin) and target is Medium/Low — Windows blocks COM callback across MIC.
-    SelfHigher,
-}
+pub use copybox_platform::types::UipiMismatch;
 
 /// Detects cross-integrity UIPI mismatch between CopyBox and `target_hwnd` in either direction.
 pub fn check_window_uipi_mismatch(target_hwnd: HWND) -> UipiMismatch {

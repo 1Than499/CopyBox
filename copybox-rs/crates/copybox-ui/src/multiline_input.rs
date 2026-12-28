@@ -1,8 +1,4 @@
 use copybox_core::card_meta::try_format_json;
-use windows::Win32::Foundation::BOOL;
-use windows::Win32::Graphics::DirectWrite::{
-    DWRITE_HIT_TEST_METRICS, DWRITE_TEXT_METRICS,
-};
 
 use crate::gfx::{FontRole, GfxContext, RectF};
 
@@ -386,31 +382,16 @@ impl MultilineTextField {
             return;
         };
         let u16_pos = char_to_utf16(&self.text, self.cursor);
-        let mut px = 0.0f32;
-        let mut py = 0.0f32;
-        let mut hm = DWRITE_HIT_TEST_METRICS::default();
-        unsafe {
-            if layout
-                .HitTestTextPosition(u16_pos, false, &mut px, &mut py, &mut hm)
-                .is_err()
-            {
-                self.move_vertical_logical(delta_lines, extend);
-                return;
-            }
-            let line_h = hm.height.max(16.0);
-            let target_y = (py + line_h * (delta_lines as f32 + 0.5)).max(0.0);
-            let mut trailing = BOOL(0);
-            let mut inside = BOOL(0);
-            let mut out_hm = DWRITE_HIT_TEST_METRICS::default();
-            if layout
-                .HitTestPoint(px, target_y, &mut trailing, &mut inside, &mut out_hm)
-                .is_ok()
-            {
-                let hit_u16 = out_hm.textPosition + if trailing.as_bool() { out_hm.length } else { 0 };
-                let ci = utf16_to_char(&self.text, hit_u16);
-                self.set_cursor(ci, extend);
-                return;
-            }
+        let Some((px, py, hm_h)) = layout.hit_test_utf16_position(u16_pos) else {
+            self.move_vertical_logical(delta_lines, extend);
+            return;
+        };
+        let line_h = hm_h.max(16.0);
+        let target_y = (py + line_h * (delta_lines as f32 + 0.5)).max(0.0);
+        if let Some(hit_u16) = layout.hit_test_point(px, target_y) {
+            let ci = utf16_to_char(&self.text, hit_u16);
+            self.set_cursor(ci, extend);
+            return;
         }
         self.move_vertical_logical(delta_lines, extend);
     }
@@ -425,17 +406,8 @@ impl MultilineTextField {
         };
         let lx = (dip_x - tr.x).max(0.0);
         let ly = (dip_y - tr.y + self.scroll_y).max(0.0);
-        let mut trailing = BOOL(0);
-        let mut inside = BOOL(0);
-        let mut hm = DWRITE_HIT_TEST_METRICS::default();
-        unsafe {
-            if layout
-                .HitTestPoint(lx, ly, &mut trailing, &mut inside, &mut hm)
-                .is_ok()
-            {
-                let hit_u16 = hm.textPosition + if trailing.as_bool() { hm.length } else { 0 };
-                return utf16_to_char(&self.text, hit_u16);
-            }
+        if let Some(hit_u16) = layout.hit_test_point(lx, ly) {
+            return utf16_to_char(&self.text, hit_u16);
         }
         self.char_count()
     }
@@ -448,27 +420,18 @@ impl MultilineTextField {
         let Some(layout) = gfx.create_multiline_layout(&self.text, role, tr.w) else {
             return;
         };
-        unsafe {
-            let mut metrics = DWRITE_TEXT_METRICS::default();
-            if layout.GetMetrics(&mut metrics).is_ok() {
-                self.max_scroll_y = (metrics.height + 8.0 - tr.h).max(0.0);
+        if let Some(h) = layout.height() {
+            self.max_scroll_y = (h + 8.0 - tr.h).max(0.0);
+        }
+        let u16_pos = char_to_utf16(&self.text, self.cursor);
+        if let Some((_cx, cy, hm_h)) = layout.hit_test_utf16_position(u16_pos) {
+            let ch = hm_h.max(16.0);
+            if cy < self.scroll_y {
+                self.scroll_y = cy;
+            } else if cy + ch > self.scroll_y + tr.h {
+                self.scroll_y = cy + ch - tr.h + 4.0;
             }
-            let u16_pos = char_to_utf16(&self.text, self.cursor);
-            let mut cx = 0.0f32;
-            let mut cy = 0.0f32;
-            let mut hm = DWRITE_HIT_TEST_METRICS::default();
-            if layout
-                .HitTestTextPosition(u16_pos, false, &mut cx, &mut cy, &mut hm)
-                .is_ok()
-            {
-                let ch = hm.height.max(16.0);
-                if cy < self.scroll_y {
-                    self.scroll_y = cy;
-                } else if cy + ch > self.scroll_y + tr.h {
-                    self.scroll_y = cy + ch - tr.h + 4.0;
-                }
-                self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll_y);
-            }
+            self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll_y);
         }
     }
 

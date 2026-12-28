@@ -15,9 +15,69 @@ pub fn get_app_root_directory() -> PathBuf {
 }
 
 pub fn get_local_app_data_dir() -> PathBuf {
-    std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
+    #[cfg(windows)]
+    {
+        std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(get_app_root_directory)
+    }
+    #[cfg(not(windows))]
+    {
+        resolve_xdg_data_dir(
+            std::env::var_os("XDG_DATA_HOME").as_deref(),
+            std::env::var_os("HOME").as_deref(),
+        )
         .unwrap_or_else(get_app_root_directory)
+    }
+}
+
+#[cfg(any(not(windows), test))]
+fn resolve_xdg_data_dir(
+    xdg_data_home: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    if let Some(v) = xdg_data_home.filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(v));
+    }
+    home.filter(|s| !s.is_empty())
+        .map(|h| PathBuf::from(h).join(".local").join("share"))
+}
+
+#[cfg(any(not(windows), test))]
+fn resolve_xdg_config_dir(
+    xdg_config_home: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    if let Some(v) = xdg_config_home.filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(v).join("copybox"));
+    }
+    home.filter(|s| !s.is_empty())
+        .map(|h| PathBuf::from(h).join(".config").join("copybox"))
+}
+
+pub fn get_user_config_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        get_local_app_data_dir().join("CopyBox")
+    }
+    #[cfg(not(windows))]
+    {
+        resolve_xdg_config_dir(
+            std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+            std::env::var_os("HOME").as_deref(),
+        )
+        .unwrap_or_else(get_app_root_directory)
+    }
+}
+
+/// Resolves the startup root directory for Linux: portable next to executable ONLY when
+/// `portable.flag` exists, otherwise following XDG config directory (`~/.config/copybox`).
+pub fn resolve_linux_app_root_for_startup(exe_dir: &Path) -> PathBuf {
+    if exe_dir.join("portable.flag").exists() {
+        return exe_dir.to_path_buf();
+    }
+    get_user_config_dir()
 }
 
 pub fn get_default_storage_path_for(app_root: &Path) -> PathBuf {
@@ -26,11 +86,25 @@ pub fn get_default_storage_path_for(app_root: &Path) -> PathBuf {
         let _ = fs::remove_file(&test_file);
         return app_root.to_path_buf();
     }
-    get_local_app_data_dir().join("CopyBox").join("Data")
+    #[cfg(windows)]
+    {
+        get_local_app_data_dir().join("CopyBox").join("Data")
+    }
+    #[cfg(not(windows))]
+    {
+        get_local_app_data_dir().join("copybox")
+    }
 }
 
 fn normalize_path_str(p: &str) -> String {
-    p.trim_end_matches(['\\', '/']).to_ascii_lowercase()
+    #[cfg(windows)]
+    {
+        p.trim_end_matches(['\\', '/']).to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        p.trim_end_matches('/').to_string()
+    }
 }
 
 pub struct SettingsManager {
@@ -90,7 +164,7 @@ impl SettingsManager {
                 "settings.json locked by another process",
             ));
         }
-        let fallback = get_local_app_data_dir().join("CopyBox").join("settings.json");
+        let fallback = get_user_config_dir().join("settings.json");
         write_text_file_atomic(&fallback, &json)
     }
 
@@ -152,7 +226,7 @@ pub fn strip_json_nulls_recursive(val: &mut serde_json::Value) {
 
 fn load_settings_from_root(app_root: &Path) -> AppSettings {
     let local_config = app_root.join("settings.json");
-    let legacy_copybox_cfg = get_local_app_data_dir().join("CopyBox").join("settings.json");
+    let legacy_copybox_cfg = get_user_config_dir().join("settings.json");
     let legacy_clipvault_cfg = get_local_app_data_dir().join("ClipVault").join("settings.json");
     let legacy_data_1 = get_local_app_data_dir().join("CopyBox").join("Data");
     let legacy_data_2 = get_local_app_data_dir().join("ClipVault").join("Data");
@@ -352,6 +426,66 @@ pub fn try_migrate_directory_contents(old_path: &Path, new_path: &Path) {
                     }
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn test_xdg_dirs_and_linux_startup_root_resolution() {
+        assert_eq!(
+            resolve_xdg_data_dir(Some(OsStr::new("/custom/data")), Some(OsStr::new("/home/u"))),
+            Some(PathBuf::from("/custom/data"))
+        );
+        assert_eq!(
+            resolve_xdg_data_dir(Some(OsStr::new("")), Some(OsStr::new("/home/u"))),
+            Some(PathBuf::from("/home/u/.local/share"))
+        );
+        assert_eq!(
+            resolve_xdg_config_dir(Some(OsStr::new("/custom/cfg")), Some(OsStr::new("/home/u"))),
+            Some(PathBuf::from("/custom/cfg/copybox"))
+        );
+        assert_eq!(
+            resolve_xdg_config_dir(None, Some(OsStr::new("/home/u"))),
+            Some(PathBuf::from("/home/u/.config/copybox"))
+        );
+        assert_eq!(resolve_xdg_config_dir(None, None), None);
+
+        let tmp = std::env::temp_dir().join(format!("copybox_linux_root_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        // Without portable.flag -> resolves to user config dir
+        assert_eq!(resolve_linux_app_root_for_startup(&tmp), get_user_config_dir());
+
+        // With portable.flag -> stays strictly in exe_dir
+        fs::write(tmp.join("portable.flag"), b"").unwrap();
+        assert_eq!(resolve_linux_app_root_for_startup(&tmp), tmp);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_normalize_path_str_platform_case_semantics() {
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                normalize_path_str(r"D:\Data\CopyBox\"),
+                normalize_path_str(r"d:\data\copybox")
+            );
+            assert_eq!(normalize_path_str("D:/Data/CopyBox/"), "d:/data/copybox");
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(normalize_path_str("/home/User/CopyBox/"), "/home/User/CopyBox");
+            assert_ne!(
+                normalize_path_str("/home/User/CopyBox"),
+                normalize_path_str("/home/user/copybox")
+            );
         }
     }
 }

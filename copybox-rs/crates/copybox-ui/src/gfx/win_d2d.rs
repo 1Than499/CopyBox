@@ -53,23 +53,9 @@ use windows::Win32::Graphics::Imaging::{
 };
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
 
-#[derive(Debug, Clone, Copy, Default)]
-pub struct RectF {
-    pub x: f32,
-    pub y: f32,
-    pub w: f32,
-    pub h: f32,
-}
+use super::{find_case_insensitive_utf16_ranges, FontRole, RectF, TextAlign};
 
 impl RectF {
-    pub const fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
-        Self { x, y, w, h }
-    }
-
-    pub fn contains(self, px: f32, py: f32) -> bool {
-        px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
-    }
-
     pub fn to_d2d(self) -> D2D_RECT_F {
         D2D_RECT_F {
             left: self.x,
@@ -78,22 +64,53 @@ impl RectF {
             bottom: self.y + self.h,
         }
     }
-
-    pub fn inset(self, pad: f32) -> Self {
-        Self::new(
-            self.x + pad,
-            self.y + pad,
-            (self.w - pad * 2.0).max(0.0),
-            (self.h - pad * 2.0).max(0.0),
-        )
-    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TextAlign {
-    Left,
-    Center,
-    Right,
+/// Platform-neutral text layout handle wrapping `IDWriteTextLayout` on Windows.
+pub struct TextLayout(IDWriteTextLayout);
+
+impl TextLayout {
+    #[inline]
+    pub(crate) fn from_raw(raw: IDWriteTextLayout) -> Self {
+        Self(raw)
+    }
+
+    #[inline]
+    pub fn as_raw(&self) -> &IDWriteTextLayout {
+        &self.0
+    }
+
+    pub fn height(&self) -> Option<f32> {
+        let mut metrics = windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();
+        unsafe { self.0.GetMetrics(&mut metrics).ok()? };
+        Some(metrics.height)
+    }
+
+    /// Returns `(x, y, line_height)` relative to layout origin for a UTF-16 code-unit offset.
+    pub fn hit_test_utf16_position(&self, u16_pos: u32) -> Option<(f32, f32, f32)> {
+        let mut cx = 0.0f32;
+        let mut cy = 0.0f32;
+        let mut hm = DWRITE_HIT_TEST_METRICS::default();
+        unsafe {
+            self.0
+                .HitTestTextPosition(u16_pos, false, &mut cx, &mut cy, &mut hm)
+                .ok()?;
+        }
+        Some((cx, cy, hm.height))
+    }
+
+    /// Maps a layout-local `(x, y)` point to the nearest UTF-16 code-unit offset.
+    pub fn hit_test_point(&self, x: f32, y: f32) -> Option<u32> {
+        let mut trailing = BOOL(0);
+        let mut inside = BOOL(0);
+        let mut hm = DWRITE_HIT_TEST_METRICS::default();
+        unsafe {
+            self.0
+                .HitTestPoint(x, y, &mut trailing, &mut inside, &mut hm)
+                .ok()?;
+        }
+        Some(hm.textPosition + if trailing.as_bool() { hm.length } else { 0 })
+    }
 }
 
 #[inline]
@@ -125,18 +142,6 @@ fn with_utf16_stack<R>(text: &str, f: impl FnOnce(&[u16]) -> R) -> R {
         let wide: Vec<u16> = text.encode_utf16().collect();
         f(&wide)
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FontRole {
-    Title13Semi,
-    Ui12,
-    Ui115,
-    Ui115Med,
-    Ui105,
-    Ui10,
-    Mono11,
-    Mono10,
 }
 
 pub struct GfxContext {
@@ -388,7 +393,7 @@ impl GfxContext {
         text: &str,
         role: FontRole,
         max_w: f32,
-    ) -> Option<IDWriteTextLayout> {
+    ) -> Option<TextLayout> {
         let fmt = self.format(role);
         unsafe {
             let wide: Vec<u16> = text.encode_utf16().collect();
@@ -405,14 +410,14 @@ impl GfxContext {
                 delimiterCount: 0,
             };
             let _ = layout.SetTrimming(&no_trim, None);
-            Some(layout)
+            Some(TextLayout::from_raw(layout))
         }
     }
 
     /// Returns `(x, y, height)` relative to the layout origin for `char_idx` using DirectWrite
     /// `HitTestTextPosition`, accurately tracking soft-wrapped lines and UTF-16 surrogate pairs.
     pub fn caret_pos_in_layout(
-        layout: &IDWriteTextLayout,
+        layout: &TextLayout,
         text: &str,
         char_idx: usize,
     ) -> Option<(f32, f32, f32)> {
@@ -421,15 +426,7 @@ impl GfxContext {
             .take(char_idx)
             .map(|c| c.len_utf16() as u32)
             .sum();
-        let mut cx = 0.0f32;
-        let mut cy = 0.0f32;
-        let mut hm = DWRITE_HIT_TEST_METRICS::default();
-        unsafe {
-            layout
-                .HitTestTextPosition(u16_pos, false, &mut cx, &mut cy, &mut hm)
-                .ok()?;
-        }
-        Some((cx, cy, hm.height))
+        layout.hit_test_utf16_position(u16_pos)
     }
 
     /// Maps a local DIP coordinate inside a `draw_text_input` box to the exact UTF-8 char index
@@ -470,18 +467,11 @@ impl GfxContext {
                     delimiterCount: 0,
                 };
                 let _ = l.SetTrimming(&no_trim, None);
-                l
+                TextLayout::from_raw(l)
             };
-            let mut trailing = BOOL(0);
-            let mut inside = BOOL(0);
-            let mut hm = DWRITE_HIT_TEST_METRICS::default();
             let px = local_x.max(0.0);
             let py = if multiline { local_y.max(0.0) } else { 8.0 };
-            if layout
-                .HitTestPoint(px, py, &mut trailing, &mut inside, &mut hm)
-                .is_ok()
-            {
-                let hit_u16 = hm.textPosition + if trailing.as_bool() { hm.length } else { 0 };
+            if let Some(hit_u16) = layout.hit_test_point(px, py) {
                 let mut u16_acc = 0u32;
                 for (ci, ch) in text.chars().enumerate() {
                     if u16_acc >= hit_u16 {
@@ -520,7 +510,7 @@ impl GfxContext {
         text: &str,
         role: FontRole,
         max_w: f32,
-    ) -> Option<IDWriteTextLayout> {
+    ) -> Option<TextLayout> {
         let fmt = self.format(role);
         unsafe {
             let wide: Vec<u16> = text.encode_utf16().collect();
@@ -537,7 +527,7 @@ impl GfxContext {
                 delimiterCount: 0,
             };
             let _ = layout.SetTrimming(&no_trim, None);
-            Some(layout)
+            Some(TextLayout::from_raw(layout))
         }
     }
 
@@ -1045,60 +1035,6 @@ pub fn d2d_color(c: Rgba) -> D2D1_COLOR_F {
     D2D1_COLOR_F { r, g, b, a }
 }
 
-/// Finds all case-insensitive occurrences of `query` terms inside `text`, returning
-/// `(utf16_start, utf16_length)` ranges safe for DirectWrite `IDWriteTextLayout::HitTestTextRange`.
-pub fn find_case_insensitive_utf16_ranges(text: &str, query: &str) -> Vec<(u32, u32)> {
-    let terms: Vec<Vec<char>> = query
-        .split_whitespace()
-        .filter(|t| !t.is_empty())
-        .map(|t| t.chars().flat_map(|c| c.to_lowercase()).collect::<Vec<_>>())
-        .filter(|v| !v.is_empty())
-        .collect();
-    if terms.is_empty() || text.is_empty() {
-        return Vec::new();
-    }
-
-    // Build per-char lowered stream aligned to exact UTF-16 code unit offsets in `text`
-    let mut lowered_chars: Vec<char> = Vec::with_capacity(text.len());
-    let mut u16_starts: Vec<u32> = Vec::with_capacity(text.len() + 1);
-    let mut acc_u16 = 0u32;
-    for ch in text.chars() {
-        let ch_u16 = ch.len_utf16() as u32;
-        for lc in ch.to_lowercase() {
-            lowered_chars.push(lc);
-            u16_starts.push(acc_u16);
-        }
-        acc_u16 += ch_u16;
-    }
-    u16_starts.push(acc_u16);
-
-    let mut out = Vec::new();
-    let n = lowered_chars.len();
-    for term in &terms {
-        let m = term.len();
-        if m == 0 || m > n {
-            continue;
-        }
-        let mut i = 0;
-        while i + m <= n {
-            if lowered_chars[i..i + m] == term[..] {
-                let s16 = u16_starts[i];
-                let e16 = u16_starts[i + m];
-                if e16 > s16 {
-                    out.push((s16, e16 - s16));
-                }
-                i += m;
-                if out.len() >= 24 {
-                    break;
-                }
-            } else {
-                i += 1;
-            }
-        }
-    }
-    out
-}
-
 pub struct Canvas<'a> {
     pub gfx: &'a GfxContext,
     pub rt: &'a ID2D1RenderTarget,
@@ -1480,12 +1416,12 @@ impl<'a> Canvas<'a> {
         });
     }
 
-    pub fn draw_text_layout(&self, layout: &IDWriteTextLayout, x: f32, y: f32, color: Rgba) {
+    pub fn draw_text_layout(&self, layout: &TextLayout, x: f32, y: f32, color: Rgba) {
         if let Some(b) = self.brush(color) {
             unsafe {
                 self.rt.DrawTextLayout(
                     D2D_POINT_2F { x, y },
-                    layout,
+                    layout.as_raw(),
                     b,
                     TEXT_DRAW_OPTS,
                 );
@@ -1494,6 +1430,18 @@ impl<'a> Canvas<'a> {
     }
 
     pub fn draw_layout_range_highlights(
+        &self,
+        layout: &TextLayout,
+        origin_x: f32,
+        origin_y: f32,
+        clip: RectF,
+        ranges: &[(u32, u32)],
+        color: Rgba,
+    ) {
+        self.draw_dwrite_range_highlights(layout.as_raw(), origin_x, origin_y, clip, ranges, color);
+    }
+
+    fn draw_dwrite_range_highlights(
         &self,
         layout: &IDWriteTextLayout,
         origin_x: f32,
@@ -1590,7 +1538,7 @@ impl<'a> Canvas<'a> {
                 } else {
                     DWRITE_PARAGRAPH_ALIGNMENT_NEAR
                 });
-                self.draw_layout_range_highlights(
+                self.draw_dwrite_range_highlights(
                     &layout,
                     rect.x,
                     rect.y,
@@ -1660,7 +1608,7 @@ impl<'a> Canvas<'a> {
             let _ = layout.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
 
             if !hl_ranges.is_empty() {
-                self.draw_layout_range_highlights(
+                self.draw_dwrite_range_highlights(
                     &layout,
                     rect.x,
                     rect.y,

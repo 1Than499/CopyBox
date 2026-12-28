@@ -5,7 +5,10 @@ edition.workspace = true
 
 [dependencies]
 copybox-core = { path = "../copybox-core" }
-copybox-win = { path = "../copybox-win" }
+copybox-platform = { path = "../copybox-platform" }
 chrono.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+copybox-win = { path = "../copybox-win" }
 windows.workspace = true
 windows-core.workspace = true

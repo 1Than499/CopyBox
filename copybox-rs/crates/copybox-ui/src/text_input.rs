@@ -1,4 +1,6 @@
+#[cfg(windows)]
 use windows::Win32::Foundation::{HWND, POINT, RECT};
+#[cfg(windows)]
 use windows::Win32::UI::Input::Ime::{
     ImmGetContext, ImmReleaseContext, ImmSetCompositionWindow, CFS_POINT, COMPOSITIONFORM,
 };
@@ -281,6 +283,7 @@ impl TextFieldState {
 }
 
 /// Positions the native Windows Chinese IME candidate window right under the focused text box caret.
+#[cfg(windows)]
 pub fn position_ime_window(hwnd: HWND, dip_x: f32, dip_y: f32, dpi_scale: f32) {
     unsafe {
         let himc = ImmGetContext(hwnd);

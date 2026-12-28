@@ -20,13 +20,15 @@ use copybox_core::queue::PasteQueueState;
 use copybox_core::sensitive::{inspect_if_sensitive, SensitiveInspection};
 use copybox_core::settings::SettingsManager;
 use copybox_core::updater::UpdateReleaseInfo;
-use copybox_win::clipboard::ClipboardGuard;
-use copybox_win::media::MediaInfo;
-use copybox_win::sys_ctrl::{diagnose_startup_status, StartupDiagnostics};
-use windows::Win32::Foundation::HWND;
+use copybox_platform::capabilities::PlatformCapabilities;
+use copybox_platform::clipboard::ClipboardGuard;
+use copybox_platform::media::MediaInfo;
+use copybox_platform::startup::StartupDiagnostics;
+use copybox_platform::types::NativeWindowHandle;
 
 use crate::gfx::{FontRole, RectF};
 use crate::multiline_input::MultilineTextField;
+use crate::platform_bridge;
 use crate::text_input::TextFieldState;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -510,17 +512,21 @@ fn collapse_whitespace_single_line(src: &str, max_chars: usize) -> String {
 /// Ultra-fast pure-Rust image header dimension probe (PNG / JPEG / BMP / GIF / WebP).
 /// Reads only the leading bytes of the file so building card caches never allocates COM/WIC decoders.
 pub fn probe_image_dims_fast(path: &str) -> Option<(u32, u32)> {
-    use std::os::windows::fs::OpenOptionsExt;
-
     if path.trim().is_empty() {
         return None;
     }
-    const FILE_SHARE_ALL: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0004;
-    let mut f = std::fs::OpenOptions::new()
-        .read(true)
-        .share_mode(FILE_SHARE_ALL)
-        .open(path)
-        .ok()?;
+    #[cfg(windows)]
+    let mut f = {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_ALL: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0004;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_ALL)
+            .open(path)
+            .ok()?
+    };
+    #[cfg(not(windows))]
+    let mut f = std::fs::File::open(path).ok()?;
     let mut buf = [0u8; 4096];
     let n = std::io::Read::read(&mut f, &mut buf).ok()?;
     let b = &buf[..n];
@@ -843,8 +849,9 @@ pub struct AppState {
     pub ocr_backfill_progress: Option<(usize, usize)>,
     pub ocr_backfill_cancel: Arc<AtomicBool>,
 
-    // Window focus & interaction state
-    pub target_hwnd: HWND,
+    // Platform capabilities & window focus state
+    pub capabilities: PlatformCapabilities,
+    pub target_window: NativeWindowHandle,
     pub drag_drop_hover: bool,
     pub card_reorder: Option<CardReorderDrag>,
     pub card_rects: Vec<(usize, RectF)>,
@@ -944,7 +951,7 @@ impl AppState {
             stats: DbStats::default(),
             storage_usage: StorageUsageStats::default(),
             startup_diag: StartupDiagnostics::default(),
-            system_is_light_theme: copybox_win::sys_ctrl::is_windows_apps_light_theme(),
+            system_is_light_theme: platform_bridge::is_system_light_theme(),
             undo_delete: None,
             active_category: "all".to_string(),
             selected_index: 0,
@@ -1066,7 +1073,7 @@ impl AppState {
             volume: 50,
             vol_muted: false,
             media: MediaInfo::default(),
-            memory_text: copybox_win::memory::get_formatted_memory_usage(),
+            memory_text: platform_bridge::get_formatted_memory_usage(),
             toast: None,
             lan_server: None,
             lan_qr: None,
@@ -1077,12 +1084,13 @@ impl AppState {
             update_banner_dismissed: false,
             ocr_backfill_progress: None,
             ocr_backfill_cancel: Arc::new(AtomicBool::new(false)),
-            target_hwnd: HWND::default(),
+            capabilities: platform_bridge::current_capabilities(),
+            target_window: NativeWindowHandle::NONE,
             drag_drop_hover: false,
             card_reorder: None,
             card_rects: Vec::with_capacity(32),
             list_viewport: RectF::default(),
-            is_elevated: copybox_win::sys_ctrl::is_current_process_elevated(),
+            is_elevated: platform_bridge::is_current_process_elevated(),
             wide_cols: 2,
             resize_badge: None,
             caret_anchor_dip: (24.0, 110.0),
@@ -1149,7 +1157,8 @@ impl AppState {
     }
 
     pub fn refresh_startup_diagnostics(&mut self) {
-        self.startup_diag = diagnose_startup_status(self.settings_mgr.settings.start_with_windows);
+        self.startup_diag =
+            platform_bridge::diagnose_startup_status(self.settings_mgr.settings.start_with_windows);
     }
 
     pub fn refresh_snippet_alias_index(&mut self) {
@@ -1444,7 +1453,7 @@ impl AppState {
         }
         let dir = self.settings_mgr.storage_dir();
         let resolved: Option<Arc<str>> =
-            copybox_win::app_icon::resolve_app_icon_nonblocking(&dir, proc_name).map(Arc::from);
+            platform_bridge::resolve_app_icon_nonblocking(&dir, proc_name).map(Arc::from);
         if self.app_icon_local_cache.len() > 256 {
             self.app_icon_local_cache.clear();
         }

@@ -6,21 +6,7 @@ use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSessionPlaybackStatus,
 };
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct MediaInfo {
-    pub has_media: bool,
-    pub title: String,
-    pub artist: String,
-    pub is_playing: bool,
-    pub source_app_id: String,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub enum MediaAction {
-    TogglePlayPause,
-    Next,
-    Previous,
-}
+pub use copybox_platform::media::{MediaAction, MediaInfo};
 
 /// Queries active system media via WinRT GSMTC with an 800ms timeout guard so a stalled
 /// browser/media session can never permanently wedge CopyBox's hardware sync worker.

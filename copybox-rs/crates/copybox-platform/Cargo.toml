@@ -1,0 +1,7 @@
+[package]
+name = "copybox-platform"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+copybox-core = { path = "../copybox-core" }

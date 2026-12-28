@@ -159,11 +159,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "copybox-platform"
+version = "5.2.2"
+dependencies = [
+ "copybox-core",
+]
+
+[[package]]
 name = "copybox-ui"
 version = "5.2.2"
 dependencies = [
  "chrono",
  "copybox-core",
+ "copybox-platform",
  "copybox-win",
  "windows",
  "windows-core 0.58.0",
@@ -174,6 +182,7 @@ name = "copybox-win"
 version = "5.2.2"
 dependencies = [
  "copybox-core",
+ "copybox-platform",
  "windows",
  "windows-core 0.58.0",
 ]

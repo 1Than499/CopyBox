@@ -5,5 +5,6 @@ edition.workspace = true
 
 [dependencies]
 copybox-core = { path = "../copybox-core" }
+copybox-platform = { path = "../copybox-platform" }
 windows.workspace = true
 windows-core.workspace = true

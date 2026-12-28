@@ -19,7 +19,7 @@ use windows::Win32::Graphics::Direct2D::{
     ID2D1Bitmap, ID2D1RenderTarget, ID2D1SolidColorBrush, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    IDWriteTextLayout, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT_REGULAR, DWRITE_LINE_SPACING_METHOD_UNIFORM,
     DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_METRICS,
     DWRITE_TEXT_RANGE, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_NONE,
@@ -692,7 +692,7 @@ struct PinWindowData {
     spec: PinCardSpec,
     display_text: String,
     code_tokens: Vec<(u32, u32, CodeTokenKind)>,
-    cached_layout: Option<IDWriteTextLayout>,
+    cached_layout: Option<crate::gfx::TextLayout>,
     cached_layout_w: f32,
     cached_layout_scale: f32,
     cached_layout_masked: bool,
@@ -842,7 +842,7 @@ impl PinWindowData {
             } else {
                 self.content_height = line_h;
             }
-            self.cached_layout = Some(layout);
+            self.cached_layout = Some(crate::gfx::TextLayout::from_raw(layout));
             self.cached_layout_w = w;
             self.cached_layout_scale = scale;
             self.cached_layout_masked = self.spec.is_masked;

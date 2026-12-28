@@ -1,11 +1,13 @@
 pub mod centered_view;
 pub mod context_menu;
+pub mod controller;
 pub mod gfx;
 pub mod hud_window;
 pub mod icons;
 pub mod minimal_view;
 pub mod multiline_input;
 pub mod pin_window;
+pub mod platform_bridge;
 pub mod popup_menu;
 pub mod preview_window;
 pub mod sidebar_view;

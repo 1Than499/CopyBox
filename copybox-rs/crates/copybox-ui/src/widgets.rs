@@ -15,7 +15,6 @@ use crate::icons::{draw_icon, IconKind};
 use crate::multiline_input::char_to_utf16;
 use crate::state::{AppState, FocusedField, ScrollbarGeometry, ScrollbarTarget, UiAction};
 use crate::text_input::TextFieldState;
-use windows::Win32::Graphics::DirectWrite::{DWRITE_HIT_TEST_METRICS, DWRITE_TEXT_METRICS};
 
 /// Returns `Some(title)` when ANY card type (Text, Code, Image, or File) carries a
 /// user-customized name/note distinct from CopyBox's auto-generated summary.
@@ -3938,11 +3937,8 @@ pub fn draw_multiline_editor(
     let cursor_ci = st.edit_body_input.cursor;
 
     if let Some(layout) = c.gfx.create_multiline_layout(&text, role, inner.w) {
-        unsafe {
-            let mut tm = DWRITE_TEXT_METRICS::default();
-            if layout.GetMetrics(&mut tm).is_ok() {
-                st.edit_body_input.max_scroll_y = (tm.height + 10.0 - inner.h).max(0.0);
-            }
+        if let Some(h) = layout.height() {
+            st.edit_body_input.max_scroll_y = (h + 10.0 - inner.h).max(0.0);
         }
         st.edit_body_input.scroll_y = st
             .edit_body_input
@@ -3972,16 +3968,10 @@ pub fn draw_multiline_editor(
 
         if is_focused {
             let u16_pos = char_to_utf16(&text, cursor_ci);
-            let mut cx = 0.0f32;
-            let mut cy = 0.0f32;
-            let mut hm = DWRITE_HIT_TEST_METRICS::default();
-            let caret_ok = unsafe {
-                layout
-                    .HitTestTextPosition(u16_pos, false, &mut cx, &mut cy, &mut hm)
-                    .is_ok()
-            };
-            let (draw_x, draw_y, caret_h) = if caret_ok {
-                (origin_x + cx, origin_y + cy, hm.height.max(15.0))
+            let (draw_x, draw_y, caret_h) = if let Some((cx, cy, hm_h)) =
+                layout.hit_test_utf16_position(u16_pos)
+            {
+                (origin_x + cx, origin_y + cy, hm_h.max(15.0))
             } else {
                 (origin_x, origin_y, 17.0)
             };

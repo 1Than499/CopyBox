@@ -11,7 +11,7 @@ use copybox_core::qrcode::truncate_utf8_bytes;
 use copybox_core::sensitive::inspect_if_sensitive;
 use copybox_core::theme::Rgba;
 use copybox_core::updater::UpdateLineKind;
-use copybox_win::sys_ctrl::StartupHealth;
+use copybox_platform::startup::StartupHealth;
 
 use crate::gfx::{Canvas, FontRole, RectF, TextAlign};
 use crate::icons::{draw_icon, IconKind};
