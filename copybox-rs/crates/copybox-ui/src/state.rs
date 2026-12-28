@@ -256,6 +256,7 @@ pub enum UiAction {
 
     // Settings Controls
     SetWindowMode(&'static str),
+    ToggleCenteredShowInTaskbar,
     SetCursorPanelStyle(&'static str),
     ToggleCursorPanelStyle,
     ToggleMinimalUiMode,

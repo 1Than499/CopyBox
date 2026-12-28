@@ -9905,4 +9905,179 @@ mod tests {
             CoUninitialize();
         }
     }
+
+    #[test]
+    fn test_centered_show_in_taskbar_settings_ui_search_and_header_minimize_btn() {
+        let _mem_guard = TEST_MEM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use std::sync::Arc;
+        use copybox_core::database::DatabaseService;
+        use copybox_core::settings::SettingsManager;
+        use copybox_win::clipboard::ClipboardGuard;
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+
+        use crate::centered_view::render_centered;
+        use crate::gfx::{GfxContext, RectF};
+        use crate::sidebar_view::render_sidebar;
+        use crate::state::{ActiveOverlay, AppState, SidebarView, UiAction};
+
+        let rects_overlap = |a: RectF, b: RectF| -> bool {
+            a.x + 0.5 < b.x + b.w
+                && a.x + a.w > b.x + 0.5
+                && a.y + 0.5 < b.y + b.h
+                && a.y + a.h > b.y + 0.5
+        };
+
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        {
+            let tmp_dir = std::env::temp_dir().join(format!(
+                "copybox_centered_tb_ui_{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            std::fs::create_dir_all(&tmp_dir).unwrap();
+            let out_dir = tmp_dir.join("renders");
+            std::fs::create_dir_all(&out_dir).unwrap();
+
+            let db = Arc::new(DatabaseService::open(&tmp_dir).unwrap());
+            let mut mgr = SettingsManager::load_with_root(tmp_dir.clone());
+            mgr.settings.language = "zh-CN".to_string();
+            mgr.settings.theme_mode = "Dark".to_string();
+            mgr.settings.window_mode = "Centered".to_string();
+            mgr.settings.centered_show_in_taskbar = true;
+            let mut st = AppState::new(mgr, db.clone(), Arc::new(ClipboardGuard::new()));
+            let gfx = GfxContext::new().unwrap();
+
+            // 1. Default Centered mode (centered_show_in_taskbar = true): Minimize button present in header
+            gfx.render_offscreen_png(
+                860,
+                560,
+                1.0,
+                &out_dir.join("centered_tb_on.png"),
+                |c| render_centered(c, &mut st, 860.0, 560.0, None),
+            )
+            .unwrap();
+            assert!(
+                st.hit_zones
+                    .iter()
+                    .any(|z| z.action == UiAction::MinimizeWindow),
+                "Centered mode with taskbar enabled should show Minimize button"
+            );
+
+            // 2. Centered Settings drawer shows ToggleCenteredShowInTaskbar control clearly
+            st.overlay = ActiveOverlay::CenteredSettings;
+            gfx.render_offscreen_png(
+                860,
+                560,
+                1.25,
+                &out_dir.join("centered_tb_settings.png"),
+                |c| render_centered(c, &mut st, 860.0, 560.0, None),
+            )
+            .unwrap();
+            let tb_toggle = st
+                .hit_zones
+                .iter()
+                .find(|z| z.action == UiAction::ToggleCenteredShowInTaskbar)
+                .expect("ToggleCenteredShowInTaskbar must be visible in Centered Settings")
+                .rect;
+            assert!(tb_toggle.w >= 120.0 && tb_toggle.h >= 24.0);
+
+            // 3. Turn OFF centered_show_in_taskbar: Minimize button disappears & remaining 6 header controls stay clean
+            st.overlay = ActiveOverlay::None;
+            st.settings_mgr.settings.centered_show_in_taskbar = false;
+            gfx.render_offscreen_png(
+                860,
+                560,
+                1.25,
+                &out_dir.join("centered_tb_off_header.png"),
+                |c| render_centered(c, &mut st, 860.0, 560.0, None),
+            )
+            .unwrap();
+            assert!(
+                !st.hit_zones
+                    .iter()
+                    .any(|z| z.action == UiAction::MinimizeWindow),
+                "Centered mode with taskbar disabled must hide Minimize button"
+            );
+            let hdr_actions = [
+                UiAction::ToggleMinimalUiMode,
+                UiAction::ToggleLanOverlay,
+                UiAction::QuickToggleTheme,
+                UiAction::TogglePinWindow,
+                UiAction::OpenSettings,
+                UiAction::CloseWindow,
+            ];
+            let hdr_rects: Vec<RectF> = hdr_actions
+                .iter()
+                .map(|a| {
+                    st.hit_zones
+                        .iter()
+                        .find(|z| &z.action == a)
+                        .unwrap_or_else(|| panic!("missing header action {a:?}"))
+                        .rect
+                })
+                .collect();
+            for i in 0..hdr_rects.len() {
+                assert!(hdr_rects[i].x >= 0.0 && hdr_rects[i].x + hdr_rects[i].w <= 860.0);
+                for j in (i + 1)..hdr_rects.len() {
+                    assert!(
+                        !rects_overlap(hdr_rects[i], hdr_rects[j]),
+                        "header buttons overlap: {:?} vs {:?}",
+                        hdr_rects[i],
+                        hdr_rects[j]
+                    );
+                }
+            }
+
+            // 4. In Sidebar mode: hidden by default, instantly discoverable via Settings Search ("任务栏")
+            st.settings_mgr.settings.window_mode = "Sidebar".to_string();
+            st.sidebar_view = SidebarView::Settings;
+            st.settings_search_input.clear();
+            gfx.render_offscreen_png(
+                360,
+                540,
+                1.0,
+                &out_dir.join("sidebar_no_tb_toggle.png"),
+                |c| render_sidebar(c, &mut st, 360.0, 540.0, None),
+            )
+            .unwrap();
+            assert!(
+                !st.hit_zones
+                    .iter()
+                    .any(|z| z.action == UiAction::ToggleCenteredShowInTaskbar),
+                "Sidebar settings without search should not clutter with Centered-only toggle"
+            );
+            st.settings_search_input.set_text("任务栏");
+            gfx.render_offscreen_png(
+                360,
+                540,
+                1.0,
+                &out_dir.join("sidebar_search_tb_toggle.png"),
+                |c| render_sidebar(c, &mut st, 360.0, 540.0, None),
+            )
+            .unwrap();
+            assert!(
+                st.hit_zones
+                    .iter()
+                    .any(|z| z.action == UiAction::ToggleCenteredShowInTaskbar),
+                "Searching '任务栏' in Settings must reveal ToggleCenteredShowInTaskbar"
+            );
+
+            if let Ok(preview_dir) = std::env::var("COPYBOX_SAVE_CENTERED_TB_PREVIEW") {
+                let dst = std::path::PathBuf::from(preview_dir);
+                let _ = std::fs::create_dir_all(&dst);
+                for f in ["centered_tb_settings.png", "centered_tb_off_header.png"] {
+                    let _ = std::fs::copy(out_dir.join(f), dst.join(f));
+                }
+            }
+
+            drop(st);
+            drop(db);
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
+        unsafe {
+            CoUninitialize();
+        }
+    }
 }

@@ -3577,6 +3577,7 @@ struct WindowHost {
     is_self_test: bool,
     wheel_scroll_lines: u32,
     styled_mode: HostWindowMode,
+    styled_centered_taskbar: bool,
     surface_is_layered: bool,
     last_layered_ok: bool,
 
@@ -3679,6 +3680,12 @@ impl WindowHost {
 
     fn is_centered_mode(&self) -> bool {
         self.window_mode() == HostWindowMode::Centered
+    }
+
+    /// True when Centered mode is configured to display a Windows Taskbar icon (`WS_EX_APPWINDOW`).
+    /// When `false`, Centered mode uses `WS_EX_TOOLWINDOW` and hides directly to background like Sidebar/Cursor.
+    fn centered_uses_taskbar(&self) -> bool {
+        self.is_centered_mode() && self.state.settings_mgr.settings.centered_show_in_taskbar
     }
 
     fn is_cursor_mode(&self) -> bool {
@@ -3804,6 +3811,18 @@ impl WindowHost {
     fn sync_window_mode_styles(&mut self, keep_visible: bool) {
         let want_mode = self.window_mode();
         let want_layered = self.uses_layered_surface();
+        let want_centered_taskbar = self.state.settings_mgr.settings.centered_show_in_taskbar;
+        let same_centered_live = self.styled_mode == HostWindowMode::Centered
+            && want_mode == HostWindowMode::Centered
+            && keep_visible
+            && self.visible
+            && !unsafe { IsIconic(self.hwnd).as_bool() };
+        let preserved_rect = if same_centered_live {
+            get_window_rect(self.hwnd).filter(|r| (r.right - r.left) >= 240 && (r.bottom - r.top) >= 200)
+        } else {
+            None
+        };
+        let was_fg = same_centered_live && unsafe { GetForegroundWindow() == self.hwnd };
         let prev_modal = self.in_modal_dialog;
         self.in_modal_dialog = true;
 
@@ -3817,6 +3836,7 @@ impl WindowHost {
         self.rt = None;
         self.layered = None;
         self.styled_mode = want_mode;
+        self.styled_centered_taskbar = want_centered_taskbar;
         self.surface_is_layered = want_layered;
         self.chrome_dirty = true;
         self.last_zorder_fg = 0;
@@ -3824,7 +3844,13 @@ impl WindowHost {
         self.last_zorder_reassert_at = Instant::now() - Duration::from_secs(10);
         self.last_zorder_probe_at = Instant::now() - Duration::from_secs(10);
 
-        let (_, _, tx, y, w, h) = self.compute_target_geometry();
+        let (_, _, mut tx, mut y, mut w, mut h) = self.compute_target_geometry();
+        if let Some(rc) = preserved_rect {
+            tx = rc.left;
+            y = rc.top;
+            w = rc.right - rc.left;
+            h = rc.bottom - rc.top;
+        }
 
         unsafe {
             // Hide briefly so Explorer Taskbar immediately adds/removes the Taskbar button
@@ -3842,15 +3868,20 @@ impl WindowHost {
 
             match want_mode {
                 HostWindowMode::Centered => {
-                    // Centered mode: Taskbar app window (WS_EX_APPWINDOW, NOT ToolWindow) + per-pixel alpha ULW
-                    // + WS_EX_NOACTIVATE so opening/clicking cards NEVER steals Explorer rename/input focus!
-                    // Keep WS_EX_TOPMOST when pinned or hovering over a topmost foreground window (e.g. KeePass).
+                    // Centered mode: Taskbar app window (`WS_EX_APPWINDOW`) when enabled, OR
+                    // Taskbar-hidden tool window (`WS_EX_TOOLWINDOW`, matching Sidebar & Cursor) when disabled.
+                    // Always uses per-pixel alpha ULW + `WS_EX_NOACTIVATE` to avoid stealing external focus.
+                    // Keep `WS_EX_TOPMOST` when pinned or hovering over a topmost foreground window (e.g. KeePass).
                     let want_topmost = self.should_keep_window_topmost();
-                    let style = (WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU).0 as isize;
+                    let (style, tb_flag) = if want_centered_taskbar {
+                        ((WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU).0 as isize, WS_EX_APPWINDOW.0)
+                    } else {
+                        (WS_POPUP.0 as isize, WS_EX_TOOLWINDOW.0)
+                    };
                     set_window_long_ptr(self.hwnd, GWL_STYLE, style);
                     let topmost_flag = if want_topmost { WS_EX_TOPMOST.0 } else { 0 };
                     let ex = cleared_ex
-                        | ((WS_EX_APPWINDOW.0 | WS_EX_LAYERED.0 | WS_EX_NOACTIVATE.0 | topmost_flag)
+                        | ((tb_flag | WS_EX_LAYERED.0 | WS_EX_NOACTIVATE.0 | topmost_flag)
                             as isize);
                     set_window_long_ptr(self.hwnd, GWL_EXSTYLE, ex);
                     let _ = SetWindowPos(
@@ -3932,6 +3963,9 @@ impl WindowHost {
                         self.paint_with_opts(exact_pos, exact_sz, 255, false);
                         let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
                         self.raise_centered_above_foreground(tx, y, w, h);
+                        if was_fg && self.state.focused != FocusedField::None {
+                            self.activate_for_input();
+                        }
                         let _ = ValidateRect(self.hwnd, None);
                         self.sync_centered_dismiss_guards();
                     }
@@ -4439,7 +4473,7 @@ impl WindowHost {
         );
         let os_visible_unminimized =
             unsafe { IsWindowVisible(self.hwnd).as_bool() && !IsIconic(self.hwnd).as_bool() };
-        let centered_minimized = self.is_centered_mode() && self.centered_was_minimized;
+        let centered_minimized = self.centered_uses_taskbar() && self.centered_was_minimized;
         let visible_and_not_minimized =
             self.visible && !anim_hiding && os_visible_unminimized && !centered_minimized;
         if !visible_and_not_minimized {
@@ -9334,7 +9368,11 @@ impl WindowHost {
         }
 
         let want_mode = self.window_mode();
-        if self.styled_mode != want_mode {
+        if self.styled_mode != want_mode
+            || (want_mode == HostWindowMode::Centered
+                && self.styled_centered_taskbar
+                    != self.state.settings_mgr.settings.centered_show_in_taskbar)
+        {
             self.sync_window_mode_styles(false);
         }
 
@@ -9862,6 +9900,10 @@ impl WindowHost {
     /// NEVER retracts to the system tray). When `activate_next` is false (e.g. clicking outside onto
     /// another app), uses `SW_SHOWMINNOACTIVE` so focus of the user's clicked window is never disturbed.
     fn minimize_centered_to_taskbar(&mut self, activate_next: bool) {
+        if self.is_centered_mode() && !self.centered_uses_taskbar() {
+            self.hide_window(true);
+            return;
+        }
         let os_visible = unsafe { IsWindowVisible(self.hwnd).as_bool() };
         if !self.is_centered_mode() || (!self.visible && !os_visible) {
             return;
@@ -9928,10 +9970,10 @@ impl WindowHost {
         self.sync_tray_icon_visibility(false);
     }
 
-    /// Context-aware soft dismiss: hides Sidebar & Cursor popovers cleanly to tray, while keeping
-    /// Centered mode saved as a minimized window on the Windows Taskbar instead of retracting to tray.
+    /// Context-aware soft dismiss: hides Sidebar, Cursor, and Taskbar-hidden Centered windows cleanly
+    /// to background/tray, while keeping Taskbar-enabled Centered mode minimized onto the Taskbar.
     fn dismiss_window(&mut self, animate: bool) {
-        if self.is_centered_mode() {
+        if self.centered_uses_taskbar() {
             self.minimize_centered_to_taskbar(false);
         } else {
             self.hide_window(animate);
@@ -9980,7 +10022,13 @@ impl WindowHost {
         ) {
             ToggleDecision::Show => self.show_window_ex(false, from_hotkey),
             ToggleDecision::Hide => self.hide_window(true),
-            ToggleDecision::MinimizeCentered => self.minimize_centered_to_taskbar(false),
+            ToggleDecision::MinimizeCentered => {
+                if self.centered_uses_taskbar() {
+                    self.minimize_centered_to_taskbar(false);
+                } else {
+                    self.hide_window(true);
+                }
+            }
         }
     }
 
@@ -10253,7 +10301,7 @@ impl WindowHost {
         if let (Some(pt), Some(wr)) = (get_cursor_pos(), get_window_rect(self.hwnd)) {
             let inside = pt.x >= wr.left && pt.x <= wr.right && pt.y >= wr.top && pt.y <= wr.bottom;
             if !inside {
-                if is_centered {
+                if self.centered_uses_taskbar() {
                     let clicked = unsafe { WindowFromPoint(pt) };
                     let root = if clicked.0.is_null() {
                         clicked
@@ -11964,7 +12012,11 @@ impl WindowHost {
         self.state.sidebar_layout_ver = 0;
         self.state.wide_layout_ver = 0;
         self.state.invalidate_minimal_layout();
-        if self.styled_mode != self.window_mode() {
+        if self.styled_mode != self.window_mode()
+            || (self.is_centered_mode()
+                && self.styled_centered_taskbar
+                    != self.state.settings_mgr.settings.centered_show_in_taskbar)
+        {
             self.sync_window_mode_styles(self.is_effectively_visible());
         } else {
             self.apply_visual_chrome();
@@ -12870,11 +12922,12 @@ impl WindowHost {
             self.sync_edge_poll_timer();
             }
             UiAction::MinimizeWindow => {
-                if self.is_centered_mode() {
+                if self.centered_uses_taskbar() {
                     self.minimize_centered_to_taskbar(true);
                     return;
                 } else {
-                    self.hide_window(false);
+                    self.hide_window(true);
+                    return;
                 }
             }
             UiAction::CloseWindow => {
@@ -13805,6 +13858,23 @@ impl WindowHost {
                         "ToastMinimalSourceIconOn"
                     } else {
                         "ToastMinimalSourceIconOff"
+                    },
+                ));
+                play_pop_cue(&self.state.settings_mgr.settings);
+            }
+            UiAction::ToggleCenteredShowInTaskbar => {
+                let next = !self.state.settings_mgr.settings.centered_show_in_taskbar;
+                self.state.settings_mgr.settings.centered_show_in_taskbar = next;
+                let _ = self.state.settings_mgr.save();
+                if self.is_centered_mode() {
+                    self.sync_window_mode_styles(self.is_effectively_visible());
+                }
+                self.state.set_toast(tr(
+                    &lang,
+                    if next {
+                        "ToastCenteredTaskbarOn"
+                    } else {
+                        "ToastCenteredTaskbarOff"
                     },
                 ));
                 play_pop_cue(&self.state.settings_mgr.settings);
@@ -16737,15 +16807,17 @@ unsafe extern "system" fn main_wnd_proc(
                             let iconic = IsIconic(hwnd).as_bool();
                             let has_overlay = h.state.overlay != ActiveOverlay::None;
                             // In Centered mode, clicking outside with HideOnDeactivate ON minimizes cleanly to the
-                            // Windows Taskbar (SW_SHOWMINNOACTIVE) instead of retracting to the system tray!
+                            // Windows Taskbar when Taskbar icon is enabled, or hides directly to background when disabled.
+                            let ignore_taskbar_click =
+                                h.centered_uses_taskbar() && is_taskbar_window(fg_hwnd);
                             if !h.state.is_pinned
                                 && h.state.settings_mgr.settings.hide_on_deactivate
                                 && !iconic
                                 && !has_overlay
-                                && !is_taskbar_window(fg_hwnd)
+                                && !ignore_taskbar_click
                                 && h.shown_at.elapsed().as_millis() >= 120
                             {
-                                h.minimize_centered_to_taskbar(false);
+                                h.dismiss_window(true);
                                 dismissed = true;
                             }
                         }
@@ -18806,7 +18878,7 @@ unsafe extern "system" fn main_wnd_proc(
                         !h.state.is_pinned
                             && h.state.settings_mgr.settings.hide_on_deactivate
                             && h.state.overlay == ActiveOverlay::None
-                            && !on_taskbar
+                            && !(h.centered_uses_taskbar() && on_taskbar)
                     };
                     if should_hide {
                         h.dismiss_window(true);
@@ -19358,6 +19430,7 @@ pub fn run_app(
             is_self_test: self_test,
             wheel_scroll_lines: init_wheel_lines,
             styled_mode: HostWindowMode::Sidebar,
+            styled_centered_taskbar: true,
             surface_is_layered: true,
             last_layered_ok: false,
             visible: false,
@@ -19557,10 +19630,27 @@ pub fn run_app(
             // Live verification of Centered mode (Taskbar WS_EX_APPWINDOW, no WS_EX_TOOLWINDOW, UpdateLayeredWindow OK,
             // stays visible on switch, and blur/dismiss minimizes onto Taskbar instead of retracting to tray!)
             host.state.settings_mgr.settings.window_mode = "Centered".to_string();
+            host.state.settings_mgr.settings.centered_show_in_taskbar = true;
             host.sync_window_mode_styles(true);
             let ex_centered = get_window_long_ptr(hwnd, GWL_EXSTYLE) as u32;
             let centered_appwindow = (ex_centered & WS_EX_APPWINDOW.0) != 0;
             let centered_toolwindow = (ex_centered & WS_EX_TOOLWINDOW.0) != 0;
+            // Also verify toggling `centered_show_in_taskbar = false` switches immediately to WS_EX_TOOLWINDOW
+            // (hidden from Taskbar) and `dismiss_window` hides cleanly instead of minimizing to Taskbar!
+            host.state.settings_mgr.settings.centered_show_in_taskbar = false;
+            host.sync_window_mode_styles(true);
+            let ex_centered_notb = get_window_long_ptr(hwnd, GWL_EXSTYLE) as u32;
+            let centered_hide_tb_ok = (ex_centered_notb & WS_EX_TOOLWINDOW.0) != 0
+                && (ex_centered_notb & WS_EX_APPWINDOW.0) == 0
+                && host.visible;
+            host.dismiss_window(false);
+            let centered_hide_tb_dismiss_ok = !host.visible && !IsWindowVisible(hwnd).as_bool();
+            assert!(
+                centered_hide_tb_ok && centered_hide_tb_dismiss_ok,
+                "centered_show_in_taskbar=false live check failed: style={centered_hide_tb_ok} dismiss={centered_hide_tb_dismiss_ok}"
+            );
+            host.state.settings_mgr.settings.centered_show_in_taskbar = true;
+            host.sync_window_mode_styles(true);
             let centered_layered_ok = host.last_layered_ok;
             let centered_stayed_visible = host.visible;
             let centered_no_focus_steal = GetForegroundWindow() != hwnd;

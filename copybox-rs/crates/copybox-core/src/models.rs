@@ -596,6 +596,7 @@ pub struct AppSettings {
     pub mouse_wake_hold_ms: i32,
 
     pub window_mode: String,
+    pub centered_show_in_taskbar: bool,
     pub cursor_panel_style: String,
     pub cursor_anchor: String,
     pub cursor_custom_x: Option<i32>,
@@ -715,6 +716,7 @@ impl Default for AppSettings {
             mouse_wake_mode: "Off".to_string(),
             mouse_wake_hold_ms: 350,
             window_mode: "Sidebar".to_string(),
+            centered_show_in_taskbar: true,
             cursor_panel_style: "Compact".to_string(),
             cursor_anchor: "NearCursor".to_string(),
             cursor_custom_x: None,
@@ -2301,5 +2303,46 @@ mod tests {
         s.sanitize();
         assert_eq!(s.mouse_wake_mode, "XButton2Hold");
         assert_eq!(s.mouse_wake_hold_ms, 700);
+    }
+
+    #[test]
+    fn test_centered_show_in_taskbar_default_compat_and_backup_roundtrip() {
+        use crate::database::DatabaseService;
+        use crate::profile_backup::{build_backup_package, import_package_with_password, write_backup_package_to_file};
+        use crate::settings::SettingsManager;
+
+        // Legacy settings.json missing CenteredShowInTaskbar defaults safely to true
+        let legacy: AppSettings = serde_json::from_str(r#"{"WindowMode":"Centered"}"#).unwrap();
+        assert!(legacy.centered_show_in_taskbar);
+
+        // Explicit false deserializes & serializes cleanly
+        let hidden: AppSettings =
+            serde_json::from_str(r#"{"WindowMode":"Centered","CenteredShowInTaskbar":false}"#)
+                .unwrap();
+        assert!(!hidden.centered_show_in_taskbar);
+
+        // Profile backup round-trip preserves CenteredShowInTaskbar = false
+        let tmp = std::env::temp_dir().join(format!(
+            "copybox_centered_tb_bak_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let db = DatabaseService::open(&tmp).unwrap();
+        let mut mgr_out = SettingsManager::load_with_root(tmp.clone());
+        mgr_out.settings.window_mode = "Centered".to_string();
+        mgr_out.settings.centered_show_in_taskbar = false;
+        let pkg = build_backup_package(&mgr_out, &db).unwrap();
+        assert_eq!(pkg.centered_show_in_taskbar, Some(false));
+        let bak_path = tmp.join("centered_tb.json");
+        write_backup_package_to_file(&bak_path, &pkg, None).unwrap();
+
+        let mut mgr_in = SettingsManager::load_with_root(tmp.clone());
+        mgr_in.settings.centered_show_in_taskbar = true;
+        import_package_with_password(&bak_path, &mut mgr_in, &db, None).unwrap();
+        assert!(!mgr_in.settings.centered_show_in_taskbar);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

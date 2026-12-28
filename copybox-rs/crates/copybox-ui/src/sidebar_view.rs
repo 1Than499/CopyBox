@@ -2890,6 +2890,15 @@ pub fn draw_settings_content(
             "极简 精简 流式 无框 左侧 图标轨 简洁 来源 图标 右边 右侧 应用 minimal stream rail compact flat clean source icon right",
         ],
     );
+    let m_centered_taskbar = (s.is_centered_mode() || searching)
+        && settings_match(
+            &q,
+            &[
+                tr(&lang, "CenteredShowInTaskbarCheck"),
+                tr(&lang, "CenteredShowInTaskbarHint"),
+                "居中 任务栏 图标 隐藏 显示 最小化 alt+tab taskbar centered icon hide show",
+            ],
+        );
     let m_cursor_style = (s.is_cursor_mode() || searching)
         && settings_match(
             &q,
@@ -3462,6 +3471,7 @@ pub fn draw_settings_content(
 
     let any_general = m_mode
         || m_minimal
+        || m_centered_taskbar
         || m_cursor_style
         || m_cursor_anchor
         || m_caret
@@ -3579,6 +3589,36 @@ pub fn draw_settings_content(
             UiAction::ToggleMinimalShowSourceIcon,
         );
         y += 30.0;
+    }
+
+    if m_centered_taskbar {
+        draw_toggle_row(
+            c,
+            st,
+            th,
+            RectF::new(scroll_area.x + pad, y, w, 28.0),
+            tr(&lang, "CenteredShowInTaskbarCheck"),
+            s.centered_show_in_taskbar,
+            hover_in,
+            UiAction::ToggleCenteredShowInTaskbar,
+        );
+        y += 28.0;
+        let tb_hint = tr(&lang, "CenteredShowInTaskbarHint");
+        let tb_hint_w = (w - 8.0).max(40.0);
+        let tb_hint_h = c
+            .gfx
+            .measure_text_height(tb_hint, FontRole::Ui10, tb_hint_w)
+            .ceil()
+            .max(16.0);
+        c.draw_text_wrapped(
+            tb_hint,
+            RectF::new(scroll_area.x + pad + 4.0, y, tb_hint_w, tb_hint_h),
+            FontRole::Ui10,
+            th.text_secondary,
+            TextAlign::Left,
+            false,
+        );
+        y += tb_hint_h + 6.0;
     }
 
     if m_cursor_style {
