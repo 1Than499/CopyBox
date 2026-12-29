@@ -215,6 +215,39 @@ pub fn query_pointer_pos(conn: &RustConnection, root: Window) -> Option<ScreenPo
     })
 }
 
+pub fn is_foreground_window_fullscreen(conn: &RustConnection, root: Window) -> bool {
+    let Some(active_atom) = intern_atom(conn, "_NET_ACTIVE_WINDOW") else {
+        return false;
+    };
+    let Some(wm_state) = intern_atom(conn, "_NET_WM_STATE") else {
+        return false;
+    };
+    let Some(fs_atom) = intern_atom(conn, "_NET_WM_STATE_FULLSCREEN") else {
+        return false;
+    };
+    let Ok(cookie) = conn.get_property(false, root, active_atom, AtomEnum::WINDOW, 0, 1) else {
+        return false;
+    };
+    let Ok(reply) = cookie.reply() else {
+        return false;
+    };
+    let win = {
+        let out = reply.value32().and_then(|mut it| it.next());
+        out.unwrap_or(0)
+    };
+    if win == 0 {
+        return false;
+    }
+    let Ok(sc) = conn.get_property(false, win, wm_state, AtomEnum::ATOM, 0, 32) else {
+        return false;
+    };
+    let Ok(sr) = sc.reply() else {
+        return false;
+    };
+    sr.value32()
+        .is_some_and(|mut it| it.any(|a| a == fs_atom))
+}
+
 pub fn activate_window(
     conn: &RustConnection,
     root: Window,

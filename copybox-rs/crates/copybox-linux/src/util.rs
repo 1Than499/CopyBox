@@ -213,6 +213,59 @@ pub fn parse_proc_statm_rss_bytes(statm_content: &str, page_size: u64) -> Option
     Some(rss_pages.saturating_mul(page_size))
 }
 
+/// Evaluates whether a screen pointer position sits inside a 3px outer edge-dwell trigger strip
+/// while automatically skipping internal seams shared between adjacent monitors.
+pub fn eval_edge_dwell_hit(
+    pt_x: i32,
+    pt_y: i32,
+    monitors: &[(i32, i32, i32, i32)], // (left, top, right, bottom)
+    dock_edge: &str,
+    primary_only: bool,
+) -> bool {
+    if monitors.is_empty() {
+        return false;
+    }
+    let mon = if primary_only {
+        monitors[0]
+    } else if let Some(&m) = monitors
+        .iter()
+        .find(|&&(l, t, r, b)| pt_x >= l && pt_x < r && pt_y >= t && pt_y < b)
+    {
+        m
+    } else {
+        return false;
+    };
+    let (l, t, r, b) = mon;
+    const THRESH: i32 = 3;
+    let edge = dock_edge.trim().to_ascii_lowercase();
+    if edge == "left" {
+        if (pt_x - l).abs() > THRESH || pt_y < t || pt_y >= b {
+            return false;
+        }
+        // Skip internal seam where another monitor sits immediately to the left
+        let is_seam = monitors.iter().any(|&(ol, ot, or, ob)| {
+            (or - l).abs() <= 4 && ol < l && pt_y >= ot && pt_y < ob
+        });
+        !is_seam
+    } else if edge == "top" {
+        if (pt_y - t).abs() > THRESH || pt_x < l || pt_x >= r {
+            return false;
+        }
+        let is_seam = monitors.iter().any(|&(ol, ot, or, ob)| {
+            (ob - t).abs() <= 4 && ot < t && pt_x >= ol && pt_x < or
+        });
+        !is_seam
+    } else {
+        if (r - 1 - pt_x).abs() > THRESH || pt_y < t || pt_y >= b {
+            return false;
+        }
+        let is_seam = monitors.iter().any(|&(ol, ot, _or, ob)| {
+            (ol - r).abs() <= 4 && ol >= r && pt_y >= ot && pt_y < ob
+        });
+        !is_seam
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -277,5 +330,28 @@ mod tests {
         );
         assert_eq!(parse_proc_statm_rss_bytes("bad", 4096), None);
         assert_eq!(parse_proc_statm_rss_bytes("10 20", 0), None);
+    }
+
+    #[test]
+    fn test_eval_edge_dwell_hit_single_and_dual_seam() {
+        let single = [(0, 0, 1920, 1080)];
+        assert!(eval_edge_dwell_hit(1919, 500, &single, "Right", false));
+        assert!(!eval_edge_dwell_hit(1850, 500, &single, "Right", false));
+        assert!(eval_edge_dwell_hit(0, 400, &single, "Left", false));
+        assert!(eval_edge_dwell_hit(600, 1, &single, "Top", false));
+
+        // Dual side-by-side monitors: seam at x=1920 must NOT trigger Right on monitor 0 or Left on monitor 1
+        let dual = [(0, 0, 1920, 1080), (1920, 0, 3840, 1080)];
+        assert!(!eval_edge_dwell_hit(1919, 500, &dual, "Right", false));
+        assert!(!eval_edge_dwell_hit(1920, 500, &dual, "Left", false));
+        assert!(eval_edge_dwell_hit(3839, 500, &dual, "Right", false));
+        assert!(eval_edge_dwell_hit(0, 500, &dual, "Left", false));
+    }
+
+    #[test]
+    fn test_eval_edge_dwell_primary_only() {
+        let dual = [(0, 0, 1920, 1080), (1920, 0, 3840, 1080)];
+        assert!(!eval_edge_dwell_hit(3839, 500, &dual, "Right", true));
+        assert!(eval_edge_dwell_hit(0, 500, &dual, "Left", true));
     }
 }

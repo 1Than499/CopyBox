@@ -13,6 +13,9 @@ use wayland_client::protocol::{
 };
 use wayland_client::{delegate_noop, Connection, Dispatch, QueueHandle, WEnum};
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+use wayland_protocols::wp::text_input::zv3::client::{
+    zwp_text_input_manager_v3, zwp_text_input_v3,
+};
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 
 use crate::gfx::SkiaSurface;
@@ -228,6 +231,10 @@ struct WaylandState {
     shm: Option<wl_shm::WlShm>,
     wm_base: Option<xdg_wm_base::XdgWmBase>,
     layer_shell: Option<zwlr_layer_shell_v1::ZwlrLayerShellV1>,
+    text_input_mgr: Option<zwp_text_input_manager_v3::ZwpTextInputManagerV3>,
+    text_input: Option<zwp_text_input_v3::ZwpTextInputV3>,
+    ime_pending_commit: Option<String>,
+    ime_enabled: bool,
     seat: Option<wl_seat::WlSeat>,
     configured: bool,
     closed: bool,
@@ -249,6 +256,7 @@ delegate_noop!(WaylandState: ignore wl_shm_pool::WlShmPool);
 delegate_noop!(WaylandState: ignore wl_buffer::WlBuffer);
 delegate_noop!(WaylandState: ignore wl_surface::WlSurface);
 delegate_noop!(WaylandState: ignore zwlr_layer_shell_v1::ZwlrLayerShellV1);
+delegate_noop!(WaylandState: ignore zwp_text_input_manager_v3::ZwpTextInputManagerV3);
 
 impl Dispatch<wl_registry::WlRegistry, ()> for WaylandState {
     fn event(
@@ -282,6 +290,16 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WaylandState {
                         registry.bind::<zwlr_layer_shell_v1::ZwlrLayerShellV1, _, _>(
                             name,
                             version.min(4),
+                            qh,
+                            (),
+                        ),
+                    );
+                }
+                "zwp_text_input_manager_v3" => {
+                    state.text_input_mgr = Some(
+                        registry.bind::<zwp_text_input_manager_v3::ZwpTextInputManagerV3, _, _>(
+                            name,
+                            version.min(1),
                             qh,
                             (),
                         ),
@@ -380,6 +398,35 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ()> for WaylandState {
             }
             zwlr_layer_surface_v1::Event::Closed => {
                 state.closed = true;
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandState {
+    fn event(
+        state: &mut Self,
+        _: &zwp_text_input_v3::ZwpTextInputV3,
+        event: zwp_text_input_v3::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_text_input_v3::Event::CommitString { text } => {
+                state.ime_pending_commit = text;
+            }
+            zwp_text_input_v3::Event::Done { .. } => {
+                if let Some(txt) = state.ime_pending_commit.take() {
+                    if !txt.is_empty() {
+                        let d = state.driver.on_commit_text(&txt);
+                        state.pending_dir.merge(d);
+                    }
+                }
+            }
+            zwp_text_input_v3::Event::Leave { .. } => {
+                state.ime_pending_commit = None;
             }
             _ => {}
         }
@@ -546,6 +593,10 @@ pub fn run_wayland_host(
         shm: None,
         wm_base: None,
         layer_shell: None,
+        text_input_mgr: None,
+        text_input: None,
+        ime_pending_commit: None,
+        ime_enabled: false,
         seat: None,
         configured: false,
         closed: false,
@@ -619,6 +670,10 @@ pub fn run_wayland_host(
         .roundtrip(&mut wl_state)
         .map_err(|e| format!("Wayland initial configure roundtrip failed: {e}"))?;
 
+    if let (Some(ref mgr), Some(ref seat)) = (&wl_state.text_input_mgr, &wl_state.seat) {
+        wl_state.text_input = Some(mgr.get_text_input(seat, &qh, ()));
+    }
+
     let mut skia_surface = SkiaSurface::new(wl_state.width, wl_state.height)?;
     let mut bgra_buf = Vec::new();
     let mut shm_buf: Option<ShmBuffer> = None;
@@ -682,6 +737,20 @@ pub fn run_wayland_host(
             }
         }
         wl_state.pending_dir = HostDirective::default();
+
+        if let Some(ref ti) = wl_state.text_input {
+            let want_ime = wl_state.driver.visible && wl_state.driver.is_text_input_focused();
+            if want_ime != wl_state.ime_enabled {
+                wl_state.ime_enabled = want_ime;
+                if want_ime {
+                    ti.enable();
+                    ti.set_cursor_rectangle(40, 72, 2, 24);
+                } else {
+                    ti.disable();
+                }
+                ti.commit();
+            }
+        }
 
         if wl_state.configured
             && wl_state.driver.visible

@@ -182,6 +182,12 @@ fn run_linux_self_test(settings_mgr: SettingsManager, db: Arc<DatabaseService>) 
     gfx.render_offscreen_png(360, 680, 1.0, &set_linux_tools, |c| {
         render_sidebar(c, &mut st, 360.0, 680.0, None);
     })?;
+    st.settings_scroll_y = 600.0;
+    let set_linux_tools_bottom = out_dir.join("settings_linux_tools_bottom_dark.png");
+    gfx.render_offscreen_png(360, 680, 1.0, &set_linux_tools_bottom, |c| {
+        render_sidebar(c, &mut st, 360.0, 680.0, None);
+    })?;
+    st.settings_scroll_y = 0.0;
     st.settings_search_input.clear();
 
     // Render themed Card Context Menu atop dark sidebar
@@ -248,6 +254,24 @@ fn run_linux_self_test(settings_mgr: SettingsManager, db: Arc<DatabaseService>) 
     let hud_dark = out_dir.join("queue_hud_dark.png");
     hud_surf.save_png(&hud_dark)?;
 
+    // Render Quick Actions Panel (Dark) with sample MPRIS media & audio/brightness values
+    st.settings_mgr.settings.enable_legacy_system_actions = true;
+    st.settings_mgr.settings.show_actions_module = true;
+    st.sidebar_view = SidebarView::Actions;
+    st.volume = 68;
+    st.brightness = 75;
+    st.media = copybox_platform::media::MediaInfo {
+        has_media: true,
+        title: "Midnight Code".to_string(),
+        artist: "CopyBox Radio".to_string(),
+        is_playing: true,
+        source_app_id: "spotify".to_string(),
+    };
+    let actions_dark = out_dir.join("actions_dark.png");
+    gfx.render_offscreen_png(360, 680, 1.0, &actions_dark, |c| {
+        render_sidebar(c, &mut st, 360.0, 680.0, None);
+    })?;
+
     for p in [
         &sb_dark,
         &sb_light,
@@ -256,9 +280,11 @@ fn run_linux_self_test(settings_mgr: SettingsManager, db: Arc<DatabaseService>) 
         &min_dark,
         &set_dark,
         &set_linux_tools,
+        &set_linux_tools_bottom,
         &menu_dark,
         &pin_dark,
         &hud_dark,
+        &actions_dark,
     ] {
         let len = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
         if len <= 2000 {

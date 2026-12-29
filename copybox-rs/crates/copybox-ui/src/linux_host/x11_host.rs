@@ -7,8 +7,10 @@ use copybox_core::settings::SettingsManager;
 use copybox_linux::hotkey_x11::X11HotkeyManager;
 use copybox_linux::keymap::{keysym_to_vk, x11_state_to_mods};
 use copybox_linux::single_instance::IpcCommand;
+use copybox_linux::util::eval_edge_dwell_hit;
 use copybox_linux::x11_window_info::{
-    get_foreground_window_info, intern_atom, query_monitors, query_pointer_pos,
+    get_foreground_window_info, intern_atom, is_foreground_window_fullscreen, query_monitors,
+    query_pointer_pos,
 };
 use copybox_platform::traits::GlobalHotkeyBackend;
 use copybox_platform::types::ScreenRect;
@@ -420,6 +422,11 @@ pub fn run_x11_host(
     let mut bgra_buf = Vec::new();
     let mut mapped = false;
     let mut last_present = Instant::now() - Duration::from_secs(1);
+    let mut edge_poll_at = Instant::now();
+    let mut edge_dwell_since: Option<Instant> = None;
+    let mut edge_armed = true;
+    let mut cached_monitors = monitors;
+    let mut last_mon_refresh = Instant::now();
 
     let show_now = |conn: &RustConnection,
                     driver: &mut LinuxAppDriver,
@@ -666,6 +673,80 @@ pub fn run_x11_host(
             );
         }
         subwins.tick(&conn, &driver.gfx, &mut driver.thumbs);
+
+        // X11 edge-dwell auto-reveal when Sidebar is hidden
+        if !mapped
+            && driver.state.settings_mgr.settings.is_sidebar_mode()
+            && driver.state.settings_mgr.settings.sidebar_edge_delay_ms > 0
+            && !driver.state.settings_mgr.settings.is_manual_dnd_mode
+            && edge_poll_at.elapsed() >= Duration::from_millis(45)
+        {
+            edge_poll_at = Instant::now();
+            if last_mon_refresh.elapsed() >= Duration::from_secs(2) {
+                cached_monitors = query_monitors(&conn, screen_num);
+                last_mon_refresh = Instant::now();
+            }
+            let mon_tuples: Vec<(i32, i32, i32, i32)> = cached_monitors
+                .iter()
+                .map(|m| {
+                    (
+                        m.monitor_rect.left,
+                        m.monitor_rect.top,
+                        m.monitor_rect.right,
+                        m.monitor_rect.bottom,
+                    )
+                })
+                .collect();
+            let primary_only = driver
+                .state
+                .settings_mgr
+                .settings
+                .monitor_strategy
+                .eq_ignore_ascii_case("PrimaryOnly");
+            let dock_edge = driver.state.settings_mgr.settings.dock_edge.clone();
+            if let Some(ptr) = query_pointer_pos(&conn, root) {
+                let hit = eval_edge_dwell_hit(ptr.x, ptr.y, &mon_tuples, &dock_edge, primary_only);
+                if hit {
+                    if edge_armed {
+                        let since = *edge_dwell_since.get_or_insert_with(Instant::now);
+                        let req_ms = driver
+                            .state
+                            .settings_mgr
+                            .settings
+                            .sidebar_edge_delay_ms
+                            .clamp(50, 2000) as u64;
+                        if since.elapsed() >= Duration::from_millis(req_ms) {
+                            let block_fs = driver
+                                .state
+                                .settings_mgr
+                                .settings
+                                .enable_fullscreen_dnd
+                                && is_foreground_window_fullscreen(&conn, root);
+                            if !block_fs {
+                                show_now(
+                                    &conn,
+                                    &mut driver,
+                                    &mut surface,
+                                    &mut bgra_buf,
+                                    &mut cur_rect,
+                                    &mut win_w,
+                                    &mut win_h,
+                                    &mut mapped,
+                                );
+                            }
+                            edge_armed = false;
+                            edge_dwell_since = None;
+                        }
+                    }
+                } else {
+                    edge_dwell_since = None;
+                    edge_armed = true;
+                }
+            }
+        } else if mapped {
+            edge_dwell_since = None;
+            edge_armed = false;
+        }
 
         std::thread::sleep(Duration::from_millis(if mapped { 8 } else { 30 }));
     }

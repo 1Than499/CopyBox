@@ -3,6 +3,7 @@ pub mod keymap;
 pub mod ocr;
 pub mod optional_tools;
 pub mod paste_wayland;
+pub mod quick_actions;
 pub mod sound;
 pub mod util;
 

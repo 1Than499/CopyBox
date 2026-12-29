@@ -40,17 +40,24 @@ use copybox_linux::file_dialog::{pick_directory, pick_open_file, pick_save_file,
 use copybox_linux::ocr::{extract_image_text, is_tesseract_available, OcrOutcome};
 use copybox_linux::paste_wayland::WaylandPasteBackend;
 use copybox_linux::paste_x11::X11PasteBackend;
+use copybox_linux::quick_actions::{
+    control_media, get_brightness, get_volume_and_mute, open_bluetooth_settings,
+    open_system_settings, open_wifi_settings, query_media_info, set_brightness,
+    set_master_volume, toggle_mic_mute, toggle_system_theme, toggle_volume_mute,
+    trigger_screenshot,
+};
 use copybox_linux::single_instance::IpcCommand;
 use copybox_linux::sound::{
     play_capture_cue, play_capture_cue_preview, play_copy_cue, play_paste_cue, play_pop_cue,
 };
 use copybox_linux::sys_ctrl::{
     check_latest_release, execute_custom_action, get_best_lan_ip, get_formatted_memory_usage,
-    open_url_or_path, resolve_app_icon_nonblocking, reveal_in_file_manager, set_start_with_linux,
-    trim_working_set,
+    is_system_light_theme, open_url_or_path, resolve_app_icon_nonblocking, reveal_in_file_manager,
+    set_start_with_linux, trim_working_set,
 };
 use copybox_linux::tray::{LinuxTray, TrayEvent};
 use copybox_platform::clipboard::{ClipboardCaptureResult, ClipboardGuard};
+use copybox_platform::media::{MediaAction, MediaInfo};
 use copybox_platform::traits::{ClipboardBackend, PasteBackend, TrayBackend};
 use copybox_platform::types::{MonitorBounds, NativeWindowHandle, ScreenPoint, ScreenRect};
 
@@ -133,6 +140,13 @@ enum OcrJobResult {
     },
 }
 
+struct QuickActionsSnapshot {
+    media: MediaInfo,
+    volume: i32,
+    vol_muted: bool,
+    brightness: Option<i32>,
+}
+
 pub struct LinuxAppDriver {
     pub state: AppState,
     pub gfx: GfxContext,
@@ -153,6 +167,8 @@ pub struct LinuxAppDriver {
     full_data_rx: Option<mpsc::Receiver<FullDataJobResult>>,
     ditto_rx: Option<mpsc::Receiver<Result<DittoImportReport, String>>>,
     ocr_rx: Option<mpsc::Receiver<OcrJobResult>>,
+    qa_rx: Option<mpsc::Receiver<QuickActionsSnapshot>>,
+    icon_refresh_at: Option<Instant>,
     lan_queue: Arc<Mutex<Vec<LanEvent>>>,
     active_slider: Option<UiAction>,
     active_scrollbar: Option<(ScrollbarTarget, f32, f32)>,
@@ -256,6 +272,8 @@ impl LinuxAppDriver {
             full_data_rx: None,
             ditto_rx: None,
             ocr_rx: None,
+            qa_rx: None,
+            icon_refresh_at: None,
             lan_queue: Arc::new(Mutex::new(Vec::new())),
             active_slider: None,
             active_scrollbar: None,
@@ -331,7 +349,9 @@ impl LinuxAppDriver {
             },
             dpi_scale: self.monitor_dpi_scale,
         };
-        let mon = if let Some(pt) = pointer {
+        let mon = if s.monitor_strategy.eq_ignore_ascii_case("PrimaryOnly") {
+            monitors.first().copied().unwrap_or(default_mon)
+        } else if let Some(pt) = pointer {
             monitors
                 .iter()
                 .find(|m| m.monitor_rect.contains(pt.x, pt.y))
@@ -395,15 +415,25 @@ impl LinuxAppDriver {
                 });
                 (pt.x, pt.y)
             };
-            let x = if px + w + 12 > wr.right {
-                px - w - 8
+            let anchor = s.cursor_anchor.to_ascii_lowercase();
+            let (x, y) = if anchor == "rightcenterofcursor" {
+                (px + 14, py - h / 2)
+            } else if anchor == "centeroncursor" {
+                (px - w / 2, py - h / 2)
+            } else if anchor == "customposition" && s.cursor_custom_pos().is_some() {
+                (px, py)
             } else {
-                px + 8
-            };
-            let y = if py + h + 12 > wr.bottom {
-                py - h - 8
-            } else {
-                py + 8
+                let lx = if px + w + 12 > wr.right {
+                    px - w - 8
+                } else {
+                    px + 8
+                };
+                let ly = if py + h + 12 > wr.bottom {
+                    py - h - 8
+                } else {
+                    py + 8
+                };
+                (lx, ly)
             };
             return clamp_pos(x, y, w, h);
         }
@@ -924,7 +954,34 @@ impl LinuxAppDriver {
             self.hide_hover_preview();
         }
 
-        // 12. Periodic RSS telemetry refresh (every 4s)
+        // 12. Async Quick Actions snapshot (media/volume/brightness)
+        let mut qa_done = false;
+        if let Some(ref rx) = self.qa_rx {
+            if let Ok(snap) = rx.try_recv() {
+                qa_done = true;
+                self.state.media = snap.media;
+                self.state.volume = snap.volume;
+                self.state.vol_muted = snap.vol_muted;
+                if let Some(b) = snap.brightness {
+                    self.state.brightness = b;
+                }
+                self.dirty = true;
+            }
+        }
+        if qa_done {
+            self.qa_rx = None;
+        }
+
+        // 13. Delayed refresh after background `.desktop` app icon scan finishes
+        if let Some(at) = self.icon_refresh_at {
+            if Instant::now() >= at {
+                self.icon_refresh_at = None;
+                self.state.clear_local_app_icon_cache();
+                self.dirty = true;
+            }
+        }
+
+        // 14. Periodic RSS telemetry refresh (every 4s)
         if self.last_mem_refresh.elapsed() >= Duration::from_secs(4) {
             self.last_mem_refresh = Instant::now();
             let mem = get_formatted_memory_usage();
@@ -948,9 +1005,11 @@ impl LinuxAppDriver {
         let res = backend.capture_current(&self.state.settings_mgr.settings, &images_dir);
         match res {
             ClipboardCaptureResult::Captured(mut item) => {
-                // Warm desktop app icon cache asynchronously
+                // Warm desktop app icon cache asynchronously and schedule quick UI refresh
                 if !item.source_process.is_empty() {
-                    let _ = resolve_app_icon_nonblocking(&storage_dir, &item.source_process);
+                    if resolve_app_icon_nonblocking(&storage_dir, &item.source_process).is_none() {
+                        self.icon_refresh_at = Some(Instant::now() + Duration::from_millis(450));
+                    }
                 }
 
                 // Evaluate full auto-rules engine (URL clean, PDF merge, custom regex/tag/pin)
@@ -1135,6 +1194,22 @@ impl LinuxAppDriver {
                 dir.reconfigure_geometry = true;
                 self.dirty = true;
             }
+            UiAction::SliderSidebarEdgeDelay => {
+                let ms = (ratio * 1500.0).round() as i32;
+                self.state.settings_mgr.settings.sidebar_edge_delay_ms = ms.clamp(0, 1500);
+                self.dirty = true;
+            }
+            UiAction::SliderVolume => {
+                let pct = (ratio * 100.0).round() as i32;
+                self.state.volume = pct.clamp(0, 100);
+                self.state.vol_muted = self.state.volume == 0;
+                self.dirty = true;
+            }
+            UiAction::SliderBrightness => {
+                let pct = (ratio * 100.0).round() as i32;
+                self.state.brightness = pct.clamp(5, 100);
+                self.dirty = true;
+            }
             _ => {}
         }
         dir
@@ -1315,7 +1390,12 @@ impl LinuxAppDriver {
         let action = zone.action.clone();
         if matches!(
             action,
-            UiAction::SliderOpacity | UiAction::SliderFontSize | UiAction::SliderSidebarHeight
+            UiAction::SliderOpacity
+                | UiAction::SliderFontSize
+                | UiAction::SliderSidebarHeight
+                | UiAction::SliderSidebarEdgeDelay
+                | UiAction::SliderVolume
+                | UiAction::SliderBrightness
         ) {
             let d = self.apply_slider_at(&action, dip_x);
             self.active_slider = Some(action);
@@ -1327,12 +1407,64 @@ impl LinuxAppDriver {
     }
 
     pub fn on_mouse_up(&mut self, _dip_x: f32, _dip_y: f32, _button: u8) -> HostDirective {
-        if self.active_slider.take().is_some() {
-            self.save_settings();
+        if let Some(slider) = self.active_slider.take() {
+            match slider {
+                UiAction::SliderVolume => {
+                    let _ = set_master_volume(self.state.volume as f32 / 100.0);
+                }
+                UiAction::SliderBrightness => {
+                    if !set_brightness(self.state.brightness as f32 / 100.0) {
+                        let lang = self.state.lang().to_string();
+                        self.state.set_toast(tr(&lang, "ToastNeedBrightnessTool"));
+                    }
+                }
+                _ => {
+                    self.save_settings();
+                }
+            }
             self.dirty = true;
         }
         if self.active_scrollbar.take().is_some() {
             self.dirty = true;
+        }
+        HostDirective::default()
+    }
+
+    pub fn is_text_input_focused(&self) -> bool {
+        self.template_modal.is_some() || self.state.focused != FocusedField::None
+    }
+
+    /// Commits a UTF-8 text string from Wayland `zwp_text_input_v3` IME or XIM directly
+    /// into the currently focused field (supports CJK words and multi-character commits).
+    pub fn on_commit_text(&mut self, text: &str) -> HostDirective {
+        if text.is_empty() {
+            return HostDirective::default();
+        }
+        if let Some(ref mut modal) = self.template_modal {
+            if let Some(tf) = modal.fields.get_mut(modal.focused_idx) {
+                tf.insert_str(text);
+                self.dirty = true;
+            }
+            return HostDirective::default();
+        }
+        if self.state.focused == FocusedField::EditCardBody
+            && matches!(
+                self.state.overlay,
+                ActiveOverlay::EditCard | ActiveOverlay::EditSnippet
+            )
+        {
+            self.state.edit_body_input.insert_str(text);
+            self.dirty = true;
+            return HostDirective::default();
+        }
+        if self.state.focused != FocusedField::None {
+            let focused_kind = self.state.focused;
+            let single = text.replace(['\r', '\n'], " ");
+            if let Some(tf) = self.state.active_text_field_mut() {
+                tf.insert_str(&single);
+                self.on_text_field_changed(focused_kind);
+                self.dirty = true;
+            }
         }
         HostDirective::default()
     }
@@ -2383,6 +2515,24 @@ impl LinuxAppDriver {
         }
     }
 
+    fn spawn_quick_actions_refresh(&mut self) {
+        let (tx, rx) = mpsc::channel();
+        self.qa_rx = Some(rx);
+        let _ = std::thread::Builder::new()
+            .name("copybox-qa-refresh".to_string())
+            .spawn(move || {
+                let media = query_media_info();
+                let (vol_f, vol_muted) = get_volume_and_mute();
+                let brightness = get_brightness().map(|b| (b * 100.0).round() as i32);
+                let _ = tx.send(QuickActionsSnapshot {
+                    media,
+                    volume: (vol_f * 100.0).round().clamp(0.0, 100.0) as i32,
+                    vol_muted,
+                    brightness,
+                });
+            });
+    }
+
     pub fn dispatch_action(&mut self, action: UiAction) -> HostDirective {
         let pure = try_dispatch_pure_action(&mut self.state, &action);
         if pure.handled {
@@ -2420,7 +2570,116 @@ impl LinuxAppDriver {
                 self.state.sidebar_view = tab;
                 if tab == SidebarView::Snippets && !self.state.snippets_loaded {
                     self.state.refresh_snippets();
+                } else if tab == SidebarView::Actions {
+                    self.spawn_quick_actions_refresh();
                 }
+            }
+            UiAction::ToggleShowActionsModule => {
+                let next = !self.state.settings_mgr.settings.enable_legacy_system_actions;
+                self.state.settings_mgr.settings.enable_legacy_system_actions = next;
+                self.state.settings_mgr.settings.show_actions_module = next;
+                self.save_settings();
+                if next {
+                    self.spawn_quick_actions_refresh();
+                } else if self.state.sidebar_view == SidebarView::Actions {
+                    self.state.sidebar_view = SidebarView::Clipboard;
+                }
+            }
+            UiAction::MediaPrev => {
+                if !control_media(MediaAction::Previous) {
+                    self.state.set_toast(tr(&lang, "ToastNeedMediaTool"));
+                } else {
+                    self.spawn_quick_actions_refresh();
+                }
+            }
+            UiAction::MediaPlayPause => {
+                if !control_media(MediaAction::TogglePlayPause) {
+                    self.state.set_toast(tr(&lang, "ToastNeedMediaTool"));
+                } else {
+                    self.state.media.is_playing = !self.state.media.is_playing;
+                    self.spawn_quick_actions_refresh();
+                }
+            }
+            UiAction::MediaNext => {
+                if !control_media(MediaAction::Next) {
+                    self.state.set_toast(tr(&lang, "ToastNeedMediaTool"));
+                } else {
+                    self.spawn_quick_actions_refresh();
+                }
+            }
+            UiAction::ToggleVolumeMute => {
+                if let Some(muted) = toggle_volume_mute() {
+                    self.state.vol_muted = muted;
+                }
+            }
+            UiAction::SysToggleMicMute => {
+                if let Some(muted) = toggle_mic_mute() {
+                    self.state.set_toast(if muted {
+                        "麦克风已静音"
+                    } else {
+                        "麦克风已取消静音"
+                    });
+                }
+            }
+            UiAction::SysOpenWifi => {
+                if !open_wifi_settings() {
+                    self.state.set_toast("未找到 Wi-Fi 设置面板");
+                }
+            }
+            UiAction::SysOpenBluetooth => {
+                if !open_bluetooth_settings() {
+                    self.state.set_toast("未找到蓝牙设置面板");
+                }
+            }
+            UiAction::SysOpenSettings => {
+                if !open_system_settings() {
+                    self.state.set_toast("未找到系统设置面板");
+                }
+            }
+            UiAction::SysToggleWinTheme => {
+                if let Some(is_dark) = toggle_system_theme() {
+                    self.state.system_is_light_theme = !is_dark;
+                    self.state.set_toast(if is_dark {
+                        "已切换系统深色主题"
+                    } else {
+                        "已切换系统浅色主题"
+                    });
+                } else {
+                    let _ = is_system_light_theme();
+                    self.state.set_toast("当前桌面不支持自动切换系统主题");
+                }
+            }
+            UiAction::SysOpenSnip => {
+                if !trigger_screenshot() {
+                    self.state.set_toast(tr(&lang, "ToastNeedScreenshotTool"));
+                } else if !self.state.is_pinned {
+                    dir.hide = true;
+                }
+            }
+            UiAction::SetSidebarEdgeDelay(ms) => {
+                self.state.settings_mgr.settings.sidebar_edge_delay_ms = ms.clamp(0, 1500);
+                self.save_settings();
+            }
+            UiAction::SetMonitorStrategy(strat) => {
+                self.state.settings_mgr.settings.monitor_strategy = strat.to_string();
+                self.save_settings();
+                dir.reconfigure_geometry = true;
+            }
+            UiAction::SetCursorAnchor(anchor) => {
+                self.state.settings_mgr.settings.cursor_anchor = anchor.to_string();
+                self.save_settings();
+                dir.reconfigure_geometry = true;
+            }
+            UiAction::StartPickCursorCustomPos => {
+                self.state.picking_cursor_custom_pos = true;
+                self.state.settings_mgr.settings.cursor_anchor = "CustomPosition".to_string();
+            }
+            UiAction::SaveCurrentAsCursorCustomPos | UiAction::ConfirmPickCursorCustomPos => {
+                self.state.picking_cursor_custom_pos = false;
+                self.save_settings();
+            }
+            UiAction::CancelPickCursorCustomPos => {
+                self.state.picking_cursor_custom_pos = false;
             }
             UiAction::OpenSettings => {
                 if self.uses_wide_layout() {

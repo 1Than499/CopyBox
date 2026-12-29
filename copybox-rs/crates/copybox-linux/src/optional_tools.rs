@@ -275,6 +275,80 @@ mod linux_probe {
             install_cmd_fedora: "sudo dnf install xdg-utils",
         });
 
+        // 7. Quick Actions: Media control (playerctl)
+        let media = first_available_bin(&["playerctl"]);
+        tools.push(OptionalToolInfo {
+            id: "media_control",
+            title_zh: "快捷面板 · 媒体控制",
+            title_en: "Quick Actions · Media Control",
+            purpose_zh: "读取 MPRIS 当前曲目并控制播放 / 暂停 / 切歌",
+            purpose_en: "Displays MPRIS track info and controls play/pause/next/prev",
+            installed: media.is_some(),
+            partial_note_zh: String::new(),
+            partial_note_en: String::new(),
+            detected_bin: media.map(|(n, _)| n.to_string()).unwrap_or_default(),
+            install_cmd_debian: "sudo apt install playerctl",
+            install_cmd_arch: "sudo pacman -S playerctl",
+            install_cmd_fedora: "sudo dnf install playerctl",
+        });
+
+        // 8. Quick Actions: Volume control (wpctl / pactl / amixer)
+        let vol = first_available_bin(&["wpctl", "pactl", "amixer"]);
+        tools.push(OptionalToolInfo {
+            id: "volume_control",
+            title_zh: "快捷面板 · 音量与麦克风",
+            title_en: "Quick Actions · Volume & Mic",
+            purpose_zh: "调整系统主音量、扬声器静音与麦克风静音",
+            purpose_en: "Controls master volume, output mute, and microphone mute",
+            installed: vol.is_some(),
+            partial_note_zh: String::new(),
+            partial_note_en: String::new(),
+            detected_bin: vol.map(|(n, _)| n.to_string()).unwrap_or_default(),
+            install_cmd_debian: "sudo apt install wireplumber pulseaudio-utils",
+            install_cmd_arch: "sudo pacman -S wireplumber",
+            install_cmd_fedora: "sudo dnf install wireplumber",
+        });
+
+        // 9. Quick Actions: Brightness control (brightnessctl)
+        let bri = first_available_bin(&["brightnessctl"]);
+        tools.push(OptionalToolInfo {
+            id: "brightness_control",
+            title_zh: "快捷面板 · 屏幕亮度调节",
+            title_en: "Quick Actions · Brightness",
+            purpose_zh: "通过滑块调节笔记本或外接背光亮度",
+            purpose_en: "Adjusts display backlight brightness from Quick Actions",
+            installed: bri.is_some(),
+            partial_note_zh: String::new(),
+            partial_note_en: String::new(),
+            detected_bin: bri.map(|(n, _)| n.to_string()).unwrap_or_default(),
+            install_cmd_debian: "sudo apt install brightnessctl",
+            install_cmd_arch: "sudo pacman -S brightnessctl",
+            install_cmd_fedora: "sudo dnf install brightnessctl",
+        });
+
+        // 10. Quick Actions: Screenshot tool
+        let shot = first_available_bin(&[
+            "flameshot",
+            "spectacle",
+            "gnome-screenshot",
+            "xfce4-screenshooter",
+            "grim",
+        ]);
+        tools.push(OptionalToolInfo {
+            id: "screenshot_tool",
+            title_zh: "快捷面板 · 一键区域截屏",
+            title_en: "Quick Actions · Screenshot",
+            purpose_zh: "从快捷操作面板发起区域截图并写入剪贴板",
+            purpose_en: "Launches region screenshot tool from Quick Actions",
+            installed: shot.is_some(),
+            partial_note_zh: String::new(),
+            partial_note_en: String::new(),
+            detected_bin: shot.map(|(n, _)| n.to_string()).unwrap_or_default(),
+            install_cmd_debian: "sudo apt install gnome-screenshot",
+            install_cmd_arch: "sudo pacman -S grim slurp",
+            install_cmd_fedora: "sudo dnf install gnome-screenshot",
+        });
+
         LinuxEnvDiagnostics {
             distro_family,
             distro_name,
