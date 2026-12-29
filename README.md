@@ -1,45 +1,49 @@
 <div align="center">
 
-# CopyBox 📦 v5.2.2
+# CopyBox 📦 v5.2.3
 
 **纯 Rust 原生打造的 Windows 10 / 11 (x64 & 32 位 x86) 极简剪贴板管理器、常用短语工作台与桌面效率抽屉 — 剪贴板数据 100% 本地离线，零依赖单文件。**  
 *A blazingly fast, zero-dependency, offline-first clipboard manager, reusable snippets workbench & productivity drawer for Windows 10/11 (x64 & 32-bit x86) — built in pure Rust + Win32 / Direct2D 1.1 / DirectWrite.*
 
 [![Rust](https://img.shields.io/badge/Rust-Native%20Win32%20%2F%20Direct2D-DEA584?logo=rust&logoColor=white)](https://www.rust-lang.org/)
-[![Single File](https://img.shields.io/badge/Single--File-4.6%20MB%20%7C%20~0.04%20MB%20Idle-10B981)](#)
+[![Single File](https://img.shields.io/badge/Single--File-4.7%20MB%20%7C%20~0.04%20MB%20Idle-10B981)](#)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011%20(x64%20%2F%20x86)-0078D4?logo=windows&logoColor=white)](https://microsoft.com/windows)
-[![Release](https://img.shields.io/badge/Release-v5.2.2-success?logo=github&logoColor=white)](https://github.com/1Than499/CopyBox/releases)
+[![Linux](https://img.shields.io/badge/Linux-X11%20%7C%20Wayland%20(feat%2Flinux--support)-FCC624?logo=linux&logoColor=black)](#-linux-支持x11--wayland)
+[![Release](https://img.shields.io/badge/Release-v5.2.3-success?logo=github&logoColor=white)](https://github.com/1Than499/CopyBox/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Offline First](https://img.shields.io/badge/Privacy-100%25%20Local%20Data-success.svg)](#)
 
-[ **✨ v5.2.2 更新亮点** ](#-v522-更新亮点-whats-new-in-v522) | [ **🇨🇳 简体中文** ](#-简体中文) | [ **🇺🇸 English** ](#-english)
+[ **✨ v5.2.3 更新亮点** ](#-v523-更新亮点-whats-new-in-v523) | [ **🐧 Linux 适配** ](#-linux-支持x11--wayland) | [ **🇨🇳 简体中文** ](#-简体中文) | [ **🇺🇸 English** ](#-english)
 
 </div>
 
 ---
 
-## ✨ v5.2.2 更新亮点 (What's New in v5.2.2)
+## ✨ v5.2.3 更新亮点 (What's New in v5.2.3)
 
-**CopyBox v5.2.2** 聚焦跨架构普及、单手鼠标快唤、屏幕顶部停靠交互、零依赖版本更新摘要、复制听觉反馈、高频系统焦点打磨与全仓深度稳定性性能优化，全仓 **169 项**自动化测试在 x64 与 32 位 x86 双架构全部通过：
+**CopyBox v5.2.3** 聚焦隐私保护、长列表单手浏览效率、任务栏极简化、呼出首击稳定性与高频渲染性能优化，全仓 **180 项**自动化测试在 Windows **x64** 与 **32 位 x86** 双架构 100% 通过；同时正式公开纯 Rust **Linux 原生适配（X11 & Wayland）** 分支与 CI 构建流水线：
 
-1. **🖱️ 新增单手「鼠标快唤」（长按中键 / 双击中键 / 长按侧键 1 & 2）**：
-   - 支持 **长按鼠标中键**、**双击鼠标中键**、**长按鼠标侧键 1（后退）** 与 **长按鼠标侧键 2（前进）** 一键呼出 / 隐藏 CopyBox，并提供 **快 250ms / 适中 350ms / 稳 500ms** 三档长按时长（搭配「跟随鼠标模式」原地即弹即贴）；
-   - 原地静止长按才触发、超过 8px 位移立刻判定拖拽放行（不打扰 Figma / CAD / 3D 软件中键平移画布），短按自动精准回放（浏览器开/关标签页与侧键前进后退照常可用）；全屏游戏自动 1ms 瞬时透传，未开启时零常驻鼠标钩子，开启后 `WM_MOUSEMOVE` 零锁纳秒级跳过，丝毫不拖慢高回报率鼠标。
-2. **🔔 软件更新检测与下个版本更新摘要（零依赖原生 `WinHTTP`）**：
-   - 基于 Windows 原生 `WinHTTP` 静默查询 GitHub Releases（启动 4.5 秒后延迟检查、自动遵循系统代理、0 外部网络库依赖，剪贴板数据依然 100% 本地存储，且可在设置页随时关闭）；
-   - 发现新版本时在 **侧边栏（左/右/顶）、居中、跟随鼠标与极简全部视图** 温和展示提醒横幅，点击 **「查看更新摘要」** 可在可滚动弹窗中清晰浏览下个版本的更新要点与对应架构便携包，支持 **前往下载 / 跳过此版 / 稍后提醒**；设置页「关于与更新」同步提供自动检测开关与手动 **「检查更新」** 按钮。
-3. **🖥️ 全新适配 Windows 10 / 11 32 位系统（x86 原生构建）**：
-   - 完整修复 32 位指针宽度、内存计数 ABI 与 Win32 消息参数差异，显式嵌入 `RT_MANIFEST`（防 UAC VirtualStore、启用长路径感知）并启用大地址感知 **`PE32 (LAA=True)`**，新增零外部 DLL 依赖的 32 位绿色便携版（`CopyBox-v5.2.2-Windows-x86-Portable.zip`），32 位老机型同样毫秒级启动。
-4. **⬆️ 侧边栏新增「顶部屏幕停靠」+ 横屏多列自适应布局**：
-   - 侧边栏停靠方向升级为 **左侧 / 右侧 / 顶部** 三向可选；切换为顶部停靠后自动启用横屏 1~5 列自适应卡片网格、极简 2~4 列网格、顶直底圆透明圆角、屏幕顶边悬停唤出防误触及下边缘自由拖拽调高。
-5. **🎵 新增「成功复制提示音」独立开关**：
-   - 成功捕获新剪贴板条目时触发柔和清脆的原生双音合成提示音（与粘贴音效独立控制、内置 220ms 防抖与零外部音频文件依赖），操作反馈更直观。
-6. **📌 托盘图标三态自定义（#38）+ 常用短语触发前缀配置与编辑免误触（#37）**：
-   - 托盘图标升级为 **「始终显示 / 窗口可见时隐藏 / 始终隐藏」** 三态（含防锁死兜底）；
-   - 设置与常用板块直达配置快输触发前缀（默认 `;;`），编辑常用短语弹窗期间切换外部窗口不再截断快捷输入。
-7. **🛡️ Win10 资源管理器搜索框 / 路径栏焦点保护与全仓深度稳健性/性能优化**：
-   - 修复光标停留在 Win10 文件管理器搜索框（`SearchEditBoxWrapperClass`）或路径栏（`Address Band Root`）时按 `Alt+V` 点选卡片丢失焦点的异常，加固 `Alt` 菜单掩码与 `VV` 退格清除；
-   - 同步落地多列极简网格与更新摘要 DirectWrite 测高缓存、零堆分配设置搜索与文本高亮、常驻单线程音频播放、SQLite 分类索引短路，以及鼠标快唤快速松手防粘滞、UIPI 提权窗口透传、更新 URL 严格校验与全量备份快照原子导出等深度加固。
+1. **🔒 常用片段支持敏感信息遮罩（#42）**：
+   - 常用片段列表、剪贴板 ↔ 常用跨板块联动搜索条与贴屏窗口全面支持 **自动敏感识别** 与 **手动「敏感遮罩」开关**（新建/编辑弹窗可一键勾选，右键菜单与快捷键同步支持）；
+   - 开启遮罩后默认隐藏明文（无标题片段同步脱敏），悬停点眼睛图标或按快捷键可临时切换明暗文，粘贴与 `;;alias` 短语展开仍输出原始明文；窗口隐藏或居中模式最小化时自动清空临时明文展开状态，严防隐私残留；
+   - 旧版 SQLite 数据库与旧版全量 ZIP 备份均自动平滑迁移兼容。
+2. **🖱️ 新增浏览器式鼠标中键自动滚动 & 与中键唤出零冲突隔离（#41）**：
+   - **按住拖动**：在窗口内按住中键拖出 10 DIP 死区即可按距离平滑变速滚动（松手即停，拖出窗口边界不中断、不误触发侧边栏自动收起）；
+   - **原地短按锁定**：原地轻点中键进入持续浏览模式，轻移鼠标即可快速翻找长列表；再次点击任意键、滚轮或按 `Esc` 立即退出（窗口内退出点击自动吞掉，不误粘卡片、不误弹右键菜单）；
+   - 绘制主题自适应 Direct2D 双向箭头锚点圆标，覆盖剪贴板、常用片段、设置、快捷键、编辑/管理/更新弹窗以及横向滚动的分类栏/标签栏；
+   - 与单手「鼠标快唤」（长按/双击中键）按 **窗口内 / 窗口外** 分层隔离：窗口外照常唤出/收起，窗口内零延迟放行滚动，绝不误关窗或出现死区跳动。
+3. **🪟 居中模式支持设置是否在任务栏显示图标**：
+   - 设置 → 通用新增「居中模式在任务栏显示图标」独立开关，实时切换 `WS_EX_TOOLWINDOW` 样式与顶栏最小化按钮，关闭后完全不占任务栏空间。
+4. **🎯 呼出后首次左键点击稳定性与高分屏防误触修复**：
+   - 修复极简模式展开空搜索栏（尤其是开启「打开时自动聚焦搜索框」）时，左键按下瞬间提前折叠搜索区导致列表跳移约 1 项并取消粘贴的问题；
+   - 呼出动画播放途中点击时自动按定格后的最新窗口矩形重算坐标，消除按下与抬起坐标系撕裂；
+   - 卡片与常用片段拖拽阈值升级为随显示器 DPI 缩放的 **8 DIP**，消除高分屏点击微抖动误入拖拽模式；
+   - 弹窗防穿透标记升级为 350ms 有效期并严格配对 `WM_LBUTTONDOWN`，杜绝跨呼出残留吞掉首击。
+5. **⚡ 大文本保护与高频渲染性能优化**：
+   - `mask_entire_text` 升级为 O(1) 惰性扫描、`mask_snippet_preview` 限制为 8 KiB UTF-8 安全前缀扫描，杜绝超大文本常用片段触发全量正则卡顿；
+   - 新增常用片段敏感检测与字数 O(1) 帧缓存；中键自动滚动保持 125Hz 高精度按键与位移追踪并将全窗口 ULW 绘制节流至 ~60Hz，大幅降低 2K/4K 大窗滚动 CPU 占用；跨 UAC 丢失中键抬起自动防卡死。
+6. **🐧 Linux 原生适配分支上线（X11 & Wayland · `feat/linux-support`）**：
+   - 在 [`feat/linux-support`](https://github.com/1Than499/CopyBox/tree/feat/linux-support) 分支公开纯 Rust 六包架构 Linux 适配实现（`tiny-skia` + `cosmic-text` + `x11rb` + `wayland-client` + `ksni`，零外部桌面 `.so` 依赖，`glibc >= 2.31`），含 `.tar.gz` / `.deb` / `AppImage` / Arch `PKGBUILD` 打包脚本与 GitHub Actions `Linux CI` 自动构建流水线。详见下方 [Linux 版与 Windows 版功能对比](#-linux-支持x11--wayland)。
 
 ---
 
@@ -75,11 +79,11 @@
 ### 📥 绿色便携免安装版下载 (零依赖，双击即用)
 无需安装 `.NET Runtime`、WebView2 或任何第三方运行库，单文件双击即用，数据默认随程序目录便携存储：
 
-[![Download Portable x64 Zip](https://img.shields.io/badge/下载%2064位便携包-CopyBox--v5.2.2--x64--Portable.zip-0078D4?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/1Than499/CopyBox/releases/download/v5.2.2/CopyBox-v5.2.2-Windows-x64-Portable.zip)  
-[![Download Portable x86 Zip](https://img.shields.io/badge/下载%2032位便携包-CopyBox--v5.2.2--x86--Portable.zip-6366F1?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/1Than499/CopyBox/releases/download/v5.2.2/CopyBox-v5.2.2-Windows-x86-Portable.zip)  
-[![Direct EXE](https://img.shields.io/badge/直接下载%2064位单文件-CopyBox.exe%20(v5.2.2%20%C2%B7%204.6MB)-10B981?style=for-the-badge&logo=rust&logoColor=white)](https://github.com/1Than499/CopyBox/releases/download/v5.2.2/CopyBox.exe)
+[![Download Portable x64 Zip](https://img.shields.io/badge/下载%2064位便携包-CopyBox--v5.2.3--x64--Portable.zip-0078D4?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/1Than499/CopyBox/releases/download/v5.2.3/CopyBox-v5.2.3-Windows-x64-Portable.zip)  
+[![Download Portable x86 Zip](https://img.shields.io/badge/下载%2032位便携包-CopyBox--v5.2.3--x86--Portable.zip-6366F1?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/1Than499/CopyBox/releases/download/v5.2.3/CopyBox-v5.2.3-Windows-x86-Portable.zip)  
+[![Direct EXE](https://img.shields.io/badge/直接下载%2064位单文件-CopyBox.exe%20(v5.2.3%20%C2%B7%204.7MB)-10B981?style=for-the-badge&logo=rust&logoColor=white)](https://github.com/1Than499/CopyBox/releases/download/v5.2.3/CopyBox.exe)
 
-*(所有历史版本可在 [📦 GitHub Releases](https://github.com/1Than499/CopyBox/releases) 查阅与下载)*
+*(所有历史版本可在 [📦 GitHub Releases](https://github.com/1Than499/CopyBox/releases) 查阅与下载；Linux 适配体验见 [`feat/linux-support`](https://github.com/1Than499/CopyBox/tree/feat/linux-support) 分支与 GitHub Actions `Linux CI` 制品)*
 
 </div>
 
@@ -87,11 +91,11 @@
 
 # 🇨🇳 简体中文
 
-## 🌟 为什么选择 CopyBox v5.2.2？
+## 🌟 为什么选择 CopyBox v5.2.3？
 
-市面上许多剪贴板工具要么基于 Electron 动辄占用数百 MB 内存，要么强制绑定云账号同步导致 API Key、密码与工作文档面临外泄风险。**CopyBox v5.2.2** 坚持纯 Rust 原生开发，将极致性能、本地隐私守护与高频效率融于一体：
+市面上许多剪贴板工具要么基于 Electron 动辄占用数百 MB 内存，要么强制绑定云账号同步导致 API Key、密码与工作文档面临外泄风险。**CopyBox v5.2.3** 坚持纯 Rust 原生开发，将极致性能、本地隐私守护与高频效率融于一体：
 
-- **极致轻量与零依赖**：单文件仅 **`4.6 MB`**，静默后台工作集仅 **`~0.04 MB`**（两段休眠自动回收渲染面与缓存），不依赖 WebView2 / .NET / VC++ 运行库，冷启动约 10–15 毫秒级响应。
+- **极致轻量与零依赖**：单文件仅 **`4.7 MB`**，静默后台工作集仅 **`~0.04 MB`**（两段休眠自动回收渲染面与缓存），不依赖 WebView2 / .NET / VC++ 运行库，冷启动约 10–15 毫秒级响应。
 - **100% 纯本地离线**：零外网请求、零埋点遥测；内置敏感信息自动识别遮罩（API Key / 密码 / 私钥 / 身份证 / 银行卡 / 手机号）、阅后即焚倒计时与 AES-256-GCM 加密本地备份。
 - **三形态自由切换**：**侧边栏贴边抽屉**（支持左右贴边、贴边悬停延迟防误触、长度与对齐自定义）、**经典居中宽屏**（1/2/3 列自适应网格）、**跟随鼠标 / 光标浮窗**（精简/宽屏双样式，不抢占 Excel 筛选框与资源管理器重命名焦点）。
 - **无缝跨工具迁移**：内置 `Ditto.db` 离线只读导入器，几秒即可将 Ditto 历史剪贴板、图片、置顶与分组完整迁入 CopyBox。
@@ -147,10 +151,38 @@ cargo build -p copybox-app --release
 
 编译产物位于 `copybox-rs/target/release/CopyBox.exe`（发布副本同步位于 `publish/CopyBox.exe`）。
 
+### 🐧 Linux 支持（X11 & Wayland）
+
+CopyBox Linux 适配已在 [`feat/linux-support`](https://github.com/1Than499/CopyBox/tree/feat/linux-support) 分支完成 Stage 0 ~ Stage 7（纯 Rust 六包架构：新增 `copybox-platform` 与 `copybox-linux`，基于 `tiny-skia` + `cosmic-text` + `x11rb` + `wayland-client` + `wlr-layer-shell` + `wlr-data-control` + `ksni`，零外部桌面 `.so` 依赖，`glibc >= 2.31`）。
+
+#### 📊 Linux 版与 Windows 版功能对比
+
+| 功能域 | Windows 版（`v5.2.3` · x64 / x86） | Linux · X11（`feat/linux-support`） | Linux · Wayland（`feat/linux-support`） |
+| :--- | :--- | :--- | :--- |
+| **渲染与零依赖基线** | 原生 Win32 + Direct2D / DirectWrite，单文件零依赖 | 纯 Rust `tiny-skia` + `cosmic-text` + `x11rb`，零外部桌面 `.so`（`glibc >= 2.31`） | 纯 Rust `tiny-skia` + `cosmic-text` + `wayland-client`，零外部桌面 `.so`（`glibc >= 2.31`） |
+| **核心能力引擎（`copybox-core`）** | 拼音/结构化秒搜、常用短语与宏、顺序粘贴队列、自动规则、阅后即焚、AES-256-GCM 备份、Ditto 导入、局域网快传、7 大主题 | ✅ **100% 共享同一核心引擎**，功能一致 | ✅ **100% 共享同一核心引擎**，功能一致 |
+| **后台剪贴板监听** | ✅ 原生 `WM_CLIPBOARDUPDATE`（文本/富文本/透明PNG/文件/色值） | ✅ 原生 `XFixes` 后台监听完整支持 | 🟡 KDE / Hyprland / Sway / Niri 等 `wlroots` 合成器通过 `wlr-data-control` 完整支持；GNOME 无该协议时受限 |
+| **窗口形态与贴边停靠** | ✅ 侧边栏（左/右/顶三向 + 贴边悬停唤出）、居中宽屏、跟随鼠标/光标、极简模式 | ✅ 侧边栏（左/右/顶 + 贴边悬停）、居中宽屏、跟随鼠标、极简模式、滑入动画与 HiDPI | 🟡 `wlroots` 合成器通过 `wlr-layer-shell` 支持贴边停靠与悬浮 HUD；GNOME 自动降级居中模式（Wayland 协议限制任意定位鼠标浮窗） |
+| **独立子窗口** | ✅ 钉在屏幕、悬停预览、队列悬浮 HUD、主题右键菜单 | ✅ 独立 X11 子窗口与自绘主题菜单完整支持 | ✅ 独立 Wayland 子窗口（`wlr-layer-shell` 支持悬浮 HUD）与自绘主题菜单 |
+| **全局快捷键与快唤 / 短语快输** | ✅ `Alt+V` / 免注册表 `Win+V` / 双击 `VV` / 鼠标快唤 / 全局 `;;` 展开 | ✅ `Alt+V` / `Super+V` 接管；经 **XInput2** 完整支持双击 `VV`、鼠标快唤与全局短语展开 | 🟡 推荐桌面绑定 `copybox --toggle`；用户加入 `input` 组启用 `evdev` 后可支持双击 `VV`、鼠标快唤与全局短语展开 |
+| **点击后自动粘贴至目标窗口** | ✅ 原生无焦点直贴（含 Excel / Win10 文件管理器保护） | ✅ 原生 XTest 自动粘贴回目标窗口 | 🟡 安装可选工具 `wtype` 或 `ydotool` 后支持自动粘贴；未安装时自动降级为写入剪贴板 |
+| **拖放与内部排序** | ✅ COM OLE 跨应用拖放 + 卡片拖拽排序 | ✅ 原生 XDND 跨应用拖入/拖出 + 卡片拖拽排序 | ✅ Wayland 拖放协议 + 卡片拖拽排序 |
+| **离线图片 OCR 识图** | ✅ 内置 `Windows.Media.Ocr`（开箱即用） | 🟡 调用系统可选 `tesseract`（零链接 C 库，设置内附发行版安装指引） | 🟡 同左（安装 `tesseract` + `chi_sim`/`eng` 即自动启用） |
+| **输入法（IME）与背景模糊** | ✅ 原生 IMM32 跟随 + Win11 Mica / Acrylic | ✅ X11 输入 + KDE/KWin 等背景模糊属性 | ✅ `zwp_text_input_v3` 输入法 + 合成器背景模糊 |
+| **托盘、快捷控制与自启** | ✅ Win32 托盘三态 + WASAPI 音量/亮度/媒体 + 任务计划自启 | ✅ `ksni` 托盘 + 快捷控制面板 + XDG Autostart | ✅ `ksni` 托盘 + 快捷控制面板 + XDG Autostart |
+| **v5.2.3 新特性（#42 / #41 / 首击加固）** | ✅ 已完整落地并通过 x64 & x86 180 项测试 | ⏳ 当前处于 `main` v5.2.3，后续合入 `feat/linux-support` | ⏳ 同左 |
+
+```bash
+git clone -b feat/linux-support https://github.com/1Than499/CopyBox.git
+cd CopyBox/copybox-rs
+./scripts/build-linux.sh
+# 产出 .tar.gz / .deb / .AppImage 至 copybox-rs/target/linux-dist/（Arch 可用 packaging/linux/PKGBUILD）
+```
+
 ### 📁 便携数据目录结构
 ```text
 CopyBox/
-├── CopyBox.exe           # 主程序（单文件 4.5 MB，零外部依赖）
+├── CopyBox.exe           # 主程序（单文件 4.7 MB，零外部依赖）
 ├── settings.json         # 用户偏好、自动化规则与快捷键配置
 ├── clipboard.db          # SQLite 数据库（剪贴板历史、标签、常用短语，WAL 模式）
 ├── images/               # 图片缓存目录（<64位sha256>.png）
@@ -163,21 +195,20 @@ CopyBox/
 
 # 🇺🇸 English
 
-## ✨ What's New in v5.2.2
+## ✨ What's New in v5.2.3
 
-1. **🖱️ One-Handed Mouse Quick-Wake (Hold Middle / Double-Click Middle / Hold Side 1 & 2)**: Toggle CopyBox with a stationary hold on the middle button or Side Button 1/2 (Back/Forward), or a rapid double-click on the middle button, with 3 hold duration presets (`250ms` / `350ms` / `500ms`). Short clicks replay cleanly (browser tab open/close & Back/Forward stay intact), drags beyond 8px pass straight through to CAD/Figma/3D apps, fullscreen games bypass in <1ms, and high-polling `WM_MOUSEMOVE` skips with zero lock contention.
-2. **🔔 Built-in Update Checker & Release Summary Viewer (Zero-Dependency `WinHTTP`)**: Quietly checks GitHub Releases 4.5s after launch using native Windows `WinHTTP` (respecting system proxies; clipboard data stays 100% local; toggleable in Settings). Surfaces a subtle non-intrusive banner across Sidebar (Left/Right/Top), Centered, Cursor, and Minimal modes, plus a scrollable release-summary modal with architecture-matched portable package hints and Download / Skip / Remind Later actions.
-3. **🖥️ Native 32-Bit Windows 10 / 11 (`x86`) Support**: Fixed 32-bit pointer-width, memory-counter ABI, and Win32 message parameter differences, embedded `RT_MANIFEST` (Per-Monitor V2 + `longPathAware` + UAC `asInvoker`), and shipped a zero-DLL `PE32 (LAA=True)` portable build (`CopyBox-v5.2.2-Windows-x86-Portable.zip`) alongside the 64-bit edition.
-4. **⬆️ Top-Edge Sidebar Docking & Adaptive Wide Multi-Column Layout**: Sidebar docking now supports **Left / Right / Top** edges — Top dock switches seamlessly to a 1–5 column adaptive grid (2–4 columns in Minimal mode), flat-top rounded-bottom transparent corners, top-edge hover reveal, and bottom-edge height dragging.
-5. **🎵 Independent Copy-Captured Sound Feedback**: Plays a crisp, unobtrusive dual-tone chime whenever a new clipboard item is captured (independent from paste sound, 220ms debounced, synthesized in memory with zero external audio assets).
-6. **📌 Three-State Tray Visibility (#38) & Custom Snippet Prefix + Safe Editing (#37)**: Choose between Always Show / Hide While Visible / Always Hide for the tray icon (with anti-lockout safety), configure the global snippet expansion prefix (`;;` by default) right in Settings or Snippets, and switch windows freely while editing snippets without shortcut interference.
-7. **🛡️ Windows 10 Explorer Focus Guard & Deep Stability / Performance Hardening**: Preserves keyboard focus inside Windows 10 File Explorer's search box (`SearchEditBoxWrapperClass`) and address bar (`Address Band Root`) under `Alt+V`, hardens `Alt` menu suppression and `VV` cleanup, and adds cached multi-column Minimal & update-summary DirectWrite metrics, zero-allocation search/highlight paths, persistent single-thread audio worker, SQLite category indexes, anti-stuck mouse-wake release handling, UIPI passthrough, and atomic full-data ZIP snapshots.
+1. **🔒 Sensitive Data Masking for Snippets (#42)**: Full automatic detection and manual masking toggle across snippet cards, cross-tab linked search strips, and pinned windows. Masks plaintext by default (including untitled snippets), lets you peek with the eye toggle/hotkey while pasting and `;;alias` expansion still output raw text, auto-clears revealed states on hide/minimize, and seamlessly migrates legacy SQLite DBs & full-data ZIP backups.
+2. **🖱️ Browser-Style Middle-Click Auto-Scroll & Zero-Conflict Wake Isolation (#41)**: Hold middle-click to drag-scroll beyond a 10 DIP deadzone (release to stop, continues cleanly outside window bounds without auto-hiding Sidebar) or tap middle-click to lock continuous browsing (exit via any click, wheel, or `Esc` without accidental paste or context menus). Renders a crisp theme-aware D2D anchor badge across all scrollable views and horizontal bars, and routes in-window events cleanly around `MiddleHold` / `MiddleDouble` quick-wake.
+3. **🪟 Centered Mode Taskbar Icon Toggle**: Added a live `CenteredShowInTaskbar` switch in Settings → General that dynamically updates `WS_EX_TOOLWINDOW` and the header minimize button.
+4. **🎯 First-Click Stability & HiDPI Touch-Jitter Fixes**: Kept the empty Minimal search strip height stable across card mouse-down → mouse-up (eliminating the 1-row jump that canceled pastes), recalibrated click coordinates whenever an opening slide/fade animation snaps, scaled card/snippet drag thresholds to **8 DIP** by monitor DPI, and added a 350ms TTL + strict `WM_LBUTTONDOWN` pairing to popup click-suppression.
+5. **⚡ Large-Text Safety & 60Hz Scroll Throttling**: Upgraded `mask_entire_text` and `mask_snippet_preview` to O(1) lazy scanning (8 KiB UTF-8-safe prefix cap), added an O(1) snippet sensitive/char-count frame cache, throttled middle auto-scroll ULW repaints to ~60Hz while preserving 125Hz polling, and hardened UAC middle-up recovery. All **180** unit tests pass on both **Windows x64** and **32-bit x86**.
+6. **🐧 Native Linux Support Branch (`feat/linux-support`)**: Published the pure-Rust Linux X11 & Wayland port (Stages 0–7, zero external desktop `.so` deps, `glibc >= 2.31`) with `.tar.gz` / `.deb` / `AppImage` / Arch `PKGBUILD` packaging and GitHub Actions `Linux CI`.
 
 ---
 
 ## 🌟 Core Highlights
 
-- **Ultra-Lightweight Native Rust**: `4.6 MB` standalone `.exe`, `~0.04 MB` idle working set (with 2-stage hibernation), zero runtime installs (no Electron, no WebView2, no `.NET`).
+- **Ultra-Lightweight Native Rust**: `4.7 MB` standalone `.exe`, `~0.04 MB` idle working set (with 2-stage hibernation), zero runtime installs (no Electron, no WebView2, no `.NET`).
 - **100% Offline & Privacy-First**: Zero network calls or telemetry; automatic sensitive data masking (`👁` to peek, pastes raw plaintext), password-manager blacklist, fullscreen gaming DND, and burn-after-reading timers.
 - **3 Adaptive Window Modes**: Edge-docked **Sidebar Drawer** (left/right dock, edge hover dwell), **Centered Wide Grid**, and **Follow-Cursor / Text-Caret Popup** with Per-Monitor V2 HiDPI support.
 - **Zero-Dependency Pinyin & Structured Search**: Instant CJK Pinyin initials + `@app`, `#tag`, `/regex/`, `@today`/`@7d`/`date:30d`, plus built-in offline `Windows.Media.Ocr` image text search.
@@ -186,7 +217,7 @@ CopyBox/
 
 ---
 
-## 🚀 Build from Source (v5.2.2 Rust Native)
+## 🚀 Build from Source (v5.2.3 Rust Native)
 
 ```bash
 git clone https://github.com/1Than499/CopyBox.git
@@ -196,6 +227,25 @@ cargo build -p copybox-app --release
 ```
 
 The zero-dependency executable is built to `copybox-rs/target/release/CopyBox.exe` (and staged at `publish/CopyBox.exe`).
+
+### 🐧 Linux Support (X11 & Wayland) & Feature Parity vs Windows
+
+Available on [`feat/linux-support`](https://github.com/1Than499/CopyBox/tree/feat/linux-support) (`tiny-skia` + `cosmic-text` + `x11rb` + `wayland-client` + `ksni`, zero external desktop `.so` deps, `glibc >= 2.31`). Builds `.tar.gz`, `.deb`, `AppImage`, and Arch `PKGBUILD` via `copybox-rs/scripts/build-linux.sh`.
+
+| Capability | Windows (`v5.2.3` · x64 / x86) | Linux · X11 (`feat/linux-support`) | Linux · Wayland (`feat/linux-support`) |
+| :--- | :--- | :--- | :--- |
+| **Rendering & Baseline** | Native Win32 + Direct2D / DirectWrite | Pure Rust `tiny-skia` + `cosmic-text` (`glibc >= 2.31`) | Pure Rust `tiny-skia` + `cosmic-text` (`glibc >= 2.31`) |
+| **Shared `copybox-core` Engine** | Full Pinyin/regex search, snippets & macros, queue, rules, burn, AES backup, Ditto import, LAN sync, 7 themes | ✅ 100% shared | ✅ 100% shared |
+| **Background Clipboard** | ✅ `WM_CLIPBOARDUPDATE` | ✅ `XFixes` | 🟡 `wlr-data-control` on KDE / Hyprland / Sway / Niri; limited on GNOME |
+| **Window Modes & Docking** | ✅ Sidebar (L/R/T + edge hover), Centered, Cursor, Minimal | ✅ Full parity incl. animations & HiDPI | 🟡 `wlr-layer-shell` dock/HUD on wlroots; GNOME falls back to Centered |
+| **Subwindows** | ✅ Pin, Preview, Queue HUD, themed menus | ✅ Full X11 subwindows | ✅ Wayland subwindows (`wlr-layer-shell` HUD) |
+| **Global Hotkeys / Wake / Expander** | ✅ `Alt+V`, `Win+V`, `VV`, Mouse Wake, `;;` | ✅ `Alt+V`, `Super+V` + XInput2 (`VV`, Mouse Wake, `;;`) | 🟡 `copybox --toggle` recommended; optional `evdev` (`input` group) unlocks hooks |
+| **Auto-Paste** | ✅ Native focus-safe paste | ✅ Native XTest | 🟡 Optional `wtype` / `ydotool`; falls back to clipboard |
+| **Drag & Drop / Reorder** | ✅ COM OLE + reorder | ✅ XDND in/out + reorder | ✅ Wayland DnD + reorder |
+| **Offline OCR** | ✅ Built-in `Windows.Media.Ocr` | 🟡 Optional `tesseract` CLI | 🟡 Optional `tesseract` CLI |
+| **IME & Backdrop Blur** | ✅ IMM32 + Mica / Acrylic | ✅ X11 input + KWin blur | ✅ `zwp_text_input_v3` + blur |
+| **Tray, Quick Controls & Autostart** | ✅ Win32 tray + WASAPI + Task Scheduler | ✅ `ksni` + Quick Actions + XDG Autostart | ✅ `ksni` + Quick Actions + XDG Autostart |
+| **v5.2.3 Updates (#42 / #41 / First-Click)** | ✅ Shipped & verified (180/180 tests) | ⏳ Pending merge into `feat/linux-support` | ⏳ Pending merge |
 
 ---
 

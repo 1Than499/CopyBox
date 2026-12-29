@@ -273,3 +273,71 @@ pub fn inspect_if_sensitive(input: &str) -> Option<SensitiveInspection> {
         None
     }
 }
+
+fn safe_scan_prefix(input: &str, max_bytes: usize) -> &str {
+    if input.len() <= max_bytes {
+        return input;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    &input[..end]
+}
+
+/// Masks every non-empty line with bullet dots (8..=16 dots, capped to 3 preview lines) so
+/// manually protected snippets never leak leading or trailing plaintext characters.
+/// Lazy O(1) scan: inspects at most 4 non-empty lines and at most 16 chars per line.
+pub fn mask_entire_text(input: &str) -> String {
+    if input.trim().is_empty() {
+        return String::new();
+    }
+    let mut masked_lines = Vec::with_capacity(3);
+    let mut has_more = false;
+    for line in input.lines().filter(|l| !l.trim().is_empty()).take(4) {
+        if masked_lines.len() == 3 {
+            has_more = true;
+            break;
+        }
+        let dot_len = line.trim().chars().take(16).count().clamp(8, 16);
+        masked_lines.push("•".repeat(dot_len));
+    }
+    if masked_lines.is_empty() {
+        return String::new();
+    }
+    let mut out = masked_lines.join("\n");
+    if has_more {
+        out.push('…');
+    }
+    out
+}
+
+/// Unified snippet masking resolver:
+/// - `force_sensitive = true` always hides the entire body (never leaks prefix/suffix chars),
+///   preserving any detected specific `badge_key` or falling back to `"MaskTagHidden"`.
+/// - `force_sensitive = false && auto_mask = true` reuses `inspect_if_sensitive`.
+/// Scans at most an 8 KiB UTF-8-aligned prefix so multi-megabyte snippets never stall UI rendering.
+pub fn mask_snippet_preview(
+    content: &str,
+    force_sensitive: bool,
+    auto_mask: bool,
+) -> Option<SensitiveInspection> {
+    if content.trim().is_empty() {
+        return None;
+    }
+    let scan_slice = safe_scan_prefix(content, 8_192);
+    if force_sensitive {
+        let badge_key = inspect_if_sensitive(scan_slice)
+            .map(|ins| ins.badge_key)
+            .unwrap_or("MaskTagHidden");
+        return Some(SensitiveInspection {
+            is_sensitive: true,
+            badge_key,
+            masked_text: mask_entire_text(content),
+        });
+    }
+    if auto_mask {
+        return inspect_if_sensitive(scan_slice);
+    }
+    None
+}

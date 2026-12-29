@@ -1,6 +1,6 @@
-pub const APP_VERSION: &str = "5.2.2";
+pub const APP_VERSION: &str = "5.2.3";
 /// User-facing display version shown in UI badges, Settings, and Tray header.
-pub const APP_DISPLAY_VERSION: &str = "5.2.2";
+pub const APP_DISPLAY_VERSION: &str = "5.2.3";
 pub const GITHUB_REPO_URL: &str = "https://github.com/1Than499/CopyBox";
 pub const GITHUB_RELEASES_URL: &str = "https://github.com/1Than499/CopyBox/releases";
 
@@ -1000,7 +1000,7 @@ mod tests {
         let cid = db.insert_snippet(&mut custom).unwrap();
         assert!(cid > 0);
         assert!(db
-            .update_snippet(cid, "公司收货地址", "北京市朝阳区 {{date}}", "个人", "addr")
+            .update_snippet(cid, "公司收货地址", "北京市朝阳区 {{date}}", "个人", "addr", false)
             .unwrap());
         db.increment_snippet_use_count(cid).unwrap();
         let updated = db
@@ -1966,5 +1966,162 @@ mod tests {
         drop(db2);
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn test_issue42_snippet_sensitive_mask_db_migration_and_backup() {
+        use crate::sensitive::{mask_entire_text, mask_snippet_preview};
+
+        // 1. mask_entire_text hides all plaintext across multiple lines & caps preview to 3 lines
+        let single = mask_entire_text("my-secret-pw");
+        assert!(!single.contains("my") && !single.contains("pw"));
+        assert!(single.chars().all(|c| c == '•'));
+        let multi = mask_entire_text("line1\nline2\nline3\nline4");
+        assert!(multi.ends_with('…'));
+        assert_eq!(multi.lines().count(), 3);
+        assert!(mask_entire_text("   \n  ").is_empty());
+
+        // 2. mask_snippet_preview respects manual flag even when global auto_mask is OFF
+        let manual = mask_snippet_preview("internal-pass-1234", true, false).unwrap();
+        assert!(manual.is_sensitive);
+        assert_eq!(manual.badge_key, "MaskTagHidden");
+        assert!(!manual.masked_text.contains("internal"));
+        assert!(!manual.masked_text.contains("1234"));
+
+        // Manual flag preserves detected specific badge while STILL hiding entire text (no head/tail leak!)
+        let api_manual =
+            mask_snippet_preview("sk-proj-1234567890abcdef1234", true, false).unwrap();
+        assert_eq!(api_manual.badge_key, "MaskTagApiKey");
+        assert!(!api_manual.masked_text.contains("sk-"));
+        assert!(!api_manual.masked_text.contains("1234"));
+
+        // Auto detection works when auto_mask is ON and force_sensitive is OFF
+        assert!(mask_snippet_preview("sk-proj-1234567890abcdef1234", false, true).is_some());
+        assert!(mask_snippet_preview("hello world", false, true).is_none());
+        assert!(mask_snippet_preview("sk-proj-1234567890abcdef1234", false, false).is_none());
+
+        // 3. DB CRUD + toggle_snippet_sensitive + profile backup roundtrip
+        let dir = temp_dir("issue42_snip_mask");
+        let db = DatabaseService::open(&dir).unwrap();
+        let mut sn = crate::models::SnippetItem {
+            title: "数据库账号".to_string(),
+            content: "admin / super_secret_pw".to_string(),
+            folder: "运维".to_string(),
+            shortcut_alias: "dbpwd".to_string(),
+            is_sensitive: true,
+            ..Default::default()
+        };
+        let sid = db.insert_snippet(&mut sn).unwrap();
+        let loaded = db.get_snippet_by_id(sid).unwrap().unwrap();
+        assert!(loaded.is_sensitive);
+
+        assert!(!db.toggle_snippet_sensitive(sid).unwrap());
+        assert!(!db.get_snippet_by_id(sid).unwrap().unwrap().is_sensitive);
+        assert!(db.toggle_snippet_sensitive(sid).unwrap());
+        assert!(db.get_snippet_by_id(sid).unwrap().unwrap().is_sensitive);
+
+        let sm = SettingsManager::load_with_root(dir.clone());
+        let bak_path = dir.join("issue42_bak.json");
+        profile_backup::export_package(&bak_path, &sm, &db).unwrap();
+
+        let dir2 = temp_dir("issue42_snip_mask2");
+        let db2 = DatabaseService::open(&dir2).unwrap();
+        let mut sm2 = SettingsManager::load_with_root(dir2.clone());
+        profile_backup::import_package(&bak_path, &mut sm2, &db2).unwrap();
+        let restored = db2.get_all_snippets().unwrap();
+        assert_eq!(restored.len(), 1);
+        assert!(restored[0].is_sensitive);
+
+        // 4. Legacy DB missing `IsSensitive` column migrates cleanly on open
+        let dir_legacy = temp_dir("issue42_legacy_db");
+        let legacy_db_path = dir_legacy.join("clipboard.db");
+        {
+            let conn = rusqlite::Connection::open(&legacy_db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE Snippets (
+                    Id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    SnippetType TEXT NOT NULL DEFAULT 'Text',
+                    Title TEXT NOT NULL DEFAULT '',
+                    Content TEXT NOT NULL,
+                    Folder TEXT NOT NULL DEFAULT '',
+                    ShortcutAlias TEXT NOT NULL DEFAULT '',
+                    IsPinned INTEGER NOT NULL DEFAULT 0,
+                    UseCount INTEGER NOT NULL DEFAULT 0,
+                    SortOrder INTEGER NOT NULL DEFAULT 0,
+                    CreatedAt TEXT NOT NULL,
+                    UpdatedAt TEXT NOT NULL
+                );
+                INSERT INTO Snippets (Title, Content, CreatedAt, UpdatedAt)
+                VALUES ('旧片段', 'legacy content', '2026-01-01T00:00:00', '2026-01-01T00:00:00');",
+            )
+            .unwrap();
+        }
+        let legacy_db = DatabaseService::open(&dir_legacy).unwrap();
+        let legacy_snips = legacy_db.get_all_snippets().unwrap();
+        assert_eq!(legacy_snips.len(), 1);
+        assert!(!legacy_snips[0].is_sensitive);
+        assert!(legacy_db.toggle_snippet_sensitive(legacy_snips[0].id).unwrap());
+
+        // 5. Legacy full-data snapshot lacking `IsSensitive` imports without error
+        let dir_snap = temp_dir("issue42_legacy_snap");
+        let snap_path = dir_snap.join("legacy_snap.db");
+        {
+            let conn = rusqlite::Connection::open(&snap_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE CustomTags (Id INTEGER PRIMARY KEY, TagName TEXT, TagIcon TEXT, SortOrder INTEGER, CreatedAt TEXT);
+                 CREATE TABLE ClipboardItems (Id INTEGER PRIMARY KEY, ItemType TEXT, Content TEXT, Summary TEXT, SourceApp TEXT, SourceProcess TEXT, CreatedAt TEXT, IsPinned INTEGER, CharCount INTEGER, Sha256 TEXT, CustomTag TEXT, OcrText TEXT, SortOrder INTEGER, ExpiresAt TEXT, RichFormatMask INTEGER DEFAULT 0, RichTotalBytes INTEGER DEFAULT 0);
+                 CREATE TABLE ClipboardRichFormats (ItemId INTEGER, FormatName TEXT, Payload BLOB, RawSize INTEGER);
+                 CREATE TABLE Snippets (Id INTEGER PRIMARY KEY AUTOINCREMENT, SnippetType TEXT, Title TEXT, Content TEXT, Folder TEXT, ShortcutAlias TEXT, IsPinned INTEGER, UseCount INTEGER, SortOrder INTEGER, CreatedAt TEXT, UpdatedAt TEXT);
+                 INSERT INTO Snippets (SnippetType, Title, Content, Folder, ShortcutAlias, IsPinned, UseCount, SortOrder, CreatedAt, UpdatedAt)
+                 VALUES ('Text', '旧备份片段', 'from old backup', '', '', 0, 0, 1000, '2026-01-01T00:00:00', '2026-01-01T00:00:00');",
+            )
+            .unwrap();
+        }
+        let merge_counts = db2.merge_full_data_snapshot(&snap_path).unwrap();
+        assert_eq!(merge_counts.snippets_added, 1);
+
+        drop(db);
+        drop(db2);
+        drop(legacy_db);
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir2);
+        let _ = fs::remove_dir_all(&dir_legacy);
+        let _ = fs::remove_dir_all(&dir_snap);
+    }
+
+    #[test]
+    fn test_v523_mask_entire_text_and_snippet_preview_large_text_bounds() {
+        use crate::sensitive::{mask_entire_text, mask_snippet_preview};
+
+        let mut big = String::with_capacity(64 * 1024);
+        for i in 0..5000 {
+            big.push_str(&format!("第{i}行 密码片段测试数据 中文字符边界校验\n"));
+        }
+        assert!(big.len() > 32 * 1024);
+
+        let masked = mask_entire_text(&big);
+        assert!(masked.ends_with('…'));
+        assert_eq!(masked.lines().count(), 3);
+        for line in masked.lines() {
+            let clean = line.trim_end_matches('…');
+            let dots = clean.chars().count();
+            assert!((8..=16).contains(&dots), "unexpected dot count: {dots}");
+            assert!(clean.chars().all(|c| c == '•'));
+        }
+
+        // UTF-8 prefix truncation must never panic on multi-byte CJK input
+        let forced = mask_snippet_preview(&big, true, false).expect("forced mask");
+        assert!(forced.is_sensitive);
+        assert_eq!(forced.badge_key, "MaskTagHidden");
+        assert!(forced.masked_text.ends_with('…'));
+
+        assert!(mask_snippet_preview(&big, false, true).is_none());
+
+        // Short secret within prefix still retains exact badge key
+        let secret = "api_key = sk-1234567890abcdefghijklmnop\n".to_string() + &big;
+        let detected = mask_snippet_preview(&secret, true, true).expect("secret detected");
+        assert!(detected.is_sensitive);
+        assert_ne!(detected.badge_key, "MaskTagHidden");
+        assert!(!detected.masked_text.contains("sk-1234"));
     }
 }

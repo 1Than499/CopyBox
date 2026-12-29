@@ -8051,8 +8051,8 @@ mod tests {
         use crate::state::{ActiveOverlay, AppState, SidebarView, UiAction};
         use crate::widgets::ThemeRuntime;
 
-        assert_eq!(copybox_core::APP_VERSION, "5.2.2");
-        assert_eq!(copybox_core::APP_DISPLAY_VERSION, "5.2.2");
+        assert_eq!(copybox_core::APP_VERSION, "5.2.3");
+        assert_eq!(copybox_core::APP_DISPLAY_VERSION, "5.2.3");
 
         unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -8077,10 +8077,10 @@ mod tests {
             let mut st = AppState::new(mgr, db.clone(), Arc::new(ClipboardGuard::new()));
             let mut gfx = GfxContext::new().unwrap();
 
-            // 1. Seeded welcome card & JSON snippet carry `5.2.2`
+            // 1. Seeded welcome card & JSON snippet carry `5.2.3`
             assert!(
-                st.cards.iter().any(|it| it.content.contains("5.2.2")),
-                "seeded items should mention 5.2.2"
+                st.cards.iter().any(|it| it.content.contains("5.2.3")),
+                "seeded items should mention 5.2.3"
             );
 
             // 2. Sidebar Settings (header version pill + About card) at 100% and 140% scale
@@ -8162,10 +8162,10 @@ mod tests {
                 .iter()
                 .any(|z| z.action == UiAction::OpenGithubReleases));
 
-            // 5. Tray Popup Menu header displays `v5.2.2`
+            // 5. Tray Popup Menu header displays `v5.2.3`
             let (tray_hdr, tray_entries) =
                 build_tray_context_menu("zh-CN", false, false, false, false);
-            assert_eq!(tray_hdr.version, "v5.2.2");
+            assert_eq!(tray_hdr.version, "v5.2.3");
             let tray_metrics = measure_popup_menu(&gfx, Some(&tray_hdr), &tray_entries, 700.0);
             let th = ThemeRuntime::from_state(&st);
             gfx.render_offscreen_png(
@@ -9904,5 +9904,588 @@ mod tests {
         unsafe {
             CoUninitialize();
         }
+    }
+
+    #[test]
+    fn test_centered_show_in_taskbar_settings_ui_search_and_header_minimize_btn() {
+        let _mem_guard = TEST_MEM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use std::sync::Arc;
+        use copybox_core::database::DatabaseService;
+        use copybox_core::settings::SettingsManager;
+        use copybox_win::clipboard::ClipboardGuard;
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+
+        use crate::centered_view::render_centered;
+        use crate::gfx::{GfxContext, RectF};
+        use crate::sidebar_view::render_sidebar;
+        use crate::state::{ActiveOverlay, AppState, SidebarView, UiAction};
+
+        let rects_overlap = |a: RectF, b: RectF| -> bool {
+            a.x + 0.5 < b.x + b.w
+                && a.x + a.w > b.x + 0.5
+                && a.y + 0.5 < b.y + b.h
+                && a.y + a.h > b.y + 0.5
+        };
+
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        {
+            let tmp_dir = std::env::temp_dir().join(format!(
+                "copybox_centered_tb_ui_{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            std::fs::create_dir_all(&tmp_dir).unwrap();
+            let out_dir = tmp_dir.join("renders");
+            std::fs::create_dir_all(&out_dir).unwrap();
+
+            let db = Arc::new(DatabaseService::open(&tmp_dir).unwrap());
+            let mut mgr = SettingsManager::load_with_root(tmp_dir.clone());
+            mgr.settings.language = "zh-CN".to_string();
+            mgr.settings.theme_mode = "Dark".to_string();
+            mgr.settings.window_mode = "Centered".to_string();
+            mgr.settings.centered_show_in_taskbar = true;
+            let mut st = AppState::new(mgr, db.clone(), Arc::new(ClipboardGuard::new()));
+            let gfx = GfxContext::new().unwrap();
+
+            // 1. Default Centered mode (centered_show_in_taskbar = true): Minimize button present in header
+            gfx.render_offscreen_png(
+                860,
+                560,
+                1.0,
+                &out_dir.join("centered_tb_on.png"),
+                |c| render_centered(c, &mut st, 860.0, 560.0, None),
+            )
+            .unwrap();
+            assert!(
+                st.hit_zones
+                    .iter()
+                    .any(|z| z.action == UiAction::MinimizeWindow),
+                "Centered mode with taskbar enabled should show Minimize button"
+            );
+
+            // 2. Centered Settings drawer shows ToggleCenteredShowInTaskbar control clearly
+            st.overlay = ActiveOverlay::CenteredSettings;
+            gfx.render_offscreen_png(
+                860,
+                560,
+                1.25,
+                &out_dir.join("centered_tb_settings.png"),
+                |c| render_centered(c, &mut st, 860.0, 560.0, None),
+            )
+            .unwrap();
+            let tb_toggle = st
+                .hit_zones
+                .iter()
+                .find(|z| z.action == UiAction::ToggleCenteredShowInTaskbar)
+                .expect("ToggleCenteredShowInTaskbar must be visible in Centered Settings")
+                .rect;
+            assert!(tb_toggle.w >= 120.0 && tb_toggle.h >= 24.0);
+
+            // 3. Turn OFF centered_show_in_taskbar: Minimize button disappears & remaining 6 header controls stay clean
+            st.overlay = ActiveOverlay::None;
+            st.settings_mgr.settings.centered_show_in_taskbar = false;
+            gfx.render_offscreen_png(
+                860,
+                560,
+                1.25,
+                &out_dir.join("centered_tb_off_header.png"),
+                |c| render_centered(c, &mut st, 860.0, 560.0, None),
+            )
+            .unwrap();
+            assert!(
+                !st.hit_zones
+                    .iter()
+                    .any(|z| z.action == UiAction::MinimizeWindow),
+                "Centered mode with taskbar disabled must hide Minimize button"
+            );
+            let hdr_actions = [
+                UiAction::ToggleMinimalUiMode,
+                UiAction::ToggleLanOverlay,
+                UiAction::QuickToggleTheme,
+                UiAction::TogglePinWindow,
+                UiAction::OpenSettings,
+                UiAction::CloseWindow,
+            ];
+            let hdr_rects: Vec<RectF> = hdr_actions
+                .iter()
+                .map(|a| {
+                    st.hit_zones
+                        .iter()
+                        .find(|z| &z.action == a)
+                        .unwrap_or_else(|| panic!("missing header action {a:?}"))
+                        .rect
+                })
+                .collect();
+            for i in 0..hdr_rects.len() {
+                assert!(hdr_rects[i].x >= 0.0 && hdr_rects[i].x + hdr_rects[i].w <= 860.0);
+                for j in (i + 1)..hdr_rects.len() {
+                    assert!(
+                        !rects_overlap(hdr_rects[i], hdr_rects[j]),
+                        "header buttons overlap: {:?} vs {:?}",
+                        hdr_rects[i],
+                        hdr_rects[j]
+                    );
+                }
+            }
+
+            // 4. In Sidebar mode: hidden by default, instantly discoverable via Settings Search ("任务栏")
+            st.settings_mgr.settings.window_mode = "Sidebar".to_string();
+            st.sidebar_view = SidebarView::Settings;
+            st.settings_search_input.clear();
+            gfx.render_offscreen_png(
+                360,
+                540,
+                1.0,
+                &out_dir.join("sidebar_no_tb_toggle.png"),
+                |c| render_sidebar(c, &mut st, 360.0, 540.0, None),
+            )
+            .unwrap();
+            assert!(
+                !st.hit_zones
+                    .iter()
+                    .any(|z| z.action == UiAction::ToggleCenteredShowInTaskbar),
+                "Sidebar settings without search should not clutter with Centered-only toggle"
+            );
+            st.settings_search_input.set_text("任务栏");
+            gfx.render_offscreen_png(
+                360,
+                540,
+                1.0,
+                &out_dir.join("sidebar_search_tb_toggle.png"),
+                |c| render_sidebar(c, &mut st, 360.0, 540.0, None),
+            )
+            .unwrap();
+            assert!(
+                st.hit_zones
+                    .iter()
+                    .any(|z| z.action == UiAction::ToggleCenteredShowInTaskbar),
+                "Searching '任务栏' in Settings must reveal ToggleCenteredShowInTaskbar"
+            );
+
+            if let Ok(preview_dir) = std::env::var("COPYBOX_SAVE_CENTERED_TB_PREVIEW") {
+                let dst = std::path::PathBuf::from(preview_dir);
+                let _ = std::fs::create_dir_all(&dst);
+                for f in ["centered_tb_settings.png", "centered_tb_off_header.png"] {
+                    let _ = std::fs::copy(out_dir.join(f), dst.join(f));
+                }
+            }
+
+            drop(st);
+            drop(db);
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
+        unsafe {
+            CoUninitialize();
+        }
+    }
+
+    #[test]
+    fn test_issue42_snippet_sensitive_mask_card_search_modal_and_toggle() {
+        let _mem_guard = TEST_MEM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        {
+            let tmp_dir = std::env::temp_dir().join(format!(
+                "copybox_issue42_ui_{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            std::fs::create_dir_all(&tmp_dir).unwrap();
+
+            let mut settings_mgr = SettingsManager::load_with_root(tmp_dir.clone());
+            settings_mgr.settings.link_clipboard_and_snippets_search = true;
+            settings_mgr.settings.auto_mask_sensitive_data = false;
+            let db = Arc::new(DatabaseService::open(&tmp_dir).unwrap());
+
+            let mut sn = copybox_core::models::SnippetItem {
+                title: "生产令牌".to_string(),
+                content: "super-secret-value-9988".to_string(),
+                folder: "运维".to_string(),
+                is_sensitive: true,
+                ..Default::default()
+            };
+            let sid = db.insert_snippet(&mut sn).unwrap();
+
+            // Untitled sensitive snippet must never expose plaintext via display_title()
+            let mut sn_untitled = copybox_core::models::SnippetItem {
+                title: "".to_string(),
+                content: "my-private-token-7766".to_string(),
+                folder: "运维".to_string(),
+                is_sensitive: true,
+                ..Default::default()
+            };
+            let _sid2 = db.insert_snippet(&mut sn_untitled).unwrap();
+
+            let mut st = AppState::new(settings_mgr, db.clone(), Arc::new(ClipboardGuard::new()));
+            let gfx = GfxContext::new().expect("GfxContext::new");
+            let out_dir = std::env::temp_dir().join("copybox_issue42_previews");
+            let _ = std::fs::create_dir_all(&out_dir);
+
+            // 1. Snippets view card hover exposes SnippetToggleMask eye button (Sidebar & Centered)
+            st.sidebar_view = SidebarView::Snippets;
+            st.refresh_snippets();
+            st.settings_mgr.settings.window_mode = "Sidebar".to_string();
+            gfx.render_offscreen_png(
+                360,
+                600,
+                1.0,
+                &out_dir.join("snippets_sensitive_sidebar.png"),
+                |c| render_sidebar(c, &mut st, 360.0, 600.0, Some((180.0, 180.0))),
+            )
+            .unwrap();
+            assert!(
+                st.hit_zones
+                    .iter()
+                    .any(|z| matches!(z.action, crate::state::UiAction::SnippetToggleMask(_))),
+                "Hovered sensitive snippet card must expose SnippetToggleMask eye button"
+            );
+
+            // Verify revealed_snippet_masks is isolated from revealed_masks
+            st.revealed_masks.insert(sid);
+            assert!(!st.revealed_snippet_masks.contains(&sid));
+            st.revealed_snippet_masks.insert(sid);
+            assert!(st.revealed_snippet_masks.contains(&sid));
+            st.revealed_snippet_masks.clear();
+
+            // 2. Linked snippet search strip exposes eye button ABOVE row activate hit
+            st.sidebar_view = SidebarView::Clipboard;
+            st.search_input.set_text("生产令牌");
+            st.refresh_cards();
+            assert_eq!(st.linked_snippet_hits.len(), 1);
+            gfx.render_offscreen_png(
+                360,
+                600,
+                1.0,
+                &out_dir.join("linked_snippets_sensitive.png"),
+                |c| render_sidebar(c, &mut st, 360.0, 600.0, None),
+            )
+            .unwrap();
+            let eye_zone = st
+                .hit_zones
+                .iter()
+                .find(|z| z.action == crate::state::UiAction::SnippetToggleMask(sid))
+                .expect("linked snippet strip must include SnippetToggleMask hit zone")
+                .rect;
+            let hit_on_eye = st
+                .hit_test(eye_zone.x + eye_zone.w * 0.5, eye_zone.y + eye_zone.h * 0.5)
+                .map(|(_, z)| z.action.clone());
+            assert_eq!(
+                hit_on_eye,
+                Some(crate::state::UiAction::SnippetToggleMask(sid)),
+                "Clicking eye icon on linked snippet strip MUST toggle mask rather than activate/paste"
+            );
+
+            // 3. EditSnippet modal exposes EditSnippetToggleSensitive on both wide & narrow (320 DIP)
+            st.overlay = crate::state::ActiveOverlay::EditSnippet;
+            st.edit_snippet_title.set_text("生产令牌");
+            st.edit_snippet_is_sensitive = true;
+            for (fname, w, h) in [
+                ("edit_snippet_sensitive_320.png", 320u32, 560u32),
+                ("edit_snippet_sensitive_wide.png", 860u32, 560u32),
+            ] {
+                st.settings_mgr.settings.window_mode =
+                    if w <= 400 { "Sidebar" } else { "Centered" }.to_string();
+                gfx.render_offscreen_png(w, h, 1.0, &out_dir.join(fname), |c| {
+                    if w <= 400 {
+                        render_sidebar(c, &mut st, w as f32, h as f32, None);
+                    } else {
+                        render_centered(c, &mut st, w as f32, h as f32, None);
+                    }
+                })
+                .unwrap();
+                assert!(
+                    st.hit_zones
+                        .iter()
+                        .any(|z| z.action == crate::state::UiAction::EditSnippetToggleSensitive),
+                    "EditSnippet modal ({w}x{h}) must expose EditSnippetToggleSensitive toggle"
+                );
+            }
+
+            drop(st);
+            drop(db);
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
+        unsafe {
+            CoUninitialize();
+        }
+    }
+
+    #[test]
+    fn test_issue41_middle_autoscroll_anchor_renders_cleanly() {
+        let _mem_guard = TEST_MEM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use crate::gfx::{LayeredSurface, ThumbCache};
+        use crate::state::{MiddleAutoScrollDir, MiddleAutoScrollVisual, MiddleScrollAxis};
+        use crate::widgets::draw_middle_autoscroll_anchor;
+
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        {
+            let tmp_dir = std::env::temp_dir()
+                .join(format!("copybox_ui_issue41_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            let _ = std::fs::create_dir_all(&tmp_dir);
+            let db = Arc::new(DatabaseService::open(&tmp_dir).unwrap());
+            for i in 1..=16 {
+                let mut it = ClipboardItem {
+                    item_type: "Text".to_string(),
+                    content: format!("第 {i} 条历史剪贴板内容，用于验证中键自动滚动锚点渲染效果"),
+                    summary: format!("第 {i} 条历史剪贴板内容"),
+                    sha256: format!("i41_{i}"),
+                    ..Default::default()
+                };
+                db.insert_item(&mut it).unwrap();
+            }
+
+            let settings_mgr = SettingsManager::load_with_root(tmp_dir.clone());
+            let guard = Arc::new(ClipboardGuard::new());
+            let mut st = AppState::new(settings_mgr, db.clone(), guard);
+            st.settings_mgr.settings.window_mode = "Sidebar".to_string();
+            st.settings_mgr.settings.theme_mode = "Light".to_string();
+            st.system_is_light_theme = true;
+
+            let gfx = GfxContext::new().expect("D2D/DWrite/WIC init");
+            let mut thumbs = ThumbCache::new();
+            let mut surf = LayeredSurface::new(&gfx, 360, 620).unwrap();
+            let save_previews = std::env::var("COPYBOX_SAVE_ISSUE41_PREVIEWS").ok().as_deref() == Some("1");
+            let out_dir = std::env::temp_dir().join("copybox_issue41_previews");
+            if save_previews {
+                let _ = std::fs::create_dir_all(&out_dir);
+            }
+
+            // 1. Vertical hold-drag downward state
+            st.middle_autoscroll_visual = Some(MiddleAutoScrollVisual {
+                anchor_x_dip: 180.0,
+                anchor_y_dip: 310.0,
+                axis: MiddleScrollAxis::Vertical,
+                dir: MiddleAutoScrollDir::Positive,
+                locked: false,
+            });
+            surf.render_only(&gfx, &mut thumbs, 1.0, |c| {
+                render_sidebar(c, &mut st, 360.0, 620.0, None);
+                draw_middle_autoscroll_anchor(c, &st, 360.0, 620.0);
+            })
+            .unwrap();
+            if save_previews {
+                gfx.render_offscreen_png(
+                    360,
+                    620,
+                    1.0,
+                    &out_dir.join("autoscroll_vertical_down.png"),
+                    |c| {
+                        render_sidebar(c, &mut st, 360.0, 620.0, None);
+                        draw_middle_autoscroll_anchor(c, &st, 360.0, 620.0);
+                    },
+                )
+                .unwrap();
+            }
+
+            // 2. Horizontal pills locked state (dark theme)
+            st.settings_mgr.settings.theme_mode = "Dark".to_string();
+            st.system_is_light_theme = false;
+            st.middle_autoscroll_visual = Some(MiddleAutoScrollVisual {
+                anchor_x_dip: 150.0,
+                anchor_y_dip: 92.0,
+                axis: MiddleScrollAxis::Horizontal,
+                dir: MiddleAutoScrollDir::Positive,
+                locked: true,
+            });
+            surf.render_only(&gfx, &mut thumbs, 1.0, |c| {
+                render_sidebar(c, &mut st, 360.0, 620.0, None);
+                draw_middle_autoscroll_anchor(c, &st, 360.0, 620.0);
+            })
+            .unwrap();
+            if save_previews {
+                gfx.render_offscreen_png(
+                    360,
+                    620,
+                    1.0,
+                    &out_dir.join("autoscroll_horizontal_locked_dark.png"),
+                    |c| {
+                        render_sidebar(c, &mut st, 360.0, 620.0, None);
+                        draw_middle_autoscroll_anchor(c, &st, 360.0, 620.0);
+                    },
+                )
+                .unwrap();
+            }
+
+            // 3. Edge clamping sanity (anchor near top-left corner must not panic or clip off-canvas)
+            st.middle_autoscroll_visual = Some(MiddleAutoScrollVisual {
+                anchor_x_dip: 4.0,
+                anchor_y_dip: 4.0,
+                axis: MiddleScrollAxis::Vertical,
+                dir: MiddleAutoScrollDir::Negative,
+                locked: true,
+            });
+            surf.render_only(&gfx, &mut thumbs, 1.0, |c| {
+                render_sidebar(c, &mut st, 360.0, 620.0, None);
+                draw_middle_autoscroll_anchor(c, &st, 360.0, 620.0);
+            })
+            .unwrap();
+
+            drop(st);
+            drop(db);
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
+        unsafe {
+            CoUninitialize();
+        }
+    }
+
+    #[test]
+    fn test_minimal_first_click_with_open_search_preserves_card_hit_zone() {
+        let _mem_guard = TEST_MEM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use crate::gfx::{LayeredSurface, ThumbCache};
+        use crate::minimal_view::render_minimal;
+        use crate::state::{FocusedField, UiAction};
+
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        {
+            let tmp_dir = std::env::temp_dir()
+                .join(format!("copybox_ui_first_click_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            let _ = std::fs::create_dir_all(&tmp_dir);
+            let db = Arc::new(DatabaseService::open(&tmp_dir).unwrap());
+            for i in 1..=10 {
+                let mut it = ClipboardItem {
+                    item_type: "Text".to_string(),
+                    content: format!("第 {i} 条测试卡片内容，验证极简模式展开搜索时首击不跳移"),
+                    summary: format!("第 {i} 条测试卡片"),
+                    sha256: format!("fc_{i}"),
+                    ..Default::default()
+                };
+                db.insert_item(&mut it).unwrap();
+            }
+
+            let settings_mgr = SettingsManager::load_with_root(tmp_dir.clone());
+            let guard = Arc::new(ClipboardGuard::new());
+            let mut st = AppState::new(settings_mgr, db.clone(), guard);
+            st.settings_mgr.settings.window_mode = "Sidebar".to_string();
+            st.settings_mgr.settings.minimal_ui_mode = true;
+            st.settings_mgr.settings.auto_focus_search_on_open = true;
+            st.minimal_search_open = true;
+            st.focused = FocusedField::Search;
+
+            let gfx = GfxContext::new().expect("D2D/DWrite/WIC init");
+            let mut thumbs = ThumbCache::new();
+            let mut surf = LayeredSurface::new(&gfx, 340, 620).unwrap();
+
+            // Frame 1: window opened with empty Minimal search bar expanded & focused
+            surf.render_only(&gfx, &mut thumbs, 1.0, |c| {
+                render_minimal(c, &mut st, 340.0, 620.0, None);
+            })
+            .unwrap();
+
+            for target_ci in [0usize, 2usize] {
+                st.focused = FocusedField::Search;
+                st.minimal_search_open = true;
+                surf.render_only(&gfx, &mut thumbs, 1.0, |c| {
+                    render_minimal(c, &mut st, 340.0, 620.0, None);
+                })
+                .unwrap();
+                let r1 = st
+                    .card_rects
+                    .iter()
+                    .find(|(i, _)| *i == target_ci)
+                    .map(|(_, r)| *r)
+                    .expect("target card must be visible in frame 1");
+                let cx = r1.x + r1.w * 0.5;
+                let cy = r1.y + r1.h * 0.5;
+                assert_eq!(
+                    st.hit_test(cx, cy).map(|(_, z)| z.action.clone()),
+                    Some(UiAction::SelectCard(target_ci))
+                );
+
+                // Simulate WM_LBUTTONDOWN on card using exit_search_focus_keep_layout semantics
+                st.selected_index = target_ci;
+                st.focused = FocusedField::None;
+                assert!(
+                    st.minimal_search_open,
+                    "minimal_search_open must stay true across mouse-down -> mouse-up"
+                );
+
+                // Frame 2: repaint between WM_LBUTTONDOWN and WM_LBUTTONUP
+                surf.render_only(&gfx, &mut thumbs, 1.0, |c| {
+                    render_minimal(c, &mut st, 340.0, 620.0, Some((cx, cy)));
+                })
+                .unwrap();
+                let r2 = st
+                    .card_rects
+                    .iter()
+                    .find(|(i, _)| *i == target_ci)
+                    .map(|(_, r)| *r)
+                    .expect("target card must remain visible in frame 2");
+                assert!(
+                    (r2.y - r1.y).abs() < 0.01,
+                    "card {target_ci} Y shifted from {} to {} across mouse-down!",
+                    r1.y,
+                    r2.y
+                );
+                assert_eq!(
+                    st.hit_test(cx, cy).map(|(_, z)| z.action.clone()),
+                    Some(UiAction::SelectCard(target_ci)),
+                    "WM_LBUTTONUP hit_test must still resolve to SelectCard({target_ci})"
+                );
+            }
+
+            drop(st);
+            drop(db);
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
+        unsafe {
+            CoUninitialize();
+        }
+    }
+
+    #[test]
+    fn test_v523_snippet_visual_cache_and_version_sync() {
+        let _mem_guard = TEST_MEM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(copybox_core::APP_VERSION, "5.2.3");
+        assert_eq!(copybox_core::APP_DISPLAY_VERSION, "5.2.3");
+
+        let tmp_dir = std::env::temp_dir()
+            .join(format!("copybox_ui_v523_cache_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let db = Arc::new(DatabaseService::open(&tmp_dir).unwrap());
+        let mut mgr = SettingsManager::load_with_root(tmp_dir.clone());
+        mgr.settings.auto_mask_sensitive_data = true;
+        let mut st = AppState::new(mgr, db.clone(), Arc::new(ClipboardGuard::new()));
+
+        let secret = "api_key = sk-1234567890abcdefghijklmnop";
+        let (s1, c1) = st.get_or_build_snippet_visual(101, secret, false, true);
+        assert!(s1.is_some());
+        assert_eq!(c1, secret.chars().count());
+        assert_eq!(st.snippet_visual_cache.len(), 1);
+
+        // Cache hit keeps size unchanged and returns same char count
+        let (s2, c2) = st.get_or_build_snippet_visual(101, "ignored_cached", false, true);
+        assert_eq!(s2.is_some(), s1.is_some());
+        assert_eq!(c2, c1);
+        assert_eq!(st.snippet_visual_cache.len(), 1);
+
+        // Toggling auto_mask_sensitive_data selects a distinct cache key without stale results
+        st.settings_mgr.settings.auto_mask_sensitive_data = false;
+        let (s3, _) = st.get_or_build_snippet_visual(101, secret, false, true);
+        assert!(s3.is_none());
+        assert_eq!(st.snippet_visual_cache.len(), 2);
+
+        // Refresh and light idle reclaim both clear the cache
+        st.refresh_snippets();
+        assert!(st.snippet_visual_cache.is_empty());
+
+        let _ = st.get_or_build_snippet_visual(102, secret, true, true);
+        assert_eq!(st.snippet_visual_cache.len(), 1);
+        st.reclaim_light_idle_caches();
+        assert!(st.snippet_visual_cache.is_empty());
+
+        drop(st);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

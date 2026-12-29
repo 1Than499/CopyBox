@@ -13,7 +13,10 @@ use copybox_core::theme::{
 use crate::gfx::{Canvas, FontRole, RectF, TextAlign};
 use crate::icons::{draw_icon, IconKind};
 use crate::multiline_input::char_to_utf16;
-use crate::state::{AppState, FocusedField, ScrollbarGeometry, ScrollbarTarget, UiAction};
+use crate::state::{
+    AppState, FocusedField, MiddleAutoScrollDir, MiddleScrollAxis, ScrollbarGeometry,
+    ScrollbarTarget, UiAction,
+};
 use crate::text_input::TextFieldState;
 use windows::Win32::Graphics::DirectWrite::{DWRITE_HIT_TEST_METRICS, DWRITE_TEXT_METRICS};
 
@@ -4642,6 +4645,13 @@ pub fn tooltip_for_action(st: &AppState, action: &UiAction, zone_rect: RectF) ->
                 "TipCardRevealMask"
             }
         }
+        UiAction::SnippetToggleMask(id) => {
+            if st.revealed_snippet_masks.contains(id) {
+                "TipSnippetHideMask"
+            } else {
+                "TipSnippetRevealMask"
+            }
+        }
         UiAction::CardExtractOcr(_) => "TipCardOcr",
         UiAction::CardPinScreen(_) | UiAction::SnippetPinScreen(_) => "TipCardPinScreen",
         UiAction::CardOpenFile(_) => "TipCardOpenFile",
@@ -5040,31 +5050,42 @@ pub fn draw_linked_snippets_strip(
     let lang = st.lang().to_string();
     let total = st.linked_snippet_hits.len();
     let shown = total.min(max_rows.max(1));
-    let hits: Vec<(i64, String, String, String)> = st
-        .linked_snippet_hits
-        .iter()
-        .take(shown)
-        .map(|s| {
-            let title = if s.title.trim().is_empty() {
+    let mut hits: Vec<(i64, String, String, String, bool, bool)> = Vec::with_capacity(shown);
+    for i in 0..shown {
+        let s = st.linked_snippet_hits[i].clone();
+        let is_text_like = !s.is_image() && !s.is_file() && !s.is_queue_group();
+        let (sens, _) =
+            st.get_or_build_snippet_visual(s.id, &s.content, s.is_sensitive, is_text_like);
+        let has_sens = sens.is_some();
+        let is_masked = has_sens && !st.revealed_snippet_masks.contains(&s.id);
+        let title = if s.title.trim().is_empty() {
+            if is_masked {
+                "••••••••".to_string()
+            } else {
                 s.content
                     .split_whitespace()
                     .take(10)
                     .collect::<Vec<_>>()
                     .join(" ")
-            } else {
-                s.title.trim().to_string()
-            };
-            let preview: String = s
-                .content
+            }
+        } else {
+            s.title.trim().to_string()
+        };
+        let preview: String = if is_masked {
+            sens.as_ref()
+                .map(|inf| inf.masked_text.replace('\n', " "))
+                .unwrap_or_else(|| "••••••••".to_string())
+        } else {
+            s.content
                 .split_whitespace()
                 .collect::<Vec<_>>()
                 .join(" ")
                 .chars()
                 .take(48)
-                .collect();
-            (s.id, title, preview, s.folder.clone())
-        })
-        .collect();
+                .collect()
+        };
+        hits.push((s.id, title, preview, s.folder.clone(), has_sens, is_masked));
+    }
 
     c.fill_rounded(
         area,
@@ -5114,7 +5135,7 @@ pub fn draw_linked_snippets_strip(
     st.push_hit(va_r, UiAction::JumpLinkedSnippets, true);
 
     let mut ry = area.y + 23.0;
-    for (id, title, preview, folder) in hits {
+    for (id, title, preview, folder, has_sens, is_masked) in hits {
         let row_r = RectF::new(area.x + 6.0, ry, (area.w - 12.0).max(40.0), 26.0);
         let rh = hover_pt.map(|(x, y)| row_r.contains(x, y)).unwrap_or(false);
         c.fill_rounded(
@@ -5136,6 +5157,9 @@ pub fn draw_linked_snippets_strip(
                 th.border.with_alpha_override(130)
             },
         );
+        // Push row activate hit BEFORE the eye toggle button so clicking the eye never pastes!
+        st.push_hit(row_r, UiAction::SnippetActivate(id), true);
+
         let mut right_edge = row_r.x + row_r.w - 6.0;
         if !folder.trim().is_empty() && row_r.w >= 180.0 {
             let fw = (c.gfx.measure_text_width(&folder, FontRole::Ui10) + 10.0).clamp(28.0, 62.0);
@@ -5151,6 +5175,22 @@ pub fn draw_linked_snippets_strip(
             );
             right_edge = fr.x - 5.0;
         }
+        if has_sens {
+            let eye_r = RectF::new(right_edge - 18.0, row_r.y + 4.0, 18.0, 18.0);
+            let eye_h = hover_pt.map(|(x, y)| eye_r.contains(x, y)).unwrap_or(false);
+            draw_icon_btn(
+                c,
+                st,
+                th,
+                eye_r,
+                IconKind::Eye,
+                !is_masked,
+                false,
+                eye_h,
+                UiAction::SnippetToggleMask(id),
+            );
+            right_edge = eye_r.x - 4.0;
+        }
         let line = if preview.is_empty() || preview == title {
             title
         } else {
@@ -5164,7 +5204,6 @@ pub fn draw_linked_snippets_strip(
             TextAlign::Left,
             true,
         );
-        st.push_hit(row_r, UiAction::SnippetActivate(id), true);
         ry += 30.0;
     }
 }
@@ -5272,6 +5311,104 @@ pub fn draw_cursor_custom_pos_picker_overlay(
         hover_pt.map(|(x, y)| cancel_r.contains(x, y)).unwrap_or(false),
         UiAction::CancelPickCursorCustomPos,
     );
+}
+
+/// Draws the browser-style middle-click auto-scroll anchor badge centered at the press point.
+pub fn draw_middle_autoscroll_anchor(
+    c: &mut Canvas<'_>,
+    st: &AppState,
+    dip_w: f32,
+    dip_h: f32,
+) {
+    let Some(vis) = st.middle_autoscroll_visual else {
+        return;
+    };
+    let th = ThemeRuntime::from_state(st);
+    let is_light = is_light_theme_with_system(
+        &st.settings_mgr.settings.theme_mode,
+        st.system_is_light_theme,
+    );
+    let cx = vis.anchor_x_dip.clamp(18.0, (dip_w - 18.0).max(18.0));
+    let cy = vis.anchor_y_dip.clamp(18.0, (dip_h - 18.0).max(18.0));
+
+    // Soft outer shadow
+    c.fill_circle(
+        cx,
+        cy + 1.0,
+        15.8,
+        Rgba::new(0, 0, 0, if is_light { 42 } else { 115 }),
+    );
+    // Translucent circular disc
+    c.fill_circle(cx, cy, 14.0, th.card_bg.with_alpha_override(242));
+    // Outer ring
+    let active = vis.locked || vis.dir != MiddleAutoScrollDir::Idle;
+    let ring_col = if active { th.accent } else { th.border };
+    c.stroke_circle(cx, cy, 14.0, if active { 1.5 } else { 1.2 }, ring_col);
+    // Center dot
+    c.fill_circle(
+        cx,
+        cy,
+        2.5,
+        if active {
+            th.accent
+        } else {
+            th.text_secondary
+        },
+    );
+
+    let draw_chevron = |tip_x: f32, tip_y: f32, ax: f32, ay: f32, bx: f32, by: f32, hi: bool| {
+        let col = if hi {
+            th.accent
+        } else {
+            th.text_secondary.with_alpha_override(165)
+        };
+        let stroke = if hi { 1.8 } else { 1.35 };
+        c.draw_line(tip_x, tip_y, ax, ay, stroke, col);
+        c.draw_line(tip_x, tip_y, bx, by, stroke, col);
+    };
+
+    match vis.axis {
+        MiddleScrollAxis::Vertical => {
+            draw_chevron(
+                cx,
+                cy - 9.2,
+                cx - 3.4,
+                cy - 5.8,
+                cx + 3.4,
+                cy - 5.8,
+                vis.dir == MiddleAutoScrollDir::Negative,
+            );
+            draw_chevron(
+                cx,
+                cy + 9.2,
+                cx - 3.4,
+                cy + 5.8,
+                cx + 3.4,
+                cy + 5.8,
+                vis.dir == MiddleAutoScrollDir::Positive,
+            );
+        }
+        MiddleScrollAxis::Horizontal => {
+            draw_chevron(
+                cx - 9.2,
+                cy,
+                cx - 5.8,
+                cy - 3.4,
+                cx - 5.8,
+                cy + 3.4,
+                vis.dir == MiddleAutoScrollDir::Negative,
+            );
+            draw_chevron(
+                cx + 9.2,
+                cy,
+                cx + 5.8,
+                cy - 3.4,
+                cx + 5.8,
+                cy + 3.4,
+                vis.dir == MiddleAutoScrollDir::Positive,
+            );
+        }
+    }
 }
 
 pub trait RgbaAlphaExt {

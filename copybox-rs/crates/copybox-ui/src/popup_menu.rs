@@ -1,7 +1,8 @@
 use std::cell::{Cell, RefCell};
 use std::mem::size_of;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-use std::sync::Once;
+use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
+use std::sync::{Once, OnceLock};
+use std::time::Instant;
 
 use copybox_core::theme::Rgba;
 use copybox_win::window_fx::{
@@ -17,7 +18,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GetForegroundWindow, GetMessageW, IsWindowVisible, KillTimer, LoadCursorW, PostMessageW,
+    GetForegroundWindow, GetMessageW, IsIconic, IsWindowVisible, KillTimer, LoadCursorW,
+    PostMessageW,
     RegisterClassW, SetTimer, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage,
     UnhookWindowsHookEx, CS_HREDRAW, CS_VREDRAW, HHOOK, HWND_TOPMOST, IDC_ARROW, MA_NOACTIVATE,
     MSG, MSLLHOOKSTRUCT, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOW,
@@ -41,7 +43,18 @@ const TIMER_FG_WATCH: usize = 2;
 
 static ACTIVE_POPUP_ROOT_HWND: AtomicIsize = AtomicIsize::new(0);
 static HOST_MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
-static SUPPRESS_NEXT_MAIN_CLICK: AtomicBool = AtomicBool::new(false);
+static SUPPRESS_NEXT_MAIN_CLICK_MS: AtomicU64 = AtomicU64::new(0);
+static POPUP_MONO_EPOCH: OnceLock<Instant> = OnceLock::new();
+const SUPPRESS_MAIN_CLICK_TTL_MS: u64 = 350;
+
+fn popup_mono_ms() -> u64 {
+    let base = POPUP_MONO_EPOCH.get_or_init(Instant::now);
+    base.elapsed().as_millis().max(1) as u64
+}
+
+fn is_suppressed_click_fresh(stamped_ms: u64, now_ms: u64) -> bool {
+    stamped_ms != 0 && now_ms.saturating_sub(stamped_ms) <= SUPPRESS_MAIN_CLICK_TTL_MS
+}
 
 pub fn set_host_main_hwnd(hwnd: HWND) {
     HOST_MAIN_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
@@ -95,10 +108,17 @@ pub fn dismiss_active_popup_menu_sync() {
     }
 }
 
-/// Consumes the one-shot click-through guard set when the user dismissed a popup by clicking
+/// Clears any pending one-shot main-window click suppression flag (e.g. on show/hide/minimize).
+pub fn clear_suppressed_outside_click() {
+    SUPPRESS_NEXT_MAIN_CLICK_MS.store(0, Ordering::Release);
+}
+
+/// Consumes the one-shot click-through guard set when the user dismissed a popup by left-clicking
 /// somewhere else on CopyBox's own main window, preventing accidental card activation.
+/// Auto-expires after `SUPPRESS_MAIN_CLICK_TTL_MS` so stale flags can never swallow later clicks.
 pub fn take_suppressed_outside_click() -> bool {
-    SUPPRESS_NEXT_MAIN_CLICK.swap(false, Ordering::AcqRel)
+    let stamped = SUPPRESS_NEXT_MAIN_CLICK_MS.swap(0, Ordering::AcqRel);
+    is_suppressed_click_fresh(stamped, popup_mono_ms())
 }
 
 #[derive(Debug, Clone)]
@@ -1403,17 +1423,24 @@ unsafe extern "system" fn popup_mouse_ll_proc(
                         // NEVER call WindowFromPoint() inside WH_MOUSE_LL (it sends synchronous
                         // cross-process WM_NCHITTEST and can freeze the global mouse on hung apps!).
                         // Instead check CopyBox's own main window bounds via non-blocking GetWindowRect.
-                        let main_raw = HOST_MAIN_HWND.load(Ordering::Relaxed);
-                        if main_raw != 0 {
-                            let main_hwnd = HWND(main_raw as *mut _);
-                            if IsWindowVisible(main_hwnd).as_bool() {
-                                if let Some(wr) = get_window_rect(main_hwnd) {
-                                    if info.pt.x >= wr.left
-                                        && info.pt.x <= wr.right
-                                        && info.pt.y >= wr.top
-                                        && info.pt.y <= wr.bottom
-                                    {
-                                        SUPPRESS_NEXT_MAIN_CLICK.store(true, Ordering::Release);
+                        // Only left-clicks on the visible, non-minimized main window arm the guard,
+                        // matching WM_LBUTTONDOWN consumption strictly.
+                        if msg == WM_LBUTTONDOWN {
+                            let main_raw = HOST_MAIN_HWND.load(Ordering::Relaxed);
+                            if main_raw != 0 {
+                                let main_hwnd = HWND(main_raw as *mut _);
+                                if IsWindowVisible(main_hwnd).as_bool()
+                                    && !IsIconic(main_hwnd).as_bool()
+                                {
+                                    if let Some(wr) = get_window_rect(main_hwnd) {
+                                        if info.pt.x >= wr.left
+                                            && info.pt.x <= wr.right
+                                            && info.pt.y >= wr.top
+                                            && info.pt.y <= wr.bottom
+                                        {
+                                            SUPPRESS_NEXT_MAIN_CLICK_MS
+                                                .store(popup_mono_ms(), Ordering::Release);
+                                        }
                                     }
                                 }
                             }
@@ -1632,7 +1659,7 @@ pub fn show_themed_popup_menu_with_theme_zoom(
         return None;
     }
 
-    SUPPRESS_NEXT_MAIN_CLICK.store(false, Ordering::Release);
+    clear_suppressed_outside_click();
     let cursor = get_cursor_pos().unwrap_or(POINT { x: 400, y: 300 });
     let mon = get_monitor_bounds_at_point(cursor);
     let dpi_scale = ((mon.dpi_scale_x.max(1.0) as f32) * ui_zoom.clamp(0.85, 1.40)).max(0.85);
@@ -1822,5 +1849,21 @@ mod tests {
         assert!(point_in_triangle(POINT { x: 210, y: 140 }, anchor, top, bot));
         // Moving straight down below anchor away from triangle is OUTSIDE
         assert!(!point_in_triangle(POINT { x: 195, y: 200 }, anchor, top, bot));
+    }
+
+    #[test]
+    fn test_suppressed_outside_click_ttl_and_clear() {
+        assert!(!is_suppressed_click_fresh(0, 100));
+        assert!(is_suppressed_click_fresh(100, 100));
+        assert!(is_suppressed_click_fresh(100, 100 + SUPPRESS_MAIN_CLICK_TTL_MS));
+        assert!(!is_suppressed_click_fresh(100, 100 + SUPPRESS_MAIN_CLICK_TTL_MS + 1));
+
+        SUPPRESS_NEXT_MAIN_CLICK_MS.store(popup_mono_ms(), Ordering::Release);
+        clear_suppressed_outside_click();
+        assert!(!take_suppressed_outside_click());
+
+        SUPPRESS_NEXT_MAIN_CLICK_MS.store(popup_mono_ms(), Ordering::Release);
+        assert!(take_suppressed_outside_click());
+        assert!(!take_suppressed_outside_click());
     }
 }

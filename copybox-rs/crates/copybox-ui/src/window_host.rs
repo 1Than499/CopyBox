@@ -186,12 +186,13 @@ use crate::pin_window::{
 use crate::preview_window::PreviewPopup;
 use crate::sidebar_view::render_sidebar;
 use crate::state::{
-    ActiveOverlay, AppState, CardReorderDrag, FocusedField, PendingDeleteConfirm,
-    ScrollbarGeometry, ScrollbarTarget, SidebarView, UiAction,
+    ActiveOverlay, AppState, CardReorderDrag, FocusedField, MiddleAutoScrollDir,
+    MiddleAutoScrollVisual, MiddleScrollAxis, PendingDeleteConfirm, ScrollbarGeometry,
+    ScrollbarTarget, SidebarView, UiAction,
 };
 use crate::template_dialog::show_template_input_dialog;
 use crate::text_input::position_ime_window;
-use crate::widgets::custom_card_title;
+use crate::widgets::{custom_card_title, draw_middle_autoscroll_anchor};
 
 const MAIN_CLASS_NAME: PCWSTR = w!("CopyBoxMainHostWindow");
 
@@ -220,6 +221,7 @@ const WM_APP_UPDATE_CHECK_DONE: u32 = WM_APP + 31;
 const WM_APP_MOUSE_WAKE_ARM: u32 = WM_APP + 32;
 const WM_APP_MOUSE_WAKE_REPLAY: u32 = WM_APP + 33;
 const WM_APP_MOUSE_WAKE_TRIGGER: u32 = WM_APP + 34;
+const WM_APP_CANCEL_MIDDLE_SCROLL: u32 = WM_APP + 35;
 
 /// 32/64-bit safe `dwExtraInfo` signature ("CBMW") stamped onto replayed `SendInput` mouse events.
 const COPYBOX_SYNTH_MOUSE_EXTRA: usize = 0x4342_4D57;
@@ -245,6 +247,9 @@ static MOUSE_WAKE_DEADZONE_PX: AtomicI32 = AtomicI32::new(8);
 static MOUSE_WAKE_DND_MANUAL: AtomicBool = AtomicBool::new(false);
 static MOUSE_WAKE_HWND: AtomicIsize = AtomicIsize::new(0);
 static MOUSE_WAKE_PHASE: AtomicU8 = AtomicU8::new(MOUSE_WAKE_PHASE_IDLE);
+static HOST_VISIBLE_FOR_HOOK: AtomicBool = AtomicBool::new(false);
+static MIDDLE_AUTOSCROLL_LOCKED: AtomicBool = AtomicBool::new(false);
+static SWALLOW_NEXT_MID_UP: AtomicBool = AtomicBool::new(false);
 /// Real-time physical pressed bitmask updated in `low_level_mouse_proc` (bit0=Mid, bit1=X1, bit2=X2)
 /// so deferred `MOUSE_REPLAY_DOWN_ONLY` NEVER injects an orphaned DOWN after physical UP!
 static MOUSE_PHYS_DOWN_MASK: AtomicU8 = AtomicU8::new(0);
@@ -1616,6 +1621,60 @@ fn kick_hw_slider_worker() {
     });
 }
 
+fn resolve_client_click_after_anim_snap(
+    snapped: bool,
+    lparam_x: i32,
+    lparam_y: i32,
+    cursor_screen: Option<POINT>,
+    win_rect: Option<RECT>,
+) -> (i32, i32) {
+    if snapped {
+        if let (Some(pt), Some(wr)) = (cursor_screen, win_rect) {
+            return (pt.x - wr.left, pt.y - wr.top);
+        }
+    }
+    (lparam_x, lparam_y)
+}
+
+fn card_drag_threshold_px(monitor_dpi_scale: f32) -> i32 {
+    (8.0 * monitor_dpi_scale.max(1.0)).round().clamp(8.0, 24.0) as i32
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MiddleHookRoute {
+    NormalWake,
+    BypassInWindow { reset_double_wait: bool },
+    CancelLockedOutside,
+}
+
+fn eval_middle_hook_route(
+    mode: MouseWakeMode,
+    phase: u8,
+    msg: u32,
+    inside_visible_host: bool,
+    locked_middle_scroll: bool,
+) -> MiddleHookRoute {
+    if locked_middle_scroll && msg == WM_MBUTTONDOWN && !inside_visible_host {
+        return MiddleHookRoute::CancelLockedOutside;
+    }
+    if inside_visible_host
+        && matches!(mode, MouseWakeMode::MiddleHold | MouseWakeMode::MiddleDouble)
+        && matches!(msg, WM_MBUTTONDOWN | WM_MBUTTONUP)
+    {
+        if phase == MOUSE_WAKE_PHASE_IDLE {
+            return MiddleHookRoute::BypassInWindow {
+                reset_double_wait: false,
+            };
+        }
+        if phase == MOUSE_WAKE_PHASE_DOUBLE_WAIT && msg == WM_MBUTTONDOWN {
+            return MiddleHookRoute::BypassInWindow {
+                reset_double_wait: true,
+            };
+        }
+    }
+    MiddleHookRoute::NormalWake
+}
+
 unsafe extern "system" fn low_level_mouse_proc(
     code: i32,
     wparam: WPARAM,
@@ -1635,6 +1694,7 @@ unsafe extern "system" fn low_level_mouse_proc(
         // so swallowing a hold-down on an already-open window never double-toggles it).
         let mw_mode_u8 = MOUSE_WAKE_MODE.load(Ordering::Relaxed);
         let cur_phase = MOUSE_WAKE_PHASE.load(Ordering::Relaxed);
+        let mut mid_bypass_wake = false;
         // Track real-time physical Middle/X1/X2 pressed state so deferred DOWN_ONLY replays can
         // never inject an orphaned DOWN after physical UP!
         if lparam.0 != 0
@@ -1657,10 +1717,74 @@ unsafe extern "system" fn low_level_mouse_proc(
                         MOUSE_PHYS_DOWN_MASK.fetch_and(!bit, Ordering::Relaxed);
                     }
                 }
+                if msg == WM_MBUTTONDOWN {
+                    // Defensive reset: if a prior swallowed UP was lost across UAC/elevated apps,
+                    // never let the next physical middle click drop its UP event.
+                    SWALLOW_NEXT_MID_UP.store(false, Ordering::Relaxed);
+                }
+                if msg == WM_MBUTTONUP && SWALLOW_NEXT_MID_UP.swap(false, Ordering::SeqCst) {
+                    return LRESULT(1);
+                }
+                if matches!(msg, WM_MBUTTONDOWN | WM_MBUTTONUP) {
+                    let locked_mid = MIDDLE_AUTOSCROLL_LOCKED.load(Ordering::Relaxed);
+                    let mut host_raw = MOUSE_WAKE_HWND.load(Ordering::Relaxed);
+                    if host_raw == 0 {
+                        host_raw = ACTIVE_HOOK_HWND.load(Ordering::Relaxed);
+                    }
+                    let inside_visible_host = HOST_VISIBLE_FOR_HOOK.load(Ordering::Relaxed)
+                        && !popup_menu::is_active()
+                        && host_raw != 0
+                        && get_window_rect(HWND(host_raw as *mut _))
+                            .map(|wr| {
+                                ms_phys.pt.x >= wr.left
+                                    && ms_phys.pt.x <= wr.right
+                                    && ms_phys.pt.y >= wr.top
+                                    && ms_phys.pt.y <= wr.bottom
+                            })
+                            .unwrap_or(false);
+                    let mw_mode = MouseWakeMode::from_u8(mw_mode_u8);
+                    match eval_middle_hook_route(
+                        mw_mode,
+                        cur_phase,
+                        msg,
+                        inside_visible_host,
+                        locked_mid,
+                    ) {
+                        MiddleHookRoute::CancelLockedOutside => {
+                            if host_raw != 0 {
+                                let _ = PostMessageW(
+                                    HWND(host_raw as *mut _),
+                                    WM_APP_CANCEL_MIDDLE_SCROLL,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
+                            }
+                            if mw_mode_u8 != 0 && cur_phase == MOUSE_WAKE_PHASE_DOUBLE_WAIT {
+                                if let Ok(mut st) = mouse_wake_state().try_lock() {
+                                    st.reset();
+                                    MOUSE_WAKE_PHASE.store(st.phase_code(), Ordering::Relaxed);
+                                }
+                            }
+                            SWALLOW_NEXT_MID_UP.store(true, Ordering::SeqCst);
+                            return LRESULT(1);
+                        }
+                        MiddleHookRoute::BypassInWindow { reset_double_wait } => {
+                            if reset_double_wait {
+                                if let Ok(mut st) = mouse_wake_state().try_lock() {
+                                    st.reset();
+                                    MOUSE_WAKE_PHASE.store(st.phase_code(), Ordering::Relaxed);
+                                }
+                            }
+                            mid_bypass_wake = true;
+                        }
+                        MiddleHookRoute::NormalWake => {}
+                    }
+                }
             }
         }
         let popup_blocks_new_wake = popup_menu::is_active() && cur_phase == MOUSE_WAKE_PHASE_IDLE;
         if mw_mode_u8 != 0
+            && !mid_bypass_wake
             && !MOUSE_WAKE_DND_MANUAL.load(Ordering::Relaxed)
             && !popup_blocks_new_wake
             && lparam.0 != 0
@@ -3048,6 +3172,10 @@ unsafe fn is_any_mouse_button_down() -> bool {
         != 0
 }
 
+unsafe fn is_middle_mouse_down() -> bool {
+    (GetAsyncKeyState(VK_MBUTTON.0 as i32) as u16 & 0x8000) != 0
+}
+
 /// Returns true ONLY when the current foreground window belongs to a strictly higher-integrity
 /// process (e.g. an elevated Administrator app when CopyBox is Medium integrity), so Windows UIPI
 /// masks `GetAsyncKeyState` / cross-window capture.
@@ -3178,6 +3306,50 @@ struct ActiveScrollbarDrag {
     max_scroll: f32,
     start_scroll_y: f32,
     uipi_no_async_key: bool,
+}
+
+const MIDDLE_AUTOSCROLL_DEADZONE_DIP: f32 = 10.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MiddleScrollTarget {
+    Vertical(ScrollbarTarget),
+    PillsX,
+    TagsX,
+    SnippetPillsX,
+}
+
+#[derive(Clone, Copy)]
+struct ActiveMiddleAutoScroll {
+    target: MiddleScrollTarget,
+    axis: MiddleScrollAxis,
+    anchor_screen: POINT,
+    anchor_dip: (f32, f32),
+    dragged_beyond_deadzone: bool,
+    locked: bool,
+    uipi_no_async_key: bool,
+    last_tick: Instant,
+    last_paint: Instant,
+    accum_dip: f32,
+}
+
+fn compute_middle_autoscroll_velocity_dip_per_sec(
+    offset_dip: f32,
+    axis: MiddleScrollAxis,
+) -> f32 {
+    let abs_off = offset_dip.abs();
+    if abs_off <= MIDDLE_AUTOSCROLL_DEADZONE_DIP {
+        return 0.0;
+    }
+    let dist = abs_off - MIDDLE_AUTOSCROLL_DEADZONE_DIP;
+    let speed = match axis {
+        MiddleScrollAxis::Vertical => (35.0 + dist * 4.2 + dist * dist * 0.028).min(3600.0),
+        MiddleScrollAxis::Horizontal => (30.0 + dist * 3.0 + dist * dist * 0.014).min(1800.0),
+    };
+    if offset_dip < 0.0 {
+        -speed
+    } else {
+        speed
+    }
 }
 
 /// Computes the new clamped vertical scroll offset for an interactive scrollbar drag.
@@ -3577,6 +3749,7 @@ struct WindowHost {
     is_self_test: bool,
     wheel_scroll_lines: u32,
     styled_mode: HostWindowMode,
+    styled_centered_taskbar: bool,
     surface_is_layered: bool,
     last_layered_ok: bool,
 
@@ -3590,6 +3763,9 @@ struct WindowHost {
     active_resize: Option<ActiveResize>,
     active_window_move: Option<ActiveWindowMove>,
     active_scrollbar: Option<ActiveScrollbarDrag>,
+    active_middle_scroll: Option<ActiveMiddleAutoScroll>,
+    suppress_esc_until: Option<Instant>,
+    suppress_next_rbutton_up: bool,
     drag_restore_fg: Option<HWND>,
     monitor_dpi_scale: f32,
     dpi_scale: f32,
@@ -3679,6 +3855,12 @@ impl WindowHost {
 
     fn is_centered_mode(&self) -> bool {
         self.window_mode() == HostWindowMode::Centered
+    }
+
+    /// True when Centered mode is configured to display a Windows Taskbar icon (`WS_EX_APPWINDOW`).
+    /// When `false`, Centered mode uses `WS_EX_TOOLWINDOW` and hides directly to background like Sidebar/Cursor.
+    fn centered_uses_taskbar(&self) -> bool {
+        self.is_centered_mode() && self.state.settings_mgr.settings.centered_show_in_taskbar
     }
 
     fn is_cursor_mode(&self) -> bool {
@@ -3804,6 +3986,18 @@ impl WindowHost {
     fn sync_window_mode_styles(&mut self, keep_visible: bool) {
         let want_mode = self.window_mode();
         let want_layered = self.uses_layered_surface();
+        let want_centered_taskbar = self.state.settings_mgr.settings.centered_show_in_taskbar;
+        let same_centered_live = self.styled_mode == HostWindowMode::Centered
+            && want_mode == HostWindowMode::Centered
+            && keep_visible
+            && self.visible
+            && !unsafe { IsIconic(self.hwnd).as_bool() };
+        let preserved_rect = if same_centered_live {
+            get_window_rect(self.hwnd).filter(|r| (r.right - r.left) >= 240 && (r.bottom - r.top) >= 200)
+        } else {
+            None
+        };
+        let was_fg = same_centered_live && unsafe { GetForegroundWindow() == self.hwnd };
         let prev_modal = self.in_modal_dialog;
         self.in_modal_dialog = true;
 
@@ -3817,6 +4011,7 @@ impl WindowHost {
         self.rt = None;
         self.layered = None;
         self.styled_mode = want_mode;
+        self.styled_centered_taskbar = want_centered_taskbar;
         self.surface_is_layered = want_layered;
         self.chrome_dirty = true;
         self.last_zorder_fg = 0;
@@ -3824,7 +4019,13 @@ impl WindowHost {
         self.last_zorder_reassert_at = Instant::now() - Duration::from_secs(10);
         self.last_zorder_probe_at = Instant::now() - Duration::from_secs(10);
 
-        let (_, _, tx, y, w, h) = self.compute_target_geometry();
+        let (_, _, mut tx, mut y, mut w, mut h) = self.compute_target_geometry();
+        if let Some(rc) = preserved_rect {
+            tx = rc.left;
+            y = rc.top;
+            w = rc.right - rc.left;
+            h = rc.bottom - rc.top;
+        }
 
         unsafe {
             // Hide briefly so Explorer Taskbar immediately adds/removes the Taskbar button
@@ -3842,15 +4043,20 @@ impl WindowHost {
 
             match want_mode {
                 HostWindowMode::Centered => {
-                    // Centered mode: Taskbar app window (WS_EX_APPWINDOW, NOT ToolWindow) + per-pixel alpha ULW
-                    // + WS_EX_NOACTIVATE so opening/clicking cards NEVER steals Explorer rename/input focus!
-                    // Keep WS_EX_TOPMOST when pinned or hovering over a topmost foreground window (e.g. KeePass).
+                    // Centered mode: Taskbar app window (`WS_EX_APPWINDOW`) when enabled, OR
+                    // Taskbar-hidden tool window (`WS_EX_TOOLWINDOW`, matching Sidebar & Cursor) when disabled.
+                    // Always uses per-pixel alpha ULW + `WS_EX_NOACTIVATE` to avoid stealing external focus.
+                    // Keep `WS_EX_TOPMOST` when pinned or hovering over a topmost foreground window (e.g. KeePass).
                     let want_topmost = self.should_keep_window_topmost();
-                    let style = (WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU).0 as isize;
+                    let (style, tb_flag) = if want_centered_taskbar {
+                        ((WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU).0 as isize, WS_EX_APPWINDOW.0)
+                    } else {
+                        (WS_POPUP.0 as isize, WS_EX_TOOLWINDOW.0)
+                    };
                     set_window_long_ptr(self.hwnd, GWL_STYLE, style);
                     let topmost_flag = if want_topmost { WS_EX_TOPMOST.0 } else { 0 };
                     let ex = cleared_ex
-                        | ((WS_EX_APPWINDOW.0 | WS_EX_LAYERED.0 | WS_EX_NOACTIVATE.0 | topmost_flag)
+                        | ((tb_flag | WS_EX_LAYERED.0 | WS_EX_NOACTIVATE.0 | topmost_flag)
                             as isize);
                     set_window_long_ptr(self.hwnd, GWL_EXSTYLE, ex);
                     let _ = SetWindowPos(
@@ -3932,6 +4138,9 @@ impl WindowHost {
                         self.paint_with_opts(exact_pos, exact_sz, 255, false);
                         let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
                         self.raise_centered_above_foreground(tx, y, w, h);
+                        if was_fg && self.state.focused != FocusedField::None {
+                            self.activate_for_input();
+                        }
                         let _ = ValidateRect(self.hwnd, None);
                         self.sync_centered_dismiss_guards();
                     }
@@ -4123,8 +4332,10 @@ impl WindowHost {
             let prior = get_clipboard_text();
             Some(expand_macros(&snip.content, prior.as_deref(), None, &lang))
         };
+        let is_masked = (snip.is_sensitive || s.auto_mask_sensitive_data)
+            && !self.state.revealed_snippet_masks.contains(&snip.id);
         let Some(pin_spec) =
-            build_pin_spec_from_snippet(snip, expanded, spec, &lang, s.font_size_percent)
+            build_pin_spec_from_snippet(snip, expanded, is_masked, spec, &lang, s.font_size_percent)
                 .map(|p| {
                     p.with_scale_mode(s.effective_scale_mode())
                         .with_clip_suppressor(self.state.clip_guard.suppressor())
@@ -4439,7 +4650,7 @@ impl WindowHost {
         );
         let os_visible_unminimized =
             unsafe { IsWindowVisible(self.hwnd).as_bool() && !IsIconic(self.hwnd).as_bool() };
-        let centered_minimized = self.is_centered_mode() && self.centered_was_minimized;
+        let centered_minimized = self.centered_uses_taskbar() && self.centered_was_minimized;
         let visible_and_not_minimized =
             self.visible && !anim_hiding && os_visible_unminimized && !centered_minimized;
         if !visible_and_not_minimized {
@@ -5088,7 +5299,19 @@ impl WindowHost {
                 true
             }
             HotkeyAction::InAppToggleMask => {
-                if let Some(id) = self.state.cards.get(self.state.selected_index).map(|c| c.id) {
+                if self.state.sidebar_view == SidebarView::Snippets {
+                    if let Some((id, is_fav)) =
+                        self.snippets_nav_target(self.state.snippet_selected_idx)
+                    {
+                        if is_fav {
+                            self.dispatch_action(UiAction::CardToggleMask(id), 0.0);
+                        } else {
+                            self.dispatch_action(UiAction::SnippetToggleMask(id), 0.0);
+                        }
+                    }
+                } else if let Some(id) =
+                    self.state.cards.get(self.state.selected_index).map(|c| c.id)
+                {
                     self.dispatch_action(UiAction::CardToggleMask(id), 0.0);
                 }
                 true
@@ -6998,7 +7221,417 @@ impl WindowHost {
                 return;
             }
 
+            if self.active_middle_scroll.is_some() {
+                self.tick_middle_autoscroll();
+                return;
+            }
+
             let _ = KillTimer(self.hwnd, TIMER_DRAG_TRACK);
+        }
+    }
+
+    fn resolve_middle_scroll_target(
+        &self,
+        dip_x: f32,
+        dip_y: f32,
+    ) -> Option<(MiddleScrollTarget, MiddleScrollAxis)> {
+        if self.state.picking_cursor_custom_pos
+            || self.state.recording_hotkey.is_some()
+            || self.active_scrollbar.is_some()
+            || self.active_window_move.is_some()
+            || self.active_resize.is_some()
+            || self.state.dragging_slider.is_some()
+            || self.state.card_reorder.is_some()
+            || self.alt_drag_paste.is_some()
+            || self.state.dragging_text_field.is_some()
+            || self.state.edit_body_input.dragging_selection
+        {
+            return None;
+        }
+        let in_hotkeys = (self.uses_compact_layout()
+            && self.state.sidebar_view == SidebarView::Hotkeys)
+            || self.state.overlay == ActiveOverlay::CenteredHotkeys;
+        let in_settings = (self.uses_compact_layout()
+            && self.state.sidebar_view == SidebarView::Settings)
+            || self.state.overlay == ActiveOverlay::CenteredSettings;
+        let in_snippets = self.state.sidebar_view == SidebarView::Snippets
+            && self.state.overlay == ActiveOverlay::None;
+
+        let target = if self.state.overlay == ActiveOverlay::UpdateAvailable {
+            (
+                MiddleScrollTarget::Vertical(ScrollbarTarget::UpdateModal),
+                MiddleScrollAxis::Vertical,
+            )
+        } else if matches!(
+            self.state.overlay,
+            ActiveOverlay::ManageToolbarButtons | ActiveOverlay::ManageCategories
+        ) {
+            (
+                MiddleScrollTarget::Vertical(ScrollbarTarget::ManageModal),
+                MiddleScrollAxis::Vertical,
+            )
+        } else if matches!(
+            self.state.overlay,
+            ActiveOverlay::EditCard | ActiveOverlay::EditSnippet
+        ) {
+            (
+                MiddleScrollTarget::Vertical(ScrollbarTarget::EditCardBody),
+                MiddleScrollAxis::Vertical,
+            )
+        } else if in_hotkeys {
+            (
+                MiddleScrollTarget::Vertical(ScrollbarTarget::Hotkeys),
+                MiddleScrollAxis::Vertical,
+            )
+        } else if in_settings {
+            (
+                MiddleScrollTarget::Vertical(ScrollbarTarget::Settings),
+                MiddleScrollAxis::Vertical,
+            )
+        } else if self.state.overlay != ActiveOverlay::None {
+            return None;
+        } else if in_snippets {
+            if self.state.snippet_pills_rect.contains(dip_x, dip_y)
+                && self.state.snippet_pills_max_scroll > 0.5
+            {
+                (MiddleScrollTarget::SnippetPillsX, MiddleScrollAxis::Horizontal)
+            } else {
+                (
+                    MiddleScrollTarget::Vertical(ScrollbarTarget::SnippetList),
+                    MiddleScrollAxis::Vertical,
+                )
+            }
+        } else if self.state.pills_rect.contains(dip_x, dip_y)
+            && self.state.pills_max_scroll > 0.5
+        {
+            (MiddleScrollTarget::PillsX, MiddleScrollAxis::Horizontal)
+        } else if self.state.tags_rect.contains(dip_x, dip_y) && self.state.tags_max_scroll > 0.5 {
+            (MiddleScrollTarget::TagsX, MiddleScrollAxis::Horizontal)
+        } else {
+            (
+                MiddleScrollTarget::Vertical(ScrollbarTarget::CardList),
+                MiddleScrollAxis::Vertical,
+            )
+        };
+        let (_, max_v) = self.middle_scroll_get_and_max(target.0);
+        if max_v > 0.5 {
+            Some(target)
+        } else {
+            None
+        }
+    }
+
+    fn middle_scroll_get_and_max(&self, target: MiddleScrollTarget) -> (f32, f32) {
+        match target {
+            MiddleScrollTarget::Vertical(st) => {
+                let max_v = match st {
+                    ScrollbarTarget::CardList => self.state.list_max_scroll,
+                    ScrollbarTarget::SnippetList => self.state.snippet_max_scroll,
+                    ScrollbarTarget::Settings => self.state.settings_max_scroll,
+                    ScrollbarTarget::Hotkeys => self.state.hotkeys_max_scroll,
+                    ScrollbarTarget::EditCardBody => self.state.edit_body_input.max_scroll_y,
+                    ScrollbarTarget::ManageModal => self.state.manage_modal_max_scroll,
+                    ScrollbarTarget::UpdateModal => self.state.update_modal_max_scroll,
+                };
+                (self.state.get_scroll_y(st), max_v)
+            }
+            MiddleScrollTarget::PillsX => (self.state.pills_scroll_x, self.state.pills_max_scroll),
+            MiddleScrollTarget::TagsX => (self.state.tags_scroll_x, self.state.tags_max_scroll),
+            MiddleScrollTarget::SnippetPillsX => (
+                self.state.snippet_pills_scroll_x,
+                self.state.snippet_pills_max_scroll,
+            ),
+        }
+    }
+
+    fn middle_scroll_set(&mut self, target: MiddleScrollTarget, val: f32) -> bool {
+        let (prev, max_v) = self.middle_scroll_get_and_max(target);
+        let next = val.clamp(0.0, max_v);
+        if (next - prev).abs() < 0.15 {
+            return false;
+        }
+        match target {
+            MiddleScrollTarget::Vertical(st) => self.state.set_scroll_y(st, next),
+            MiddleScrollTarget::PillsX => self.state.pills_scroll_x = next,
+            MiddleScrollTarget::TagsX => self.state.tags_scroll_x = next,
+            MiddleScrollTarget::SnippetPillsX => self.state.snippet_pills_scroll_x = next,
+        }
+        true
+    }
+
+    fn is_middle_scroll_target_valid(&self, target: MiddleScrollTarget) -> bool {
+        let (_, max_v) = self.middle_scroll_get_and_max(target);
+        if max_v <= 0.5 {
+            return false;
+        }
+        let in_hotkeys = (self.uses_compact_layout()
+            && self.state.sidebar_view == SidebarView::Hotkeys)
+            || self.state.overlay == ActiveOverlay::CenteredHotkeys;
+        let in_settings = (self.uses_compact_layout()
+            && self.state.sidebar_view == SidebarView::Settings)
+            || self.state.overlay == ActiveOverlay::CenteredSettings;
+        let in_snippets = self.state.sidebar_view == SidebarView::Snippets
+            && self.state.overlay == ActiveOverlay::None;
+        match target {
+            MiddleScrollTarget::Vertical(ScrollbarTarget::UpdateModal) => {
+                self.state.overlay == ActiveOverlay::UpdateAvailable
+            }
+            MiddleScrollTarget::Vertical(ScrollbarTarget::ManageModal) => matches!(
+                self.state.overlay,
+                ActiveOverlay::ManageToolbarButtons | ActiveOverlay::ManageCategories
+            ),
+            MiddleScrollTarget::Vertical(ScrollbarTarget::EditCardBody) => matches!(
+                self.state.overlay,
+                ActiveOverlay::EditCard | ActiveOverlay::EditSnippet
+            ),
+            MiddleScrollTarget::Vertical(ScrollbarTarget::Hotkeys) => in_hotkeys,
+            MiddleScrollTarget::Vertical(ScrollbarTarget::Settings) => in_settings,
+            MiddleScrollTarget::Vertical(ScrollbarTarget::SnippetList)
+            | MiddleScrollTarget::SnippetPillsX => in_snippets,
+            MiddleScrollTarget::Vertical(ScrollbarTarget::CardList)
+            | MiddleScrollTarget::PillsX
+            | MiddleScrollTarget::TagsX => {
+                self.state.overlay == ActiveOverlay::None
+                    && self.state.sidebar_view == SidebarView::Clipboard
+            }
+        }
+    }
+
+    fn repaint_middle_autoscroll(&mut self) {
+        if self.uses_layered_surface() {
+            self.paint();
+            unsafe {
+                let _ = ValidateRect(self.hwnd, None);
+            }
+        } else {
+            self.invalidate();
+        }
+    }
+
+    fn start_middle_autoscroll(&mut self, dip_x: f32, dip_y: f32) {
+        let Some((target, axis)) = self.resolve_middle_scroll_target(dip_x, dip_y) else {
+            return;
+        };
+        self.snap_open_anim_if_active();
+        self.cancel_hover_preview();
+        let anchor_screen = get_cursor_pos().unwrap_or_else(|| {
+            if let Some(wr) = get_window_rect(self.hwnd) {
+                POINT {
+                    x: wr.left + (dip_x * self.dpi_scale).round() as i32,
+                    y: wr.top + (dip_y * self.dpi_scale).round() as i32,
+                }
+            } else {
+                POINT { x: 0, y: 0 }
+            }
+        });
+        let uipi_blocking = unsafe { is_foreground_uipi_blocking_input(self.hwnd) };
+        let mid_down = unsafe { is_middle_mouse_down() };
+        let locked = !mid_down && !uipi_blocking;
+        let uipi_no_async_key = !mid_down && uipi_blocking;
+        self.active_middle_scroll = Some(ActiveMiddleAutoScroll {
+            target,
+            axis,
+            anchor_screen,
+            anchor_dip: (dip_x, dip_y),
+            dragged_beyond_deadzone: false,
+            locked,
+            uipi_no_async_key,
+            last_tick: Instant::now(),
+            last_paint: Instant::now(),
+            accum_dip: 0.0,
+        });
+        self.state.middle_autoscroll_visual = Some(MiddleAutoScrollVisual {
+            anchor_x_dip: dip_x,
+            anchor_y_dip: dip_y,
+            axis,
+            dir: MiddleAutoScrollDir::Idle,
+            locked,
+        });
+        MIDDLE_AUTOSCROLL_LOCKED.store(locked, Ordering::SeqCst);
+        unsafe {
+            let _ = SetTimer(self.hwnd, TIMER_DRAG_TRACK, 8, None);
+            if !locked {
+                let _ = SetCapture(self.hwnd);
+            }
+            let _ = SetCursor(match axis {
+                MiddleScrollAxis::Vertical => self.cursors.size_ns,
+                MiddleScrollAxis::Horizontal => self.cursors.size_we,
+            });
+        }
+        self.repaint_middle_autoscroll();
+    }
+
+    fn on_middle_button_up(&mut self) {
+        let Some(mut ms) = self.active_middle_scroll else {
+            return;
+        };
+        if ms.locked {
+            return;
+        }
+        if let Some(pt) = get_cursor_pos() {
+            let dx = (pt.x - ms.anchor_screen.x) as f32 / self.dpi_scale.max(0.5);
+            let dy = (pt.y - ms.anchor_screen.y) as f32 / self.dpi_scale.max(0.5);
+            if dx * dx + dy * dy
+                > MIDDLE_AUTOSCROLL_DEADZONE_DIP * MIDDLE_AUTOSCROLL_DEADZONE_DIP
+            {
+                ms.dragged_beyond_deadzone = true;
+            }
+        }
+        if ms.dragged_beyond_deadzone {
+            self.stop_middle_autoscroll();
+        } else {
+            ms.locked = true;
+            ms.last_tick = Instant::now();
+            ms.last_paint = Instant::now();
+            ms.accum_dip = 0.0;
+            self.active_middle_scroll = Some(ms);
+            if let Some(ref mut vis) = self.state.middle_autoscroll_visual {
+                vis.locked = true;
+            }
+            MIDDLE_AUTOSCROLL_LOCKED.store(true, Ordering::SeqCst);
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+            self.repaint_middle_autoscroll();
+        }
+    }
+
+    fn stop_middle_autoscroll(&mut self) {
+        if self.active_middle_scroll.take().is_none() {
+            MIDDLE_AUTOSCROLL_LOCKED.store(false, Ordering::SeqCst);
+            SWALLOW_NEXT_MID_UP.store(false, Ordering::SeqCst);
+            self.state.middle_autoscroll_visual = None;
+            return;
+        }
+        MIDDLE_AUTOSCROLL_LOCKED.store(false, Ordering::SeqCst);
+        self.state.middle_autoscroll_visual = None;
+        self.last_hover_sig = None;
+        let has_other_drag = self.active_scrollbar.is_some()
+            || self.active_window_move.is_some()
+            || self.active_resize.is_some()
+            || self.state.dragging_slider.is_some();
+        if !has_other_drag {
+            unsafe {
+                let _ = KillTimer(self.hwnd, TIMER_DRAG_TRACK);
+                let _ = ReleaseCapture();
+            }
+        }
+        unsafe {
+            let _ = SetCursor(if self.hover_ibeam_cursor {
+                self.cursors.ibeam
+            } else if self.hover_hand_cursor {
+                self.cursors.hand
+            } else {
+                self.cursors.arrow
+            });
+        }
+        if self.visible {
+            self.repaint_middle_autoscroll();
+        }
+    }
+
+    fn tick_middle_autoscroll(&mut self) {
+        let Some(mut ms) = self.active_middle_scroll else {
+            return;
+        };
+        if !self.visible
+            || !self.is_middle_scroll_target_valid(ms.target)
+            || popup_menu::is_active()
+        {
+            self.stop_middle_autoscroll();
+            return;
+        }
+        if !ms.uipi_no_async_key {
+            let esc = unsafe { (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000) != 0 };
+            if esc {
+                self.suppress_esc_until = Some(Instant::now() + Duration::from_millis(160));
+                self.stop_middle_autoscroll();
+                return;
+            }
+        }
+        let Some(pt) = get_cursor_pos() else {
+            return;
+        };
+        let dx_dip = (pt.x - ms.anchor_screen.x) as f32 / self.dpi_scale.max(0.5);
+        let dy_dip = (pt.y - ms.anchor_screen.y) as f32 / self.dpi_scale.max(0.5);
+        let radial_sq = dx_dip * dx_dip + dy_dip * dy_dip;
+        if radial_sq > MIDDLE_AUTOSCROLL_DEADZONE_DIP * MIDDLE_AUTOSCROLL_DEADZONE_DIP {
+            ms.dragged_beyond_deadzone = true;
+        }
+
+        if !ms.locked {
+            if !ms.uipi_no_async_key && !unsafe { is_middle_mouse_down() } {
+                self.active_middle_scroll = Some(ms);
+                self.on_middle_button_up();
+                return;
+            }
+        } else {
+            let inside_win = get_window_rect(self.hwnd)
+                .map(|wr| {
+                    pt.x >= wr.left && pt.x <= wr.right && pt.y >= wr.top && pt.y <= wr.bottom
+                })
+                .unwrap_or(false);
+            if !inside_win
+                && !ms.uipi_no_async_key
+                && unsafe {
+                    is_primary_mouse_down() || is_secondary_mouse_down() || is_middle_mouse_down()
+                }
+            {
+                self.stop_middle_autoscroll();
+                return;
+            }
+        }
+
+        let offset = match ms.axis {
+            MiddleScrollAxis::Vertical => dy_dip,
+            MiddleScrollAxis::Horizontal => dx_dip,
+        };
+        let vel = compute_middle_autoscroll_velocity_dip_per_sec(offset, ms.axis);
+        let dt = ms.last_tick.elapsed().as_secs_f32().clamp(0.001, 0.05);
+        ms.last_tick = Instant::now();
+        let new_dir = if vel < -0.1 {
+            MiddleAutoScrollDir::Negative
+        } else if vel > 0.1 {
+            MiddleAutoScrollDir::Positive
+        } else {
+            MiddleAutoScrollDir::Idle
+        };
+
+        let mut scrolled = false;
+        if vel.abs() > 0.1 {
+            let delta = vel * dt + ms.accum_dip;
+            let (cur, max_v) = self.middle_scroll_get_and_max(ms.target);
+            let target_val = (cur + delta).clamp(0.0, max_v);
+            if (target_val - cur).abs() >= 0.25 {
+                scrolled = self.middle_scroll_set(ms.target, target_val);
+                ms.accum_dip = 0.0;
+            } else if target_val <= 0.0 || target_val >= max_v {
+                ms.accum_dip = 0.0;
+            } else {
+                ms.accum_dip = delta;
+            }
+        } else {
+            ms.accum_dip = 0.0;
+        }
+
+        self.active_middle_scroll = Some(ms);
+        let mut dir_changed = false;
+        if let Some(ref mut vis) = self.state.middle_autoscroll_visual {
+            if vis.dir != new_dir {
+                vis.dir = new_dir;
+                dir_changed = true;
+            }
+            vis.anchor_x_dip = ms.anchor_dip.0;
+            vis.anchor_y_dip = ms.anchor_dip.1;
+            vis.locked = ms.locked;
+        }
+        // Keep 125Hz input/velocity precision while throttling full ULW repaints to ~60Hz
+        if dir_changed || (scrolled && ms.last_paint.elapsed() >= Duration::from_millis(15)) {
+            if let Some(ref mut cur_ms) = self.active_middle_scroll {
+                cur_ms.last_paint = Instant::now();
+            }
+            self.last_hover_sig = None;
+            self.repaint_middle_autoscroll();
         }
     }
 
@@ -7064,7 +7697,7 @@ impl WindowHost {
         }
     }
 
-    fn exit_search_and_focus(&mut self) {
+    fn exit_search_focus_keep_layout(&mut self) {
         let was_expander_prefix = self.state.focused == FocusedField::ExpanderPrefix;
         self.clear_noactivate_search_mode();
         self.state.focused = FocusedField::None;
@@ -7075,6 +7708,10 @@ impl WindowHost {
             }
         }
         self.ensure_noactivate_style();
+    }
+
+    fn exit_search_and_focus(&mut self) {
+        self.exit_search_focus_keep_layout();
         if self.uses_minimal_layout()
             && self.state.minimal_search_open
             && self.state.search_input.text.is_empty()
@@ -7102,6 +7739,7 @@ impl WindowHost {
             && !(self.uses_compact_layout() && self.state.sidebar_view != SidebarView::Clipboard)
             && self.state.dragging_slider.is_none()
             && self.active_scrollbar.is_none()
+            && self.active_middle_scroll.is_none()
             && self.drag_candidate.is_none()
             && self.state.card_reorder.is_none()
             && self.active_window_move.is_none()
@@ -8436,6 +9074,7 @@ impl WindowHost {
             HWND::default()
         };
         HOST_ABOVE_FOREGROUND.store(true, Ordering::Relaxed);
+        HOST_VISIBLE_FOR_HOOK.store(true, Ordering::Relaxed);
         self.sync_window_topmost_zorder(true, false);
         self.state.memory_text = get_formatted_memory_usage();
         let reset_needs_requery = self.state.settings_mgr.settings.reset_view_on_show
@@ -8983,6 +9622,17 @@ impl WindowHost {
         }
 
         if vk == VK_ESCAPE.0 {
+            if self.active_middle_scroll.is_some() {
+                self.stop_middle_autoscroll();
+                return;
+            }
+            if self
+                .suppress_esc_until
+                .take()
+                .is_some_and(|t| Instant::now() < t)
+            {
+                return;
+            }
             if self.alt_drag_paste.is_some() {
                 unsafe {
                     let _ = ReleaseCapture();
@@ -9289,6 +9939,8 @@ impl WindowHost {
         self.pending_dblclk_paste = None;
         self.pending_vv_erase = None;
         self.in_modal_dialog = false;
+        self.suppress_next_rbutton_up = false;
+        popup_menu::clear_suppressed_outside_click();
         DOUBLE_TAP_HIDING_ANIM.store(false, Ordering::SeqCst);
 
         let was_visible = self.visible
@@ -9334,7 +9986,11 @@ impl WindowHost {
         }
 
         let want_mode = self.window_mode();
-        if self.styled_mode != want_mode {
+        if self.styled_mode != want_mode
+            || (want_mode == HostWindowMode::Centered
+                && self.styled_centered_taskbar
+                    != self.state.settings_mgr.settings.centered_show_in_taskbar)
+        {
             self.sync_window_mode_styles(false);
         }
 
@@ -9394,6 +10050,7 @@ impl WindowHost {
             HWND::default()
         };
         HOST_ABOVE_FOREGROUND.store(true, Ordering::Relaxed);
+        HOST_VISIBLE_FOR_HOOK.store(true, Ordering::Relaxed);
 
         unsafe {
             let _ = KillTimer(self.hwnd, TIMER_IDLE_TRIM);
@@ -9614,6 +10271,8 @@ impl WindowHost {
         }
         // Immediately disarm no-activate keyboard capture the instant hide begins
         HOST_ABOVE_FOREGROUND.store(false, Ordering::Relaxed);
+        HOST_VISIBLE_FOR_HOOK.store(false, Ordering::Relaxed);
+        self.stop_middle_autoscroll();
         self.uninstall_noactivate_kb_hook();
         // Compute current alpha if interrupting an active open fade so close animation starts cleanly
         let current_alpha: u8 = match self.window_anim {
@@ -9649,6 +10308,8 @@ impl WindowHost {
         self.pending_snippet_click = None;
         self.pending_multi_toggle = None;
         self.in_modal_dialog = false;
+        self.suppress_next_rbutton_up = false;
+        popup_menu::clear_suppressed_outside_click();
         self.state.focused = FocusedField::None;
         if self.state.search_input.text.is_empty() {
             self.state.minimal_search_open = false;
@@ -9658,6 +10319,7 @@ impl WindowHost {
         self.slider_drag_uipi = false;
         self.slider_drag_start_font_pct = None;
         self.state.dragging_text_field = None;
+        self.state.revealed_snippet_masks.clear();
         self.hover_pt = None;
         self.hover_hand_cursor = false;
         self.hover_ibeam_cursor = false;
@@ -9806,10 +10468,12 @@ impl WindowHost {
     }
 
     /// Immediately finishes an active open animation so user clicks/keys never feel delayed.
-    fn snap_open_anim_if_active(&mut self) {
+    /// Returns `true` when an active opening slide/fade animation was snapped to its target rect.
+    fn snap_open_anim_if_active(&mut self) -> bool {
         let Some(anim) = self.window_anim else {
-            return;
+            return false;
         };
+        let mut snapped = false;
         match anim {
             WindowAnim::SidebarSlide {
                 target_x,
@@ -9830,6 +10494,7 @@ impl WindowHost {
                         SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
                     );
                 }
+                snapped = true;
             }
             WindowAnim::PopoverFade {
                 x,
@@ -9849,6 +10514,7 @@ impl WindowHost {
                     self.pending_icon_repaint = false;
                     self.invalidate();
                 }
+                snapped = true;
             }
             _ => {}
         }
@@ -9856,12 +10522,17 @@ impl WindowHost {
             self.pending_icon_repaint = false;
             self.invalidate();
         }
+        snapped
     }
 
     /// Minimizes Centered mode cleanly onto the Windows Taskbar (keeps the Taskbar icon alive,
     /// NEVER retracts to the system tray). When `activate_next` is false (e.g. clicking outside onto
     /// another app), uses `SW_SHOWMINNOACTIVE` so focus of the user's clicked window is never disturbed.
     fn minimize_centered_to_taskbar(&mut self, activate_next: bool) {
+        if self.is_centered_mode() && !self.centered_uses_taskbar() {
+            self.hide_window(true);
+            return;
+        }
         let os_visible = unsafe { IsWindowVisible(self.hwnd).as_bool() };
         if !self.is_centered_mode() || (!self.visible && !os_visible) {
             return;
@@ -9874,8 +10545,11 @@ impl WindowHost {
         self.finish_active_resize(false);
         self.finish_window_move(true);
         self.finish_scrollbar_drag(true);
+        self.stop_middle_autoscroll();
         self.finish_card_reorder(false);
         self.cancel_alt_drag_paste(false);
+        self.suppress_next_rbutton_up = false;
+        popup_menu::clear_suppressed_outside_click();
         self.state.focused = FocusedField::None;
         if self.state.search_input.text.is_empty() {
             self.state.minimal_search_open = false;
@@ -9886,6 +10560,7 @@ impl WindowHost {
         self.slider_drag_start_font_pct = None;
         self.state.dragging_text_field = None;
         self.state.edit_body_input.dragging_selection = false;
+        self.state.revealed_snippet_masks.clear();
         self.hover_pt = None;
         self.uninstall_outside_mouse_hook();
         self.uninstall_noactivate_kb_hook();
@@ -9905,6 +10580,7 @@ impl WindowHost {
         let prev_modal = self.in_modal_dialog;
         self.in_modal_dialog = true;
         HOST_ABOVE_FOREGROUND.store(false, Ordering::Relaxed);
+        HOST_VISIBLE_FOR_HOOK.store(false, Ordering::Relaxed);
         unsafe {
             let cmd = if activate_next {
                 SW_MINIMIZE
@@ -9928,10 +10604,10 @@ impl WindowHost {
         self.sync_tray_icon_visibility(false);
     }
 
-    /// Context-aware soft dismiss: hides Sidebar & Cursor popovers cleanly to tray, while keeping
-    /// Centered mode saved as a minimized window on the Windows Taskbar instead of retracting to tray.
+    /// Context-aware soft dismiss: hides Sidebar, Cursor, and Taskbar-hidden Centered windows cleanly
+    /// to background/tray, while keeping Taskbar-enabled Centered mode minimized onto the Taskbar.
     fn dismiss_window(&mut self, animate: bool) {
-        if self.is_centered_mode() {
+        if self.centered_uses_taskbar() {
             self.minimize_centered_to_taskbar(false);
         } else {
             self.hide_window(animate);
@@ -9980,7 +10656,13 @@ impl WindowHost {
         ) {
             ToggleDecision::Show => self.show_window_ex(false, from_hotkey),
             ToggleDecision::Hide => self.hide_window(true),
-            ToggleDecision::MinimizeCentered => self.minimize_centered_to_taskbar(false),
+            ToggleDecision::MinimizeCentered => {
+                if self.centered_uses_taskbar() {
+                    self.minimize_centered_to_taskbar(false);
+                } else {
+                    self.hide_window(true);
+                }
+            }
         }
     }
 
@@ -10178,6 +10860,7 @@ impl WindowHost {
             || popup_menu::is_active()
             || self.state.dragging_slider.is_some()
             || self.active_scrollbar.is_some()
+            || self.active_middle_scroll.is_some_and(|m| !m.locked)
             || self.active_window_move.is_some()
             || self.active_resize.is_some()
             || self.drag_candidate.is_some()
@@ -10253,7 +10936,10 @@ impl WindowHost {
         if let (Some(pt), Some(wr)) = (get_cursor_pos(), get_window_rect(self.hwnd)) {
             let inside = pt.x >= wr.left && pt.x <= wr.right && pt.y >= wr.top && pt.y <= wr.bottom;
             if !inside {
-                if is_centered {
+                if self.active_middle_scroll.is_some() {
+                    self.stop_middle_autoscroll();
+                }
+                if self.centered_uses_taskbar() {
                     let clicked = unsafe { WindowFromPoint(pt) };
                     let root = if clicked.0.is_null() {
                         clicked
@@ -10303,6 +10989,7 @@ impl WindowHost {
             || self.in_modal_dialog
             || self.state.dragging_slider.is_some()
             || self.active_scrollbar.is_some()
+            || self.active_middle_scroll.is_some()
             || self.drag_candidate.is_some()
             || self.state.card_reorder.is_some()
             || self.state.dragging_text_field.is_some()
@@ -11326,6 +12013,7 @@ impl WindowHost {
             self.state.edit_snippet_title.set_text(s.title.clone());
             self.state.edit_snippet_folder.set_text(s.folder.clone());
             self.state.edit_snippet_alias.set_text(s.shortcut_alias.clone());
+            self.state.edit_snippet_is_sensitive = s.is_sensitive;
             self.state.edit_body_input.set_text(&s.content);
             self.state.focused = FocusedField::EditCardBody;
         } else {
@@ -11339,6 +12027,7 @@ impl WindowHost {
                 .to_string();
             self.state.edit_snippet_folder.set_text(default_folder);
             self.state.edit_snippet_alias.clear();
+            self.state.edit_snippet_is_sensitive = false;
             self.state.edit_body_input.set_text("");
             self.state.focused = FocusedField::SnippetTitle;
         }
@@ -11384,18 +12073,25 @@ impl WindowHost {
         self.state.refresh_snippet_alias_index();
         self.state.edit_card_is_code = false;
         self.state.edit_snippet_id = None;
+        let sens_hit = inspect_if_sensitive(&item.content);
+        let lang = self.state.lang().to_string();
         let prefill_title = custom_card_title(item)
             .map(str::to_string)
             .unwrap_or_else(|| {
-                Self::compact_preview_snippet(&item.content, 28)
-                    .trim_end_matches('…')
-                    .to_string()
+                if let Some(ref info) = sens_hit {
+                    tr(&lang, info.badge_key).to_string()
+                } else {
+                    Self::compact_preview_snippet(&item.content, 28)
+                        .trim_end_matches('…')
+                        .to_string()
+                }
             });
         self.state.edit_snippet_title.set_text(prefill_title);
         self.state
             .edit_snippet_folder
             .set_text(item.custom_tag.trim().to_string());
         self.state.edit_snippet_alias.clear();
+        self.state.edit_snippet_is_sensitive = sens_hit.is_some();
         self.state.edit_body_input.set_text(&item.content);
         self.state.overlay = ActiveOverlay::EditSnippet;
         self.state.focused = FocusedField::SnippetTitle;
@@ -11432,11 +12128,12 @@ impl WindowHost {
             return;
         }
 
+        let is_sensitive = self.state.edit_snippet_is_sensitive;
         let saved_id = if let Some(id) = self.state.edit_snippet_id {
             let _ = self
                 .state
                 .db
-                .update_snippet(id, &title, &body, &folder, &alias);
+                .update_snippet(id, &title, &body, &folder, &alias, is_sensitive);
             id
         } else {
             let mut item = SnippetItem {
@@ -11444,10 +12141,14 @@ impl WindowHost {
                 content: body,
                 folder,
                 shortcut_alias: alias.clone(),
+                is_sensitive,
                 ..Default::default()
             };
             self.state.db.insert_snippet(&mut item).unwrap_or(0)
         };
+        if saved_id > 0 {
+            self.state.revealed_snippet_masks.remove(&saved_id);
+        }
 
         // If the user explicitly configured a valid ASCII trigger alias while Global Text Expander
         // was still turned off by default, auto-enable it and confirm via Toast so `;;alias ` works immediately!
@@ -11964,7 +12665,11 @@ impl WindowHost {
         self.state.sidebar_layout_ver = 0;
         self.state.wide_layout_ver = 0;
         self.state.invalidate_minimal_layout();
-        if self.styled_mode != self.window_mode() {
+        if self.styled_mode != self.window_mode()
+            || (self.is_centered_mode()
+                && self.styled_centered_taskbar
+                    != self.state.settings_mgr.settings.centered_show_in_taskbar)
+        {
             self.sync_window_mode_styles(self.is_effectively_visible());
         } else {
             self.apply_visual_chrome();
@@ -12208,6 +12913,26 @@ impl WindowHost {
             SnippetMenuChoice::Edit => {
                 self.open_snippet_editor(Some(snip));
                 return;
+            }
+            SnippetMenuChoice::ToggleReveal => {
+                if !self.state.revealed_snippet_masks.remove(&snip.id) {
+                    self.state.revealed_snippet_masks.insert(snip.id);
+                }
+            }
+            SnippetMenuChoice::ToggleSensitive => {
+                let enabled = self
+                    .state
+                    .db
+                    .toggle_snippet_sensitive(snip.id)
+                    .unwrap_or(false);
+                if enabled {
+                    self.state.revealed_snippet_masks.remove(&snip.id);
+                    self.state.set_toast(tr(&lang, "ToastSnippetMaskOn"));
+                } else {
+                    self.state.revealed_snippet_masks.remove(&snip.id);
+                    self.state.set_toast(tr(&lang, "ToastSnippetMaskOff"));
+                }
+                self.state.refresh_snippets();
             }
             SnippetMenuChoice::PinScreen => {
                 self.pin_snippet_to_screen(snip);
@@ -12870,11 +13595,12 @@ impl WindowHost {
             self.sync_edge_poll_timer();
             }
             UiAction::MinimizeWindow => {
-                if self.is_centered_mode() {
+                if self.centered_uses_taskbar() {
                     self.minimize_centered_to_taskbar(true);
                     return;
                 } else {
-                    self.hide_window(false);
+                    self.hide_window(true);
+                    return;
                 }
             }
             UiAction::CloseWindow => {
@@ -13310,7 +14036,9 @@ impl WindowHost {
             }
             UiAction::SelectCard(idx) => {
                 self.state.selected_index = idx;
-                self.exit_search_and_focus();
+                // Keep Minimal search bar height stable across mouse-down -> mouse-up so
+                // clicking a card never shifts the list upward and cancels single-click paste!
+                self.exit_search_focus_keep_layout();
             }
             UiAction::CardToggleMask(id) => {
                 if !self.state.revealed_masks.remove(&id) {
@@ -13514,6 +14242,14 @@ impl WindowHost {
                 let _ = self.state.db.toggle_snippet_pin(id);
                 self.state.refresh_snippets();
             }
+            UiAction::SnippetToggleMask(id) => {
+                if !self.state.revealed_snippet_masks.remove(&id) {
+                    self.state.revealed_snippet_masks.insert(id);
+                }
+            }
+            UiAction::EditSnippetToggleSensitive => {
+                self.state.edit_snippet_is_sensitive = !self.state.edit_snippet_is_sensitive;
+            }
             UiAction::SnippetPinScreen(id) => {
                 if let Some(snip) = self.find_snippet_by_id(id) {
                     self.pin_snippet_to_screen(&snip);
@@ -13525,10 +14261,12 @@ impl WindowHost {
             UiAction::SnippetContextMenu(id) => {
                 if let Some(snip) = self.find_snippet_by_id(id) {
                     if self.ensure_gfx_ready() {
+                        let auto_m = self.state.settings_mgr.settings.auto_mask_sensitive_data;
+                        let is_rev = self.state.revealed_snippet_masks.contains(&id);
                         self.cancel_hover_preview();
                         self.in_modal_dialog = true;
                         let choice = self.gfx.as_ref().and_then(|gfx| {
-                            show_snippet_context_menu(gfx, &self.state, &lang, &snip)
+                            show_snippet_context_menu(gfx, &self.state, &lang, &snip, auto_m, is_rev)
                         });
                         self.finish_modal_popup_guard();
                         if let Some(ch) = choice {
@@ -13805,6 +14543,23 @@ impl WindowHost {
                         "ToastMinimalSourceIconOn"
                     } else {
                         "ToastMinimalSourceIconOff"
+                    },
+                ));
+                play_pop_cue(&self.state.settings_mgr.settings);
+            }
+            UiAction::ToggleCenteredShowInTaskbar => {
+                let next = !self.state.settings_mgr.settings.centered_show_in_taskbar;
+                self.state.settings_mgr.settings.centered_show_in_taskbar = next;
+                let _ = self.state.settings_mgr.save();
+                if self.is_centered_mode() {
+                    self.sync_window_mode_styles(self.is_effectively_visible());
+                }
+                self.state.set_toast(tr(
+                    &lang,
+                    if next {
+                        "ToastCenteredTaskbarOn"
+                    } else {
+                        "ToastCenteredTaskbarOff"
                     },
                 ));
                 play_pop_cue(&self.state.settings_mgr.settings);
@@ -15770,6 +16525,7 @@ impl WindowHost {
                             } else {
                                 render_centered(canvas, state, dip_w, dip_h, hover);
                             }
+                            draw_middle_autoscroll_anchor(canvas, state, dip_w, dip_h);
                         })
                         .and_then(|_| surf.present_at(self.hwnd, pos_override, master_alpha));
                     if res.is_ok() {
@@ -15828,6 +16584,7 @@ impl WindowHost {
                         self.hover_pt,
                     );
                 }
+                draw_middle_autoscroll_anchor(&mut canvas, &self.state, rt_dip.width, rt_dip.height);
             }
             if rt.EndDraw(None, None).is_err() {
                 self.thumbs.clear();
@@ -15861,6 +16618,7 @@ unsafe extern "system" fn main_wnd_proc(
                     || h.window_anim.is_some()
                     || h.state.dragging_slider.is_some()
                     || h.active_scrollbar.is_some()
+                    || h.active_middle_scroll.is_some()
                     || h.drag_candidate.is_some()
                     || h.state.card_reorder.is_some()
                     || h.active_window_move.is_some()
@@ -15892,6 +16650,13 @@ unsafe extern "system" fn main_wnd_proc(
         }
         WM_SETCURSOR => {
             if let Some(h) = get_host(hwnd) {
+                if let Some(ms) = h.active_middle_scroll {
+                    let _ = SetCursor(match ms.axis {
+                        MiddleScrollAxis::Vertical => h.cursors.size_ns,
+                        MiddleScrollAxis::Horizontal => h.cursors.size_we,
+                    });
+                    return LRESULT(1);
+                }
                 if h.active_scrollbar.is_some() {
                     let _ = SetCursor(h.cursors.arrow);
                     return LRESULT(1);
@@ -15937,6 +16702,10 @@ unsafe extern "system" fn main_wnd_proc(
         }
         WM_NCLBUTTONDOWN => {
             if let Some(h) = get_host(hwnd) {
+                if h.active_middle_scroll.is_some() {
+                    h.stop_middle_autoscroll();
+                    return LRESULT(0);
+                }
                 h.prev_mouse_down = true;
                 let ht = wparam.0 as u32;
                 if is_resize_ht(ht) {
@@ -16352,11 +17121,14 @@ unsafe extern "system" fn main_wnd_proc(
                     h.finish_window_move(true);
                     h.finish_scrollbar_drag(true);
                     h.clear_noactivate_search_mode();
+                    HOST_VISIBLE_FOR_HOOK.store(false, Ordering::SeqCst);
+                    h.stop_middle_autoscroll();
                     h.uninstall_outside_mouse_hook();
                     h.uninstall_noactivate_kb_hook();
                     h.centered_was_minimized = true;
                     h.state.focused = FocusedField::None;
                     h.state.dragging_slider = None;
+                    h.state.revealed_snippet_masks.clear();
                     h.slider_drag_px_track = None;
                     h.slider_drag_uipi = false;
                     h.slider_drag_start_font_pct = None;
@@ -16737,15 +17509,17 @@ unsafe extern "system" fn main_wnd_proc(
                             let iconic = IsIconic(hwnd).as_bool();
                             let has_overlay = h.state.overlay != ActiveOverlay::None;
                             // In Centered mode, clicking outside with HideOnDeactivate ON minimizes cleanly to the
-                            // Windows Taskbar (SW_SHOWMINNOACTIVE) instead of retracting to the system tray!
+                            // Windows Taskbar when Taskbar icon is enabled, or hides directly to background when disabled.
+                            let ignore_taskbar_click =
+                                h.centered_uses_taskbar() && is_taskbar_window(fg_hwnd);
                             if !h.state.is_pinned
                                 && h.state.settings_mgr.settings.hide_on_deactivate
                                 && !iconic
                                 && !has_overlay
-                                && !is_taskbar_window(fg_hwnd)
+                                && !ignore_taskbar_click
                                 && h.shown_at.elapsed().as_millis() >= 120
                             {
-                                h.minimize_centered_to_taskbar(false);
+                                h.dismiss_window(true);
                                 dismissed = true;
                             }
                         }
@@ -16792,6 +17566,25 @@ unsafe extern "system" fn main_wnd_proc(
                 }
 
                 // Active vertical scrollbar drag (125Hz kernel-tracked, works across WS_EX_NOACTIVATE & UIPI)
+                if let Some(mut ms) = h.active_middle_scroll {
+                    let mk_mbtn = (wparam.0 & 0x0010) != 0;
+                    if !ms.locked && !mk_mbtn {
+                        h.on_middle_button_up();
+                        return LRESULT(0);
+                    }
+                    if let Some(pt) = get_cursor_pos() {
+                        let dx = (pt.x - ms.anchor_screen.x) as f32 / h.dpi_scale.max(0.5);
+                        let dy = (pt.y - ms.anchor_screen.y) as f32 / h.dpi_scale.max(0.5);
+                        if dx * dx + dy * dy
+                            > MIDDLE_AUTOSCROLL_DEADZONE_DIP * MIDDLE_AUTOSCROLL_DEADZONE_DIP
+                        {
+                            ms.dragged_beyond_deadzone = true;
+                            h.active_middle_scroll = Some(ms);
+                        }
+                    }
+                    return LRESULT(0);
+                }
+
                 if h.active_scrollbar.is_some() {
                     let mk_lbtn = (wparam.0 & 0x0001) != 0;
                     if !mk_lbtn {
@@ -16947,15 +17740,16 @@ unsafe extern "system" fn main_wnd_proc(
                     return LRESULT(0);
                 }
 
-                // In-app card drag-to-reorder, external OLE drag-out, or Alt+Drag Drop-Paste when dragging > 6px
+                // In-app card drag-to-reorder, external OLE drag-out, or Alt+Drag Drop-Paste when dragging > 8 DIP
                 if let Some((idx, sx, sy, card_rect)) = h.drag_candidate {
                     let lbtn = (wparam.0 & 0x0001) != 0;
+                    let drag_thresh = card_drag_threshold_px(h.monitor_dpi_scale);
                     if !lbtn {
                         h.drag_candidate = None;
                         h.pending_multi_toggle = None;
                         h.pending_single_click_paste = None;
                         let _ = ReleaseCapture();
-                    } else if (raw_x - sx).abs() > 6 || (raw_y - sy).abs() > 6 {
+                    } else if (raw_x - sx).abs() > drag_thresh || (raw_y - sy).abs() > drag_thresh {
                         let alt = (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
                         h.drag_candidate = None;
                         h.pending_multi_toggle = None;
@@ -16989,14 +17783,15 @@ unsafe extern "system" fn main_wnd_proc(
                     }
                 }
 
-                // External OLE drag-out for Snippets & Pinned Favorites (> 6px drag threshold)
+                // External OLE drag-out for Snippets & Pinned Favorites (> 8 DIP drag threshold)
                 if let Some((sid, is_fav, sx, sy)) = h.snippet_drag_candidate {
                     let lbtn = (wparam.0 & 0x0001) != 0;
+                    let drag_thresh = card_drag_threshold_px(h.monitor_dpi_scale);
                     if !lbtn {
                         h.snippet_drag_candidate = None;
                         h.pending_snippet_click = None;
                         let _ = ReleaseCapture();
-                    } else if (raw_x - sx).abs() > 6 || (raw_y - sy).abs() > 6 {
+                    } else if (raw_x - sx).abs() > drag_thresh || (raw_y - sy).abs() > drag_thresh {
                         h.snippet_drag_candidate = None;
                         h.pending_snippet_click = None;
                         let _ = ReleaseCapture();
@@ -17060,6 +17855,10 @@ unsafe extern "system" fn main_wnd_proc(
                 if popup_menu::is_active() || h.in_modal_dialog {
                     return LRESULT(0);
                 }
+                if h.active_middle_scroll.is_some() {
+                    h.stop_middle_autoscroll();
+                    return LRESULT(0);
+                }
                 // Consume the single pass-through click when user clicked main window to dismiss a popup menu!
                 if popup_menu::take_suppressed_outside_click() {
                     return LRESULT(0);
@@ -17067,7 +17866,7 @@ unsafe extern "system" fn main_wnd_proc(
                 h.pending_dblclk_paste = None;
                 h.pending_snippet_dblclk = None;
                 h.last_hover_sig = None;
-                h.snap_open_anim_if_active();
+                let anim_snapped = h.snap_open_anim_if_active();
                 h.cancel_hover_preview();
                 if h.visible
                     && !h.should_keep_window_topmost()
@@ -17085,8 +17884,15 @@ unsafe extern "system" fn main_wnd_proc(
                     );
                     h.sync_tray_icon_visibility(false);
                 }
-                let raw_x = (lparam.0 & 0xFFFF) as i16 as i32;
-                let raw_y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                let lparam_x = (lparam.0 & 0xFFFF) as i16 as i32;
+                let lparam_y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                let (raw_x, raw_y) = resolve_client_click_after_anim_snap(
+                    anim_snapped,
+                    lparam_x,
+                    lparam_y,
+                    get_cursor_pos(),
+                    get_window_rect(hwnd),
+                );
                 let dip_x = raw_x as f32 / h.dpi_scale;
                 let dip_y = raw_y as f32 / h.dpi_scale;
                 let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
@@ -17155,12 +17961,12 @@ unsafe extern "system" fn main_wnd_proc(
                             return LRESULT(0);
                         }
                         UiAction::SelectCard(ci) if shift => {
-                            h.exit_search_and_focus();
+                            h.exit_search_focus_keep_layout();
                             h.state.range_multi_select_cards(ci);
                             h.invalidate();
                         }
                         UiAction::SelectCard(ci) if ctrl || h.state.multi_select_mode => {
-                            h.exit_search_and_focus();
+                            h.exit_search_focus_keep_layout();
                             let already_sel = h
                                 .state
                                 .cards
@@ -17452,32 +18258,43 @@ unsafe extern "system" fn main_wnd_proc(
         }
         WM_RBUTTONDOWN => {
             if let Some(h) = get_host(hwnd) {
+                if h.active_middle_scroll.is_some() {
+                    h.suppress_next_rbutton_up = true;
+                    h.stop_middle_autoscroll();
+                    return LRESULT(0);
+                }
                 h.prev_mouse_down = true;
                 h.pending_single_click_paste = None;
                 h.pending_dblclk_paste = None;
                 h.snippet_drag_candidate = None;
                 h.pending_snippet_click = None;
                 if h.active_scrollbar.is_some() {
+                    h.suppress_next_rbutton_up = true;
                     h.finish_scrollbar_drag(false);
                     return LRESULT(0);
                 }
                 if h.active_window_move.is_some() {
+                    h.suppress_next_rbutton_up = true;
                     h.finish_window_move(false);
                     return LRESULT(0);
                 }
                 if h.active_resize.is_some() {
+                    h.suppress_next_rbutton_up = true;
                     h.finish_active_resize(false);
                     return LRESULT(0);
                 }
                 if h.state.dragging_slider.is_some() {
+                    h.suppress_next_rbutton_up = true;
                     h.finish_slider_drag(false);
                     return LRESULT(0);
                 }
                 if h.state.card_reorder.is_some() {
+                    h.suppress_next_rbutton_up = true;
                     h.finish_card_reorder(false);
                     return LRESULT(0);
                 }
                 if h.alt_drag_paste.is_some() {
+                    h.suppress_next_rbutton_up = true;
                     let _ = ReleaseCapture();
                     h.cancel_alt_drag_paste(true);
                     return LRESULT(0);
@@ -17531,9 +18348,17 @@ unsafe extern "system" fn main_wnd_proc(
         WM_LBUTTONDBLCLK => {
             if let Some(h) = get_host(hwnd) {
                 h.prev_mouse_down = true;
+                let anim_snapped = h.snap_open_anim_if_active();
                 h.cancel_hover_preview();
-                let raw_x = (lparam.0 & 0xFFFF) as i16 as i32;
-                let raw_y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                let lparam_x = (lparam.0 & 0xFFFF) as i16 as i32;
+                let lparam_y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                let (raw_x, raw_y) = resolve_client_click_after_anim_snap(
+                    anim_snapped,
+                    lparam_x,
+                    lparam_y,
+                    get_cursor_pos(),
+                    get_window_rect(hwnd),
+                );
                 let dip_x = raw_x as f32 / h.dpi_scale;
                 let dip_y = raw_y as f32 / h.dpi_scale;
                 if matches!(
@@ -17638,6 +18463,9 @@ unsafe extern "system" fn main_wnd_proc(
         }
         WM_RBUTTONUP => {
             if let Some(h) = get_host(hwnd) {
+                if std::mem::take(&mut h.suppress_next_rbutton_up) {
+                    return LRESULT(0);
+                }
                 let dip_x = (lparam.0 & 0xFFFF) as i16 as f32 / h.dpi_scale;
                 let dip_y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / h.dpi_scale;
                 if let Some((_, zone)) = h.state.hit_test(dip_x, dip_y) {
@@ -17678,8 +18506,42 @@ unsafe extern "system" fn main_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_MBUTTONDOWN => {
+            if let Some(h) = get_host(hwnd) {
+                if popup_menu::is_active() || h.in_modal_dialog {
+                    return LRESULT(0);
+                }
+                if h.active_middle_scroll.is_some() {
+                    h.stop_middle_autoscroll();
+                    return LRESULT(0);
+                }
+                let anim_snapped = h.snap_open_anim_if_active();
+                let lparam_x = (lparam.0 & 0xFFFF) as i16 as i32;
+                let lparam_y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                let (raw_x, raw_y) = resolve_client_click_after_anim_snap(
+                    anim_snapped,
+                    lparam_x,
+                    lparam_y,
+                    get_cursor_pos(),
+                    get_window_rect(hwnd),
+                );
+                let dip_x = raw_x as f32 / h.dpi_scale.max(0.5);
+                let dip_y = raw_y as f32 / h.dpi_scale.max(0.5);
+                h.start_middle_autoscroll(dip_x, dip_y);
+            }
+            LRESULT(0)
+        }
+        WM_MBUTTONUP => {
+            if let Some(h) = get_host(hwnd) {
+                h.on_middle_button_up();
+            }
+            LRESULT(0)
+        }
         WM_MOUSEWHEEL => {
             if let Some(h) = get_host(hwnd) {
+                if h.active_middle_scroll.is_some() {
+                    h.stop_middle_autoscroll();
+                }
                 if h.state.picking_cursor_custom_pos {
                     return LRESULT(0);
                 }
@@ -17880,6 +18742,16 @@ unsafe extern "system" fn main_wnd_proc(
                 }
 
                 if vk == VK_ESCAPE.0 {
+                    if h.active_middle_scroll.is_some() {
+                        h.stop_middle_autoscroll();
+                        return LRESULT(0);
+                    }
+                    if h.suppress_esc_until
+                        .take()
+                        .is_some_and(|t| Instant::now() < t)
+                    {
+                        return LRESULT(0);
+                    }
                     if h.active_scrollbar.is_some() {
                         h.finish_scrollbar_drag(false);
                         return LRESULT(0);
@@ -18790,6 +19662,12 @@ unsafe extern "system" fn main_wnd_proc(
                     GetAncestor(clicked, GA_ROOT)
                 };
                 let on_taskbar = is_taskbar_window(clicked) || is_taskbar_window(root);
+                if let Some(ms) = h.active_middle_scroll {
+                    if !ms.locked {
+                        return LRESULT(0);
+                    }
+                    h.stop_middle_autoscroll();
+                }
                 if h.visible
                     && !IsIconic(hwnd).as_bool()
                     && !h.in_modal_dialog
@@ -18806,7 +19684,7 @@ unsafe extern "system" fn main_wnd_proc(
                         !h.state.is_pinned
                             && h.state.settings_mgr.settings.hide_on_deactivate
                             && h.state.overlay == ActiveOverlay::None
-                            && !on_taskbar
+                            && !(h.centered_uses_taskbar() && on_taskbar)
                     };
                     if should_hide {
                         h.dismiss_window(true);
@@ -19014,6 +19892,12 @@ unsafe extern "system" fn main_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_APP_CANCEL_MIDDLE_SCROLL => {
+            if let Some(h) = get_host(hwnd) {
+                h.stop_middle_autoscroll();
+            }
+            LRESULT(0)
+        }
         WM_APP_APP_ICON_READY => {
             acknowledge_icon_ready_notification();
             if let Some(h) = get_host(hwnd) {
@@ -19182,6 +20066,8 @@ unsafe extern "system" fn main_wnd_proc(
                 let _ = KillTimer(hwnd, TIMER_AUTO_UPDATE_CHECK);
                 let _ = KillTimer(hwnd, TIMER_MOUSE_WAKE_HOLD);
                 stop_vsync_anim_pacer(hwnd);
+                HOST_VISIBLE_FOR_HOOK.store(false, Ordering::SeqCst);
+                h.stop_middle_autoscroll();
                 h.uninstall_outside_mouse_hook();
                 h.uninstall_all_kb_hooks();
                 h.preview_popup.destroy();
@@ -19358,6 +20244,7 @@ pub fn run_app(
             is_self_test: self_test,
             wheel_scroll_lines: init_wheel_lines,
             styled_mode: HostWindowMode::Sidebar,
+            styled_centered_taskbar: true,
             surface_is_layered: true,
             last_layered_ok: false,
             visible: false,
@@ -19370,6 +20257,9 @@ pub fn run_app(
             active_resize: None,
             active_window_move: None,
             active_scrollbar: None,
+            active_middle_scroll: None,
+            suppress_esc_until: None,
+            suppress_next_rbutton_up: false,
             drag_restore_fg: None,
             monitor_dpi_scale: init_mon_dpi,
             dpi_scale: init_dpi_scale,
@@ -19557,10 +20447,27 @@ pub fn run_app(
             // Live verification of Centered mode (Taskbar WS_EX_APPWINDOW, no WS_EX_TOOLWINDOW, UpdateLayeredWindow OK,
             // stays visible on switch, and blur/dismiss minimizes onto Taskbar instead of retracting to tray!)
             host.state.settings_mgr.settings.window_mode = "Centered".to_string();
+            host.state.settings_mgr.settings.centered_show_in_taskbar = true;
             host.sync_window_mode_styles(true);
             let ex_centered = get_window_long_ptr(hwnd, GWL_EXSTYLE) as u32;
             let centered_appwindow = (ex_centered & WS_EX_APPWINDOW.0) != 0;
             let centered_toolwindow = (ex_centered & WS_EX_TOOLWINDOW.0) != 0;
+            // Also verify toggling `centered_show_in_taskbar = false` switches immediately to WS_EX_TOOLWINDOW
+            // (hidden from Taskbar) and `dismiss_window` hides cleanly instead of minimizing to Taskbar!
+            host.state.settings_mgr.settings.centered_show_in_taskbar = false;
+            host.sync_window_mode_styles(true);
+            let ex_centered_notb = get_window_long_ptr(hwnd, GWL_EXSTYLE) as u32;
+            let centered_hide_tb_ok = (ex_centered_notb & WS_EX_TOOLWINDOW.0) != 0
+                && (ex_centered_notb & WS_EX_APPWINDOW.0) == 0
+                && host.visible;
+            host.dismiss_window(false);
+            let centered_hide_tb_dismiss_ok = !host.visible && !IsWindowVisible(hwnd).as_bool();
+            assert!(
+                centered_hide_tb_ok && centered_hide_tb_dismiss_ok,
+                "centered_show_in_taskbar=false live check failed: style={centered_hide_tb_ok} dismiss={centered_hide_tb_dismiss_ok}"
+            );
+            host.state.settings_mgr.settings.centered_show_in_taskbar = true;
+            host.sync_window_mode_styles(true);
             let centered_layered_ok = host.last_layered_ok;
             let centered_stayed_visible = host.visible;
             let centered_no_focus_steal = GetForegroundWindow() != hwnd;
@@ -21384,5 +22291,169 @@ mod edge_dwell_tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn test_issue41_middle_autoscroll_velocity_and_mouse_wake_isolation() {
+        // 1. Velocity deadzone, symmetry, monotonicity, and axis caps
+        for axis in [MiddleScrollAxis::Vertical, MiddleScrollAxis::Horizontal] {
+            assert_eq!(compute_middle_autoscroll_velocity_dip_per_sec(0.0, axis), 0.0);
+            assert_eq!(
+                compute_middle_autoscroll_velocity_dip_per_sec(MIDDLE_AUTOSCROLL_DEADZONE_DIP, axis),
+                0.0
+            );
+            assert_eq!(
+                compute_middle_autoscroll_velocity_dip_per_sec(-MIDDLE_AUTOSCROLL_DEADZONE_DIP, axis),
+                0.0
+            );
+            let v_small = compute_middle_autoscroll_velocity_dip_per_sec(25.0, axis);
+            let v_mid = compute_middle_autoscroll_velocity_dip_per_sec(80.0, axis);
+            let v_neg = compute_middle_autoscroll_velocity_dip_per_sec(-80.0, axis);
+            assert!(v_small > 0.0 && v_mid > v_small);
+            assert!((v_mid + v_neg).abs() < 0.001, "positive/negative velocity must be symmetric");
+        }
+        assert_eq!(
+            compute_middle_autoscroll_velocity_dip_per_sec(2000.0, MiddleScrollAxis::Vertical),
+            3600.0
+        );
+        assert_eq!(
+            compute_middle_autoscroll_velocity_dip_per_sec(-2000.0, MiddleScrollAxis::Vertical),
+            -3600.0
+        );
+        assert_eq!(
+            compute_middle_autoscroll_velocity_dip_per_sec(2000.0, MiddleScrollAxis::Horizontal),
+            1800.0
+        );
+        assert_eq!(
+            compute_middle_autoscroll_velocity_dip_per_sec(-2000.0, MiddleScrollAxis::Horizontal),
+            -1800.0
+        );
+
+        // 2. Hook isolation matrix: in-window middle scroll vs outside mouse wake
+        for mode in [MouseWakeMode::MiddleHold, MouseWakeMode::MiddleDouble] {
+            assert_eq!(
+                eval_middle_hook_route(mode, MOUSE_WAKE_PHASE_IDLE, WM_MBUTTONDOWN, true, false),
+                MiddleHookRoute::BypassInWindow {
+                    reset_double_wait: false,
+                }
+            );
+            assert_eq!(
+                eval_middle_hook_route(mode, MOUSE_WAKE_PHASE_IDLE, WM_MBUTTONUP, true, false),
+                MiddleHookRoute::BypassInWindow {
+                    reset_double_wait: false,
+                }
+            );
+            // Outside visible window (or hidden) MUST stay NormalWake
+            assert_eq!(
+                eval_middle_hook_route(mode, MOUSE_WAKE_PHASE_IDLE, WM_MBUTTONDOWN, false, false),
+                MiddleHookRoute::NormalWake
+            );
+            // Existing active non-idle wake phases started outside must close cleanly
+            for phase in [
+                MOUSE_WAKE_PHASE_HOLD_PENDING,
+                MOUSE_WAKE_PHASE_SWALLOW_UP,
+                MOUSE_WAKE_PHASE_PENDING_REPLAY_DOWN,
+            ] {
+                assert_eq!(
+                    eval_middle_hook_route(mode, phase, WM_MBUTTONDOWN, true, false),
+                    MiddleHookRoute::NormalWake
+                );
+            }
+        }
+        // Double-wait reset when second click lands inside visible host
+        assert_eq!(
+            eval_middle_hook_route(
+                MouseWakeMode::MiddleDouble,
+                MOUSE_WAKE_PHASE_DOUBLE_WAIT,
+                WM_MBUTTONDOWN,
+                true,
+                false
+            ),
+            MiddleHookRoute::BypassInWindow {
+                reset_double_wait: true,
+            }
+        );
+        // X1/X2 modes never hijack middle button routing
+        for mode in [MouseWakeMode::XButton1Hold, MouseWakeMode::XButton2Hold] {
+            assert_eq!(
+                eval_middle_hook_route(mode, MOUSE_WAKE_PHASE_IDLE, WM_MBUTTONDOWN, true, false),
+                MiddleHookRoute::NormalWake
+            );
+        }
+        // Locked auto-scroll cancels cleanly on outside middle-click (regardless of wake mode)
+        for mode in [
+            MouseWakeMode::Off,
+            MouseWakeMode::MiddleHold,
+            MouseWakeMode::MiddleDouble,
+            MouseWakeMode::XButton1Hold,
+        ] {
+            assert_eq!(
+                eval_middle_hook_route(mode, MOUSE_WAKE_PHASE_IDLE, WM_MBUTTONDOWN, false, true),
+                MiddleHookRoute::CancelLockedOutside
+            );
+        }
+    }
+
+    #[test]
+    fn test_first_click_stability_anim_snap_drag_threshold_and_popup_guard() {
+        // 1. Animation snap coordinate calibration
+        assert_eq!(
+            resolve_client_click_after_anim_snap(
+                false,
+                120,
+                80,
+                Some(POINT { x: 500, y: 400 }),
+                Some(RECT {
+                    left: 300,
+                    top: 300,
+                    right: 700,
+                    bottom: 800,
+                }),
+            ),
+            (120, 80)
+        );
+        // Top-dock slide snapped downward from top=-200 to top=0
+        assert_eq!(
+            resolve_client_click_after_anim_snap(
+                true,
+                120,
+                250,
+                Some(POINT { x: 420, y: 50 }),
+                Some(RECT {
+                    left: 300,
+                    top: 0,
+                    right: 900,
+                    bottom: 320,
+                }),
+            ),
+            (120, 50)
+        );
+        // PopoverFade snapped upward from top=312 to top=300
+        assert_eq!(
+            resolve_client_click_after_anim_snap(
+                true,
+                120,
+                100,
+                Some(POINT { x: 420, y: 412 }),
+                Some(RECT {
+                    left: 300,
+                    top: 300,
+                    right: 660,
+                    bottom: 900,
+                }),
+            ),
+            (120, 112)
+        );
+
+        // 2. HiDPI drag thresholds scale cleanly at 8 DIP
+        assert_eq!(card_drag_threshold_px(1.0), 8);
+        assert_eq!(card_drag_threshold_px(1.25), 10);
+        assert_eq!(card_drag_threshold_px(1.5), 12);
+        assert_eq!(card_drag_threshold_px(2.0), 16);
+        assert_eq!(card_drag_threshold_px(3.0), 24);
+
+        // 3. Clearing popup click suppression leaves no stale swallowed click
+        popup_menu::clear_suppressed_outside_click();
+        assert!(!popup_menu::take_suppressed_outside_click());
     }
 }

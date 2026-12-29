@@ -4,7 +4,7 @@ use copybox_core::card_meta::analyze_card_meta;
 use copybox_core::hotkeys::{effective_binding, HotkeyAction};
 use copybox_core::i18n::{tr, tr_fmt1};
 use copybox_core::models::{ClipboardItem, CustomTagItem, SnippetItem};
-use copybox_core::sensitive::inspect_if_sensitive;
+use copybox_core::sensitive::{contains_sensitive_data, inspect_if_sensitive};
 use copybox_core::text_transform::{
     convert_timestamp, looks_like_markdown_or_excel_table, text_contains_http_url,
     TextTransformKind,
@@ -67,6 +67,8 @@ pub enum SnippetMenuChoice {
     Paste,
     Copy,
     Edit,
+    ToggleReveal,
+    ToggleSensitive,
     PinScreen,
     TogglePin,
     MoveUp,
@@ -866,6 +868,8 @@ pub fn show_snippet_context_menu(
     st: &AppState,
     lang: &str,
     snippet: &SnippetItem,
+    auto_mask: bool,
+    is_revealed: bool,
 ) -> Option<SnippetMenuChoice> {
     const S_PASTE: u32 = 3001;
     const S_COPY: u32 = 3002;
@@ -877,6 +881,12 @@ pub fn show_snippet_context_menu(
     const S_DEL: u32 = 3008;
     const S_QR: u32 = 3009;
     const S_PIN_SCREEN: u32 = 3010;
+    const S_TOGGLE_REVEAL: u32 = 3011;
+    const S_TOGGLE_SENSITIVE: u32 = 3012;
+
+    let is_plain_text_snip = !snippet.is_image() && !snippet.is_file() && !snippet.is_queue_group();
+    let has_mask = is_plain_text_snip
+        && (snippet.is_sensitive || (auto_mask && contains_sensitive_data(&snippet.content)));
 
     let mut entries = vec![
         PopupMenuEntry::Item(
@@ -888,6 +898,35 @@ pub fn show_snippet_context_menu(
         PopupMenuEntry::Item(
             PopupMenuItem::new(S_EDIT, tr(lang, "MenuSnippetEdit")).icon(IconKind::Edit),
         ),
+    ];
+    if has_mask {
+        entries.push(PopupMenuEntry::Item(
+            PopupMenuItem::new(
+                S_TOGGLE_REVEAL,
+                if is_revealed {
+                    tr(lang, "MenuSnippetHide")
+                } else {
+                    tr(lang, "MenuSnippetReveal")
+                },
+            )
+            .icon(IconKind::Eye),
+        ));
+    }
+    if is_plain_text_snip {
+        entries.push(PopupMenuEntry::Item(
+            PopupMenuItem::new(
+                S_TOGGLE_SENSITIVE,
+                if snippet.is_sensitive {
+                    tr(lang, "MenuSnippetDisableMask")
+                } else {
+                    tr(lang, "MenuSnippetEnableMask")
+                },
+            )
+            .icon(IconKind::Eye)
+            .checked(snippet.is_sensitive),
+        ));
+    }
+    entries.extend([
         PopupMenuEntry::Separator,
         PopupMenuEntry::Item(
             PopupMenuItem::new(
@@ -910,7 +949,7 @@ pub fn show_snippet_context_menu(
         PopupMenuEntry::Item(
             PopupMenuItem::new(S_QUEUE, tr(lang, "MenuSnippetEnqueue")).icon(IconKind::LayersPlus),
         ),
-    ];
+    ]);
     if !snippet.is_file() {
         entries.push(PopupMenuEntry::Item(
             PopupMenuItem::new(S_PIN_SCREEN, tr(lang, "MenuPinScreen"))
@@ -934,6 +973,8 @@ pub fn show_snippet_context_menu(
         S_PASTE => Some(SnippetMenuChoice::Paste),
         S_COPY => Some(SnippetMenuChoice::Copy),
         S_EDIT => Some(SnippetMenuChoice::Edit),
+        S_TOGGLE_REVEAL => Some(SnippetMenuChoice::ToggleReveal),
+        S_TOGGLE_SENSITIVE => Some(SnippetMenuChoice::ToggleSensitive),
         S_PIN_SCREEN => Some(SnippetMenuChoice::PinScreen),
         S_PIN => Some(SnippetMenuChoice::TogglePin),
         S_UP => Some(SnippetMenuChoice::MoveUp),

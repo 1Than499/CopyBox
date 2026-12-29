@@ -69,6 +69,7 @@ pub struct ProfileBackupPackage {
     pub detect_text_file_paths: Option<bool>,
     pub show_tray_icon: Option<bool>,
     pub tray_icon_mode: Option<String>,
+    pub centered_show_in_taskbar: Option<bool>,
     pub cursor_anchor: Option<String>,
     pub cursor_custom_x: Option<i32>,
     pub cursor_custom_y: Option<i32>,
@@ -271,6 +272,7 @@ pub fn build_backup_package(
         detect_text_file_paths: Some(s.detect_text_file_paths),
         show_tray_icon: Some(s.show_tray_icon),
         tray_icon_mode: Some(s.effective_tray_icon_mode().to_string()),
+        centered_show_in_taskbar: Some(s.centered_show_in_taskbar),
         cursor_anchor: Some(s.cursor_anchor.clone()),
         cursor_custom_x: s.cursor_custom_x,
         cursor_custom_y: s.cursor_custom_y,
@@ -560,6 +562,9 @@ pub fn apply_backup_package(
     }
     if let Some(v) = pkg.auto_mask_sensitive_data {
         settings_mgr.settings.auto_mask_sensitive_data = v;
+    }
+    if let Some(v) = pkg.centered_show_in_taskbar {
+        settings_mgr.settings.centered_show_in_taskbar = v;
     }
     if let Some(v) = pkg.show_actions_module {
         settings_mgr.settings.show_actions_module = v;

@@ -17,7 +17,7 @@ use copybox_core::models::{
 };
 use copybox_core::qrcode::QrMatrix;
 use copybox_core::queue::PasteQueueState;
-use copybox_core::sensitive::{inspect_if_sensitive, SensitiveInspection};
+use copybox_core::sensitive::{inspect_if_sensitive, mask_snippet_preview, SensitiveInspection};
 use copybox_core::settings::SettingsManager;
 use copybox_core::updater::UpdateReleaseInfo;
 use copybox_win::clipboard::ClipboardGuard;
@@ -120,6 +120,28 @@ pub enum ScrollbarTarget {
     UpdateModal,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MiddleScrollAxis {
+    Vertical,
+    Horizontal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MiddleAutoScrollDir {
+    Idle,
+    Negative,
+    Positive,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MiddleAutoScrollVisual {
+    pub anchor_x_dip: f32,
+    pub anchor_y_dip: f32,
+    pub axis: MiddleScrollAxis,
+    pub dir: MiddleAutoScrollDir,
+    pub locked: bool,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct ScrollbarGeometry {
     pub target: ScrollbarTarget,
@@ -218,12 +240,14 @@ pub enum UiAction {
     SnippetPaste(i64),
     SnippetCopy(i64),
     SnippetTogglePin(i64),
+    SnippetToggleMask(i64),
     SnippetPinScreen(i64),
     SnippetDelete(i64),
     SnippetContextMenu(i64),
     SnippetMoveOrder(i64, isize),
     SnippetEnqueue(i64),
     SnippetInsertMacro(&'static str),
+    EditSnippetToggleSensitive,
     SnippetSave,
     SnippetSaveAndPaste,
     PinnedFavActivate(i64),
@@ -256,6 +280,7 @@ pub enum UiAction {
 
     // Settings Controls
     SetWindowMode(&'static str),
+    ToggleCenteredShowInTaskbar,
     SetCursorPanelStyle(&'static str),
     ToggleCursorPanelStyle,
     ToggleMinimalUiMode,
@@ -666,6 +691,7 @@ pub struct AppState {
     pub queue_expanded: bool,
     pub queue_drawer_offset: usize,
     pub revealed_masks: HashSet<i64>,
+    pub revealed_snippet_masks: HashSet<i64>,
     pub stats: DbStats,
     pub storage_usage: StorageUsageStats,
     pub startup_diag: StartupDiagnostics,
@@ -725,6 +751,7 @@ pub struct AppState {
     pub snippets: Vec<SnippetItem>,
     pub snippet_folders: Vec<String>,
     pub snippet_alias_index: Vec<(i64, String, String)>,
+    pub snippet_visual_cache: HashMap<(i64, bool, bool), (Option<SensitiveInspection>, usize)>,
     pub pinned_favorites: Vec<ClipboardItem>,
     pub linked_snippet_hits: Vec<SnippetItem>,
     pub linked_clipboard_hits: Vec<ClipboardItem>,
@@ -741,6 +768,7 @@ pub struct AppState {
     pub edit_snippet_title: TextFieldState,
     pub edit_snippet_folder: TextFieldState,
     pub edit_snippet_alias: TextFieldState,
+    pub edit_snippet_is_sensitive: bool,
     pub snippet_selected_idx: usize,
 
     // v5.0.0 Offline Card/Snippet QR modal
@@ -846,6 +874,7 @@ pub struct AppState {
     pub target_hwnd: HWND,
     pub drag_drop_hover: bool,
     pub card_reorder: Option<CardReorderDrag>,
+    pub middle_autoscroll_visual: Option<MiddleAutoScrollVisual>,
     pub card_rects: Vec<(usize, RectF)>,
     pub list_viewport: RectF,
     pub is_elevated: bool,
@@ -940,6 +969,7 @@ impl AppState {
             queue_expanded: false,
             queue_drawer_offset: 0,
             revealed_masks: HashSet::new(),
+            revealed_snippet_masks: HashSet::new(),
             stats: DbStats::default(),
             storage_usage: StorageUsageStats::default(),
             startup_diag: StartupDiagnostics::default(),
@@ -984,6 +1014,7 @@ impl AppState {
             snippets: Vec::new(),
             snippet_folders: Vec::new(),
             snippet_alias_index: Vec::new(),
+            snippet_visual_cache: HashMap::new(),
             pinned_favorites: Vec::new(),
             linked_snippet_hits: Vec::new(),
             linked_clipboard_hits: Vec::new(),
@@ -1000,6 +1031,7 @@ impl AppState {
             edit_snippet_title: TextFieldState::new(""),
             edit_snippet_folder: TextFieldState::new(""),
             edit_snippet_alias: TextFieldState::new(""),
+            edit_snippet_is_sensitive: false,
             snippet_selected_idx: 0,
             qr_matrix: None,
             qr_text: String::new(),
@@ -1079,6 +1111,7 @@ impl AppState {
             target_hwnd: HWND::default(),
             drag_drop_hover: false,
             card_reorder: None,
+            middle_autoscroll_visual: None,
             card_rects: Vec::with_capacity(32),
             list_viewport: RectF::default(),
             is_elevated: copybox_win::sys_ctrl::is_current_process_elevated(),
@@ -1190,6 +1223,8 @@ impl AppState {
         self.linked_clipboard_hits.shrink_to_fit();
         self.snippet_folders.clear();
         self.snippet_folders.shrink_to_fit();
+        self.snippet_visual_cache.clear();
+        self.snippet_visual_cache.shrink_to_fit();
         self.snippets_loaded = false;
     }
 
@@ -1205,6 +1240,7 @@ impl AppState {
         self.edit_snippet_title.clear();
         self.edit_snippet_folder.clear();
         self.edit_snippet_alias.clear();
+        self.edit_snippet_is_sensitive = false;
     }
 
     /// Stage-1 idle memory reclaim (5s hidden / manual TrimMemoryNow): drops cold visual, file-meta,
@@ -1222,6 +1258,8 @@ impl AppState {
         self.hit_zones.shrink_to_fit();
         self.card_rects.clear();
         self.card_rects.shrink_to_fit();
+        self.snippet_visual_cache.clear();
+        self.snippet_visual_cache.shrink_to_fit();
         if self.sidebar_view != SidebarView::Snippets {
             self.release_snippets_cache();
         }
@@ -1235,6 +1273,8 @@ impl AppState {
         self.release_snippets_cache();
         self.snippet_alias_index.clear();
         self.snippet_alias_index.shrink_to_fit();
+        self.snippet_visual_cache.clear();
+        self.snippet_visual_cache.shrink_to_fit();
         self.cards.clear();
         self.cards.shrink_to_fit();
         self.linked_snippet_hits.clear();
@@ -1264,6 +1304,7 @@ impl AppState {
     }
 
     pub fn refresh_snippets(&mut self) {
+        self.snippet_visual_cache.clear();
         self.snippet_folders = self.db.get_snippet_folders().unwrap_or_default();
         self.refresh_snippet_alias_index();
         if let Some(fname) = self.snippet_filter.strip_prefix("folder:") {
@@ -1310,6 +1351,7 @@ impl AppState {
     /// Keeps Clipboard-tab's inline "From Snippets" cross-search hits synchronized whenever
     /// snippets are created, edited, deleted, pinned, reordered, or searched.
     pub fn sync_linked_snippet_hits(&mut self) {
+        self.snippet_visual_cache.clear();
         if self.settings_mgr.settings.link_clipboard_and_snippets_search
             && !self.search_input.text.trim().is_empty()
         {
@@ -1320,6 +1362,34 @@ impl AppState {
         } else {
             self.linked_snippet_hits.clear();
         }
+    }
+
+    /// O(1) per-frame cache for snippet sensitive-mask detection & character count so 60–125Hz
+    /// scrolling and hover never re-run 6 regex engines or full UTF-8 char scans per visible card.
+    pub fn get_or_build_snippet_visual(
+        &mut self,
+        snip_id: i64,
+        content: &str,
+        is_sensitive: bool,
+        is_text_like: bool,
+    ) -> (Option<SensitiveInspection>, usize) {
+        let auto_mask = self.settings_mgr.settings.auto_mask_sensitive_data;
+        let key = (snip_id, is_sensitive, auto_mask);
+        if let Some(hit) = self.snippet_visual_cache.get(&key) {
+            return hit.clone();
+        }
+        if self.snippet_visual_cache.len() > 256 {
+            self.snippet_visual_cache.clear();
+        }
+        let sens = if is_text_like {
+            mask_snippet_preview(content, is_sensitive, auto_mask)
+        } else {
+            None
+        };
+        let char_cnt = content.chars().count();
+        let val = (sens, char_cnt);
+        self.snippet_visual_cache.insert(key, val.clone());
+        val
     }
 
     pub fn effective_expander_prefix(&self) -> &str {

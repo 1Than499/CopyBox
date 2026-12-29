@@ -1964,17 +1964,62 @@ fn draw_snippet_card(
     let pad_r = 10.0;
     let inner_w = (rect.w - pad_l - pad_r).max(60.0);
 
-    // Header row: Title + optional Macro / Folder / Alias pills (when not hovering over buttons)
-    let title = snip.display_title();
+    let is_text_like = !snip.is_image() && !snip.is_file() && !snip.is_queue_group();
+    let (sens, snip_char_count) =
+        st.get_or_build_snippet_visual(snip.id, &snip.content, snip.is_sensitive, is_text_like);
+    let has_sensitive = sens.is_some();
+    let is_masked = has_sensitive && !st.revealed_snippet_masks.contains(&snip.id);
+
+    // Header row: Title + optional Sensitive / Macro / Folder / Alias pills (when not hovering over buttons)
+    let title = if is_masked && snip.title.trim().is_empty() {
+        format!("{} · ••••••", tr(lang, "MaskTagHidden"))
+    } else {
+        snip.display_title()
+    };
     let can_pin_screen = !snip.is_file();
     let reserve_right = if hov {
-        if can_pin_screen { 120.0 } else { 96.0 }
+        let mut cnt = 4.0f32;
+        if can_pin_screen {
+            cnt += 1.0;
+        }
+        if has_sensitive {
+            cnt += 1.0;
+        }
+        cnt * 23.0 + 4.0
     } else {
         0.0
     };
     let mut right_edge = rect.x + rect.w - pad_r - reserve_right;
 
     if !hov {
+        if let Some(ref s_info) = sens {
+            let slbl = tr(lang, s_info.badge_key);
+            let sw = (c.gfx.measure_text_width(slbl, FontRole::Ui10) + 12.0).clamp(32.0, 68.0);
+            if right_edge - sw > rect.x + pad_l + 52.0 {
+                let sr = RectF::new(right_edge - sw, rect.y + 8.0, sw, 17.0);
+                let amber = Rgba::new(0xF5, 0x9E, 0x0B, 255);
+                let amber_bg = if th.spec.is_light {
+                    Rgba::new(0xFE, 0xF3, 0xC7, 235)
+                } else {
+                    Rgba::new(0x78, 0x35, 0x0F, 130)
+                };
+                c.fill_rounded(sr, 4.0, amber_bg);
+                c.stroke_rounded(sr.inset(0.5), 3.5, 0.8, amber.with_alpha_override(125));
+                c.draw_text(
+                    slbl,
+                    sr,
+                    FontRole::Ui10,
+                    if th.spec.is_light {
+                        Rgba::new(0xB4, 0x53, 0x09, 255)
+                    } else {
+                        Rgba::new(0xFC, 0xD3, 0x4D, 255)
+                    },
+                    TextAlign::Center,
+                    true,
+                );
+                right_edge -= sw + 4.0;
+            }
+        }
         let type_badge_owned: Option<String> = if snip.is_queue_group() {
             Some(tr_fmt1(lang, "SnippetQueueGroupBadge", snip.queue_steps().len()))
         } else if snip.is_image() {
@@ -2037,8 +2082,12 @@ fn draw_snippet_card(
         true,
     );
 
-    // Body 2-line preview (handles QueueGroup / Image / File / Text cleanly!)
-    let preview: String = if snip.is_queue_group() {
+    // Body 2-line preview (handles Sensitive Mask / QueueGroup / Image / File / Text cleanly!)
+    let preview: String = if is_masked {
+        sens.as_ref()
+            .map(|s| s.masked_text.clone())
+            .unwrap_or_else(|| "••••••••".to_string())
+    } else if snip.is_queue_group() {
         let steps = snip.queue_steps();
         steps
             .iter()
@@ -2083,7 +2132,7 @@ fn draw_snippet_card(
     if snip.use_count > 0 {
         meta_parts.push(tr_fmt1(lang, "SnippetsUsedFmt", snip.use_count));
     }
-    meta_parts.push(format!("{} {}", snip.content.chars().count(), if lang == "en-US" { "chars" } else { "字" }));
+    meta_parts.push(format!("{} {}", snip_char_count, if lang == "en-US" { "chars" } else { "字" }));
     if snip.has_macros() && hov {
         meta_parts.push(tr(lang, "SnippetsMacroBadge").to_string());
     }
@@ -2100,7 +2149,7 @@ fn draw_snippet_card(
     if hov {
         let bs = 21.0;
         let bgap = 2.0;
-        let btn_cnt = if can_pin_screen { 5.0 } else { 4.0 };
+        let btn_cnt = 4.0 + if can_pin_screen { 1.0 } else { 0.0 } + if has_sensitive { 1.0 } else { 0.0 };
         let bar_w = bs * btn_cnt + bgap * (btn_cnt - 1.0) + 6.0;
         let bar_r = RectF::new(rect.x + rect.w - pad_r - bar_w + 4.0, rect.y + 5.0, bar_w, bs + 4.0);
         c.fill_rounded(bar_r, 6.0, bg);
@@ -2128,6 +2177,21 @@ fn draw_snippet_card(
             );
         }
         let copy_r = RectF::new(bx - bs, bar_r.y + 2.0, bs, bs);
+        bx -= bs + bgap;
+        if has_sensitive {
+            let eye_r = RectF::new(bx - bs, bar_r.y + 2.0, bs, bs);
+            draw_icon_btn(
+                c,
+                st,
+                th,
+                eye_r,
+                IconKind::Eye,
+                !is_masked,
+                false,
+                hover_pt.map(|(x, y)| eye_r.contains(x, y)).unwrap_or(false),
+                UiAction::SnippetToggleMask(snip.id),
+            );
+        }
 
         draw_icon_btn(
             c,
@@ -2890,6 +2954,15 @@ pub fn draw_settings_content(
             "极简 精简 流式 无框 左侧 图标轨 简洁 来源 图标 右边 右侧 应用 minimal stream rail compact flat clean source icon right",
         ],
     );
+    let m_centered_taskbar = (s.is_centered_mode() || searching)
+        && settings_match(
+            &q,
+            &[
+                tr(&lang, "CenteredShowInTaskbarCheck"),
+                tr(&lang, "CenteredShowInTaskbarHint"),
+                "居中 任务栏 图标 隐藏 显示 最小化 alt+tab taskbar centered icon hide show",
+            ],
+        );
     let m_cursor_style = (s.is_cursor_mode() || searching)
         && settings_match(
             &q,
@@ -3462,6 +3535,7 @@ pub fn draw_settings_content(
 
     let any_general = m_mode
         || m_minimal
+        || m_centered_taskbar
         || m_cursor_style
         || m_cursor_anchor
         || m_caret
@@ -3579,6 +3653,36 @@ pub fn draw_settings_content(
             UiAction::ToggleMinimalShowSourceIcon,
         );
         y += 30.0;
+    }
+
+    if m_centered_taskbar {
+        draw_toggle_row(
+            c,
+            st,
+            th,
+            RectF::new(scroll_area.x + pad, y, w, 28.0),
+            tr(&lang, "CenteredShowInTaskbarCheck"),
+            s.centered_show_in_taskbar,
+            hover_in,
+            UiAction::ToggleCenteredShowInTaskbar,
+        );
+        y += 28.0;
+        let tb_hint = tr(&lang, "CenteredShowInTaskbarHint");
+        let tb_hint_w = (w - 8.0).max(40.0);
+        let tb_hint_h = c
+            .gfx
+            .measure_text_height(tb_hint, FontRole::Ui10, tb_hint_w)
+            .ceil()
+            .max(16.0);
+        c.draw_text_wrapped(
+            tb_hint,
+            RectF::new(scroll_area.x + pad + 4.0, y, tb_hint_w, tb_hint_h),
+            FontRole::Ui10,
+            th.text_secondary,
+            TextAlign::Left,
+            false,
+        );
+        y += tb_hint_h + 6.0;
     }
 
     if m_cursor_style {
@@ -8129,7 +8233,7 @@ pub fn draw_active_overlay(
         }
         ActiveOverlay::EditSnippet => {
             let mw = clamp_modal(bounds.w, 24.0, 296.0, 600.0);
-            let mh = clamp_modal(bounds.h, 28.0, 380.0, 512.0);
+            let mh = clamp_modal(bounds.h, 28.0, 396.0, 536.0);
             let mr = RectF::new(
                 bounds.x + (bounds.w - mw) * 0.5,
                 bounds.y + (bounds.h - mh) * 0.5,
@@ -8398,8 +8502,116 @@ pub fn draw_active_overlay(
                 mx += cw + chip_gap;
             }
 
+            // Row 3b: Per-snippet sensitive mask toggle row (Issue #42)
+            let mask_y = chip_y + chip_h + 6.0;
+            let mask_row_h = 24.0;
+            let mask_r = RectF::new(mr.x + pad, mask_y, iw, mask_row_h);
+            let mask_on = st.edit_snippet_is_sensitive;
+            let mask_hov = hover_pt.map(|(x, y)| mask_r.contains(x, y)).unwrap_or(false);
+            c.fill_rounded(
+                mask_r,
+                6.0,
+                if mask_on {
+                    if th.spec.is_light {
+                        Rgba::new(0xFE, 0xF3, 0xC7, 225)
+                    } else {
+                        Rgba::new(0x78, 0x35, 0x0F, 95)
+                    }
+                } else if mask_hov {
+                    th.card_hover
+                } else {
+                    th.card_bg
+                },
+            );
+            c.stroke_rounded(
+                mask_r.inset(0.5),
+                5.5,
+                0.9,
+                if mask_on {
+                    Rgba::new(0xF5, 0x9E, 0x0B, 145)
+                } else {
+                    th.border
+                },
+            );
+            let mask_fg = if mask_on {
+                if th.spec.is_light {
+                    Rgba::new(0xB4, 0x53, 0x09, 255)
+                } else {
+                    Rgba::new(0xFC, 0xD3, 0x4D, 255)
+                }
+            } else {
+                th.text_secondary
+            };
+            draw_icon(
+                c,
+                IconKind::Eye,
+                RectF::new(mask_r.x + 8.0, mask_r.y + 5.5, 13.0, 13.0),
+                mask_fg,
+            );
+            let sw_w = 28.0;
+            let sw_h = 15.0;
+            let sw_r = RectF::new(
+                mask_r.x + mask_r.w - sw_w - 7.0,
+                mask_r.y + (mask_row_h - sw_h) * 0.5,
+                sw_w,
+                sw_h,
+            );
+            c.fill_rounded(
+                sw_r,
+                sw_h * 0.5,
+                if mask_on {
+                    Rgba::new(0xF5, 0x9E, 0x0B, 255)
+                } else if th.spec.is_light {
+                    Rgba::new(0xCB, 0xD5, 0xE1, 255)
+                } else {
+                    Rgba::new(0x47, 0x55, 0x69, 255)
+                },
+            );
+            let knob_d = 11.0;
+            let knob_x = if mask_on {
+                sw_r.x + sw_r.w - knob_d - 2.0
+            } else {
+                sw_r.x + 2.0
+            };
+            c.fill_circle(
+                knob_x + knob_d * 0.5,
+                sw_r.y + sw_r.h * 0.5,
+                knob_d * 0.5,
+                Rgba::new(255, 255, 255, 255),
+            );
+            let mask_lbl = if mw >= 380.0 {
+                tr(&lang, "SnippetSensitiveToggle")
+            } else {
+                tr(&lang, "SnippetSensitiveToggleShort")
+            };
+            let mask_lbl_w = (c.gfx.measure_text_width(mask_lbl, FontRole::Ui105) + 4.0)
+                .min((sw_r.x - (mask_r.x + 28.0)).max(48.0));
+            c.draw_text(
+                mask_lbl,
+                RectF::new(mask_r.x + 26.0, mask_r.y, mask_lbl_w, mask_row_h),
+                FontRole::Ui105,
+                if mask_on { mask_fg } else { th.text_primary },
+                TextAlign::Left,
+                true,
+            );
+            if mw >= 430.0 {
+                let hint_x = mask_r.x + 26.0 + mask_lbl_w + 8.0;
+                let hint_w = sw_r.x - hint_x - 8.0;
+                if hint_w >= 80.0 {
+                    c.draw_text(
+                        tr(&lang, "SnippetSensitiveHint"),
+                        RectF::new(hint_x, mask_r.y, hint_w, mask_row_h),
+                        FontRole::Ui10,
+                        th.text_secondary,
+                        TextAlign::Left,
+                        true,
+                    );
+                }
+            }
+            st.push_hit(mask_r, UiAction::EditSnippetToggleSensitive, true);
+
             // Row 4: Multiline Snippet Body Editor (reuses full IME/drag-select/scroll MultilineTextField!)
-            let ed_y = chip_y + chip_h + 8.0;
+            let ed_y = mask_y + mask_row_h + 7.0;
             let footer_h = 42.0;
             let ed_h = (mr.y + mh - footer_h - ed_y - 6.0).max(96.0);
             let ed_r = RectF::new(mr.x + pad, ed_y, iw, ed_h);

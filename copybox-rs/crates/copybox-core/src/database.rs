@@ -1557,8 +1557,8 @@ impl DatabaseService {
             snippet.snippet_type.trim()
         };
         guard.conn.execute(
-            "INSERT INTO Snippets (SnippetType, Title, Content, Folder, ShortcutAlias, IsPinned, UseCount, SortOrder, CreatedAt, UpdatedAt)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            "INSERT INTO Snippets (SnippetType, Title, Content, Folder, ShortcutAlias, IsPinned, UseCount, SortOrder, CreatedAt, UpdatedAt, IsSensitive)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 stype,
                 snippet.title.trim(),
@@ -1570,6 +1570,7 @@ impl DatabaseService {
                 snippet.sort_order,
                 snippet.created_at,
                 snippet.updated_at,
+                if snippet.is_sensitive { 1 } else { 0 },
             ],
         )?;
         let id = guard.conn.last_insert_rowid();
@@ -1591,22 +1592,45 @@ impl DatabaseService {
         content: &str,
         folder: &str,
         shortcut_alias: &str,
+        is_sensitive: bool,
     ) -> rusqlite::Result<bool> {
         let guard = self.lock_inner();
         let n = guard.conn.execute(
             "UPDATE Snippets
-             SET Title = ?1, Content = ?2, Folder = ?3, ShortcutAlias = ?4, UpdatedAt = ?5
-             WHERE Id = ?6",
+             SET Title = ?1, Content = ?2, Folder = ?3, ShortcutAlias = ?4, IsSensitive = ?5, UpdatedAt = ?6
+             WHERE Id = ?7",
             params![
                 title.trim(),
                 content,
                 folder.trim(),
                 shortcut_alias.trim(),
+                if is_sensitive { 1 } else { 0 },
                 now_iso_string(),
                 id,
             ],
         )?;
         Ok(n > 0)
+    }
+
+    pub fn toggle_snippet_sensitive(&self, id: i64) -> rusqlite::Result<bool> {
+        let guard = self.lock_inner();
+        let cur: Option<i64> = guard
+            .conn
+            .query_row(
+                "SELECT COALESCE(IsSensitive, 0) FROM Snippets WHERE Id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(val) = cur else {
+            return Ok(false);
+        };
+        let next = if val == 1 { 0 } else { 1 };
+        guard.conn.execute(
+            "UPDATE Snippets SET IsSensitive = ?1, UpdatedAt = ?2 WHERE Id = ?3",
+            params![next, now_iso_string(), id],
+        )?;
+        Ok(next == 1)
     }
 
     pub fn toggle_snippet_pin(&self, id: i64) -> rusqlite::Result<bool> {
@@ -1641,7 +1665,7 @@ impl DatabaseService {
         guard
             .conn
             .query_row(
-                "SELECT Id, SnippetType, Title, Content, Folder, ShortcutAlias, IsPinned, UseCount, SortOrder, CreatedAt, UpdatedAt
+                "SELECT Id, SnippetType, Title, Content, Folder, ShortcutAlias, IsPinned, UseCount, SortOrder, CreatedAt, UpdatedAt, COALESCE(IsSensitive, 0)
                  FROM Snippets WHERE Id = ?1 LIMIT 1",
                 params![id],
                 |r| read_snippet_row(r, &dir),
@@ -1794,7 +1818,7 @@ impl DatabaseService {
         let storage_dir = guard.storage_dir.clone();
         let items: Vec<SnippetItem> = if let Some(f) = filter_folder {
             let mut stmt = guard.conn.prepare(
-                "SELECT Id, SnippetType, Title, Content, Folder, ShortcutAlias, IsPinned, UseCount, SortOrder, CreatedAt, UpdatedAt
+                "SELECT Id, SnippetType, Title, Content, Folder, ShortcutAlias, IsPinned, UseCount, SortOrder, CreatedAt, UpdatedAt, COALESCE(IsSensitive, 0)
                  FROM Snippets
                  WHERE Folder = ?1 COLLATE NOCASE
                  ORDER BY IsPinned DESC, SortOrder DESC, Id DESC",
@@ -1803,7 +1827,7 @@ impl DatabaseService {
             rows.filter_map(Result::ok).collect()
         } else {
             let mut stmt = guard.conn.prepare(
-                "SELECT Id, SnippetType, Title, Content, Folder, ShortcutAlias, IsPinned, UseCount, SortOrder, CreatedAt, UpdatedAt
+                "SELECT Id, SnippetType, Title, Content, Folder, ShortcutAlias, IsPinned, UseCount, SortOrder, CreatedAt, UpdatedAt, COALESCE(IsSensitive, 0)
                  FROM Snippets
                  ORDER BY IsPinned DESC, SortOrder DESC, Id DESC",
             )?;
@@ -1884,8 +1908,8 @@ impl DatabaseService {
                 s.snippet_type.trim()
             };
             guard.conn.execute(
-                "INSERT INTO Snippets (SnippetType, Title, Content, Folder, ShortcutAlias, IsPinned, UseCount, SortOrder, CreatedAt, UpdatedAt)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                "INSERT INTO Snippets (SnippetType, Title, Content, Folder, ShortcutAlias, IsPinned, UseCount, SortOrder, CreatedAt, UpdatedAt, IsSensitive)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 params![
                     stype,
                     s.title.trim(),
@@ -1897,6 +1921,7 @@ impl DatabaseService {
                     next_sort,
                     created,
                     updated,
+                    if s.is_sensitive { 1 } else { 0 },
                 ],
             )?;
             added += 1;
@@ -2003,11 +2028,12 @@ impl DatabaseService {
             let updated = if s.updated_at.trim().is_empty() { now } else { s.updated_at.clone() };
             let stype = if s.snippet_type.trim().is_empty() { "Text" } else { s.snippet_type.trim() };
             tx.execute(
-                "INSERT INTO Snippets (SnippetType, Title, Content, Folder, ShortcutAlias, IsPinned, UseCount, SortOrder, CreatedAt, UpdatedAt)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                "INSERT INTO Snippets (SnippetType, Title, Content, Folder, ShortcutAlias, IsPinned, UseCount, SortOrder, CreatedAt, UpdatedAt, IsSensitive)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 params![
                     stype, s.title.trim(), s.content, s.folder.trim(), s.shortcut_alias.trim(),
                     if s.is_pinned { 1 } else { 0 }, s.use_count.max(0), next_snip_sort, created, updated,
+                    if s.is_sensitive { 1 } else { 0 },
                 ],
             )?;
             added += 1;
@@ -2178,7 +2204,7 @@ impl DatabaseService {
         let snippets = {
             let mut stmt = conn.prepare(
                 "SELECT Id, COALESCE(SnippetType, 'Text'), Title, Content, Folder, ShortcutAlias,
-                        IsPinned, UseCount, SortOrder, CreatedAt, UpdatedAt
+                        IsPinned, UseCount, SortOrder, CreatedAt, UpdatedAt, COALESCE(IsSensitive, 0)
                  FROM Snippets
                  ORDER BY IsPinned DESC, SortOrder DESC, Id DESC",
             )?;
@@ -2399,12 +2425,28 @@ impl DatabaseService {
             }
         }
 
-        // 4. Read all snippets from snapshot (including image snippets!)
+        // 4. Read all snippets from snapshot (including image snippets; gracefully handle legacy ZIPs lacking IsSensitive!)
         let mut src_snippets: Vec<SnippetItem> = Vec::new();
-        if let Ok(mut st) = src_conn.prepare(
-            "SELECT Id, SnippetType, Title, Content, Folder, ShortcutAlias, IsPinned, UseCount, SortOrder, CreatedAt, UpdatedAt
-             FROM Snippets ORDER BY SortOrder ASC, Id ASC",
-        ) {
+        let src_has_snip_sensitive: bool = src_conn
+            .prepare("PRAGMA table_info(Snippets)")
+            .ok()
+            .and_then(|mut st| {
+                st.query_map([], |r| r.get::<_, String>(1))
+                    .ok()
+                    .map(|rows| {
+                        rows.flatten()
+                            .any(|col| col.eq_ignore_ascii_case("IsSensitive"))
+                    })
+            })
+            .unwrap_or(false);
+        let snip_select_sql = if src_has_snip_sensitive {
+            "SELECT Id, SnippetType, Title, Content, Folder, ShortcutAlias, IsPinned, UseCount, SortOrder, CreatedAt, UpdatedAt, COALESCE(IsSensitive, 0)
+             FROM Snippets ORDER BY SortOrder ASC, Id ASC"
+        } else {
+            "SELECT Id, SnippetType, Title, Content, Folder, ShortcutAlias, IsPinned, UseCount, SortOrder, CreatedAt, UpdatedAt, 0
+             FROM Snippets ORDER BY SortOrder ASC, Id ASC"
+        };
+        if let Ok(mut st) = src_conn.prepare(snip_select_sql) {
             if let Ok(rows) = st.query_map([], |r| {
                 Ok(SnippetItem {
                     id: r.get(0)?,
@@ -2416,6 +2458,7 @@ impl DatabaseService {
                     folder: r.get::<_, Option<String>>(4)?.unwrap_or_default(),
                     shortcut_alias: r.get::<_, Option<String>>(5)?.unwrap_or_default(),
                     is_pinned: r.get::<_, Option<i64>>(6)?.unwrap_or(0) == 1,
+                    is_sensitive: r.get::<_, Option<i64>>(11)?.unwrap_or(0) == 1,
                     use_count: r.get::<_, Option<i64>>(7)?.unwrap_or(0),
                     sort_order: r.get::<_, Option<i64>>(8)?.unwrap_or(0),
                     created_at: r.get::<_, Option<String>>(9)?.unwrap_or_default(),
@@ -2619,8 +2662,8 @@ impl DatabaseService {
         {
             let mut ins_snip = tx.prepare(
                 "INSERT INTO Snippets
-                 (SnippetType, Title, Content, Folder, ShortcutAlias, IsPinned, UseCount, SortOrder, CreatedAt, UpdatedAt)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                 (SnippetType, Title, Content, Folder, ShortcutAlias, IsPinned, UseCount, SortOrder, CreatedAt, UpdatedAt, IsSensitive)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             )?;
             for sn in src_snippets {
                 if sn.content.trim().is_empty() {
@@ -2643,6 +2686,7 @@ impl DatabaseService {
                     next_sn_sort,
                     if sn.created_at.is_empty() { now_iso_string() } else { sn.created_at },
                     if sn.updated_at.is_empty() { now_iso_string() } else { sn.updated_at },
+                    if sn.is_sensitive { 1 } else { 0 },
                 ])?;
                 counts.snippets_added += 1;
             }
@@ -2716,6 +2760,7 @@ fn open_inner(storage_dir: &Path) -> rusqlite::Result<DbInner> {
              Folder TEXT NOT NULL DEFAULT '',
              ShortcutAlias TEXT NOT NULL DEFAULT '',
              IsPinned INTEGER NOT NULL DEFAULT 0,
+             IsSensitive INTEGER NOT NULL DEFAULT 0,
              UseCount INTEGER NOT NULL DEFAULT 0,
              SortOrder INTEGER NOT NULL DEFAULT 0,
              CreatedAt TEXT NOT NULL,
@@ -2852,18 +2897,27 @@ fn ensure_v5_columns(conn: &Connection) -> rusqlite::Result<()> {
     }
 
     let mut has_snip_type = false;
+    let mut has_snip_sensitive = false;
     {
         let mut stmt = conn.prepare("PRAGMA table_info(Snippets)")?;
         let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
         for col in cols.flatten() {
             if col.eq_ignore_ascii_case("SnippetType") {
                 has_snip_type = true;
+            } else if col.eq_ignore_ascii_case("IsSensitive") {
+                has_snip_sensitive = true;
             }
         }
     }
     if !has_snip_type {
         conn.execute(
             "ALTER TABLE Snippets ADD COLUMN SnippetType TEXT NOT NULL DEFAULT 'Text'",
+            [],
+        )?;
+    }
+    if !has_snip_sensitive {
+        conn.execute(
+            "ALTER TABLE Snippets ADD COLUMN IsSensitive INTEGER NOT NULL DEFAULT 0",
             [],
         )?;
     }
@@ -2896,15 +2950,15 @@ fn seed_if_empty(conn: &Connection) -> rusqlite::Result<()> {
     let seeds = [
         (
             "Code",
-            "{\n  \"app\": \"CopyBox\",\n  \"version\": \"5.2.2\",\n  \"engine\": \"Rust + Direct2D\"\n}",
+            "{\n  \"app\": \"CopyBox\",\n  \"version\": \"5.2.3\",\n  \"engine\": \"Rust + Direct2D\"\n}",
             "[代码] JSON Config",
             "VS Code",
             "Code.exe",
         ),
         (
             "Text",
-            "欢迎使用 CopyBox v5.2.2：纯 Rust 原生极速离线剪贴板，支持顶部屏幕停靠、复制提示音、32/64 位双架构、富文本双态与本地隐私守护。",
-            "欢迎使用 CopyBox v5.2.2",
+            "欢迎使用 CopyBox v5.2.3：纯 Rust 原生极速离线剪贴板，支持常用片段敏感遮罩、中键自动滚动、顶部屏幕停靠、32/64 位双架构与本地隐私守护。",
+            "欢迎使用 CopyBox v5.2.3",
             "CopyBox",
             "CopyBox.exe",
         ),
@@ -2947,6 +3001,7 @@ fn read_snippet_row(r: &Row<'_>, storage_dir: &Path) -> rusqlite::Result<Snippet
         folder: r.get::<_, Option<String>>(4)?.unwrap_or_default(),
         shortcut_alias: r.get::<_, Option<String>>(5)?.unwrap_or_default(),
         is_pinned: r.get::<_, i64>(6)? == 1,
+        is_sensitive: r.get::<_, Option<i64>>(11)?.unwrap_or(0) == 1,
         use_count: r.get::<_, Option<i64>>(7)?.unwrap_or(0),
         sort_order: r.get::<_, Option<i64>>(8)?.unwrap_or(0),
         created_at: r.get::<_, Option<String>>(9)?.unwrap_or_else(now_iso_string),

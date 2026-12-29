@@ -202,7 +202,9 @@ pub fn render_centered(
     };
     let r_margin = if ultra_narrow_hdr { 8.0 } else { 12.0 };
     let by = (header_h - bs) * 0.5;
-    let right_ctrl_count = if is_top_dock { 6.0 } else { 7.0 };
+    let show_min_btn =
+        !is_cursor && !is_top_dock && st.settings_mgr.settings.centered_show_in_taskbar;
+    let right_ctrl_count = if is_cursor || show_min_btn { 7.0 } else { 6.0 };
     let right_ctrl_left = dip_w
         - r_margin
         - (right_ctrl_count * bs + (right_ctrl_count - 1.0) * b_gap)
@@ -343,7 +345,7 @@ pub fn render_centered(
             base_hover.map(|(x, y)| close_r.contains(x, y)).unwrap_or(false),
             UiAction::CloseWindow,
         );
-    } else if is_top_dock {
+    } else if !show_min_btn {
         let set_r = RectF::new(rx - bs, by, bs, bs);
         rx -= bs + b_gap;
         let pin_r = RectF::new(rx - bs, by, bs, bs);
