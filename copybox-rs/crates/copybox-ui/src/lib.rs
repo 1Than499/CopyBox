@@ -1,23 +1,30 @@
 pub mod centered_view;
+#[cfg(windows)]
 pub mod context_menu;
 pub mod controller;
 pub mod gfx;
+#[cfg(windows)]
 pub mod hud_window;
 pub mod icons;
 pub mod minimal_view;
 pub mod multiline_input;
+#[cfg(windows)]
 pub mod pin_window;
 pub mod platform_bridge;
+#[cfg(windows)]
 pub mod popup_menu;
+#[cfg(windows)]
 pub mod preview_window;
 pub mod sidebar_view;
 pub mod state;
+#[cfg(windows)]
 pub mod template_dialog;
 pub mod text_input;
 pub mod widgets;
+#[cfg(windows)]
 pub mod window_host;
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};

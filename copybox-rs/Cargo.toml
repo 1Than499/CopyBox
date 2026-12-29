@@ -4,6 +4,7 @@ members = [
     "crates/copybox-core",
     "crates/copybox-platform",
     "crates/copybox-win",
+    "crates/copybox-linux",
     "crates/copybox-ui",
     "crates/copybox-app",
 ]

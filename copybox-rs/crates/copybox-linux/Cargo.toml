@@ -1,0 +1,15 @@
+[package]
+name = "copybox-linux"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+copybox-core = { path = "../copybox-core" }
+copybox-platform = { path = "../copybox-platform" }
+chrono.workspace = true
+x11rb = { version = "0.14", features = ["xfixes", "xtest", "randr"] }
+ksni = { version = "0.4", default-features = false, features = ["blocking", "zruntime", "ayatana"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif", "ico"] }
+libc = "0.2"

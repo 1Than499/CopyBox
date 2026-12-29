@@ -107,3 +107,8 @@ pub(crate) fn _keep_rgba_used(_: Rgba) {}
 mod win_d2d;
 #[cfg(windows)]
 pub use win_d2d::*;
+
+#[cfg(target_os = "linux")]
+mod linux_skia;
+#[cfg(target_os = "linux")]
+pub use linux_skia::*;

@@ -77,9 +77,9 @@ Set-Item -Path "Env:CARGO_TARGET_$($envKey.ToUpper())_LINKER" -Value $wrapperExe
 Write-Host "[linux] Using Zig ($zigTarget): $zig" -ForegroundColor Cyan
 Push-Location $RepoRoot
 try {
-    cargo check -p copybox-core -p copybox-platform --target $Target
+    cargo check -p copybox-core -p copybox-platform -p copybox-linux -p copybox-ui --target $Target
     if ($LASTEXITCODE -ne 0) { throw "Linux cross-check failed with exit code $LASTEXITCODE" }
-    Write-Host "[linux] CHECK_OK: copybox-core & copybox-platform compile cleanly for $Target!" -ForegroundColor Green
+    Write-Host "[linux] CHECK_OK: copybox-core, copybox-platform, copybox-linux & copybox-ui compile cleanly for $Target!" -ForegroundColor Green
 } finally {
     Pop-Location
 }
