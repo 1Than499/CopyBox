@@ -568,7 +568,7 @@ fn ingest_image(
     fs::create_dir_all(&images_dir)?;
 
     let hash = sha256_hex(bytes);
-    let rel_path = format!("images\\{hash}.{ext}");
+    let rel_path = format!("images/{hash}.{ext}");
     let full_path = images_dir.join(format!("{hash}.{ext}"));
     if !full_path.exists() {
         fs::write(&full_path, bytes)?;

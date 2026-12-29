@@ -919,7 +919,7 @@ mod tests {
         );
         // 5. Existing local folder (with trailing slash stripped)
         assert_eq!(
-            extract_existing_local_file_paths(&format!("{sub_s}\\")),
+            extract_existing_local_file_paths(&format!("{sub_s}{}", std::path::MAIN_SEPARATOR)),
             Some(vec![sub_s.clone()])
         );
 

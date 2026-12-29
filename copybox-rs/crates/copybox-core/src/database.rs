@@ -175,7 +175,9 @@ impl DatabaseService {
         item.rich_format_mask = rich_mask;
         item.rich_total_bytes = rich_raw_total;
         if item.is_image() {
-            item.full_image_path = guard.storage_dir.join(&item.content).to_string_lossy().into_owned();
+            item.full_image_path = join_storage_rel_path(&guard.storage_dir, &item.content)
+                .to_string_lossy()
+                .into_owned();
         }
         Ok(id)
     }
@@ -865,7 +867,7 @@ impl DatabaseService {
         for b in backups {
             if b.item.is_image() {
                 if let Some(ref bytes) = b.image_bytes {
-                    let target_path = storage_dir.join(&b.item.content);
+                    let target_path = join_storage_rel_path(&storage_dir, &b.item.content);
                     if !target_path.exists() {
                         if let Some(parent) = target_path.parent() {
                             let _ = fs::create_dir_all(parent);
@@ -1020,7 +1022,7 @@ impl DatabaseService {
         if deleted_rows > 0 {
             let still_referenced = collect_referenced_image_filenames(&guard.conn);
             for rel in candidate_paths {
-                let p = guard.storage_dir.join(&rel);
+                let p = join_storage_rel_path(&guard.storage_dir, &rel);
                 if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
                     if is_copybox_managed_cache_image(fname)
                         && !still_referenced.contains(&fname.to_ascii_lowercase())
@@ -1575,9 +1577,7 @@ impl DatabaseService {
         let id = guard.conn.last_insert_rowid();
         snippet.id = id;
         if snippet.is_image() {
-            snippet.full_image_path = guard
-                .storage_dir
-                .join(&snippet.content)
+            snippet.full_image_path = join_storage_rel_path(&guard.storage_dir, &snippet.content)
                 .to_string_lossy()
                 .into_owned();
         }
@@ -2661,6 +2661,21 @@ pub struct FullDataMergeCounts {
     pub tags_added: usize,
 }
 
+fn join_storage_rel_path(storage_dir: &Path, rel: &str) -> PathBuf {
+    #[cfg(windows)]
+    {
+        storage_dir.join(rel)
+    }
+    #[cfg(not(windows))]
+    {
+        if rel.contains('\\') {
+            storage_dir.join(rel.replace('\\', "/"))
+        } else {
+            storage_dir.join(rel)
+        }
+    }
+}
+
 fn resolve_db_path(storage_dir: &Path) -> PathBuf {
     let default_db = storage_dir.join("clipboard.db");
     let alias_db = storage_dir.join("clipvault.db");
@@ -2935,7 +2950,9 @@ fn read_snippet_row(r: &Row<'_>, storage_dir: &Path) -> rusqlite::Result<Snippet
         .unwrap_or_else(|| "Text".to_string());
     let content: String = r.get(3)?;
     let full_image_path = if snippet_type.eq_ignore_ascii_case("Image") {
-        storage_dir.join(&content).to_string_lossy().into_owned()
+        join_storage_rel_path(storage_dir, &content)
+            .to_string_lossy()
+            .into_owned()
     } else {
         String::new()
     };
@@ -3025,7 +3042,9 @@ fn read_item_row(r: &Row<'_>, storage_dir: &Path) -> rusqlite::Result<ClipboardI
     let item_type: String = r.get(1)?;
     let content: String = r.get(2)?;
     let full_image_path = if item_type.eq_ignore_ascii_case("Image") {
-        storage_dir.join(&content).to_string_lossy().into_owned()
+        join_storage_rel_path(storage_dir, &content)
+            .to_string_lossy()
+            .into_owned()
     } else {
         String::new()
     };

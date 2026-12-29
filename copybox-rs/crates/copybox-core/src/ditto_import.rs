@@ -757,7 +757,7 @@ where
                 DittoFormatKind::Png => {
                     if blob.starts_with(PNG_MAGIC) {
                         let hash = sha256_hex(&blob);
-                        let rel_path = format!("images\\{hash}.png");
+                        let rel_path = format!("images/{hash}.png");
                         let summary = make_image_summary(&blob, &clip.quick_paste);
                         let byte_len = blob.len() as i64;
                         if seen_image_hashes.insert(hash.clone()) {
@@ -782,7 +782,7 @@ where
                     if let Some(png_bytes) = dib_to_png(&blob) {
                         if png_bytes.starts_with(PNG_MAGIC) {
                             let hash = sha256_hex(&png_bytes);
-                            let rel_path = format!("images\\{hash}.png");
+                            let rel_path = format!("images/{hash}.png");
                             let summary = make_image_summary(&png_bytes, &clip.quick_paste);
                             let byte_len = png_bytes.len() as i64;
                             if seen_image_hashes.insert(hash.clone()) {

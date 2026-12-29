@@ -586,7 +586,11 @@ pub fn inspect_local_image_text_path(content: &str) -> Option<FileCardMeta> {
         && bytes[0].is_ascii_alphabetic()
         && bytes[1] == b':'
         && (bytes[2] == b'\\' || bytes[2] == b'/');
-    if !looks_drive {
+    #[cfg(not(windows))]
+    let looks_posix = bytes.len() >= 2 && bytes[0] == b'/' && bytes[1] != b'/';
+    #[cfg(windows)]
+    let looks_posix = false;
+    if !looks_drive && !looks_posix {
         return None;
     }
     let ext = Path::new(unquoted)
@@ -668,11 +672,11 @@ pub fn parse_local_file_path_candidates(raw: &str) -> Option<Vec<String>> {
         }
 
         let decoded_buf: String;
-        let candidate = if unquoted.len() >= 10
+        let is_file_uri = unquoted.len() >= 10
             && unquoted
                 .get(..8)
-                .is_some_and(|p| p.eq_ignore_ascii_case("file:///"))
-        {
+                .is_some_and(|p| p.eq_ignore_ascii_case("file:///"));
+        let candidate = if is_file_uri {
             decoded_buf = decode_file_uri_percent(unquoted.get(8..).unwrap_or(""));
             decoded_buf.trim()
         } else {
@@ -681,29 +685,70 @@ pub fn parse_local_file_path_candidates(raw: &str) -> Option<Vec<String>> {
 
         let bytes = candidate.as_bytes();
         // Require strict local Windows drive prefix (`C:\...` or `C:/...`), skipping slow UNC `\\server\...`
-        if bytes.len() < 3
-            || !bytes[0].is_ascii_alphabetic()
-            || bytes[1] != b':'
-            || (bytes[2] != b'\\' && bytes[2] != b'/')
-        {
-            return None;
-        }
+        let is_win_drive = bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'\\' || bytes[2] == b'/');
 
-        let Some(tail) = candidate.get(3..) else {
-            return None;
-        };
-        if tail
-            .chars()
-            .any(|c| matches!(c, '<' | '>' | '"' | '|' | '?' | '*' | '\0' | '\t'))
-        {
-            return None;
-        }
+        if is_win_drive {
+            let Some(tail) = candidate.get(3..) else {
+                return None;
+            };
+            if tail
+                .chars()
+                .any(|c| matches!(c, '<' | '>' | '"' | '|' | '?' | '*' | '\0' | '\t'))
+            {
+                return None;
+            }
 
-        let mut normalized = candidate.replace('/', "\\");
-        while normalized.len() > 3 && normalized.ends_with('\\') {
-            normalized.pop();
+            let mut normalized = candidate.replace('/', "\\");
+            while normalized.len() > 3 && normalized.ends_with('\\') {
+                normalized.pop();
+            }
+            out.push(normalized);
+        } else {
+            #[cfg(not(windows))]
+            {
+                let posix_path = if is_file_uri {
+                    if candidate.starts_with('/') {
+                        let stripped = candidate.trim_start_matches('/');
+                        if !stripped.contains('/') {
+                            return None;
+                        }
+                        format!("/{stripped}")
+                    } else if candidate.contains('/') {
+                        format!("/{candidate}")
+                    } else {
+                        return None;
+                    }
+                } else if bytes.len() >= 2 && bytes[0] == b'/' && bytes[1] != b'/' {
+                    candidate.to_string()
+                } else {
+                    return None;
+                };
+
+                let Some(tail) = posix_path.get(1..) else {
+                    return None;
+                };
+                if tail.is_empty()
+                    || tail
+                        .chars()
+                        .any(|c| matches!(c, '<' | '>' | '"' | '|' | '?' | '*' | '\0' | '\t'))
+                {
+                    return None;
+                }
+
+                let mut normalized = posix_path;
+                while normalized.len() > 1 && normalized.ends_with('/') {
+                    normalized.pop();
+                }
+                out.push(normalized);
+            }
+            #[cfg(windows)]
+            {
+                return None;
+            }
         }
-        out.push(normalized);
     }
 
     Some(out)
