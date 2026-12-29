@@ -137,7 +137,18 @@ pub fn is_terminal_window(proc_name: &str, wm_class: &str) -> bool {
     let p = proc_name.trim().to_ascii_lowercase();
     let c = wm_class.trim().to_ascii_lowercase();
     for &t in TERMINALS {
-        if p == t || p.starts_with(&format!("{t}-")) || c == t || c.contains(t) {
+        let is_short = t.len() <= 3;
+        if p == t || p.starts_with(&format!("{t}-")) || c == t {
+            return true;
+        }
+        if is_short {
+            if c.starts_with(&format!("{t}-"))
+                || c.starts_with(&format!("{t}."))
+                || c.ends_with(&format!(".{t}"))
+            {
+                return true;
+            }
+        } else if c.contains(t) {
             return true;
         }
     }
@@ -330,15 +341,6 @@ pub fn hit_test_window_resize_edge(
     if dip_w <= 40.0 || dip_h <= 40.0 {
         return None;
     }
-    if is_minimal {
-        if dip_x <= EDGE {
-            return Some(ResizeEdge::Left);
-        }
-        if dip_x >= dip_w - EDGE {
-            return Some(ResizeEdge::Right);
-        }
-        return None;
-    }
     if is_sidebar {
         let edge = dock_edge.trim().to_ascii_lowercase();
         if edge == "left" {
@@ -348,6 +350,15 @@ pub fn hit_test_window_resize_edge(
             return (dip_y >= dip_h - EDGE).then_some(ResizeEdge::Bottom);
         }
         return (dip_x <= EDGE).then_some(ResizeEdge::Left);
+    }
+    if is_minimal {
+        if dip_x <= EDGE {
+            return Some(ResizeEdge::Left);
+        }
+        if dip_x >= dip_w - EDGE {
+            return Some(ResizeEdge::Right);
+        }
+        return None;
     }
     let left = dip_x <= EDGE;
     let right = dip_x >= dip_w - EDGE;
@@ -482,8 +493,17 @@ mod tests {
         assert!(is_terminal_window("wezterm-gui", "org.wezfurlong.wezterm"));
         assert!(is_terminal_window("konsole", "konsole"));
         assert!(is_terminal_window("ghostty", "com.mitchellh.ghostty"));
+        assert!(is_terminal_window("st", "st-256color"));
+        assert!(is_terminal_window("rio", "rio"));
         assert!(!is_terminal_window("firefox", "Navigator"));
         assert!(!is_terminal_window("code", "Code"));
+        assert!(!is_terminal_window("webstorm", "jetbrains-webstorm"));
+        assert!(!is_terminal_window("phpstorm", "jetbrains-phpstorm"));
+        assert!(!is_terminal_window("rustrover", "jetbrains-rustrover"));
+        assert!(!is_terminal_window("studio", "jetbrains-studio"));
+        assert!(!is_terminal_window("postman", "Postman"));
+        assert!(!is_terminal_window("steam", "steam"));
+        assert!(!is_terminal_window("systemsettings", "systemsettings"));
     }
 
     #[test]
@@ -571,7 +591,7 @@ mod tests {
 
     #[test]
     fn test_hit_test_window_resize_edge_modes() {
-        // Minimal mode: only left and right edges
+        // Minimal non-sidebar mode: only left and right edges
         assert_eq!(
             hit_test_window_resize_edge(2.0, 200.0, 300.0, 600.0, false, "Right", true),
             Some(ResizeEdge::Left)
@@ -583,6 +603,23 @@ mod tests {
         assert_eq!(
             hit_test_window_resize_edge(150.0, 2.0, 300.0, 600.0, false, "Right", true),
             None
+        );
+        // Minimal sidebar TopDock: only bottom edge is resizable (not docked side edges)
+        assert_eq!(
+            hit_test_window_resize_edge(200.0, 318.0, 900.0, 320.0, true, "Top", true),
+            Some(ResizeEdge::Bottom)
+        );
+        assert_eq!(
+            hit_test_window_resize_edge(2.0, 120.0, 900.0, 320.0, true, "Top", true),
+            None
+        );
+        assert_eq!(
+            hit_test_window_resize_edge(2.0, 200.0, 300.0, 600.0, true, "Left", true),
+            None
+        );
+        assert_eq!(
+            hit_test_window_resize_edge(298.0, 200.0, 300.0, 600.0, true, "Left", true),
+            Some(ResizeEdge::Right)
         );
         // Sidebar Left / Right / Top
         assert_eq!(

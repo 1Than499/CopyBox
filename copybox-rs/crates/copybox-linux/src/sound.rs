@@ -71,13 +71,16 @@ pub fn synthesize_dual_tone_wav(
     out.extend_from_slice(&data_bytes_len.to_le_bytes());
 
     let half = total_samples / 2;
+    let mut phase = 0.0f64;
+    let fade_samples = (total_samples / 10).max(16);
     for i in 0..total_samples {
-        let t = i as f64 / SAMPLE_RATE as f64;
         let freq = if i < half { freq1 } else { freq2 };
+        phase += 2.0 * std::f64::consts::PI * freq / SAMPLE_RATE as f64;
         let progress = i as f64 / total_samples.max(1) as f64;
         let attack = (i as f64 / 120.0).min(1.0);
+        let tail_fade = ((total_samples - 1 - i) as f64 / fade_samples as f64).min(1.0);
         let decay = (-4.2 * progress).exp();
-        let sample = (2.0 * std::f64::consts::PI * freq * t).sin() * amplitude * attack * decay;
+        let sample = phase.sin() * amplitude * attack * decay * tail_fade;
         let pcm = (sample * i16::MAX as f64).clamp(i16::MIN as f64, i16::MAX as f64) as i16;
         out.extend_from_slice(&pcm.to_le_bytes());
     }
@@ -147,19 +150,73 @@ mod linux_player {
                 return PathBuf::from(trimmed).join("copybox_audio");
             }
         }
+        if let Ok(cache) = std::env::var("XDG_CACHE_HOME") {
+            let trimmed = cache.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed).join("copybox").join("audio");
+            }
+        }
         let uid = unsafe { libc::geteuid() };
         std::env::temp_dir().join(format!("copybox_audio_{uid}"))
     }
 
     fn ensure_cue_file(kind: CueKind) -> Option<PathBuf> {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let dir = audio_cache_dir();
-        std::fs::create_dir_all(&dir).ok()?;
+        if let Ok(meta) = std::fs::symlink_metadata(&dir) {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return None;
+            }
+            let uid = unsafe { libc::geteuid() };
+            if meta.uid() != uid {
+                return None;
+            }
+        } else {
+            std::fs::create_dir_all(&dir).ok()?;
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        }
         let path = dir.join(kind.file_name());
-        if !path.exists() {
+        let valid = std::fs::symlink_metadata(&path)
+            .ok()
+            .is_some_and(|m| m.is_file() && !m.file_type().is_symlink() && m.len() > 44);
+        if !valid {
             let wav = kind.build_wav();
-            std::fs::write(&path, wav).ok()?;
+            let tmp = dir.join(format!(".{}.tmp.{}", kind.file_name(), std::process::id()));
+            std::fs::write(&tmp, wav).ok()?;
+            let _ = std::fs::rename(&tmp, &path);
         }
         Some(path)
+    }
+
+    fn play_wav_with_timeout(bin_name: &str, bin_path: &PathBuf, wav_path: &PathBuf) -> bool {
+        use std::time::Duration;
+        let mut cmd = Command::new(bin_path);
+        if bin_name == "aplay" {
+            cmd.arg("-q");
+        }
+        let Ok(mut child) = cmd
+            .arg(wav_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            return false;
+        };
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        loop {
+            match child.try_wait() {
+                Ok(Some(st)) => return st.success(),
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+            }
+        }
     }
 
     struct SoundWorkerSlot {
@@ -195,20 +252,13 @@ mod linux_player {
                         };
                         drop(guard);
 
-                        if let Some((bin_name, bin_path)) =
-                            first_available_bin(&["pw-play", "paplay", "aplay"])
-                        {
-                            if let Some(wav_path) = ensure_cue_file(kind) {
-                                let mut cmd = Command::new(bin_path);
-                                if bin_name == "aplay" {
-                                    cmd.arg("-q");
+                        if let Some(wav_path) = ensure_cue_file(kind) {
+                            for candidate in ["pw-play", "paplay", "aplay"] {
+                                if let Some((name, bin_path)) = first_available_bin(&[candidate]) {
+                                    if play_wav_with_timeout(name, &bin_path, &wav_path) {
+                                        break;
+                                    }
                                 }
-                                let _ = cmd
-                                    .arg(wav_path)
-                                    .stdin(Stdio::null())
-                                    .stdout(Stdio::null())
-                                    .stderr(Stdio::null())
-                                    .status();
                             }
                         }
 

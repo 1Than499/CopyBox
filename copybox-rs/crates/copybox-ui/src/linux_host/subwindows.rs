@@ -10,7 +10,7 @@ use copybox_core::card_meta::{
 };
 use copybox_core::models::{AppSettings, ClipboardItem, SnippetItem};
 use copybox_core::sensitive::inspect_if_sensitive;
-use copybox_core::theme::{get_spec, PaletteSpec, Rgba};
+use copybox_core::theme::{get_spec_with_system, PaletteSpec, Rgba};
 use copybox_platform::types::ScreenRect;
 
 use crate::gfx::{FontRole, GfxContext, RectF, SkiaSurface, TextAlign, ThumbCache};
@@ -98,10 +98,20 @@ impl PinCardSpec {
         settings: &AppSettings,
         revealed_mask: bool,
     ) -> Option<Self> {
+        Self::from_item_with_system(item, storage_dir, settings, revealed_mask, false)
+    }
+
+    pub fn from_item_with_system(
+        item: &ClipboardItem,
+        storage_dir: &Path,
+        settings: &AppSettings,
+        revealed_mask: bool,
+        system_is_light: bool,
+    ) -> Option<Self> {
         if item.is_file() {
             return None;
         }
-        let spec = get_spec(&settings.theme_mode);
+        let spec = get_spec_with_system(&settings.theme_mode, system_is_light);
         let lang = settings.language.clone();
         let meta = analyze_card_meta(&item.content, item.is_image(), item.is_file());
         let is_text = !item.is_image();
@@ -185,10 +195,18 @@ impl PinCardSpec {
     }
 
     pub fn from_snippet(snip: &SnippetItem, settings: &AppSettings) -> Option<Self> {
+        Self::from_snippet_with_system(snip, settings, false)
+    }
+
+    pub fn from_snippet_with_system(
+        snip: &SnippetItem,
+        settings: &AppSettings,
+        system_is_light: bool,
+    ) -> Option<Self> {
         if snip.is_file() {
             return None;
         }
-        let spec = get_spec(&settings.theme_mode);
+        let spec = get_spec_with_system(&settings.theme_mode, system_is_light);
         let content = PinContent::Text {
             text: snip.content.clone(),
             is_url: false,
@@ -680,7 +698,7 @@ pub fn compute_hover_preview_rect(
         (main_rect.right + gap).min((mon_work.right - pw).max(mon_work.left))
     };
 
-    let ideal_top = card_rect_px.top;
+    let ideal_top = main_rect.top + card_rect_px.top;
     let top = ideal_top.clamp(mon_work.top + 4, (mon_work.bottom - ph - 4).max(mon_work.top + 4));
     ScreenRect {
         left,
@@ -882,9 +900,10 @@ mod tests {
     fn hover_preview_and_hud_geometry_stay_inside_work_area() {
         let work = ScreenRect { left: 0, top: 0, right: 1920, bottom: 1040 };
         let main_right = ScreenRect { left: 1560, top: 100, right: 1920, bottom: 800 };
-        let card = ScreenRect { left: 1572, top: 200, right: 1908, bottom: 300 };
+        let card = ScreenRect { left: 12, top: 100, right: 348, bottom: 200 };
         let pr = compute_hover_preview_rect(main_right, card, 380, 260, work);
         assert!(pr.right <= main_right.left);
+        assert_eq!(pr.top, 200);
         assert!(pr.left >= work.left && pr.bottom <= work.bottom);
 
         let hud = compute_hud_rect(work, 380, 64);

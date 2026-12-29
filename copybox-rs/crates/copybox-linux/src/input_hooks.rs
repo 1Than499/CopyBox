@@ -103,6 +103,13 @@ impl LinuxDoubleTapState {
         self.reset();
     }
 
+    /// Resets pending double-tap state when an unmapped non-modifier key (e.g. F-keys, non-Latin)
+    /// is pressed so chords like `Alt+F4` never falsely trigger `DoubleAlt`.
+    pub fn on_unmapped_key_down(&mut self) {
+        self.stage = DoubleTapStage::Idle;
+        self.prev_was_word_char = false;
+    }
+
     fn is_word_char_vk(vk: u32) -> bool {
         (b'A' as u32..=b'Z' as u32).contains(&vk) || vk == 0xBD
     }
@@ -775,6 +782,31 @@ pub fn evdev_code_to_vk_and_char(code: u16, shift: bool, caps: bool) -> (Option<
         56 => (Some(0x12), None), // LEFTALT
         57 => (Some(0x20), Some(' ')),
         58 => (Some(0x14), None), // CAPSLOCK
+        59 => (Some(0x70), None), // F1
+        60 => (Some(0x71), None), // F2
+        61 => (Some(0x72), None), // F3
+        62 => (Some(0x73), None), // F4
+        63 => (Some(0x74), None), // F5
+        64 => (Some(0x75), None), // F6
+        65 => (Some(0x76), None), // F7
+        66 => (Some(0x77), None), // F8
+        67 => (Some(0x78), None), // F9
+        68 => (Some(0x79), None), // F10
+        71 => (Some(0x67), Some('7')), // KP7
+        72 => (Some(0x68), Some('8')), // KP8
+        73 => (Some(0x69), Some('9')), // KP9
+        74 => (Some(0x6D), Some('-')), // KPMINUS
+        75 => (Some(0x64), Some('4')), // KP4
+        76 => (Some(0x65), Some('5')), // KP5
+        77 => (Some(0x66), Some('6')), // KP6
+        78 => (Some(0x6B), Some('+')), // KPPLUS
+        79 => (Some(0x61), Some('1')), // KP1
+        80 => (Some(0x62), Some('2')), // KP2
+        81 => (Some(0x63), Some('3')), // KP3
+        82 => (Some(0x60), Some('0')), // KP0
+        83 => (Some(0x6E), Some('.')), // KPDOT
+        87 => (Some(0x7A), None), // F11
+        88 => (Some(0x7B), None), // F12
         96 => (Some(0x0D), None), // KPENTER
         97 => (Some(0x11), None), // RIGHTCTRL
         100 => (Some(0x12), None), // RIGHTALT
@@ -968,6 +1000,30 @@ mod tests {
         st.reset_on_pointer_click();
         assert_eq!(
             st.feed_key(DoubleTapWakeMode::DoubleCtrl, 300, false, true, false, 0x11, true, false, false, false, false, 2, false, 300),
+            None
+        );
+    }
+
+    #[test]
+    fn alt_f4_and_unmapped_keys_never_trigger_double_alt() {
+        let mut st = LinuxDoubleTapState::new();
+        assert_eq!(evdev_code_to_vk_and_char(62, false, false), (Some(0x73), None)); // F4
+        assert_eq!(evdev_code_to_vk_and_char(88, false, false), (Some(0x7B), None)); // F12
+        // Alt down -> F4 down -> Alt up -> Alt down must NOT fire DoubleAlt
+        st.feed_key(DoubleTapWakeMode::DoubleAlt, 300, false, true, false, 0x12, false, true, false, false, false, 1, false, 100);
+        st.feed_key(DoubleTapWakeMode::DoubleAlt, 300, false, true, false, 0x73, false, true, false, false, false, 1, false, 120);
+        st.feed_key(DoubleTapWakeMode::DoubleAlt, 300, false, false, false, 0x12, false, false, false, false, false, 1, false, 160);
+        assert_eq!(
+            st.feed_key(DoubleTapWakeMode::DoubleAlt, 300, false, true, false, 0x12, false, true, false, false, false, 1, false, 220),
+            None
+        );
+        // Unmapped key interrupts DoubleAlt sequence
+        st.reset();
+        st.feed_key(DoubleTapWakeMode::DoubleAlt, 300, false, true, false, 0x12, false, true, false, false, false, 1, false, 400);
+        st.feed_key(DoubleTapWakeMode::DoubleAlt, 300, false, false, false, 0x12, false, false, false, false, false, 1, false, 450);
+        st.on_unmapped_key_down();
+        assert_eq!(
+            st.feed_key(DoubleTapWakeMode::DoubleAlt, 300, false, true, false, 0x12, false, true, false, false, false, 1, false, 520),
             None
         );
     }

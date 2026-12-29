@@ -103,6 +103,9 @@ pub struct LinuxPopupMenu {
     pub selected_idx: Option<usize>,
     pub panel_rect: RectF,
     item_rects: Vec<(usize, RectF)>,
+    scroll_y: f32,
+    max_scroll: f32,
+    scroll_to_selected: bool,
 }
 
 impl LinuxPopupMenu {
@@ -114,6 +117,28 @@ impl LinuxPopupMenu {
             selected_idx: None,
             panel_rect: RectF::default(),
             item_rects: Vec::new(),
+            scroll_y: 0.0,
+            max_scroll: 0.0,
+            scroll_to_selected: false,
+        }
+    }
+
+    pub fn on_mouse_move(&mut self, dip_x: f32, dip_y: f32) -> bool {
+        let next = self
+            .item_rects
+            .iter()
+            .find(|(_, r)| r.contains(dip_x, dip_y))
+            .map(|(idx, _)| *idx);
+        if next != self.selected_idx {
+            self.selected_idx = next;
+            return true;
+        }
+        false
+    }
+
+    pub fn on_mouse_wheel(&mut self, delta_lines: f32) {
+        if self.max_scroll > 0.5 {
+            self.scroll_y = (self.scroll_y - delta_lines * 36.0).clamp(0.0, self.max_scroll);
         }
     }
 
@@ -131,22 +156,40 @@ impl LinuxPopupMenu {
         let pad_v = 6.0f32;
 
         let mut max_lbl_w = c.gfx.measure_text_width(&self.title, FontRole::Ui10) + 28.0;
-        let mut total_h = pad_v * 2.0 + header_h;
-        for entry in &self.entries {
+        let mut content_h = 0.0f32;
+        let mut selected_offset_y: Option<(f32, f32)> = None;
+        for (idx, entry) in self.entries.iter().enumerate() {
             match entry {
                 LinuxMenuEntry::Item { label, .. } => {
                     let lw = c.gfx.measure_text_width(label, FontRole::Ui115) + 56.0;
                     if lw > max_lbl_w {
                         max_lbl_w = lw;
                     }
-                    total_h += row_h;
+                    if self.selected_idx == Some(idx) {
+                        selected_offset_y = Some((content_h, content_h + row_h));
+                    }
+                    content_h += row_h;
                 }
-                LinuxMenuEntry::Separator => total_h += sep_h,
+                LinuxMenuEntry::Separator => content_h += sep_h,
             }
         }
+        let total_h = pad_v * 2.0 + header_h + content_h;
         let max_allowed_h = (win_h - 16.0).max(160.0);
         let panel_w = max_lbl_w.clamp(192.0, (win_w - 16.0).clamp(192.0, 290.0));
         let panel_h = total_h.min(max_allowed_h);
+        let vis_h = (panel_h - pad_v * 2.0 - header_h).max(row_h);
+        self.max_scroll = (content_h - vis_h).max(0.0);
+        if self.scroll_to_selected {
+            self.scroll_to_selected = false;
+            if let Some((sy0, sy1)) = selected_offset_y {
+                if sy0 < self.scroll_y {
+                    self.scroll_y = sy0;
+                } else if sy1 > self.scroll_y + vis_h {
+                    self.scroll_y = sy1 - vis_h;
+                }
+            }
+        }
+        self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll);
 
         let px = if self.anchor_dip.0 + panel_w > win_w - 6.0 {
             (self.anchor_dip.0 - panel_w).max(6.0)
@@ -171,12 +214,11 @@ impl LinuxPopupMenu {
         c.fill_rounded(self.panel_rect, 10.0, bg);
         c.stroke_rounded(self.panel_rect.inset(0.5), 10.0, 1.0, th.border.with_alpha_override(190));
 
-        c.push_clip(self.panel_rect.inset(2.0));
-        let mut cy = py + pad_v;
         if header_h > 0.0 {
+            let hy = py + pad_v;
             c.draw_text(
                 &self.title,
-                RectF::new(px + 12.0, cy, panel_w - 24.0, header_h - 2.0),
+                RectF::new(px + 12.0, hy, panel_w - 24.0, header_h - 2.0),
                 FontRole::Ui10,
                 th.text_secondary,
                 TextAlign::Left,
@@ -184,28 +226,35 @@ impl LinuxPopupMenu {
             );
             c.draw_line(
                 px + 8.0,
-                cy + header_h - 1.0,
+                hy + header_h - 1.0,
                 px + panel_w - 8.0,
-                cy + header_h - 1.0,
+                hy + header_h - 1.0,
                 1.0,
                 th.border.with_alpha_override(95),
             );
-            cy += header_h;
         }
 
+        let list_y0 = py + pad_v + header_h;
+        let list_clip = RectF::new(px + 2.0, list_y0, (panel_w - 4.0).max(10.0), vis_h);
+        c.push_clip(list_clip);
+
+        let right_pad = if self.max_scroll > 0.5 { 8.0 } else { 0.0 };
+        let mut cy = list_y0 - self.scroll_y;
         self.item_rects.clear();
         for (idx, entry) in self.entries.iter().enumerate() {
             match entry {
                 LinuxMenuEntry::Separator => {
                     let sy = cy + sep_h * 0.5;
-                    c.draw_line(
-                        px + 10.0,
-                        sy,
-                        px + panel_w - 10.0,
-                        sy,
-                        1.0,
-                        th.border.with_alpha_override(95),
-                    );
+                    if sy >= list_y0 - 2.0 && sy <= list_y0 + vis_h + 2.0 {
+                        c.draw_line(
+                            px + 10.0,
+                            sy,
+                            px + panel_w - 10.0 - right_pad,
+                            sy,
+                            1.0,
+                            th.border.with_alpha_override(95),
+                        );
+                    }
                     cy += sep_h;
                 }
                 LinuxMenuEntry::Item {
@@ -215,61 +264,81 @@ impl LinuxPopupMenu {
                     danger,
                     ..
                 } => {
-                    let r = RectF::new(px + 5.0, cy + 1.0, panel_w - 10.0, row_h - 2.0);
-                    let hovered = hover.is_some_and(|(hx, hy)| r.contains(hx, hy));
-                    let selected = self.selected_idx == Some(idx);
-                    if hovered {
-                        self.selected_idx = Some(idx);
-                    }
-                    if hovered || selected {
-                        let hbg = if *danger {
-                            th.danger.with_alpha_override(40)
+                    let r = RectF::new(
+                        px + 5.0,
+                        cy + 1.0,
+                        (panel_w - 10.0 - right_pad).max(40.0),
+                        row_h - 2.0,
+                    );
+                    if r.y + r.h >= list_y0 && r.y <= list_y0 + vis_h {
+                        let vy0 = r.y.max(list_y0);
+                        let vy1 = (r.y + r.h).min(list_y0 + vis_h);
+                        let hit_r = RectF::new(r.x, vy0, r.w, (vy1 - vy0).max(0.0));
+                        let hovered = hover.is_some_and(|(hx, hy)| hit_r.contains(hx, hy));
+                        let selected = self.selected_idx == Some(idx);
+                        if hovered || selected {
+                            let hbg = if *danger {
+                                th.danger.with_alpha_override(40)
+                            } else {
+                                th.accent_soft.with_alpha_override(if th.spec.is_light { 165 } else { 190 })
+                            };
+                            c.fill_rounded(r, 6.0, hbg);
+                        }
+                        let fg = if *danger {
+                            th.danger
+                        } else if hovered || selected {
+                            th.text_primary
                         } else {
-                            th.accent_soft.with_alpha_override(if th.spec.is_light { 165 } else { 190 })
+                            th.text_primary.with_alpha_override(235)
                         };
-                        c.fill_rounded(r, 6.0, hbg);
-                    }
-                    let fg = if *danger {
-                        th.danger
-                    } else if hovered || selected {
-                        th.text_primary
-                    } else {
-                        th.text_primary.with_alpha_override(235)
-                    };
-                    let icon_col = if *danger {
-                        th.danger
-                    } else if *checked {
-                        th.accent
-                    } else {
-                        th.text_secondary
-                    };
-                    draw_icon(
-                        c,
-                        *icon,
-                        RectF::new(r.x + 8.0, r.y + (r.h - 14.0) * 0.5, 14.0, 14.0),
-                        icon_col,
-                    );
-                    let text_r = RectF::new(
-                        r.x + 28.0,
-                        r.y,
-                        (r.w - if *checked { 50.0 } else { 36.0 }).max(40.0),
-                        r.h,
-                    );
-                    c.draw_text(label, text_r, FontRole::Ui115, fg, TextAlign::Left, true);
-                    if *checked {
+                        let icon_col = if *danger {
+                            th.danger
+                        } else if *checked {
+                            th.accent
+                        } else {
+                            th.text_secondary
+                        };
                         draw_icon(
                             c,
-                            IconKind::Check,
-                            RectF::new(r.x + r.w - 20.0, r.y + (r.h - 13.0) * 0.5, 13.0, 13.0),
-                            th.accent,
+                            *icon,
+                            RectF::new(r.x + 8.0, r.y + (r.h - 14.0) * 0.5, 14.0, 14.0),
+                            icon_col,
                         );
+                        let text_r = RectF::new(
+                            r.x + 28.0,
+                            r.y,
+                            (r.w - if *checked { 50.0 } else { 36.0 }).max(40.0),
+                            r.h,
+                        );
+                        c.draw_text(label, text_r, FontRole::Ui115, fg, TextAlign::Left, true);
+                        if *checked {
+                            draw_icon(
+                                c,
+                                IconKind::Check,
+                                RectF::new(r.x + r.w - 20.0, r.y + (r.h - 13.0) * 0.5, 13.0, 13.0),
+                                th.accent,
+                            );
+                        }
+                        if hit_r.h > 2.0 {
+                            self.item_rects.push((idx, hit_r));
+                        }
                     }
-                    self.item_rects.push((idx, r));
                     cy += row_h;
                 }
             }
         }
         c.pop_clip();
+
+        if self.max_scroll > 0.5 {
+            let thumb_h = ((vis_h / content_h) * vis_h).clamp(18.0, vis_h);
+            let travel = (vis_h - thumb_h).max(1.0);
+            let thumb_y = list_y0 + (self.scroll_y / self.max_scroll) * travel;
+            c.fill_rounded(
+                RectF::new(px + panel_w - 6.0, thumb_y, 3.0, thumb_h),
+                1.5,
+                th.text_secondary.with_alpha_override(115),
+            );
+        }
     }
 
     pub fn hit_test(&self, dip_x: f32, dip_y: f32) -> MenuClick {
@@ -309,6 +378,7 @@ impl LinuxPopupMenu {
                 } else {
                     self.selected_idx = valid_indices.last().copied();
                 }
+                self.scroll_to_selected = true;
                 MenuKeyOutcome::Consumed
             }
             0x28 => {
@@ -321,6 +391,7 @@ impl LinuxPopupMenu {
                 } else {
                     self.selected_idx = valid_indices.first().copied();
                 }
+                self.scroll_to_selected = true;
                 MenuKeyOutcome::Consumed
             }
             0x0D => {
@@ -790,7 +861,8 @@ pub struct TemplateInputModal {
     pub prompts: Vec<TemplateInputPrompt>,
     pub fields: Vec<TextFieldState>,
     pub focused_idx: usize,
-    field_rects: Vec<RectF>,
+    scroll_offset: usize,
+    field_rects: Vec<(usize, RectF)>,
     ok_rect: RectF,
     cancel_rect: RectF,
 }
@@ -819,10 +891,26 @@ impl TemplateInputModal {
             prompts,
             fields,
             focused_idx: 0,
+            scroll_offset: 0,
             field_rects: Vec::new(),
             ok_rect: RectF::default(),
             cancel_rect: RectF::default(),
         }
+    }
+
+    fn ensure_focus_visible(&mut self) {
+        const MAX_VISIBLE: usize = 6;
+        if self.prompts.len() <= MAX_VISIBLE {
+            self.scroll_offset = 0;
+            return;
+        }
+        if self.focused_idx < self.scroll_offset {
+            self.scroll_offset = self.focused_idx;
+        } else if self.focused_idx >= self.scroll_offset + MAX_VISIBLE {
+            self.scroll_offset = self.focused_idx + 1 - MAX_VISIBLE;
+        }
+        let max_off = self.prompts.len().saturating_sub(MAX_VISIBLE);
+        self.scroll_offset = self.scroll_offset.min(max_off);
     }
 
     pub fn values_map(&self) -> HashMap<String, String> {
@@ -860,12 +948,19 @@ impl TemplateInputModal {
         c.fill_rounded(panel, 12.0, bg);
         c.stroke_rounded(panel.inset(0.5), 12.0, 1.0, th.border.with_alpha_override(200));
 
-        c.draw_text(
+        let title = if self.prompts.len() > visible {
             if is_en {
-                "Fill Template Parameters"
+                format!("Fill Template Parameters ({}/{})", self.focused_idx + 1, self.prompts.len())
             } else {
-                "填写模板参数"
-            },
+                format!("填写模板参数 ({}/{})", self.focused_idx + 1, self.prompts.len())
+            }
+        } else if is_en {
+            "Fill Template Parameters".to_string()
+        } else {
+            "填写模板参数".to_string()
+        };
+        c.draw_text(
+            &title,
             RectF::new(cx + 16.0, cy + 12.0, cw - 32.0, 22.0),
             FontRole::Title13Semi,
             th.text_primary,
@@ -873,9 +968,16 @@ impl TemplateInputModal {
             true,
         );
 
+        self.ensure_focus_visible();
         self.field_rects.clear();
         let mut fy = cy + 44.0;
-        for (i, p) in self.prompts.iter().enumerate().take(visible) {
+        for (i, p) in self
+            .prompts
+            .iter()
+            .enumerate()
+            .skip(self.scroll_offset)
+            .take(visible)
+        {
             c.draw_text(
                 &p.label,
                 RectF::new(cx + 16.0, fy, cw - 32.0, 18.0),
@@ -894,6 +996,7 @@ impl TemplateInputModal {
                 if is_focused { 1.4 } else { 1.0 },
                 if is_focused { th.accent } else { th.border },
             );
+            let inner = RectF::new(fr.x + 8.0, fr.y, (fr.w - 16.0).max(20.0), fr.h);
             let txt = if f_ref.text.is_empty() {
                 p.default_value.as_str()
             } else {
@@ -904,15 +1007,22 @@ impl TemplateInputModal {
             } else {
                 th.text_primary
             };
-            c.draw_text(
-                txt,
-                RectF::new(fr.x + 8.0, fr.y, (fr.w - 16.0).max(20.0), fr.h),
-                FontRole::Ui115,
-                fg,
-                TextAlign::Left,
-                true,
-            );
-            self.field_rects.push(fr);
+            c.draw_text(txt, inner, FontRole::Ui115, fg, TextAlign::Left, true);
+            if is_focused {
+                let prefix_len = f_ref.text.chars().take(f_ref.cursor).map(char::len_utf8).sum::<usize>();
+                let prefix = &f_ref.text[..prefix_len.min(f_ref.text.len())];
+                let caret_dx = c.gfx.measure_text_width(prefix, FontRole::Ui115);
+                let caret_x = (inner.x + caret_dx).clamp(inner.x, inner.x + inner.w - 1.0);
+                c.draw_line(
+                    caret_x,
+                    fr.y + 6.0,
+                    caret_x,
+                    fr.y + fr.h - 6.0,
+                    1.3,
+                    th.accent,
+                );
+            }
+            self.field_rects.push((i, fr));
             fy += 56.0;
         }
 
@@ -953,7 +1063,7 @@ impl TemplateInputModal {
         if self.cancel_rect.contains(dip_x, dip_y) {
             return ModalEventOutcome::Cancelled;
         }
-        for (i, r) in self.field_rects.iter().enumerate() {
+        for &(i, r) in &self.field_rects {
             if r.contains(dip_x, dip_y) {
                 self.focused_idx = i;
                 return ModalEventOutcome::Consumed;
@@ -984,6 +1094,7 @@ impl TemplateInputModal {
                     } else {
                         self.focused_idx = (self.focused_idx + 1) % self.fields.len();
                     }
+                    self.ensure_focus_visible();
                 }
                 return ModalEventOutcome::Consumed;
             }

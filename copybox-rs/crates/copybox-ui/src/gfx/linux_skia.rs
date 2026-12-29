@@ -243,6 +243,7 @@ pub struct GfxContext {
     font_system: RefCell<FontSystem>,
     swash_cache: RefCell<SwashCache>,
     text_width_cache: RefCell<HashMap<(u8, u64), f32>>,
+    text_height_cache: RefCell<HashMap<(u8, u64, u32), f32>>,
 }
 
 impl GfxContext {
@@ -252,20 +253,19 @@ impl GfxContext {
             cosmic_text::fontdb::Database::new(),
         );
         font_system.db_mut().load_system_fonts();
-        // Ensure common Linux user/system font dirs are loaded even without fontconfig.
-        for dir in [
-            "/usr/share/fonts",
-            "/usr/local/share/fonts",
-        ] {
-            let p = Path::new(dir);
-            if p.exists() {
-                font_system.db_mut().load_fonts_dir(p);
+        // Only scan common dirs manually if fontdb found nothing (avoids duplicate scanning).
+        if font_system.db().is_empty() {
+            for dir in ["/usr/share/fonts", "/usr/local/share/fonts"] {
+                let p = Path::new(dir);
+                if p.exists() {
+                    font_system.db_mut().load_fonts_dir(p);
+                }
             }
-        }
-        if let Ok(home) = std::env::var("HOME") {
-            let user_fonts = Path::new(&home).join(".local/share/fonts");
-            if user_fonts.exists() {
-                font_system.db_mut().load_fonts_dir(user_fonts);
+            if let Ok(home) = std::env::var("HOME") {
+                let user_fonts = Path::new(&home).join(".local/share/fonts");
+                if user_fonts.exists() {
+                    font_system.db_mut().load_fonts_dir(user_fonts);
+                }
             }
         }
         let (content_scale, ui_scale) = compute_font_scales(100);
@@ -275,6 +275,7 @@ impl GfxContext {
             font_system: RefCell::new(font_system),
             swash_cache: RefCell::new(SwashCache::new()),
             text_width_cache: RefCell::new(HashMap::with_capacity(128)),
+            text_height_cache: RefCell::new(HashMap::with_capacity(64)),
         })
     }
 
@@ -287,6 +288,20 @@ impl GfxContext {
         self.font_scale = c_sc;
         self.ui_font_scale = u_sc;
         self.text_width_cache.borrow_mut().clear();
+        self.text_height_cache.borrow_mut().clear();
+    }
+
+    /// Drops transient glyph and text-measurement caches when the host sits idle/hidden.
+    pub fn trim_caches(&self) {
+        let mut wc = self.text_width_cache.borrow_mut();
+        wc.clear();
+        wc.shrink_to_fit();
+        drop(wc);
+        let mut hc = self.text_height_cache.borrow_mut();
+        hc.clear();
+        hc.shrink_to_fit();
+        drop(hc);
+        *self.swash_cache.borrow_mut() = SwashCache::new();
     }
 
     pub fn apply_scale_mode(&mut self, percent: i32, mode: copybox_core::models::UiScaleMode) {
@@ -342,12 +357,23 @@ impl GfxContext {
         if text.is_empty() {
             return 18.0;
         }
+        let w_key = max_width.max(40.0).round() as u32;
+        let cache_key = (role as u8, hash_text_fnv1a64(text), w_key);
+        if let Some(&h) = self.text_height_cache.borrow().get(&cache_key) {
+            return h;
+        }
         let (buf, line_h) = self.build_buffer(text, role, Some(max_width.max(40.0)), Wrap::WordOrGlyph);
         let mut max_y = 0.0f32;
         for run in buf.layout_runs() {
             max_y = max_y.max(run.line_top + run.line_height);
         }
-        max_y.max(line_h).max(18.0)
+        let result = max_y.max(line_h).max(18.0);
+        let mut cache = self.text_height_cache.borrow_mut();
+        if cache.len() >= 512 {
+            cache.clear();
+        }
+        cache.insert(cache_key, result);
+        result
     }
 
     pub fn create_text_input_multiline_layout(
@@ -533,7 +559,20 @@ impl GfxContext {
 }
 
 fn load_pixmap_scaled(path: &Path, max_width: u32) -> Option<(Arc<Pixmap>, u32, u32)> {
+    const MAX_IMG_BYTES: u64 = 32 * 1024 * 1024;
+    const MAX_IMG_PIXELS: u64 = 36_000_000;
+    let meta = std::fs::metadata(path).ok()?;
+    if meta.len() == 0 || meta.len() > MAX_IMG_BYTES {
+        return None;
+    }
     let bytes = std::fs::read(path).ok()?;
+    let reader = image::ImageReader::new(std::io::Cursor::new(&bytes))
+        .with_guessed_format()
+        .ok()?;
+    let (dw, dh) = reader.into_dimensions().ok()?;
+    if dw == 0 || dh == 0 || (dw as u64).saturating_mul(dh as u64) > MAX_IMG_PIXELS {
+        return None;
+    }
     let mut img = image::load_from_memory(&bytes).ok()?;
     let (mut w, mut h) = (img.width(), img.height());
     if w == 0 || h == 0 {
@@ -553,9 +592,12 @@ fn load_pixmap_scaled(path: &Path, max_width: u32) -> Option<(Arc<Pixmap>, u32, 
     let dst = pixmap.data_mut();
     for (src_px, dst_px) in rgba.as_raw().chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
         let a = src_px[3] as u32;
-        dst_px[0] = ((src_px[0] as u32 * a + 127) / 255) as u8;
-        dst_px[1] = ((src_px[1] as u32 * a + 127) / 255) as u8;
-        dst_px[2] = ((src_px[2] as u32 * a + 127) / 255) as u8;
+        let r = (src_px[0] as u32 * a + 127) / 255;
+        let g = (src_px[1] as u32 * a + 127) / 255;
+        let b = (src_px[2] as u32 * a + 127) / 255;
+        dst_px[0] = r as u8;
+        dst_px[1] = g as u8;
+        dst_px[2] = b as u8;
         dst_px[3] = src_px[3];
     }
     Some((Arc::new(pixmap), w, h))
@@ -564,6 +606,7 @@ fn load_pixmap_scaled(path: &Path, max_width: u32) -> Option<(Arc<Pixmap>, u32, 
 pub struct ThumbCache {
     map: HashMap<u32, HashMap<String, (Arc<Pixmap>, u32, u32, usize, u64)>>,
     icon_map: HashMap<String, (Arc<Pixmap>, u32, u32, u64)>,
+    wallpaper_slot: Option<(String, u32, Arc<Pixmap>, u32, u32)>,
     failed_thumbs: HashMap<u32, HashMap<String, Instant>>,
     failed_icons: HashMap<String, Instant>,
     total_bytes: usize,
@@ -582,6 +625,7 @@ impl Default for ThumbCache {
 impl ThumbCache {
     const DEFAULT_MAX_ENTRIES: usize = 28;
     const DEFAULT_MAX_BYTES: usize = 16 * 1024 * 1024;
+    const MAX_WALLPAPER_BYTES: usize = 12 * 1024 * 1024;
     const MAX_ICONS: usize = 96;
     const FAILED_TTL: Duration = Duration::from_secs(30);
 
@@ -593,6 +637,7 @@ impl ThumbCache {
         Self {
             map: HashMap::new(),
             icon_map: HashMap::new(),
+            wallpaper_slot: None,
             failed_thumbs: HashMap::new(),
             failed_icons: HashMap::new(),
             total_bytes: 0,
@@ -606,6 +651,7 @@ impl ThumbCache {
     pub fn clear(&mut self) {
         self.map.clear();
         self.icon_map.clear();
+        self.wallpaper_slot = None;
         self.failed_thumbs.clear();
         self.failed_icons.clear();
         self.total_bytes = 0;
@@ -681,6 +727,13 @@ impl ThumbCache {
             *last = now_tick;
             return Some((Arc::clone(pm), *w, *h));
         }
+        if max_w >= 1000 {
+            if let Some((ref wp_path, wp_max_w, ref pm, w, h)) = self.wallpaper_slot {
+                if wp_max_w == max_w && wp_path == path {
+                    return Some((Arc::clone(pm), w, h));
+                }
+            }
+        }
         if let Some(bucket) = self.failed_thumbs.get_mut(&max_w) {
             if let Some(&failed_at) = bucket.get(path) {
                 if failed_at.elapsed() < Self::FAILED_TTL {
@@ -709,6 +762,13 @@ impl ThumbCache {
             return None;
         };
         let entry_bytes = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+        // Never allow a single oversized bitmap to thrash/evict the normal thumbnail cache.
+        if entry_bytes > self.max_bytes / 2 {
+            if max_w >= 1000 && entry_bytes <= Self::MAX_WALLPAPER_BYTES {
+                self.wallpaper_slot = Some((path.to_string(), max_w, Arc::clone(&pm), w, h));
+            }
+            return Some((pm, w, h));
+        }
         if self.total_entries >= self.max_entries
             || (self.total_bytes.saturating_add(entry_bytes) > self.max_bytes
                 && self.total_entries > 0)
@@ -752,6 +812,7 @@ pub struct SkiaSurface {
     pub width: u32,
     pub height: u32,
     pixmap: Pixmap,
+    scratch_mask: Option<Mask>,
 }
 
 impl SkiaSurface {
@@ -763,6 +824,7 @@ impl SkiaSurface {
             width: w,
             height: h,
             pixmap,
+            scratch_mask: None,
         })
     }
 
@@ -773,6 +835,7 @@ impl SkiaSurface {
             return Ok(());
         }
         self.pixmap = Pixmap::new(w, h).ok_or_else(|| "Pixmap::new failed".to_string())?;
+        self.scratch_mask = None;
         self.width = w;
         self.height = h;
         Ok(())
@@ -788,8 +851,16 @@ impl SkiaSurface {
         F: FnOnce(&mut Canvas<'_>),
     {
         self.pixmap.fill(tiny_skia::Color::TRANSPARENT);
-        let mut canvas = Canvas::new(gfx, &mut self.pixmap, thumbs, dpi_scale);
+        let reused_scratch = self.scratch_mask.take();
+        let mut canvas = Canvas::new_with_scratch(
+            gfx,
+            &mut self.pixmap,
+            thumbs,
+            dpi_scale,
+            reused_scratch,
+        );
         draw_fn(&mut canvas);
+        self.scratch_mask = canvas.into_scratch_mask();
     }
 
     pub fn pixels_rgba(&self) -> &[u8] {
@@ -800,11 +871,17 @@ impl SkiaSurface {
     pub fn write_premultiplied_bgra(&self, out: &mut Vec<u8>) {
         let src = self.pixmap.data();
         out.resize(src.len(), 0);
-        for (s, d) in src.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
-            d[0] = s[2];
-            d[1] = s[1];
-            d[2] = s[0];
-            d[3] = s[3];
+        self.write_premultiplied_bgra_to_slice(out);
+    }
+
+    /// Zero-intermediate-copy premultiplied RGBA -> BGRA write directly into an `wl_shm` slice.
+    pub fn write_premultiplied_bgra_to_slice(&self, dst: &mut [u8]) {
+        let src = self.pixmap.data();
+        let len = src.len().min(dst.len());
+        for (s, d) in src[..len].chunks_exact(4).zip(dst[..len].chunks_exact_mut(4)) {
+            let px = u32::from_ne_bytes([s[0], s[1], s[2], s[3]]);
+            let swapped = (px & 0xFF00_FF00) | ((px & 0x00FF_0000) >> 16) | ((px & 0x0000_00FF) << 16);
+            d.copy_from_slice(&swapped.to_ne_bytes());
         }
     }
 
@@ -887,14 +964,68 @@ struct SkiaTarget<'a> {
     scratch_valid: bool,
 }
 
+#[inline(always)]
+fn fast_div255(v: u32) -> u32 {
+    (v + 1 + (v >> 8)) >> 8
+}
+
+#[inline(always)]
+fn blend_pixel_raw(
+    data: &mut [u8],
+    buf_w: i32,
+    rounded_mask: Option<&[u8]>,
+    x: i32,
+    y: i32,
+    sr: u32,
+    sg: u32,
+    sb: u32,
+    sa: u32,
+) {
+    let mut eff_a = sa;
+    let p_idx = (y * buf_w + x) as usize;
+    if let Some(mask) = rounded_mask {
+        let m = mask[p_idx] as u32;
+        if m == 0 {
+            return;
+        }
+        if m < 255 {
+            eff_a = fast_div255(eff_a * m);
+            if eff_a == 0 {
+                return;
+            }
+        }
+    }
+    let (er, eg, eb) = if eff_a == sa {
+        (sr, sg, sb)
+    } else {
+        (
+            (sr * eff_a + sa / 2) / sa,
+            (sg * eff_a + sa / 2) / sa,
+            (sb * eff_a + sa / 2) / sa,
+        )
+    };
+    let idx = p_idx * 4;
+    let inv_a = 255 - eff_a;
+    data[idx] = (er + fast_div255(data[idx] as u32 * inv_a)).min(255) as u8;
+    data[idx + 1] = (eg + fast_div255(data[idx + 1] as u32 * inv_a)).min(255) as u8;
+    data[idx + 2] = (eb + fast_div255(data[idx + 2] as u32 * inv_a)).min(255) as u8;
+    data[idx + 3] = (eff_a + fast_div255(data[idx + 3] as u32 * inv_a)).min(255) as u8;
+}
+
 impl<'a> SkiaTarget<'a> {
-    fn new(pixmap: &'a mut Pixmap, dpi_scale: f32) -> Self {
+    fn new_with_scratch(
+        pixmap: &'a mut Pixmap,
+        dpi_scale: f32,
+        scratch_mask: Option<Mask>,
+    ) -> Self {
+        let valid_scratch = scratch_mask
+            .filter(|m| m.width() == pixmap.width() && m.height() == pixmap.height());
         Self {
             pixmap,
             dpi_scale: dpi_scale.max(0.25),
             clip_stack: Vec::new(),
             rounded_masks: Vec::new(),
-            scratch_mask: None,
+            scratch_mask: valid_scratch,
             scratch_bounds: (0, 0, 0, 0),
             scratch_rounded_idx: None,
             scratch_valid: false,
@@ -1085,7 +1216,8 @@ impl<'a> SkiaTarget<'a> {
 
     fn pop_clip(&mut self, expected_rounded: bool) {
         if let Some(top) = self.clip_stack.last() {
-            if top.is_rounded == expected_rounded || self.clip_stack.len() == 1 {
+            debug_assert_eq!(top.is_rounded, expected_rounded);
+            if top.is_rounded == expected_rounded {
                 if let Some(e) = self.clip_stack.pop() {
                     if e.is_rounded {
                         if let Some(idx) = e.rounded_mask_idx {
@@ -1103,17 +1235,12 @@ impl<'a> SkiaTarget<'a> {
     }
 
     fn clear(&mut self, color: Rgba) {
-        let a = color.a as u32;
-        let r = ((color.r as u32 * a + 127) / 255) as u8;
-        let g = ((color.g as u32 * a + 127) / 255) as u8;
-        let b = ((color.b as u32 * a + 127) / 255) as u8;
-        let data = self.pixmap.data_mut();
-        for px in data.chunks_exact_mut(4) {
-            px[0] = r;
-            px[1] = g;
-            px[2] = b;
-            px[3] = color.a;
+        if color.a == 0 {
+            self.pixmap.fill(tiny_skia::Color::TRANSPARENT);
+            return;
         }
+        let c = tiny_skia::Color::from_rgba8(color.r, color.g, color.b, color.a);
+        self.pixmap.fill(c);
     }
 
     fn fill_rect(&mut self, rect: RectF, color: Rgba) {
@@ -1239,50 +1366,6 @@ impl<'a> SkiaTarget<'a> {
         self.pixmap.stroke_path(&path, &paint, &stroke, ts, mask);
     }
 
-    #[inline]
-    fn blend_pixel_premul(&mut self, x: i32, y: i32, sr: u32, sg: u32, sb: u32, sa: u32) {
-        let w = self.pixmap.width() as i32;
-        let h = self.pixmap.height() as i32;
-        if x < 0 || y < 0 || x >= w || y >= h || sa == 0 {
-            return;
-        }
-        let (bx0, by0, bx1, by1) = self.current_bounds();
-        if x < bx0 || y < by0 || x >= bx1 || y >= by1 {
-            return;
-        }
-        let mut eff_a = sa;
-        if let Some(idx) = self.current_rounded_idx() {
-            if let Some((mask, _)) = self.rounded_masks.get(idx) {
-                let m = mask.data()[(y * w + x) as usize] as u32;
-                if m == 0 {
-                    return;
-                }
-                if m < 255 {
-                    eff_a = (eff_a * m + 127) / 255;
-                    if eff_a == 0 {
-                        return;
-                    }
-                }
-            }
-        }
-        let (er, eg, eb) = if eff_a == sa {
-            (sr, sg, sb)
-        } else {
-            (
-                (sr * eff_a + sa / 2) / sa.max(1),
-                (sg * eff_a + sa / 2) / sa.max(1),
-                (sb * eff_a + sa / 2) / sa.max(1),
-            )
-        };
-        let idx = ((y * w + x) * 4) as usize;
-        let data = self.pixmap.data_mut();
-        let inv_a = 255 - eff_a;
-        data[idx] = (er + (data[idx] as u32 * inv_a + 127) / 255).min(255) as u8;
-        data[idx + 1] = (eg + (data[idx + 1] as u32 * inv_a + 127) / 255).min(255) as u8;
-        data[idx + 2] = (eb + (data[idx + 2] as u32 * inv_a + 127) / 255).min(255) as u8;
-        data[idx + 3] = (eff_a + (data[idx + 3] as u32 * inv_a + 127) / 255).min(255) as u8;
-    }
-
     fn draw_buffer(
         &mut self,
         gfx: &GfxContext,
@@ -1309,6 +1392,21 @@ impl<'a> SkiaTarget<'a> {
             0.0
         };
 
+        let buf_w = self.pixmap.width() as i32;
+        let buf_h = self.pixmap.height() as i32;
+        let (cx0, cy0, cx1, cy1) = self.current_bounds();
+        let bx0 = cx0.max(0);
+        let by0 = cy0.max(0);
+        let bx1 = cx1.min(buf_w);
+        let by1 = cy1.min(buf_h);
+        if bx0 >= bx1 || by0 >= by1 {
+            return;
+        }
+        let rounded_idx = self.current_rounded_idx();
+        let rounded_mask: Option<&[u8]> =
+            rounded_idx.and_then(|i| self.rounded_masks.get(i)).map(|(m, _)| m.data());
+        let data = self.pixmap.data_mut();
+
         let mut fs = gfx.font_system.borrow_mut();
         let mut sc = gfx.swash_cache.borrow_mut();
 
@@ -1331,15 +1429,14 @@ impl<'a> SkiaTarget<'a> {
                 if col.a == 0 {
                     continue;
                 }
-                let mut phys = glyph.physical(
+                let phys = glyph.physical(
                     (
                         (origin_x + x_shift) * scale,
                         (origin_y + y_shift + run.line_y) * scale,
                     ),
                     scale,
                 );
-                let cache_key = phys.cache_key;
-                let Some(img) = sc.get_image(&mut fs, cache_key) else {
+                let Some(img) = sc.get_image(&mut fs, phys.cache_key) else {
                     continue;
                 };
                 let gx = phys.x + img.placement.left;
@@ -1349,34 +1446,58 @@ impl<'a> SkiaTarget<'a> {
                 if gw <= 0 || gh <= 0 {
                     continue;
                 }
-                let _ = &mut phys;
+                let py_start = (by0 - gy).max(0);
+                let py_end = (by1 - gy).min(gh);
+                let px_start = (bx0 - gx).max(0);
+                let px_end = (bx1 - gx).min(gw);
+                if py_start >= py_end || px_start >= px_end {
+                    continue;
+                }
 
                 match img.content {
                     SwashContent::Mask => {
                         let ca = col.a as u32;
-                        for py in 0..gh {
+                        let cr = col.r as u32;
+                        let cg = col.g as u32;
+                        let cb = col.b as u32;
+                        for py in py_start..py_end {
                             let row = (py * gw) as usize;
-                            for px in 0..gw {
+                            let dy = gy + py;
+                            for px in px_start..px_end {
                                 let cov = img.data[row + px as usize] as u32;
                                 if cov == 0 {
                                     continue;
                                 }
-                                let eff_a = (ca * cov + 127) / 255;
+                                let eff_a = fast_div255(ca * cov);
                                 if eff_a == 0 {
                                     continue;
                                 }
-                                let sr = (col.r as u32 * eff_a + 127) / 255;
-                                let sg = (col.g as u32 * eff_a + 127) / 255;
-                                let sb = (col.b as u32 * eff_a + 127) / 255;
-                                self.blend_pixel_premul(gx + px, gy + py, sr, sg, sb, eff_a);
+                                let sr = fast_div255(cr * eff_a);
+                                let sg = fast_div255(cg * eff_a);
+                                let sb = fast_div255(cb * eff_a);
+                                blend_pixel_raw(
+                                    data,
+                                    buf_w,
+                                    rounded_mask,
+                                    gx + px,
+                                    dy,
+                                    sr,
+                                    sg,
+                                    sb,
+                                    eff_a,
+                                );
                             }
                         }
                     }
                     SwashContent::SubpixelMask => {
                         let ca = col.a as u32;
-                        for py in 0..gh {
+                        let cr = col.r as u32;
+                        let cg = col.g as u32;
+                        let cb = col.b as u32;
+                        for py in py_start..py_end {
                             let row = (py * gw * 3) as usize;
-                            for px in 0..gw {
+                            let dy = gy + py;
+                            for px in px_start..px_end {
                                 let off = row + (px * 3) as usize;
                                 let cov = (img.data[off] as u32
                                     + img.data[off + 1] as u32
@@ -1385,28 +1506,52 @@ impl<'a> SkiaTarget<'a> {
                                 if cov == 0 {
                                     continue;
                                 }
-                                let eff_a = (ca * cov + 127) / 255;
-                                let sr = (col.r as u32 * eff_a + 127) / 255;
-                                let sg = (col.g as u32 * eff_a + 127) / 255;
-                                let sb = (col.b as u32 * eff_a + 127) / 255;
-                                self.blend_pixel_premul(gx + px, gy + py, sr, sg, sb, eff_a);
+                                let eff_a = fast_div255(ca * cov);
+                                if eff_a == 0 {
+                                    continue;
+                                }
+                                let sr = fast_div255(cr * eff_a);
+                                let sg = fast_div255(cg * eff_a);
+                                let sb = fast_div255(cb * eff_a);
+                                blend_pixel_raw(
+                                    data,
+                                    buf_w,
+                                    rounded_mask,
+                                    gx + px,
+                                    dy,
+                                    sr,
+                                    sg,
+                                    sb,
+                                    eff_a,
+                                );
                             }
                         }
                     }
                     SwashContent::Color => {
                         let ca = col.a as u32;
-                        for py in 0..gh {
+                        for py in py_start..py_end {
                             let row = (py * gw * 4) as usize;
-                            for px in 0..gw {
+                            let dy = gy + py;
+                            for px in px_start..px_end {
                                 let off = row + (px * 4) as usize;
-                                let a = (img.data[off + 3] as u32 * ca + 127) / 255;
+                                let a = fast_div255(img.data[off + 3] as u32 * ca);
                                 if a == 0 {
                                     continue;
                                 }
-                                let sr = (img.data[off] as u32 * a + 127) / 255;
-                                let sg = (img.data[off + 1] as u32 * a + 127) / 255;
-                                let sb = (img.data[off + 2] as u32 * a + 127) / 255;
-                                self.blend_pixel_premul(gx + px, gy + py, sr, sg, sb, a);
+                                let sr = fast_div255(img.data[off] as u32 * a);
+                                let sg = fast_div255(img.data[off + 1] as u32 * a);
+                                let sb = fast_div255(img.data[off + 2] as u32 * a);
+                                blend_pixel_raw(
+                                    data,
+                                    buf_w,
+                                    rounded_mask,
+                                    gx + px,
+                                    dy,
+                                    sr,
+                                    sg,
+                                    sb,
+                                    a,
+                                );
                             }
                         }
                     }
@@ -1424,6 +1569,9 @@ impl<'a> SkiaTarget<'a> {
         clip: RectF,
         ranges: &[(u32, u32)],
         color: Rgba,
+        align: TextAlign,
+        v_center: bool,
+        box_rect: Option<RectF>,
     ) {
         if ranges.is_empty() || color.a == 0 {
             return;
@@ -1441,6 +1589,17 @@ impl<'a> SkiaTarget<'a> {
         if byte_ranges.is_empty() {
             return;
         }
+        let mut total_h = 0.0f32;
+        for run in buffer.layout_runs() {
+            total_h = total_h.max(run.line_top + run.line_height);
+        }
+        let y_shift = if v_center {
+            box_rect
+                .map(|r| ((r.h - total_h) * 0.5).max(0.0))
+                .unwrap_or(0.0)
+        } else {
+            0.0
+        };
         let mut line_starts = vec![0usize];
         for (i, b) in full_text.bytes().enumerate() {
             if b == b'\n' {
@@ -1449,6 +1608,15 @@ impl<'a> SkiaTarget<'a> {
         }
 
         for run in buffer.layout_runs() {
+            let x_shift = if let Some(r) = box_rect {
+                match align {
+                    TextAlign::Left => 0.0,
+                    TextAlign::Center => ((r.w - run.line_w) * 0.5).max(0.0),
+                    TextAlign::Right => (r.w - run.line_w).max(0.0),
+                }
+            } else {
+                0.0
+            };
             let line_base = line_starts.get(run.line_i).copied().unwrap_or(0);
             for &(bs, be) in &byte_ranges {
                 let mut seg_x0: Option<f32> = None;
@@ -1458,16 +1626,17 @@ impl<'a> SkiaTarget<'a> {
                     let ge = line_base + g.end;
                     if ge > bs && gs < be {
                         if seg_x0.is_none() {
-                            seg_x0 = Some(origin_x + g.x);
+                            seg_x0 = Some(origin_x + x_shift + g.x);
                         }
-                        seg_x1 = origin_x + g.x + g.w;
+                        seg_x1 = origin_x + x_shift + g.x + g.w;
                     }
                 }
                 if let Some(rx0) = seg_x0 {
                     let x0 = (rx0 - 1.0).max(clip.x);
-                    let y0 = (origin_y + run.line_top).max(clip.y);
+                    let y0 = (origin_y + y_shift + run.line_top).max(clip.y);
                     let x1 = (seg_x1 + 1.0).min(clip.x + clip.w);
-                    let y1 = (origin_y + run.line_top + run.line_height).min(clip.y + clip.h);
+                    let y1 = (origin_y + y_shift + run.line_top + run.line_height)
+                        .min(clip.y + clip.h);
                     if x1 > x0 + 0.5 && y1 > y0 + 0.5 {
                         self.fill_rounded(RectF::new(x0, y0, x1 - x0, y1 - y0), 3.0, color);
                     }
@@ -1564,11 +1733,29 @@ impl<'a> Canvas<'a> {
         thumbs: &'a mut ThumbCache,
         dpi_scale: f32,
     ) -> Self {
+        Self::new_with_scratch(gfx, pixmap, thumbs, dpi_scale, None)
+    }
+
+    pub(crate) fn new_with_scratch(
+        gfx: &'a GfxContext,
+        pixmap: &'a mut Pixmap,
+        thumbs: &'a mut ThumbCache,
+        dpi_scale: f32,
+        scratch_mask: Option<Mask>,
+    ) -> Self {
         Self {
             gfx,
             thumbs,
-            target: RefCell::new(SkiaTarget::new(pixmap, dpi_scale)),
+            target: RefCell::new(SkiaTarget::new_with_scratch(
+                pixmap,
+                dpi_scale,
+                scratch_mask,
+            )),
         }
+    }
+
+    pub(crate) fn into_scratch_mask(self) -> Option<Mask> {
+        self.target.into_inner().scratch_mask
     }
 
     pub fn clear(&self, color: Rgba) {
@@ -1643,9 +1830,9 @@ impl<'a> Canvas<'a> {
         let mut t = self.target.borrow_mut();
         t.push_axis_clip(RectF::new(
             rect.x - width,
-            rect.y - width,
+            rect.y,
             rect.w + width * 2.0,
-            rect.h + width * 2.0,
+            rect.h + width,
         ));
         t.stroke_rounded(
             RectF::new(rect.x, rect.y - radius, rect.w, rect.h + radius),
@@ -1792,6 +1979,9 @@ impl<'a> Canvas<'a> {
             clip,
             ranges,
             color,
+            TextAlign::Left,
+            false,
+            None,
         );
     }
 
@@ -1828,7 +2018,18 @@ impl<'a> Canvas<'a> {
         let (buf, _) = self.gfx.build_buffer(text, role, Some(rect.w), wrap);
         let mut t = self.target.borrow_mut();
         t.push_axis_clip(rect);
-        t.draw_buffer_range_highlights(&buf, text, rect.x, rect.y, rect, &ranges, highlight_bg);
+        t.draw_buffer_range_highlights(
+            &buf,
+            text,
+            rect.x,
+            rect.y,
+            rect,
+            &ranges,
+            highlight_bg,
+            align,
+            v_center,
+            Some(rect),
+        );
         t.draw_buffer(
             self.gfx,
             &buf,
@@ -1897,6 +2098,9 @@ impl<'a> Canvas<'a> {
                 rect,
                 &hl_ranges,
                 highlight_bg,
+                TextAlign::Left,
+                false,
+                Some(rect),
             );
         }
         t.draw_buffer(

@@ -52,12 +52,18 @@ impl OwnedPayload {
     }
 }
 
+const INCR_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_INCR_CONCURRENT: usize = 8;
+const MAX_IMAGE_FILE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_IMAGE_PIXELS: u64 = 36_000_000;
+
 struct IncrTransfer {
     requestor: Window,
     property: Atom,
     target: Atom,
     data: Vec<u8>,
     offset: usize,
+    last_activity: Instant,
 }
 
 struct Atoms {
@@ -200,26 +206,60 @@ fn run_selection_owner_loop(
     let _ = conn.flush();
 
     let mut local_payload = OwnedPayload::default();
+    let mut own_time: u32 = 0;
     let mut incr_map: HashMap<(Window, Atom), IncrTransfer> = HashMap::new();
+    let mut last_incr_gc = Instant::now();
+
+    let restore_requestor_mask = |conn: &RustConnection, req_win: Window| {
+        let _ = conn.change_window_attributes(
+            req_win,
+            &ChangeWindowAttributesAux::new().event_mask(EventMask::NO_EVENT),
+        );
+    };
 
     while !stop.load(Ordering::Relaxed) {
         if clear_flag.swap(false, Ordering::SeqCst) {
+            for (_, tr) in incr_map.drain() {
+                restore_requestor_mask(&conn, tr.requestor);
+            }
             local_payload = OwnedPayload::default();
-            incr_map.clear();
             let _ = conn.set_selection_owner(x11rb::NONE, atoms.clipboard, x11rb::CURRENT_TIME);
             let _ = conn.flush();
         }
 
         if dirty_flag.swap(false, Ordering::SeqCst) {
+            for (_, tr) in incr_map.drain() {
+                restore_requestor_mask(&conn, tr.requestor);
+            }
             if let Ok(guard) = shared_payload.lock() {
                 local_payload = guard.clone();
                 local_payload.timestamp = x11rb::CURRENT_TIME;
             }
-            incr_map.clear();
             if !local_payload.is_empty() {
-                let _ =
-                    conn.set_selection_owner(owner_win, atoms.clipboard, x11rb::CURRENT_TIME);
+                // Zero-length property write obtains a genuine X11 server timestamp
+                let _ = conn.change_property8(
+                    PropMode::APPEND,
+                    owner_win,
+                    atoms.copybox_sel,
+                    AtomEnum::STRING,
+                    &[],
+                );
+                let _ = conn.set_selection_owner(owner_win, atoms.clipboard, x11rb::CURRENT_TIME);
                 let _ = conn.flush();
+            }
+        }
+
+        if !incr_map.is_empty() && last_incr_gc.elapsed() >= Duration::from_secs(2) {
+            last_incr_gc = Instant::now();
+            let expired: Vec<(Window, Atom)> = incr_map
+                .iter()
+                .filter(|(_, tr)| tr.last_activity.elapsed() >= INCR_TIMEOUT)
+                .map(|(&k, _)| k)
+                .collect();
+            for k in expired {
+                if let Some(tr) = incr_map.remove(&k) {
+                    restore_requestor_mask(&conn, tr.requestor);
+                }
             }
         }
 
@@ -256,10 +296,19 @@ fn run_selection_owner_loop(
                         let _ = conn.flush();
                     }
                     Event::PropertyNotify(pn) => {
-                        if pn.state == x11rb::protocol::xproto::Property::DELETE {
+                        if pn.window == owner_win
+                            && pn.atom == atoms.copybox_sel
+                            && pn.state == x11rb::protocol::xproto::Property::NEW_VALUE
+                        {
+                            if pn.time != 0 {
+                                own_time = pn.time;
+                                local_payload.timestamp = pn.time;
+                            }
+                        } else if pn.state == x11rb::protocol::xproto::Property::DELETE {
                             let key = (pn.window, pn.atom);
                             let mut finished = false;
                             if let Some(tr) = incr_map.get_mut(&key) {
+                                tr.last_activity = Instant::now();
                                 if tr.offset >= tr.data.len() {
                                     let _ = conn.change_property8(
                                         PropMode::REPLACE,
@@ -284,15 +333,22 @@ fn run_selection_owner_loop(
                                 }
                             }
                             if finished {
-                                incr_map.remove(&key);
+                                if let Some(tr) = incr_map.remove(&key) {
+                                    restore_requestor_mask(&conn, tr.requestor);
+                                }
                             }
                         }
                     }
-                    Event::SelectionClear(_) => {
-                        local_payload = OwnedPayload::default();
-                        incr_map.clear();
-                        if let Ok(mut guard) = shared_payload.lock() {
-                            *guard = OwnedPayload::default();
+                    Event::SelectionClear(sc) => {
+                        // Ignore stale SelectionClear events predating our latest ownership claim
+                        if sc.time == 0 || own_time == 0 || sc.time >= own_time {
+                            for (_, tr) in incr_map.drain() {
+                                restore_requestor_mask(&conn, tr.requestor);
+                            }
+                            local_payload = OwnedPayload::default();
+                            if let Ok(mut guard) = shared_payload.lock() {
+                                *guard = OwnedPayload::default();
+                            }
                         }
                     }
                     _ => {}
@@ -304,6 +360,9 @@ fn run_selection_owner_loop(
         std::thread::sleep(Duration::from_millis(8));
     }
 
+    for (_, tr) in incr_map.drain() {
+        restore_requestor_mask(&conn, tr.requestor);
+    }
     let _ = conn.destroy_window(owner_win);
     let _ = conn.flush();
 }
@@ -429,6 +488,20 @@ fn handle_selection_request(
         {
             return false;
         }
+        if incr_map.len() >= MAX_INCR_CONCURRENT {
+            if let Some(oldest_key) = incr_map
+                .iter()
+                .min_by_key(|(_, tr)| tr.last_activity)
+                .map(|(&k, _)| k)
+            {
+                if let Some(old_tr) = incr_map.remove(&oldest_key) {
+                    let _ = conn.change_window_attributes(
+                        old_tr.requestor,
+                        &ChangeWindowAttributesAux::new().event_mask(EventMask::NO_EVENT),
+                    );
+                }
+            }
+        }
         incr_map.insert(
             (requestor, property),
             IncrTransfer {
@@ -437,6 +510,7 @@ fn handle_selection_request(
                 target: prop_type,
                 data: bytes,
                 offset: 0,
+                last_activity: Instant::now(),
             },
         );
         true
@@ -556,15 +630,17 @@ fn read_selection_bytes(
         .ok()?;
 
     if reply.type_ != atoms.incr {
-        if reply.value.len() > max_bytes {
+        if reply.bytes_after > 0 || reply.value.len() > max_bytes {
             return None;
         }
         return Some(reply.value);
     }
 
-    // Handle INCR incremental transfer for large payloads
+    // Handle INCR incremental transfer cleanly: drain full chunk before deleting so the owner
+    // ALWAYS receives PropertyNotify(DELETE), and never return truncated data on timeout.
+    let limit = max_bytes.min(MAX_INCR_READ_BYTES);
     let mut out = Vec::new();
-    let incr_deadline = Instant::now() + Duration::from_secs(3);
+    let incr_deadline = Instant::now() + Duration::from_secs(4);
     while Instant::now() < incr_deadline {
         match conn.poll_for_event() {
             Ok(Some(Event::PropertyNotify(pn)))
@@ -572,36 +648,47 @@ fn read_selection_bytes(
                     && pn.atom == atoms.copybox_sel
                     && pn.state == x11rb::protocol::xproto::Property::NEW_VALUE =>
             {
-                let chunk = conn
-                    .get_property(
-                        true,
-                        win,
-                        atoms.copybox_sel,
-                        AtomEnum::ANY,
-                        0,
-                        (INCR_CHUNK_BYTES / 4) as u32,
-                    )
-                    .ok()?
-                    .reply()
-                    .ok()?;
-                if chunk.value.is_empty() {
+                let mut offset_words: u32 = 0;
+                let mut chunk_total: usize = 0;
+                loop {
+                    let budget_rem = limit.saturating_sub(out.len());
+                    let req_words = ((budget_rem.max(4) + 3) / 4).min(INCR_CHUNK_BYTES / 4) as u32;
+                    let chunk = conn
+                        .get_property(
+                            false,
+                            win,
+                            atoms.copybox_sel,
+                            AtomEnum::ANY,
+                            offset_words,
+                            req_words,
+                        )
+                        .ok()?
+                        .reply()
+                        .ok()?;
+                    chunk_total += chunk.value.len();
+                    if out.len().saturating_add(chunk.value.len()) > limit {
+                        let _ = conn.delete_property(win, atoms.copybox_sel);
+                        let _ = conn.flush();
+                        return None;
+                    }
+                    out.extend_from_slice(&chunk.value);
+                    offset_words = offset_words.saturating_add(((chunk.value.len() + 3) / 4) as u32);
+                    if chunk.bytes_after == 0 {
+                        break;
+                    }
+                }
+                let _ = conn.delete_property(win, atoms.copybox_sel);
+                let _ = conn.flush();
+                if chunk_total == 0 {
                     return Some(out);
                 }
-                if out.len().saturating_add(chunk.value.len()) > max_bytes.min(MAX_INCR_READ_BYTES) {
-                    return None;
-                }
-                out.extend_from_slice(&chunk.value);
             }
             Ok(Some(_)) => {}
-            Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+            Ok(None) => std::thread::sleep(Duration::from_millis(4)),
             Err(_) => return None,
         }
     }
-    if out.is_empty() {
-        None
-    } else {
-        Some(out)
-    }
+    None
 }
 
 fn read_targets(conn: &RustConnection, win: Window, atoms: &Atoms) -> Vec<Atom> {
@@ -750,14 +837,29 @@ impl ClipboardBackend for X11ClipboardBackend {
     }
 
     fn set_image_file(&self, path: &Path) -> Option<(i32, i32)> {
-        let bytes = std::fs::read(path).ok()?;
-        let img = image::load_from_memory(&bytes).ok()?;
-        let (w, h) = (img.width() as i32, img.height() as i32);
-        let mut png_bytes = Vec::new();
-        {
-            let mut cur = Cursor::new(&mut png_bytes);
-            img.write_to(&mut cur, image::ImageFormat::Png).ok()?;
+        let meta = std::fs::metadata(path).ok()?;
+        if meta.len() == 0 || meta.len() > MAX_IMAGE_FILE_BYTES {
+            return None;
         }
+        let bytes = std::fs::read(path).ok()?;
+        let reader = image::ImageReader::new(Cursor::new(&bytes))
+            .with_guessed_format()
+            .ok()?;
+        let (uw, uh) = reader.into_dimensions().ok()?;
+        if uw == 0 || uh == 0 || (uw as u64) * (uh as u64) > MAX_IMAGE_PIXELS {
+            return None;
+        }
+        let (w, h) = (uw as i32, uh as i32);
+        let is_png = bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
+        let png_bytes = if is_png {
+            bytes
+        } else {
+            let img = image::load_from_memory(&bytes).ok()?;
+            let mut out = Vec::new();
+            let mut cur = Cursor::new(&mut out);
+            img.write_to(&mut cur, image::ImageFormat::Png).ok()?;
+            out
+        };
         self.guard.notify_internal_image(w, h, 700);
         self.service.publish(OwnedPayload {
             image_png: Some(png_bytes),

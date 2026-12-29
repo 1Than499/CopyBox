@@ -66,27 +66,102 @@ mod linux_qa {
         parse_wpctl_volume,
     };
 
+    fn reap_child(child: std::process::Child) {
+        use std::sync::{mpsc, OnceLock};
+        static TX: OnceLock<mpsc::Sender<std::process::Child>> = OnceLock::new();
+        let tx = TX.get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<std::process::Child>();
+            let _ = std::thread::Builder::new()
+                .name("copybox-child-reaper".to_string())
+                .spawn(move || {
+                    while let Ok(mut c) = rx.recv() {
+                        let _ = c.wait();
+                    }
+                });
+            tx
+        });
+        let _ = tx.send(child);
+    }
+
     fn run_capture(bin: &std::path::Path, args: &[&str]) -> Option<String> {
-        let out = Command::new(bin)
+        use std::io::Read;
+        use std::time::{Duration, Instant};
+        let mut child = Command::new(bin)
             .args(args)
+            .env("LC_ALL", "C")
+            .env("LANG", "C")
             .stdin(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .output()
+            .spawn()
             .ok()?;
-        if !out.status.success() {
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break st,
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+            }
+        };
+        if !status.success() {
             return None;
         }
-        Some(String::from_utf8_lossy(&out.stdout).into_owned())
+        let mut buf = Vec::new();
+        if let Some(mut stdout) = child.stdout.take() {
+            let _ = stdout.read_to_end(&mut buf);
+        }
+        Some(String::from_utf8_lossy(&buf).into_owned())
+    }
+
+    fn run_status_timeout(bin: &std::path::Path, args: &[&str]) -> bool {
+        use std::time::{Duration, Instant};
+        let Ok(mut child) = Command::new(bin)
+            .args(args)
+            .env("LC_ALL", "C")
+            .env("LANG", "C")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            return false;
+        };
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        loop {
+            match child.try_wait() {
+                Ok(Some(st)) => return st.success(),
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+            }
+        }
     }
 
     fn spawn_detached(bin: &std::path::Path, args: &[&str]) -> bool {
-        Command::new(bin)
+        match Command::new(bin)
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .is_ok()
+        {
+            Ok(child) => {
+                reap_child(child);
+                true
+            }
+            Err(_) => false,
+        }
     }
 
     pub fn query_media_info() -> MediaInfo {
@@ -134,12 +209,12 @@ mod linux_qa {
             }
         }
         if let Some(bin) = find_executable_in_path("pactl") {
-            let vol = run_capture(&bin, &["get-sink-volume", "@DEFAULT_SINK@"])
-                .and_then(|s| parse_pactl_volume_percent(&s))
-                .unwrap_or(0.5);
-            let muted = run_capture(&bin, &["get-sink-mute", "@DEFAULT_SINK@"])
-                .is_some_and(|s| s.to_ascii_lowercase().contains("yes"));
-            return (vol.clamp(0.0, 1.0), muted);
+            if let Some(v_out) = run_capture(&bin, &["get-sink-volume", "@DEFAULT_SINK@"]) {
+                let vol = parse_pactl_volume_percent(&v_out).unwrap_or(0.5);
+                let muted = run_capture(&bin, &["get-sink-mute", "@DEFAULT_SINK@"])
+                    .is_some_and(|s| s.to_ascii_lowercase().contains("yes"));
+                return (vol.clamp(0.0, 1.0), muted);
+            }
         }
         if let Some(bin) = find_executable_in_path("amixer") {
             if let Some(out) = run_capture(&bin, &["get", "Master"]) {
@@ -156,71 +231,38 @@ mod linux_qa {
         let pct = (clamped * 100.0).round() as i32;
         if let Some(bin) = find_executable_in_path("wpctl") {
             let val = format!("{clamped:.2}");
-            return Command::new(bin)
-                .args(["set-volume", "@DEFAULT_AUDIO_SINK@", &val])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success());
+            if run_status_timeout(&bin, &["set-volume", "@DEFAULT_AUDIO_SINK@", &val]) {
+                return true;
+            }
         }
         if let Some(bin) = find_executable_in_path("pactl") {
             let val = format!("{pct}%");
-            return Command::new(bin)
-                .args(["set-sink-volume", "@DEFAULT_SINK@", &val])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success());
+            if run_status_timeout(&bin, &["set-sink-volume", "@DEFAULT_SINK@", &val]) {
+                return true;
+            }
         }
         if let Some(bin) = find_executable_in_path("amixer") {
             let val = format!("{pct}%");
-            return Command::new(bin)
-                .args(["sset", "Master", &val])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success());
+            if run_status_timeout(&bin, &["sset", "Master", &val]) {
+                return true;
+            }
         }
         false
     }
 
     pub fn toggle_volume_mute() -> Option<bool> {
         if let Some(bin) = find_executable_in_path("wpctl") {
-            if Command::new(&bin)
-                .args(["set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success())
-            {
+            if run_status_timeout(&bin, &["set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"]) {
                 return Some(get_volume_and_mute().1);
             }
         }
         if let Some(bin) = find_executable_in_path("pactl") {
-            if Command::new(&bin)
-                .args(["set-sink-mute", "@DEFAULT_SINK@", "toggle"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success())
-            {
+            if run_status_timeout(&bin, &["set-sink-mute", "@DEFAULT_SINK@", "toggle"]) {
                 return Some(get_volume_and_mute().1);
             }
         }
         if let Some(bin) = find_executable_in_path("amixer") {
-            if Command::new(&bin)
-                .args(["sset", "Master", "toggle"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success())
-            {
+            if run_status_timeout(&bin, &["sset", "Master", "toggle"]) {
                 return Some(get_volume_and_mute().1);
             }
         }
@@ -229,28 +271,14 @@ mod linux_qa {
 
     pub fn toggle_mic_mute() -> Option<bool> {
         if let Some(bin) = find_executable_in_path("wpctl") {
-            if Command::new(&bin)
-                .args(["set-mute", "@DEFAULT_AUDIO_SOURCE@", "toggle"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success())
-            {
+            if run_status_timeout(&bin, &["set-mute", "@DEFAULT_AUDIO_SOURCE@", "toggle"]) {
                 let muted = run_capture(&bin, &["get-volume", "@DEFAULT_AUDIO_SOURCE@"])
                     .is_some_and(|s| s.contains("[MUTED]"));
                 return Some(muted);
             }
         }
         if let Some(bin) = find_executable_in_path("pactl") {
-            if Command::new(&bin)
-                .args(["set-source-mute", "@DEFAULT_SOURCE@", "toggle"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success())
-            {
+            if run_status_timeout(&bin, &["set-source-mute", "@DEFAULT_SOURCE@", "toggle"]) {
                 let muted = run_capture(&bin, &["get-source-mute", "@DEFAULT_SOURCE@"])
                     .is_some_and(|s| s.to_ascii_lowercase().contains("yes"));
                 return Some(muted);
@@ -291,13 +319,7 @@ mod linux_qa {
         let pct = (level.clamp(0.05, 1.0) * 100.0).round() as i32;
         if let Some(bin) = find_executable_in_path("brightnessctl") {
             let val = format!("{pct}%");
-            return Command::new(bin)
-                .args(["set", &val])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success());
+            return run_status_timeout(&bin, &["set", &val]);
         }
         false
     }
@@ -318,17 +340,55 @@ mod linux_qa {
             };
             return spawn_detached(&bin, args);
         }
-        if find_executable_in_path("grim").is_some()
-            && find_executable_in_path("slurp").is_some()
-            && find_executable_in_path("wl-copy").is_some()
-        {
-            return Command::new("sh")
-                .args(["-c", "grim -g \"$(slurp)\" - | wl-copy"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .is_ok();
+        if let (Some(grim), Some(slurp), Some(wl_copy)) = (
+            find_executable_in_path("grim"),
+            find_executable_in_path("slurp"),
+            find_executable_in_path("wl-copy"),
+        ) {
+            // Run slurp first and abort cleanly if cancelled (Esc) so clipboard is NEVER wiped!
+            let _ = std::thread::Builder::new()
+                .name("copybox-wl-screenshot".to_string())
+                .spawn(move || {
+                    let Ok(sel) = Command::new(slurp)
+                        .stdin(Stdio::null())
+                        .stderr(Stdio::null())
+                        .output()
+                    else {
+                        return;
+                    };
+                    if !sel.status.success() {
+                        return;
+                    }
+                    let geom = String::from_utf8_lossy(&sel.stdout).trim().to_string();
+                    if geom.is_empty() {
+                        return;
+                    }
+                    let Ok(img) = Command::new(grim)
+                        .args(["-g", &geom, "-"])
+                        .stdin(Stdio::null())
+                        .stderr(Stdio::null())
+                        .output()
+                    else {
+                        return;
+                    };
+                    if !img.status.success() || img.stdout.is_empty() {
+                        return;
+                    }
+                    if let Ok(mut copy_child) = Command::new(wl_copy)
+                        .args(["-t", "image/png"])
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()
+                    {
+                        if let Some(mut stdin) = copy_child.stdin.take() {
+                            use std::io::Write;
+                            let _ = stdin.write_all(&img.stdout);
+                        }
+                        reap_child(copy_child);
+                    }
+                });
+            return true;
         }
         false
     }
@@ -373,33 +433,25 @@ mod linux_qa {
     pub fn toggle_system_theme() -> Option<bool> {
         let cur_light = is_system_light_theme();
         let to_dark = cur_light;
-        if let Some(bin) = find_executable_in_path("gsettings") {
-            let val = if to_dark { "prefer-dark" } else { "default" };
-            if Command::new(bin)
-                .args(["set", "org.gnome.desktop.interface", "color-scheme", val])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success())
-            {
-                return Some(to_dark);
-            }
-        }
-        if let Some(bin) = find_executable_in_path("plasma-apply-colorscheme") {
+        let desktop = std::env::var("XDG_CURRENT_DESKTOP")
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let try_kde = || -> Option<bool> {
+            let bin = find_executable_in_path("plasma-apply-colorscheme")?;
             let scheme = if to_dark { "BreezeDark" } else { "BreezeLight" };
-            if Command::new(bin)
-                .arg(scheme)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success())
-            {
-                return Some(to_dark);
-            }
+            run_status_timeout(&bin, &[scheme]).then_some(to_dark)
+        };
+        let try_gnome = || -> Option<bool> {
+            let bin = find_executable_in_path("gsettings")?;
+            let val = if to_dark { "prefer-dark" } else { "default" };
+            run_status_timeout(&bin, &["set", "org.gnome.desktop.interface", "color-scheme", val])
+                .then_some(to_dark)
+        };
+        if desktop.contains("kde") || desktop.contains("plasma") {
+            try_kde().or_else(try_gnome)
+        } else {
+            try_gnome().or_else(try_kde)
         }
-        None
     }
 }
 

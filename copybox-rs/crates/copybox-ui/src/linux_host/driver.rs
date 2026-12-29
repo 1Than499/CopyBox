@@ -44,7 +44,7 @@ use copybox_linux::input_hooks_linux::{
 };
 use copybox_linux::ocr::{extract_image_text, is_tesseract_available, OcrOutcome};
 use copybox_linux::paste_wayland::WaylandPasteBackend;
-use copybox_linux::paste_x11::{send_backspaces_x11, X11PasteBackend};
+use copybox_linux::paste_x11::{trigger_paste_with_backspaces, X11PasteBackend};
 use copybox_linux::quick_actions::{
     control_media, get_brightness, get_volume_and_mute, open_bluetooth_settings,
     open_system_settings, open_wifi_settings, query_media_info, set_brightness,
@@ -64,6 +64,7 @@ use copybox_linux::tray::{LinuxTray, TrayEvent};
 use copybox_linux::util::{
     compute_border_resize_scale_pct, hit_test_window_resize_edge, ExternalDragPayload, ResizeEdge,
 };
+use copybox_platform::capabilities::DisplayServerKind;
 use copybox_platform::clipboard::{ClipboardCaptureResult, ClipboardGuard};
 use copybox_platform::media::{MediaAction, MediaInfo};
 use copybox_platform::traits::{ClipboardBackend, PasteBackend, TrayBackend};
@@ -190,31 +191,38 @@ pub struct LinuxAppDriver {
     backup_rx: Option<mpsc::Receiver<BackupJobResult>>,
     full_data_rx: Option<mpsc::Receiver<FullDataJobResult>>,
     ditto_rx: Option<mpsc::Receiver<Result<DittoImportReport, String>>>,
-    ocr_rx: Option<mpsc::Receiver<OcrJobResult>>,
+    ocr_single_rx: Option<mpsc::Receiver<OcrJobResult>>,
+    ocr_backfill_rx: Option<mpsc::Receiver<OcrJobResult>>,
     qa_rx: Option<mpsc::Receiver<QuickActionsSnapshot>>,
     icon_refresh_at: Option<Instant>,
     lan_queue: Arc<Mutex<Vec<LanEvent>>>,
     active_slider: Option<UiAction>,
     active_scrollbar: Option<(ScrollbarTarget, f32, f32)>,
     pending_card_press: Option<PendingCardPress>,
-    resize_start_snapshot: Option<(ResizeEdge, f32, f32, i32)>,
+    resize_start_snapshot: Option<(ResizeEdge, u32, u32, i32, Instant)>,
     last_resize_save_at: Option<Instant>,
     pub last_window_pos: (i32, i32),
+    last_px_size: (u32, u32),
     input_hooks: Option<LinuxInputHookHandle>,
     pending_vv_erase: u8,
+    vv_erase_armed_for_next_show: bool,
     pub popup_menu: Option<LinuxPopupMenu>,
     pub template_modal: Option<TemplateInputModal>,
     pending_subwindows: Vec<SubWindowCommand>,
     hover_card_since: Option<(i64, Instant)>,
     hover_preview_shown_id: Option<i64>,
     pub hover_dip: Option<(f32, f32)>,
+    last_hover_sig: Option<(Option<usize>, Option<ScrollbarTarget>)>,
     pub visible: bool,
     pub should_quit: bool,
     pub dirty: bool,
+    db_dirty: bool,
+    hidden_since: Option<Instant>,
     pub monitor_dpi_scale: f32,
     pub last_dip_size: (f32, f32),
     last_mem_refresh: Instant,
     last_burn_check: Instant,
+    has_pending_burn_hint: bool,
     last_click_card: Option<(i64, Instant)>,
 }
 
@@ -229,6 +237,20 @@ impl LinuxAppDriver {
         let guard = Arc::new(ClipboardGuard::new());
         let mut state = AppState::new(settings_mgr, db, Arc::clone(&guard));
         state.memory_text = get_formatted_memory_usage();
+        // Calibrate capabilities to match the actually selected backend (prevents XWayland mismatch).
+        if clip_mode == LinuxClipboardMode::X11 {
+            let mut caps = detect_platform_capabilities();
+            caps.display_server = DisplayServerKind::X11;
+            caps.supports_global_hotkeys = true;
+            caps.supports_arbitrary_positioning = true;
+            caps.supports_edge_dock = true;
+            caps.supports_background_clipboard = true;
+            caps.supports_auto_paste = true;
+            caps.supports_mouse_wake_hook = true;
+            caps.supports_text_expander_hook = true;
+            caps.supports_system_backdrop = true;
+            state.capabilities = caps;
+        }
 
         let mut gfx = GfxContext::new().map_err(|e| format!("GfxContext init failed: {e}"))?;
         let mode = state.settings_mgr.settings.effective_scale_mode();
@@ -275,25 +297,26 @@ impl LinuxAppDriver {
             state.external_batch_items.len(),
             state.clip_guard.is_paused.load(Ordering::Relaxed),
         );
-        let (tray, tray_rx) = if state.settings_mgr.settings.effective_tray_icon_mode() != "Never" {
+        let (tray, tray_rx) = if state.settings_mgr.settings.effective_tray_icon_mode() != "Hide" {
             let (t, rx) = LinuxTray::spawn(&tooltip);
             (Some(t), Some(rx))
         } else {
             (None, None)
         };
 
-        let init_hook_cfg = build_input_hook_config(&state, false);
+        let init_hook_cfg = build_input_hook_config(&state);
         let input_hooks = match clip_mode {
-            LinuxClipboardMode::X11 => start_x11_input_hook(init_hook_cfg),
+            LinuxClipboardMode::X11 => start_x11_input_hook(init_hook_cfg, false),
             LinuxClipboardMode::Wayland => {
                 if probe_evdev_readable() {
-                    start_evdev_input_hook(init_hook_cfg)
+                    start_evdev_input_hook(init_hook_cfg, false)
                 } else {
                     None
                 }
             }
         };
 
+        let has_pending_burn_hint = state.db.has_pending_burn_items();
         Ok(Self {
             state,
             gfx,
@@ -313,7 +336,8 @@ impl LinuxAppDriver {
             backup_rx: None,
             full_data_rx: None,
             ditto_rx: None,
-            ocr_rx: None,
+            ocr_single_rx: None,
+            ocr_backfill_rx: None,
             qa_rx: None,
             icon_refresh_at: None,
             lan_queue: Arc::new(Mutex::new(Vec::new())),
@@ -323,21 +347,27 @@ impl LinuxAppDriver {
             resize_start_snapshot: None,
             last_resize_save_at: None,
             last_window_pos: (0, 0),
+            last_px_size: (360, 680),
             input_hooks,
             pending_vv_erase: 0,
+            vv_erase_armed_for_next_show: false,
             popup_menu: None,
             template_modal: None,
             pending_subwindows: Vec::new(),
             hover_card_since: None,
             hover_preview_shown_id: None,
             hover_dip: None,
+            last_hover_sig: None,
             visible: false,
             should_quit: false,
             dirty: true,
+            db_dirty: false,
+            hidden_since: None,
             monitor_dpi_scale: dpi_scale.clamp(1.0, 3.0),
             last_dip_size: (360.0, 680.0),
             last_mem_refresh: Instant::now(),
             last_burn_check: Instant::now(),
+            has_pending_burn_hint,
             last_click_card: None,
         })
     }
@@ -399,6 +429,22 @@ impl LinuxAppDriver {
         };
         let mon = if s.monitor_strategy.eq_ignore_ascii_case("PrimaryOnly") {
             monitors.first().copied().unwrap_or(default_mon)
+        } else if s.is_cursor_mode() && s.is_cursor_custom_anchor() {
+            if let Some((cx, cy)) = s.cursor_custom_pos() {
+                monitors
+                    .iter()
+                    .find(|m| m.monitor_rect.contains(cx, cy))
+                    .copied()
+                    .unwrap_or_else(|| monitors.first().copied().unwrap_or(default_mon))
+            } else if let Some(pt) = pointer {
+                monitors
+                    .iter()
+                    .find(|m| m.monitor_rect.contains(pt.x, pt.y))
+                    .copied()
+                    .unwrap_or_else(|| monitors.first().copied().unwrap_or(default_mon))
+            } else {
+                monitors.first().copied().unwrap_or(default_mon)
+            }
         } else if let Some(pt) = pointer {
             monitors
                 .iter()
@@ -488,7 +534,7 @@ impl LinuxAppDriver {
 
         if s.is_sidebar_top_dock() {
             let w = ((wr.width() as f32) * 0.72).round() as i32;
-            let h = (320.0 * dpr).round() as i32;
+            let h = (s.sidebar_top_height_dip.clamp(220, 640) as f32 * dpr).round() as i32;
             let x = wr.left + (wr.width() - w) / 2;
             return clamp_pos(x, wr.top, w, h);
         }
@@ -540,6 +586,7 @@ impl LinuxAppDriver {
 
     pub fn render_surface(&mut self, surface: &mut SkiaSurface, px_w: u32, px_h: u32) {
         let _ = surface.ensure_size(px_w, px_h);
+        self.last_px_size = (px_w, px_h);
         let eff_scale = self.effective_scale();
         let dip_w = (px_w as f32 / eff_scale).max(200.0);
         let dip_h = (py_safe(px_h) / eff_scale).max(200.0);
@@ -547,8 +594,11 @@ impl LinuxAppDriver {
 
         let hover = self.hover_dip;
         let st = &mut self.state;
-        let is_minimal = st.settings_mgr.settings.uses_minimal_layout();
-        let is_wide = st.settings_mgr.settings.uses_wide_layout();
+        let s = &st.settings_mgr.settings;
+        st.has_right_resize_edge =
+            !s.is_sidebar_mode() || (s.dock_edge.eq_ignore_ascii_case("Left") && !s.is_sidebar_top_dock());
+        let is_minimal = s.uses_minimal_layout();
+        let is_wide = s.uses_wide_layout();
         let popup_menu = &mut self.popup_menu;
         let template_modal = &mut self.template_modal;
 
@@ -576,9 +626,30 @@ impl LinuxAppDriver {
 
     fn sync_input_hook_config(&self) {
         if let Some(ref handle) = self.input_hooks {
-            if let Ok(mut guard) = handle.config.write() {
-                *guard = build_input_hook_config(&self.state, self.visible);
-            }
+            handle.update_config(build_input_hook_config(&self.state));
+        }
+    }
+
+    fn ensure_tray_for_mode(&mut self, mode: &str) {
+        if mode != "Hide" && self.tray.is_none() {
+            let tooltip = format_tray_tooltip(
+                self.state.lang(),
+                &self.state.settings_mgr.settings,
+                self.state.external_batch_active,
+                self.state.external_batch_items.len(),
+                self.state.clip_guard.is_paused.load(Ordering::Relaxed),
+            );
+            let (t, rx) = LinuxTray::spawn(&tooltip);
+            self.tray = Some(t);
+            self.tray_rx = Some(rx);
+        }
+        if let Some(ref mut tray) = self.tray {
+            let show = match mode {
+                "Hide" => false,
+                "HideWhenForeground" => !self.visible,
+                _ => true,
+            };
+            tray.set_visible(show, "CopyBox");
         }
     }
 
@@ -744,15 +815,19 @@ impl LinuxAppDriver {
         }
         match self.clip_mode {
             LinuxClipboardMode::X11 => {
-                let _ = send_backspaces_x11(backspace_count);
-                let target = self.state.target_window;
-                let _ = self.paste.trigger_paste(target, false);
+                // Pass NONE so expander pastes into whichever window currently holds X11 focus.
+                let _ = trigger_paste_with_backspaces(
+                    NativeWindowHandle::NONE,
+                    false,
+                    backspace_count,
+                );
                 play_paste_cue(&self.state.settings_mgr.settings);
             }
             LinuxClipboardMode::Wayland => {
                 if self.wl_paste.is_available() {
-                    let _ = self.wl_paste.send_backspaces(backspace_count);
-                    let _ = self.wl_paste.trigger_paste(false);
+                    let _ = self
+                        .wl_paste
+                        .trigger_paste_with_backspaces(false, backspace_count);
                     play_paste_cue(&self.state.settings_mgr.settings);
                 } else {
                     play_copy_cue(&self.state.settings_mgr.settings);
@@ -766,6 +841,11 @@ impl LinuxAppDriver {
 
     /// Ingests an inbound external drop (files, PNG image, or text) into clipboard history.
     pub fn ingest_external_drop(&mut self, payload: ExternalDragPayload) {
+        const MAX_DROP_IMG_BYTES: usize = 32 * 1024 * 1024;
+        const MAX_DROP_IMG_PIXELS: u64 = 36_000_000;
+        const MAX_DROP_TEXT_BYTES: usize = 4 * 1024 * 1024;
+        const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+
         if payload.is_empty() {
             return;
         }
@@ -775,10 +855,22 @@ impl LinuxAppDriver {
         let mut item = ClipboardItem::default();
         item.source_app = "DragDrop".to_string();
         item.source_process = "dragdrop".to_string();
+        let mut wrote_new_img: Option<PathBuf> = None;
         let toast_msg;
-        if !payload.uri_paths.is_empty() {
-            let count = payload.uri_paths.len();
-            let joined = payload.uri_paths.join("\n");
+        let valid_uris: Vec<String> = {
+            let mut seen = std::collections::HashSet::new();
+            payload
+                .uri_paths
+                .iter()
+                .map(|p| p.trim())
+                .filter(|p| !p.is_empty() && std::path::Path::new(p).exists())
+                .filter(|p| seen.insert(*p))
+                .map(|p| p.to_string())
+                .collect()
+        };
+        if !valid_uris.is_empty() {
+            let count = valid_uris.len();
+            let joined = valid_uris.join("\n");
             item.item_type = "File".to_string();
             item.content = joined.clone();
             item.char_count = joined.chars().count() as i64;
@@ -786,15 +878,28 @@ impl LinuxAppDriver {
             item.summary = item.default_auto_summary();
             toast_msg = tr_fmt1(&lang, "ToastDroppedFiles", count.to_string());
         } else if let Some(ref png) = payload.image_png {
-            if png.is_empty() {
+            if png.is_empty() || png.len() > MAX_DROP_IMG_BYTES || !png.starts_with(PNG_MAGIC) {
+                return;
+            }
+            let dims_ok = image::ImageReader::new(std::io::Cursor::new(png))
+                .with_guessed_format()
+                .ok()
+                .and_then(|r| r.into_dimensions().ok())
+                .is_some_and(|(w, h)| {
+                    w > 0 && h > 0 && (w as u64).saturating_mul(h as u64) <= MAX_DROP_IMG_PIXELS
+                });
+            if !dims_ok {
                 return;
             }
             let _ = std::fs::create_dir_all(&images_dir);
             let hash = sha256_hex(png);
             let filename = format!("{}.png", &hash[..hash.len().min(24)]);
             let full_path = images_dir.join(&filename);
-            if !full_path.exists() && std::fs::write(&full_path, png).is_err() {
-                return;
+            if !full_path.exists() {
+                if std::fs::write(&full_path, png).is_err() {
+                    return;
+                }
+                wrote_new_img = Some(full_path.clone());
             }
             item.item_type = "Image".to_string();
             item.content = full_path.to_string_lossy().into_owned();
@@ -805,7 +910,7 @@ impl LinuxAppDriver {
             toast_msg = tr_fmt1(&lang, "ToastDroppedFiles", "1");
         } else if let Some(ref txt) = payload.text {
             let trimmed = txt.trim_end_matches('\0');
-            if trimmed.is_empty() {
+            if trimmed.is_empty() || trimmed.len() > MAX_DROP_TEXT_BYTES {
                 return;
             }
             item.item_type = classify_text_item_type(trimmed).to_string();
@@ -835,37 +940,59 @@ impl LinuxAppDriver {
         if rule_out.should_pin {
             item.is_pinned = true;
         }
-        let ok = if self.state.settings_mgr.settings.deduplicate_on_copy {
+        let inserted_id = if self.state.settings_mgr.settings.deduplicate_on_copy {
             match self
                 .state
                 .db
                 .promote_duplicate_by_hash(&item.sha256, &item.source_app, &item.source_process)
             {
-                Ok(Some(_)) => true,
-                _ => self.state.db.insert_item(&mut item).is_ok(),
+                Ok(Some(promoted)) => Some(promoted.id),
+                _ => self.state.db.insert_item(&mut item).ok(),
             }
         } else {
-            self.state.db.insert_item(&mut item).is_ok()
+            self.state.db.insert_item(&mut item).ok()
         };
-        if ok {
+        if let Some(id) = inserted_id {
+            let burn_mins = self.state.settings_mgr.settings.sensitive_burn_after_mins;
+            if burn_mins > 0 && !item.is_image() && !item.is_file() {
+                let mut end = item.content.len().min(65_536);
+                while end > 0 && !item.content.is_char_boundary(end) {
+                    end -= 1;
+                }
+                if inspect_if_sensitive(&item.content[..end]).is_some() {
+                    let exp = chrono::Local::now()
+                        + chrono::Duration::minutes(burn_mins.clamp(1, 1440) as i64);
+                    let _ = self.state.db.set_item_expires_at(id, &exp.to_rfc3339());
+                    self.has_pending_burn_hint = true;
+                }
+            }
+            let _ = self
+                .state
+                .db
+                .prune_old_items_and_orphan_images(self.state.settings_mgr.settings.max_history_count);
             self.state.reload_all();
             self.state.set_toast(toast_msg);
             play_capture_cue(&self.state.settings_mgr.settings);
             self.dirty = true;
+        } else if let Some(tmp) = wrote_new_img {
+            let _ = std::fs::remove_file(tmp);
         }
     }
 
     /// Updates saved window dimensions (and live UI scale when `resize_scales_ui` is enabled).
     pub fn on_window_resized_px(&mut self, px_w: u32, px_h: u32) {
-        let sc = self.effective_scale().max(0.75);
-        let dip_w_f = (px_w as f32) / sc;
-        let dip_h_f = (px_h as f32) / sc;
+        let dpr = self.monitor_dpi_scale.max(0.75);
+        let dip_w_f = (px_w as f32) / dpr;
+        let dip_h_f = (px_h as f32) / dpr;
         let dip_w = dip_w_f.round() as i32;
         let dip_h = dip_h_f.round() as i32;
+        self.last_px_size = (px_w, px_h);
         let mut need_font_sync = false;
         let s = &mut self.state.settings_mgr.settings;
         if s.resize_scales_ui {
-            if let Some((edge, sw, sh, start_pct)) = self.resize_start_snapshot {
+            if let Some((edge, sw_px, sh_px, start_pct, _)) = self.resize_start_snapshot {
+                let sw = (sw_px as f32) / dpr;
+                let sh = (sh_px as f32) / dpr;
                 let next_pct =
                     compute_border_resize_scale_pct(edge, sw, sh, dip_w_f, dip_h_f, start_pct);
                 if next_pct != s.font_size_percent {
@@ -879,12 +1006,15 @@ impl LinuxAppDriver {
             s.sidebar_top_height_dip = dip_h.clamp(220, 640);
         } else if s.is_sidebar_mode() {
             s.sidebar_width_dip = dip_w.clamp(if minimal { 300 } else { 320 }, 560);
-        } else if s.is_centered_mode() && !minimal {
+        } else if s.is_centered_mode() {
             s.centered_width_dip = dip_w.clamp(420, 1400);
             s.centered_height_dip = dip_h.clamp(380, 1050);
+        } else if s.cursor_uses_wide() {
+            s.cursor_wide_width_dip = dip_w.clamp(420, 1400);
+            s.cursor_wide_height_dip = dip_h.clamp(340, 1000);
         } else {
-            s.cursor_compact_width_dip = dip_w.clamp(300, 560);
-            s.cursor_compact_height_dip = dip_h.clamp(360, 980);
+            s.cursor_compact_width_dip = dip_w.clamp(280, 620);
+            s.cursor_compact_height_dip = dip_h.clamp(340, 960);
         }
         if need_font_sync {
             self.sync_font_scales();
@@ -914,6 +1044,9 @@ impl LinuxAppDriver {
 
     /// Hands an in-progress card reorder drag off to native external drag when leaving the window.
     pub fn on_pointer_leave(&mut self) -> HostDirective {
+        self.hover_dip = None;
+        self.last_hover_sig = None;
+        self.hide_hover_preview();
         if self.state.card_reorder.is_some() {
             return self.handoff_reorder_to_external_drag();
         }
@@ -928,6 +1061,23 @@ impl LinuxAppDriver {
                 self.last_resize_save_at = None;
                 self.resize_start_snapshot = None;
                 self.save_settings();
+            }
+        } else if let Some((_, _, _, _, snap_at)) = self.resize_start_snapshot {
+            if snap_at.elapsed() >= Duration::from_millis(1200) {
+                self.resize_start_snapshot = None;
+            }
+        }
+
+        // Deferred idle memory reclaim after staying hidden for 5s (keeps quick re-open instant).
+        if !self.visible {
+            if let Some(since) = self.hidden_since {
+                if since.elapsed() >= Duration::from_secs(5) {
+                    self.hidden_since = None;
+                    self.state.reclaim_light_idle_caches();
+                    self.thumbs.clear_and_shrink();
+                    self.gfx.trim_caches();
+                    trim_working_set();
+                }
             }
         }
 
@@ -949,6 +1099,7 @@ impl LinuxAppDriver {
                         }
                     } else {
                         self.pending_vv_erase = vv_erase_backspaces;
+                        self.vv_erase_armed_for_next_show = true;
                         dir.show = true;
                     }
                 }
@@ -1102,6 +1253,8 @@ impl LinuxAppDriver {
                                 self.sync_font_scales();
                                 self.state.invalidate_minimal_layout();
                                 self.state.reload_all();
+                                self.sync_input_hook_config();
+                                self.has_pending_burn_hint = self.state.db.has_pending_burn_items();
                                 dir.reconfigure_geometry = true;
                                 dir.reconfigure_taskbar = true;
                                 dir.rebind_hotkeys = true;
@@ -1157,6 +1310,8 @@ impl LinuxAppDriver {
                         self.state.invalidate_minimal_layout();
                         self.state.reload_all();
                         self.state.refresh_storage_usage();
+                        self.sync_input_hook_config();
+                        self.has_pending_burn_hint = self.state.db.has_pending_burn_items();
                         dir.reconfigure_geometry = true;
                         dir.reconfigure_taskbar = true;
                         dir.rebind_hotkeys = true;
@@ -1208,67 +1363,91 @@ impl LinuxAppDriver {
             self.ditto_rx = None;
         }
 
-        // 8. Async OCR results
-        let mut ocr_done = false;
-        let mut ocr_msgs = Vec::new();
-        if let Some(ref rx) = self.ocr_rx {
+        // 8. Async OCR results (separate single vs. backfill channels to avoid clobbering)
+        let mut ocr_single_done = false;
+        let mut ocr_single_msgs = Vec::new();
+        if let Some(ref rx) = self.ocr_single_rx {
             while let Ok(msg) = rx.try_recv() {
-                ocr_msgs.push(msg);
+                ocr_single_msgs.push(msg);
             }
         }
-        for msg in ocr_msgs {
+        for msg in ocr_single_msgs {
             let lang = self.state.lang().to_string();
-            match msg {
-                OcrJobResult::Single {
-                    item_id,
-                    silent,
-                    outcome,
-                } => {
-                    match outcome {
-                        OcrOutcome::Text(txt) => {
-                            let chars = txt.chars().count();
-                            let _ = self.state.db.update_item_ocr_text(item_id, &txt);
+            if let OcrJobResult::Single {
+                item_id,
+                silent,
+                outcome,
+            } = msg
+            {
+                match outcome {
+                    OcrOutcome::Text(txt) => {
+                        let chars = txt.chars().count();
+                        let _ = self.state.db.update_item_ocr_text(item_id, &txt);
+                        if self.visible {
                             self.state.reload_all();
-                            if !silent {
-                                self.state
-                                    .set_toast(tr_fmt1(&lang, "ToastOcrExtractedFmt", chars));
-                            }
+                        } else {
+                            self.db_dirty = true;
                         }
-                        OcrOutcome::Empty => {
-                            if !silent {
-                                self.state.set_toast(tr(&lang, "ToastOcrNoText"));
-                            }
-                        }
-                        OcrOutcome::NoToolAvailable => {
-                            if !silent {
-                                self.state.set_toast(tr(&lang, "ToastNeedOcrTool"));
-                            }
-                        }
-                        OcrOutcome::Failed(e) => {
-                            if !silent {
-                                self.state.set_toast(format!("OCR error: {e}"));
-                            }
+                        if !silent {
+                            self.state
+                                .set_toast(tr_fmt1(&lang, "ToastOcrExtractedFmt", chars));
                         }
                     }
-                    ocr_done = true;
-                    self.dirty = true;
+                    OcrOutcome::Empty => {
+                        if !silent {
+                            self.state.set_toast(tr(&lang, "ToastOcrNoText"));
+                        }
+                    }
+                    OcrOutcome::NoToolAvailable => {
+                        if !silent {
+                            self.state.set_toast(tr(&lang, "ToastNeedOcrTool"));
+                        }
+                    }
+                    OcrOutcome::Failed(e) => {
+                        if !silent {
+                            self.state.set_toast(format!("OCR error: {e}"));
+                        }
+                    }
                 }
+                ocr_single_done = true;
+                self.dirty = true;
+            }
+        }
+        if ocr_single_done {
+            self.ocr_single_rx = None;
+        }
+
+        let mut ocr_backfill_done = false;
+        let mut ocr_backfill_msgs = Vec::new();
+        if let Some(ref rx) = self.ocr_backfill_rx {
+            while let Ok(msg) = rx.try_recv() {
+                ocr_backfill_msgs.push(msg);
+            }
+        }
+        for msg in ocr_backfill_msgs {
+            let lang = self.state.lang().to_string();
+            match msg {
                 OcrJobResult::BackfillProgress { done, total } => {
                     self.state.ocr_backfill_progress = Some((done, total));
                     self.dirty = true;
                 }
                 OcrJobResult::BackfillDone { updated } => {
                     self.state.ocr_backfill_progress = None;
-                    self.state.reload_all();
+                    if self.visible {
+                        self.state.reload_all();
+                    } else {
+                        self.db_dirty = true;
+                    }
                     self.state
                         .set_toast(tr_fmt1(&lang, "ToastOcrBackfillDoneFmt", updated));
-                    ocr_done = true;
+                    ocr_backfill_done = true;
                     self.dirty = true;
                 }
+                OcrJobResult::Single { .. } => {}
             }
         }
-        if ocr_done {
-            self.ocr_rx = None;
+        if ocr_backfill_done {
+            self.ocr_backfill_rx = None;
         }
 
         // 9. LAN sync events received from mobile browsers
@@ -1309,16 +1488,20 @@ impl LinuxAppDriver {
                 }
             }
             if changed {
-                self.state.reload_all();
+                if self.visible {
+                    self.state.reload_all();
+                } else {
+                    self.db_dirty = true;
+                }
                 play_capture_cue(&self.state.settings_mgr.settings);
                 self.dirty = true;
             }
         }
 
-        // 10. Periodic burn-after-reading expiry sweep (every 5s)
+        // 10. Periodic burn-after-reading expiry sweep (every 5s, skipped when no pending items)
         if self.last_burn_check.elapsed() >= Duration::from_secs(5) {
             self.last_burn_check = Instant::now();
-            if self.state.db.has_pending_burn_items() {
+            if self.has_pending_burn_hint {
                 if let Ok(purged) = self.state.db.purge_expired_items_detailed() {
                     if !purged.is_empty() {
                         let img_dir = self.state.settings_mgr.storage_dir().join("images");
@@ -1332,10 +1515,15 @@ impl LinuxAppDriver {
                                 let _ = std::fs::remove_file(fp);
                             }
                         }
-                        self.state.reload_all();
+                        if self.visible {
+                            self.state.reload_all();
+                        } else {
+                            self.db_dirty = true;
+                        }
                         self.dirty = true;
                     }
                 }
+                self.has_pending_burn_hint = self.state.db.has_pending_burn_items();
             }
         }
 
@@ -1421,15 +1609,13 @@ impl LinuxAppDriver {
             }
         }
 
-        // 14. Periodic RSS telemetry refresh (every 4s)
-        if self.last_mem_refresh.elapsed() >= Duration::from_secs(4) {
+        // 14. Periodic RSS telemetry refresh (every 4s while visible)
+        if self.visible && self.last_mem_refresh.elapsed() >= Duration::from_secs(4) {
             self.last_mem_refresh = Instant::now();
             let mem = get_formatted_memory_usage();
             if mem != self.state.memory_text {
                 self.state.memory_text = mem;
-                if self.visible {
-                    self.dirty = true;
-                }
+                self.dirty = true;
             }
         }
 
@@ -1471,21 +1657,29 @@ impl LinuxAppDriver {
                     }
                 }
 
-                // Privacy guard: strip rich formats when plain text holds sensitive secrets
+                // Privacy guard: scan bounded 64KB slice once and reuse for rich stripping & burn expiry
+                let is_sensitive = if self.state.settings_mgr.settings.auto_mask_sensitive_data
+                    || self.state.settings_mgr.settings.sensitive_burn_after_mins > 0
+                {
+                    if !item.is_image() && !item.is_file() {
+                        let mut end = item.content.len().min(65_536);
+                        while end > 0 && !item.content.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        inspect_if_sensitive(&item.content[..end]).is_some()
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
                 if !item.pending_rich_formats.is_empty()
                     && self.state.settings_mgr.settings.auto_mask_sensitive_data
-                    && !item.is_image()
-                    && !item.is_file()
+                    && is_sensitive
                 {
-                    let mut end = item.content.len().min(65_536);
-                    while end > 0 && !item.content.is_char_boundary(end) {
-                        end -= 1;
-                    }
-                    if inspect_if_sensitive(&item.content[..end]).is_some() {
-                        item.pending_rich_formats.clear();
-                        item.rich_format_mask = 0;
-                        item.rich_total_bytes = 0;
-                    }
+                    item.pending_rich_formats.clear();
+                    item.rich_format_mask = 0;
+                    item.rich_total_bytes = 0;
                 }
 
                 if let Some(tag) = rule_out.auto_tag {
@@ -1532,18 +1726,15 @@ impl LinuxAppDriver {
 
                     // Burn-after-reading expiry for sensitive text
                     let burn_mins = self.state.settings_mgr.settings.sensitive_burn_after_mins;
-                    if burn_mins > 0
-                        && !item.is_image()
-                        && !item.is_file()
-                        && inspect_if_sensitive(&item.content).is_some()
-                    {
+                    if burn_mins > 0 && is_sensitive {
                         let exp = chrono::Local::now()
                             + chrono::Duration::minutes(burn_mins.clamp(1, 1440) as i64);
                         let _ = self.state.db.set_item_expires_at(id, &exp.to_rfc3339());
+                        self.has_pending_burn_hint = true;
                     }
 
                     // Auto background OCR when image captured and optional `tesseract` is installed
-                    if item.is_image() && is_tesseract_available() && self.ocr_rx.is_none() {
+                    if item.is_image() && is_tesseract_available() && self.ocr_single_rx.is_none() {
                         let img_path = if PathBuf::from(&item.content).is_absolute() {
                             PathBuf::from(&item.content)
                         } else {
@@ -1556,9 +1747,13 @@ impl LinuxAppDriver {
                         .state
                         .db
                         .prune_old_items_and_orphan_images(self.state.settings_mgr.settings.max_history_count);
-                    self.state.reload_all();
+                    if self.visible {
+                        self.state.reload_all();
+                        self.dirty = true;
+                    } else {
+                        self.db_dirty = true;
+                    }
                     play_capture_cue(&self.state.settings_mgr.settings);
-                    self.dirty = true;
                 }
             }
             ClipboardCaptureResult::SkippedTooLarge { .. } => {
@@ -1573,7 +1768,7 @@ impl LinuxAppDriver {
 
     fn spawn_single_ocr(&mut self, item_id: i64, image_path: PathBuf, silent: bool) {
         let (tx, rx) = mpsc::channel();
-        self.ocr_rx = Some(rx);
+        self.ocr_single_rx = Some(rx);
         let _ = std::thread::Builder::new()
             .name("copybox-ocr".to_string())
             .spawn(move || {
@@ -1588,18 +1783,51 @@ impl LinuxAppDriver {
 
     pub fn on_shown(&mut self) {
         self.visible = true;
-        self.sync_input_hook_config();
-        if self.state.settings_mgr.settings.reset_view_on_show {
-            let _ = self.state.reset_to_default_view();
+        self.hidden_since = None;
+        if let Some(ref handle) = self.input_hooks {
+            handle.set_visible(true);
         }
-        self.state.reload_all();
+        if self.vv_erase_armed_for_next_show {
+            self.vv_erase_armed_for_next_show = false;
+        } else {
+            self.pending_vv_erase = 0;
+        }
+        if self.state.settings_mgr.settings.effective_tray_icon_mode() == "HideWhenForeground" {
+            if let Some(ref mut tray) = self.tray {
+                tray.set_visible(false, "CopyBox");
+            }
+        }
+        let need_refresh = if self.state.settings_mgr.settings.reset_view_on_show {
+            self.state.reset_to_default_view()
+        } else {
+            false
+        };
+        if self.db_dirty || self.state.cards.is_empty() {
+            self.db_dirty = false;
+            self.state.reload_all();
+        } else if need_refresh {
+            self.state.refresh_cards();
+        }
         self.dirty = true;
     }
 
     pub fn on_hidden(&mut self) {
         self.visible = false;
-        self.sync_input_hook_config();
+        self.hidden_since = Some(Instant::now());
+        if let Some(ref handle) = self.input_hooks {
+            handle.set_visible(false);
+        }
+        if self.state.settings_mgr.settings.effective_tray_icon_mode() == "HideWhenForeground" {
+            if let Some(ref mut tray) = self.tray {
+                tray.set_visible(true, "CopyBox");
+            }
+        }
+        self.pending_vv_erase = 0;
+        self.vv_erase_armed_for_next_show = false;
+        self.state.picking_cursor_custom_pos = false;
+        self.resize_start_snapshot = None;
         self.hover_dip = None;
+        self.last_hover_sig = None;
         self.active_slider = None;
         self.active_scrollbar = None;
         self.pending_card_press = None;
@@ -1611,9 +1839,6 @@ impl LinuxAppDriver {
         self.popup_menu = None;
         self.template_modal = None;
         self.hide_hover_preview();
-        self.state.reclaim_light_idle_caches();
-        self.thumbs.clear();
-        trim_working_set();
     }
 
     fn apply_slider_at(&mut self, action: &UiAction, dip_x: f32) -> HostDirective {
@@ -1705,6 +1930,20 @@ impl LinuxAppDriver {
 
     pub fn on_mouse_move(&mut self, dip_x: f32, dip_y: f32) -> HostDirective {
         self.hover_dip = Some((dip_x, dip_y));
+        if self.template_modal.is_some() {
+            let sig = (self.state.hit_test(dip_x, dip_y).map(|(i, _)| i), None);
+            if self.last_hover_sig != Some(sig) {
+                self.last_hover_sig = Some(sig);
+                self.dirty = true;
+            }
+            return HostDirective::default();
+        }
+        if let Some(ref mut menu) = self.popup_menu {
+            if menu.on_mouse_move(dip_x, dip_y) {
+                self.dirty = true;
+            }
+            return HostDirective::default();
+        }
         if let Some(ref slider) = self.active_slider.clone() {
             let _ = self.apply_slider_at(slider, dip_x);
             return HostDirective::default();
@@ -1836,7 +2075,13 @@ impl LinuxAppDriver {
                 }
             }
         }
-        self.dirty = true;
+        let zone_hit = self.state.hit_test(dip_x, dip_y).map(|(i, _)| i);
+        let sb_hit = self.state.hit_test_scrollbar(dip_x, dip_y).map(|s| s.target);
+        let sig = (zone_hit, sb_hit);
+        if self.last_hover_sig != Some(sig) {
+            self.last_hover_sig = Some(sig);
+            self.dirty = true;
+        }
         HostDirective::default()
     }
 
@@ -1945,8 +2190,15 @@ impl LinuxAppDriver {
             self.dirty = true;
             return HostDirective::default();
         }
-        // Check frameless window resize borders/corners
-        if self.state.overlay == ActiveOverlay::None {
+        // Check frameless window resize borders/corners (never steal edge buttons)
+        let hit_interactive_btn = self
+            .state
+            .hit_test(dip_x, dip_y)
+            .is_some_and(|(_, z)| !matches!(z.action, UiAction::SelectCard(_) | UiAction::CardCopy(_)));
+        if self.state.overlay == ActiveOverlay::None
+            && !self.state.picking_cursor_custom_pos
+            && !hit_interactive_btn
+        {
             let s = &self.state.settings_mgr.settings;
             if let Some(edge) = hit_test_window_resize_edge(
                 dip_x,
@@ -1959,9 +2211,10 @@ impl LinuxAppDriver {
             ) {
                 self.resize_start_snapshot = Some((
                     edge,
-                    self.last_dip_size.0,
-                    self.last_dip_size.1,
+                    self.last_px_size.0,
+                    self.last_px_size.1,
                     s.font_size_percent.clamp(85, 140),
+                    Instant::now(),
                 ));
                 return HostDirective {
                     start_resize_drag: Some(edge),
@@ -1969,6 +2222,7 @@ impl LinuxAppDriver {
                 };
             }
         }
+        self.resize_start_snapshot = None;
         let Some((_, zone)) = self.state.hit_test(dip_x, dip_y) else {
             self.state.focused = FocusedField::None;
             self.dirty = true;
@@ -2017,7 +2271,10 @@ impl LinuxAppDriver {
         self.dispatch_action(action)
     }
 
-    pub fn on_mouse_up(&mut self, _dip_x: f32, _dip_y: f32, _button: u8) -> HostDirective {
+    pub fn on_mouse_up(&mut self, _dip_x: f32, _dip_y: f32, button: u8) -> HostDirective {
+        if button != 1 {
+            return HostDirective::default();
+        }
         if let Some(drag) = self.state.card_reorder.take() {
             let lang = self.state.lang().to_string();
             if drag.current_index != drag.orig_index {
@@ -2040,7 +2297,16 @@ impl LinuxAppDriver {
         }
         if let Some(press) = self.pending_card_press.take() {
             self.dirty = true;
-            return self.dispatch_action(press.action);
+            let action = if matches!(press.action, UiAction::SelectCard(_)) {
+                if let Some(pos) = self.state.cards.iter().position(|c| c.id == press.item_id) {
+                    UiAction::SelectCard(pos)
+                } else {
+                    return HostDirective::default();
+                }
+            } else {
+                press.action
+            };
+            return self.dispatch_action(action);
         }
         if let Some(slider) = self.active_slider.take() {
             match slider {
@@ -2106,8 +2372,21 @@ impl LinuxAppDriver {
 
     pub fn on_mouse_wheel(&mut self, delta_lines: f32) {
         self.hide_hover_preview();
+        if let Some(ref mut menu) = self.popup_menu {
+            menu.on_mouse_wheel(delta_lines);
+            self.dirty = true;
+            return;
+        }
         let step = delta_lines * 42.0;
-        if self.state.overlay == ActiveOverlay::UpdateAvailable {
+        if self.state.focused == FocusedField::EditCardBody
+            && matches!(
+                self.state.overlay,
+                ActiveOverlay::EditCard | ActiveOverlay::EditSnippet
+            )
+        {
+            self.state.edit_body_input.scroll_y = (self.state.edit_body_input.scroll_y - step)
+                .clamp(0.0, self.state.edit_body_input.max_scroll_y.max(0.0));
+        } else if self.state.overlay == ActiveOverlay::UpdateAvailable {
             self.state.update_modal_scroll_y = (self.state.update_modal_scroll_y - step)
                 .clamp(0.0, self.state.update_modal_max_scroll);
         } else if matches!(
@@ -2209,8 +2488,13 @@ impl LinuxAppDriver {
             return HostDirective::default();
         }
 
-        // 2. Escape dismisses overlay/view or hides main window
+        // 2. Escape dismisses picker/overlay/view or hides main window
         if vk == 0x1B {
+            if self.state.picking_cursor_custom_pos {
+                self.state.picking_cursor_custom_pos = false;
+                self.dirty = true;
+                return HostDirective::default();
+            }
             if self.state.overlay != ActiveOverlay::None {
                 return self.dispatch_action(UiAction::OverlayCancel);
             }
@@ -2298,12 +2582,13 @@ impl LinuxAppDriver {
             }
         }
 
-        // 4. Focused single-line text field editing
+        // 4. Focused single-line text field editing (consume editing/nav keys so they never leak to cards)
         if self.state.focused != FocusedField::None
             && self.state.focused != FocusedField::EditCardBody
         {
             let focused_kind = self.state.focused;
             let mut changed = false;
+            let mut consumed = false;
             if ctrl && vk == b'A' as u32 {
                 if let Some(tf) = self.state.active_text_field_mut() {
                     tf.select_all();
@@ -2312,6 +2597,7 @@ impl LinuxAppDriver {
                 return HostDirective::default();
             }
             if ctrl && vk == b'V' as u32 {
+                consumed = true;
                 if let Some(txt) = self.clipboard.as_ref().and_then(|c| c.get_text()) {
                     let single = txt.replace(['\r', '\n'], " ");
                     if let Some(tf) = self.state.active_text_field_mut() {
@@ -2332,11 +2618,13 @@ impl LinuxAppDriver {
             } else {
                 match vk {
                     0x08 => {
+                        consumed = true;
                         if let Some(tf) = self.state.active_text_field_mut() {
                             changed = tf.backspace();
                         }
                     }
                     0x2E => {
+                        consumed = true;
                         if let Some(tf) = self.state.active_text_field_mut() {
                             changed = tf.delete();
                         }
@@ -2396,11 +2684,13 @@ impl LinuxAppDriver {
                                 let id = self.state.cards[idx].id;
                                 return self.paste_card(id, shift);
                             }
+                            consumed = true;
                         }
                     },
                     _ => {
                         if !ctrl && !alt && !win {
                             if let Some(ch) = typed_char.filter(|c| !c.is_control()) {
+                                consumed = true;
                                 if let Some(tf) = self.state.active_text_field_mut() {
                                     changed = tf.insert_char(ch);
                                 }
@@ -2412,6 +2702,9 @@ impl LinuxAppDriver {
             if changed {
                 self.on_text_field_changed(focused_kind);
                 self.dirty = true;
+                return HostDirective::default();
+            }
+            if consumed {
                 return HostDirective::default();
             }
         }
@@ -2436,60 +2729,70 @@ impl LinuxAppDriver {
             }
         }
 
-        // 7. Navigation arrows for clipboard cards
-        if vk == 0x26 && !self.state.cards.is_empty() {
-            self.state.selected_index = self.state.selected_index.saturating_sub(1);
-            self.dirty = true;
-            return HostDirective::default();
-        }
-        if vk == 0x28 && !self.state.cards.is_empty() {
-            self.state.selected_index =
-                (self.state.selected_index + 1).min(self.state.cards.len() - 1);
-            self.dirty = true;
-            return HostDirective::default();
+        // 7. Navigation arrows for clipboard cards (never interfere with modal overlays)
+        if self.state.overlay == ActiveOverlay::None
+            && matches!(
+                self.state.focused,
+                FocusedField::None | FocusedField::Search
+            )
+            && self.state.sidebar_view == SidebarView::Clipboard
+        {
+            if vk == 0x26 && !self.state.cards.is_empty() {
+                self.state.selected_index = self.state.selected_index.saturating_sub(1);
+                self.dirty = true;
+                return HostDirective::default();
+            }
+            if vk == 0x28 && !self.state.cards.is_empty() {
+                self.state.selected_index =
+                    (self.state.selected_index + 1).min(self.state.cards.len() - 1);
+                self.dirty = true;
+                return HostDirective::default();
+            }
         }
 
-        // 8. Configured in-app hotkeys
+        // 8. Configured in-app hotkeys (guard card-mutating hotkeys behind no overlay/focus)
         if let Some(act) =
             match_in_app_hotkey(&self.state.settings_mgr.settings, ctrl, alt, shift, win, vk)
         {
+            let card_actions_allowed = self.state.overlay == ActiveOverlay::None
+                && self.state.focused == FocusedField::None;
             match act {
                 HotkeyAction::InAppSearch => {
                     self.state.focused = FocusedField::Search;
                     self.dirty = true;
                 }
-                HotkeyAction::InAppPaste => {
+                HotkeyAction::InAppPaste if card_actions_allowed => {
                     if let Some(it) = self.state.cards.get(self.state.selected_index) {
                         return self.paste_card(it.id, false);
                     }
                 }
-                HotkeyAction::InAppPastePlain => {
+                HotkeyAction::InAppPastePlain if card_actions_allowed => {
                     if let Some(it) = self.state.cards.get(self.state.selected_index) {
                         return self.paste_card(it.id, true);
                     }
                 }
-                HotkeyAction::InAppCopy => {
+                HotkeyAction::InAppCopy if card_actions_allowed => {
                     if let Some(it) = self.state.cards.get(self.state.selected_index) {
                         self.copy_card(it.id, false);
                     }
                 }
-                HotkeyAction::InAppPin => {
+                HotkeyAction::InAppPin if card_actions_allowed => {
                     if let Some(it) = self.state.cards.get(self.state.selected_index) {
                         let _ = self.state.db.toggle_pin(it.id);
                         self.state.reload_all();
                         self.dirty = true;
                     }
                 }
-                HotkeyAction::InAppDelete => {
+                HotkeyAction::InAppDelete if card_actions_allowed => {
                     if let Some(it) = self.state.cards.get(self.state.selected_index) {
                         return self.request_delete_card(it.id);
                     }
                 }
-                HotkeyAction::InAppSelectAll => {
+                HotkeyAction::InAppSelectAll if card_actions_allowed => {
                     self.state.toggle_select_all_visible_cards();
                     self.dirty = true;
                 }
-                HotkeyAction::InAppToggleMulti => {
+                HotkeyAction::InAppToggleMulti if card_actions_allowed => {
                     return self.dispatch_action(UiAction::ToggleMultiSelectMode);
                 }
                 HotkeyAction::InAppQuickTheme => {
@@ -2545,6 +2848,17 @@ impl LinuxAppDriver {
                 self.state.settings_mgr.settings.scratchpad_content =
                     self.state.scratchpad_input.text.clone();
                 self.save_settings();
+            }
+            FocusedField::Blacklist => {
+                self.state.settings_mgr.settings.custom_privacy_blacklist =
+                    self.state.blacklist_input.text.clone();
+                self.save_settings();
+            }
+            FocusedField::ExpanderPrefix => {
+                self.state.settings_mgr.settings.text_expander_prefix =
+                    self.state.expander_prefix_input.text.clone();
+                self.save_settings();
+                self.sync_input_hook_config();
             }
             _ => {}
         }
@@ -2690,22 +3004,41 @@ impl LinuxAppDriver {
     }
 
     fn paste_card(&mut self, id: i64, force_plain: bool) -> HostDirective {
+        let erase_n = std::mem::take(&mut self.pending_vv_erase) as usize;
+        self.vv_erase_armed_for_next_show = false;
         if !self.copy_card(id, force_plain) {
             return HostDirective::default();
         }
-        let erase_n = self.pending_vv_erase as usize;
-        self.pending_vv_erase = 0;
-        if erase_n > 0 {
-            match self.clip_mode {
-                LinuxClipboardMode::X11 => {
-                    let _ = send_backspaces_x11(erase_n);
+        let lang = self.state.lang().to_string();
+        match self.clip_mode {
+            LinuxClipboardMode::X11 => {
+                let target = self.state.target_window;
+                if self.state.capabilities.supports_auto_paste && target.is_valid() {
+                    if trigger_paste_with_backspaces(target, force_plain, erase_n) {
+                        play_paste_cue(&self.state.settings_mgr.settings);
+                    }
+                } else if erase_n > 0 {
+                    let _ = trigger_paste_with_backspaces(
+                        NativeWindowHandle::NONE,
+                        force_plain,
+                        erase_n,
+                    );
+                    play_paste_cue(&self.state.settings_mgr.settings);
+                } else {
+                    play_copy_cue(&self.state.settings_mgr.settings);
                 }
-                LinuxClipboardMode::Wayland => {
-                    let _ = self.wl_paste.send_backspaces(erase_n);
+            }
+            LinuxClipboardMode::Wayland => {
+                if self.wl_paste.is_available() {
+                    if self.wl_paste.trigger_paste_with_backspaces(force_plain, erase_n) {
+                        play_paste_cue(&self.state.settings_mgr.settings);
+                    }
+                } else {
+                    play_copy_cue(&self.state.settings_mgr.settings);
+                    self.state.set_toast(tr(&lang, "ToastWaylandManualPasteHint"));
                 }
             }
         }
-        let _ = self.trigger_paste_with_hint(force_plain);
         if !self.state.is_pinned {
             HostDirective {
                 hide: true,
@@ -3319,23 +3652,46 @@ impl LinuxAppDriver {
                 dir.reconfigure_geometry = true;
             }
             UiAction::StartPickCursorCustomPos => {
-                self.state.picking_cursor_custom_pos = true;
-                self.state.settings_mgr.settings.cursor_anchor = "CustomPosition".to_string();
+                if self.clip_mode == LinuxClipboardMode::Wayland
+                    && !self.state.capabilities.supports_arbitrary_positioning
+                {
+                    let is_en = lang.to_ascii_lowercase().starts_with("en");
+                    self.state.set_toast(if is_en {
+                        "Custom window position is not supported by this Wayland compositor"
+                    } else {
+                        "当前 Wayland 会话不支持自定义窗口呼出坐标"
+                    });
+                } else {
+                    self.state.picking_cursor_custom_pos = true;
+                    self.state.picking_cursor_pos_live = self.last_window_pos;
+                }
             }
             UiAction::SaveCurrentAsCursorCustomPos | UiAction::ConfirmPickCursorCustomPos => {
-                let (x, y) = self.last_window_pos;
-                let s = &mut self.state.settings_mgr.settings;
-                s.cursor_anchor = "CustomPosition".to_string();
-                s.cursor_custom_x = Some(x);
-                s.cursor_custom_y = Some(y);
-                self.state.picking_cursor_custom_pos = false;
-                self.save_settings();
-                self.state.set_toast(tr_fmt2(
-                    &lang,
-                    "ToastCursorCustomPosSaved",
-                    x.to_string(),
-                    y.to_string(),
-                ));
+                if self.clip_mode == LinuxClipboardMode::Wayland
+                    && !self.state.capabilities.supports_arbitrary_positioning
+                {
+                    self.state.picking_cursor_custom_pos = false;
+                    let is_en = lang.to_ascii_lowercase().starts_with("en");
+                    self.state.set_toast(if is_en {
+                        "Custom window position is not supported by this Wayland compositor"
+                    } else {
+                        "当前 Wayland 会话不支持自定义窗口呼出坐标"
+                    });
+                } else {
+                    let (x, y) = self.last_window_pos;
+                    let s = &mut self.state.settings_mgr.settings;
+                    s.cursor_anchor = "CustomPosition".to_string();
+                    s.cursor_custom_x = Some(x);
+                    s.cursor_custom_y = Some(y);
+                    self.state.picking_cursor_custom_pos = false;
+                    self.save_settings();
+                    self.state.set_toast(tr_fmt2(
+                        &lang,
+                        "ToastCursorCustomPosSaved",
+                        x.to_string(),
+                        y.to_string(),
+                    ));
+                }
             }
             UiAction::ClearSettingsSearch => {
                 self.state.settings_search_input.clear();
@@ -3365,14 +3721,16 @@ impl LinuxAppDriver {
                 self.save_settings();
             }
             UiAction::ToggleShowTrayIcon => {
-                let s = &mut self.state.settings_mgr.settings;
-                let next_mode = if s.effective_tray_icon_mode() == "Hide" {
+                let next_mode = if self.state.settings_mgr.settings.effective_tray_icon_mode()
+                    == "Hide"
+                {
                     "Always"
                 } else {
                     "Hide"
                 };
-                s.set_tray_icon_mode(next_mode);
+                self.state.settings_mgr.settings.set_tray_icon_mode(next_mode);
                 self.save_settings();
+                self.ensure_tray_for_mode(next_mode);
             }
             UiAction::CancelPickCursorCustomPos => {
                 self.state.picking_cursor_custom_pos = false;
@@ -3506,14 +3864,43 @@ impl LinuxAppDriver {
             UiAction::SelectCard(idx) => {
                 self.state.selected_index = idx;
                 if let Some(item) = self.state.cards.get(idx).cloned() {
+                    if self.state.multi_select_mode {
+                        self.last_click_card = None;
+                        if let Some(pos) = self
+                            .state
+                            .selected_card_ids
+                            .iter()
+                            .position(|&sid| sid == item.id)
+                        {
+                            self.state.selected_card_ids.remove(pos);
+                        } else {
+                            self.state.selected_card_ids.push(item.id);
+                        }
+                        return HostDirective::default();
+                    }
                     let is_double = self.last_click_card.is_some_and(|(lid, at)| {
                         lid == item.id && at.elapsed() < Duration::from_millis(380)
                     });
-                    self.last_click_card = Some((item.id, Instant::now()));
-                    if self.state.settings_mgr.settings.single_click_paste || is_double {
+                    if self.state.settings_mgr.settings.single_click_paste {
+                        self.last_click_card = None;
                         return self.paste_card(item.id, false);
                     }
-                    self.copy_card(item.id, false);
+                    if is_double {
+                        self.last_click_card = None;
+                        if self
+                            .state
+                            .settings_mgr
+                            .settings
+                            .double_click_action
+                            .eq_ignore_ascii_case("PasteAndHide")
+                        {
+                            return self.paste_card(item.id, false);
+                        }
+                        self.copy_card(item.id, false);
+                    } else {
+                        self.last_click_card = Some((item.id, Instant::now()));
+                        self.copy_card(item.id, false);
+                    }
                 }
             }
             UiAction::CardCopy(id) => {
@@ -3655,6 +4042,7 @@ impl LinuxAppDriver {
             UiAction::SeedStarterSnippets => {
                 let _ = self.state.db.insert_starter_snippets(&lang);
                 self.state.refresh_snippets();
+                self.sync_input_hook_config();
                 play_pop_cue(&self.state.settings_mgr.settings);
             }
             UiAction::SnippetActivate(id) | UiAction::SnippetPaste(id) => {
@@ -3704,11 +4092,12 @@ impl LinuxAppDriver {
             UiAction::CardPinScreen(id) => {
                 if let Ok(Some(it)) = self.state.db.get_item_by_id(id) {
                     let rev = self.state.revealed_masks.contains(&id);
-                    if let Some(spec) = PinCardSpec::from_item(
+                    if let Some(spec) = PinCardSpec::from_item_with_system(
                         &it,
                         &self.state.settings_mgr.storage_dir(),
                         &self.state.settings_mgr.settings,
                         rev,
+                        self.state.system_is_light_theme,
                     ) {
                         self.pending_subwindows.push(SubWindowCommand::PinCard(spec));
                         play_pop_cue(&self.state.settings_mgr.settings);
@@ -3717,9 +4106,11 @@ impl LinuxAppDriver {
             }
             UiAction::SnippetPinScreen(id) => {
                 if let Ok(Some(sn)) = self.state.db.get_snippet_by_id(id) {
-                    if let Some(spec) =
-                        PinCardSpec::from_snippet(&sn, &self.state.settings_mgr.settings)
-                    {
+                    if let Some(spec) = PinCardSpec::from_snippet_with_system(
+                        &sn,
+                        &self.state.settings_mgr.settings,
+                        self.state.system_is_light_theme,
+                    ) {
                         self.pending_subwindows.push(SubWindowCommand::PinCard(spec));
                         play_pop_cue(&self.state.settings_mgr.settings);
                     }
@@ -4322,6 +4713,7 @@ impl LinuxAppDriver {
                         PendingDeleteConfirm::Snippet { id, .. } => {
                             let _ = self.state.db.delete_snippet(id);
                             self.state.refresh_snippets();
+                            self.sync_input_hook_config();
                         }
                         PendingDeleteConfirm::BatchCards { all_ids, .. } => {
                             if let Ok(backups) = self.state.db.delete_items_with_backup(&all_ids) {
@@ -4467,6 +4859,7 @@ impl LinuxAppDriver {
                     };
                     let _ = self.state.db.insert_snippet(&mut sn);
                     self.state.refresh_snippets();
+                    self.sync_input_hook_config();
                     self.state.set_toast(tr(&lang, "ToastSnippetSaved"));
                 }
             }
@@ -4609,9 +5002,15 @@ impl LinuxAppDriver {
             }
             UiAction::ResetWindowSizes => {
                 let d = copybox_core::models::AppSettings::default();
-                self.state.settings_mgr.settings.sidebar_width_dip = d.sidebar_width_dip;
-                self.state.settings_mgr.settings.centered_width_dip = d.centered_width_dip;
-                self.state.settings_mgr.settings.centered_height_dip = d.centered_height_dip;
+                let s = &mut self.state.settings_mgr.settings;
+                s.sidebar_width_dip = d.sidebar_width_dip;
+                s.sidebar_top_height_dip = d.sidebar_top_height_dip;
+                s.centered_width_dip = d.centered_width_dip;
+                s.centered_height_dip = d.centered_height_dip;
+                s.cursor_compact_width_dip = d.cursor_compact_width_dip;
+                s.cursor_compact_height_dip = d.cursor_compact_height_dip;
+                s.cursor_wide_width_dip = d.cursor_wide_width_dip;
+                s.cursor_wide_height_dip = d.cursor_wide_height_dip;
                 self.save_settings();
                 dir.reconfigure_geometry = true;
             }
@@ -4815,11 +5214,10 @@ impl LinuxAppDriver {
                 self.save_settings();
             }
             UiAction::SetTrayIconMode(mode) => {
-                self.state.settings_mgr.settings.tray_icon_mode = mode.to_string();
+                self.state.settings_mgr.settings.set_tray_icon_mode(mode);
+                let eff = self.state.settings_mgr.settings.effective_tray_icon_mode();
                 self.save_settings();
-                if let Some(ref mut tray) = self.tray {
-                    tray.set_visible(mode != "Never", "CopyBox");
-                }
+                self.ensure_tray_for_mode(eff);
             }
             UiAction::SysClearClipboard => {
                 if let Some(ref clip) = self.clipboard {
@@ -4840,8 +5238,8 @@ impl LinuxAppDriver {
                     && self.input_hooks.is_none()
                     && probe_evdev_readable()
                 {
-                    let cfg = build_input_hook_config(&self.state, self.visible);
-                    self.input_hooks = start_evdev_input_hook(cfg);
+                    let cfg = build_input_hook_config(&self.state);
+                    self.input_hooks = start_evdev_input_hook(cfg, self.visible);
                 }
                 self.sync_input_hook_config();
                 self.state.set_toast(tr(&lang, "ToastLinuxToolsRefreshed"));
@@ -5043,6 +5441,8 @@ impl LinuxAppDriver {
                                     self.sync_font_scales();
                                     self.state.invalidate_minimal_layout();
                                     self.state.reload_all();
+                                    self.sync_input_hook_config();
+                                    self.has_pending_burn_hint = self.state.db.has_pending_burn_items();
                                     dir.reconfigure_geometry = true;
                                     dir.reconfigure_taskbar = true;
                                     dir.rebind_hotkeys = true;
@@ -5167,7 +5567,7 @@ impl LinuxAppDriver {
                         self.state
                             .set_toast(tr_fmt1(&lang, "ToastOcrBackfillStartedFmt", total));
                         let (tx, rx) = mpsc::channel();
-                        self.ocr_rx = Some(rx);
+                        self.ocr_backfill_rx = Some(rx);
                         let db_c = self.state.db.clone();
                         let cancel = self.state.ocr_backfill_cancel.clone();
                         let img_dir = self.state.settings_mgr.storage_dir().join("images");
@@ -5330,7 +5730,7 @@ fn py_safe(px_h: u32) -> f32 {
     px_h.max(1) as f32
 }
 
-fn build_input_hook_config(state: &AppState, visible: bool) -> InputHookConfig {
+fn build_input_hook_config(state: &AppState) -> InputHookConfig {
     let s = &state.settings_mgr.settings;
     let aliases = if s.enable_text_expander {
         state
@@ -5361,7 +5761,6 @@ fn build_input_hook_config(state: &AppState, visible: bool) -> InputHookConfig {
         text_expander_aliases: aliases,
         enable_fullscreen_dnd: s.enable_fullscreen_dnd,
         is_manual_dnd_mode: s.is_manual_dnd_mode,
-        copybox_visible: visible,
     }
 }
 

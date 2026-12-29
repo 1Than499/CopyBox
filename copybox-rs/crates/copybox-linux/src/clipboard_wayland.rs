@@ -193,11 +193,22 @@ impl Dispatch<zwlr_data_control_device_v1::ZwlrDataControlDeviceV1, ()> for Data
                     (state.on_change)();
                 }
             }
+            zwlr_data_control_device_v1::Event::PrimarySelection { id } => {
+                // Clean up primary-selection offers immediately so v2 data_control never leaks!
+                if let Some(offer) = id {
+                    state.pending_mimes.remove(&offer);
+                    offer.destroy();
+                }
+            }
             zwlr_data_control_device_v1::Event::Finished => {
                 if let Some(old) = state.current_offer.take() {
                     old.destroy();
                 }
+                for (offer, _) in state.pending_mimes.drain() {
+                    offer.destroy();
+                }
                 state.current_mimes.clear();
+                state.active_source = None;
             }
             _ => {}
         }
@@ -234,8 +245,36 @@ impl Dispatch<zwlr_data_control_source_v1::ZwlrDataControlSourceV1, ()> for Data
                     let _ = std::thread::Builder::new()
                         .name("copybox-wl-clip-send".to_string())
                         .spawn(move || {
+                            let raw = std::os::fd::AsRawFd::as_raw_fd(&fd);
+                            unsafe {
+                                let flags = libc::fcntl(raw, libc::F_GETFL);
+                                if flags >= 0 {
+                                    let _ = libc::fcntl(raw, libc::F_SETFL, flags | libc::O_NONBLOCK);
+                                }
+                            }
                             let mut file: std::fs::File = fd.into();
-                            let _ = file.write_all(&bytes);
+                            let deadline = Instant::now() + Duration::from_secs(3);
+                            let mut off = 0usize;
+                            while off < bytes.len() && Instant::now() < deadline {
+                                match file.write(&bytes[off..]) {
+                                    Ok(0) => break,
+                                    Ok(n) => off += n,
+                                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                        let mut pfd = libc::pollfd {
+                                            fd: raw,
+                                            events: libc::POLLOUT,
+                                            revents: 0,
+                                        };
+                                        unsafe {
+                                            let _ = libc::poll(&mut pfd, 1, 200);
+                                        }
+                                        if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+                                            break;
+                                        }
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
                         });
                 }
             }
@@ -274,9 +313,16 @@ fn read_fd_limited(read_fd: OwnedFd, max_bytes: usize, timeout: Duration) -> Opt
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 if Instant::now() >= deadline {
-                    return if out.is_empty() { None } else { Some(out) };
+                    return None;
                 }
-                std::thread::sleep(Duration::from_millis(4));
+                let mut pfd = libc::pollfd {
+                    fd: raw,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                unsafe {
+                    let _ = libc::poll(&mut pfd, 1, 100);
+                }
             }
             Err(_) => return None,
         }
@@ -285,7 +331,7 @@ fn read_fd_limited(read_fd: OwnedFd, max_bytes: usize, timeout: Duration) -> Opt
 
 fn create_pipe_pair() -> Option<(OwnedFd, OwnedFd)> {
     let mut fds = [0i32; 2];
-    let rc = unsafe { libc::pipe(fds.as_mut_ptr()) };
+    let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
     if rc != 0 {
         return None;
     }
@@ -473,16 +519,38 @@ fn run_data_control_loop(
             }
         }
 
+        if eq.flush().is_err() {
+            break;
+        }
         if let Some(guard) = conn.prepare_read() {
-            let _ = guard.read();
+            let mut pfd = libc::pollfd {
+                fd: std::os::fd::AsRawFd::as_raw_fd(&std::os::fd::AsFd::as_fd(&conn)),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            unsafe {
+                let _ = libc::poll(&mut pfd, 1, 25);
+            }
+            if (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+                break;
+            }
+            if (pfd.revents & libc::POLLIN) != 0 {
+                if let Err(wayland_client::backend::WaylandError::Io(e)) = guard.read() {
+                    if e.kind() != std::io::ErrorKind::WouldBlock {
+                        break;
+                    }
+                }
+            }
         }
         if eq.dispatch_pending(&mut state).is_err() {
             break;
         }
-        std::thread::sleep(Duration::from_millis(12));
     }
 
     available.store(false, Ordering::SeqCst);
+    for (offer, _) in state.pending_mimes.drain() {
+        offer.destroy();
+    }
     if let Some(old) = state.active_source.take() {
         old.destroy();
     }
@@ -609,14 +677,29 @@ impl ClipboardBackend for WaylandClipboardBackend {
         if !self.service.is_available() {
             return None;
         }
-        let bytes = std::fs::read(path).ok()?;
-        let img = image::load_from_memory(&bytes).ok()?;
-        let (w, h) = (img.width() as i32, img.height() as i32);
-        let mut png_bytes = Vec::new();
-        {
-            let mut cur = Cursor::new(&mut png_bytes);
-            img.write_to(&mut cur, image::ImageFormat::Png).ok()?;
+        let meta = std::fs::metadata(path).ok()?;
+        if meta.len() == 0 || meta.len() > 32 * 1024 * 1024 {
+            return None;
         }
+        let bytes = std::fs::read(path).ok()?;
+        let reader = image::ImageReader::new(Cursor::new(&bytes))
+            .with_guessed_format()
+            .ok()?;
+        let (uw, uh) = reader.into_dimensions().ok()?;
+        if uw == 0 || uh == 0 || (uw as u64) * (uh as u64) > 36_000_000 {
+            return None;
+        }
+        let (w, h) = (uw as i32, uh as i32);
+        let is_png = bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
+        let png_bytes = if is_png {
+            bytes
+        } else {
+            let img = image::load_from_memory(&bytes).ok()?;
+            let mut out = Vec::new();
+            let mut cur = Cursor::new(&mut out);
+            img.write_to(&mut cur, image::ImageFormat::Png).ok()?;
+            out
+        };
         self.guard.notify_internal_image(w, h, 700);
         self.service.publish(WaylandPayload {
             image_png: Some(png_bytes),

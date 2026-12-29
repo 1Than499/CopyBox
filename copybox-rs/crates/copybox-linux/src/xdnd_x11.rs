@@ -1,11 +1,12 @@
-//! Native X11 XDND v5 outbound drag-and-drop (strictly copy-only `XdndActionCopy`).
+//! Native X11 XDND v5 outbound drag-and-drop & inbound drop target (strictly copy-only `XdndActionCopy`).
 
 use std::time::{Duration, Instant};
 
-use x11rb::connection::Connection;
+use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::xproto::{
-    Atom, AtomEnum, ClientMessageEvent, ConnectionExt, EventMask, GrabMode, PropMode,
-    SelectionNotifyEvent, SelectionRequestEvent, Window, CLIENT_MESSAGE_EVENT, SELECTION_NOTIFY_EVENT,
+    Atom, AtomEnum, ClientMessageEvent, ConnectionExt, EventMask, GrabMode, GrabStatus, PropMode,
+    SelectionNotifyEvent, SelectionRequestEvent, Window, CLIENT_MESSAGE_EVENT,
+    SELECTION_NOTIFY_EVENT,
 };
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
@@ -14,9 +15,11 @@ use x11rb::wrapper::ConnectionExt as _;
 use crate::util::{format_uri_list, parse_uri_list, ExternalDragPayload};
 use crate::x11_window_info::intern_atom;
 
+#[derive(Clone, Copy)]
 struct XdndAtoms {
     xdnd_selection: Atom,
     xdnd_aware: Atom,
+    xdnd_proxy: Atom,
     xdnd_type_list: Atom,
     xdnd_enter: Atom,
     xdnd_position: Atom,
@@ -26,72 +29,128 @@ struct XdndAtoms {
     xdnd_finished: Atom,
     xdnd_action_copy: Atom,
     targets: Atom,
+    incr: Atom,
     utf8_string: Atom,
     text_plain_utf8: Atom,
     text_uri_list: Atom,
     image_png: Atom,
+    drop_prop: Atom,
 }
 
 impl XdndAtoms {
+    /// Pipelined batch intern (1 RTT instead of 18 sequential RTTs!).
     fn intern_all(conn: &RustConnection) -> Option<Self> {
+        let c_sel = conn.intern_atom(false, b"XdndSelection").ok()?;
+        let c_aware = conn.intern_atom(false, b"XdndAware").ok()?;
+        let c_proxy = conn.intern_atom(false, b"XdndProxy").ok()?;
+        let c_list = conn.intern_atom(false, b"XdndTypeList").ok()?;
+        let c_enter = conn.intern_atom(false, b"XdndEnter").ok()?;
+        let c_pos = conn.intern_atom(false, b"XdndPosition").ok()?;
+        let c_status = conn.intern_atom(false, b"XdndStatus").ok()?;
+        let c_leave = conn.intern_atom(false, b"XdndLeave").ok()?;
+        let c_drop = conn.intern_atom(false, b"XdndDrop").ok()?;
+        let c_fin = conn.intern_atom(false, b"XdndFinished").ok()?;
+        let c_copy = conn.intern_atom(false, b"XdndActionCopy").ok()?;
+        let c_targets = conn.intern_atom(false, b"TARGETS").ok()?;
+        let c_incr = conn.intern_atom(false, b"INCR").ok()?;
+        let c_utf8 = conn.intern_atom(false, b"UTF8_STRING").ok()?;
+        let c_plain = conn.intern_atom(false, b"text/plain;charset=utf-8").ok()?;
+        let c_uri = conn.intern_atom(false, b"text/uri-list").ok()?;
+        let c_png = conn.intern_atom(false, b"image/png").ok()?;
+        let c_dp = conn.intern_atom(false, b"COPYBOX_XDND_DROP").ok()?;
         Some(Self {
-            xdnd_selection: intern_atom(conn, "XdndSelection")?,
-            xdnd_aware: intern_atom(conn, "XdndAware")?,
-            xdnd_type_list: intern_atom(conn, "XdndTypeList")?,
-            xdnd_enter: intern_atom(conn, "XdndEnter")?,
-            xdnd_position: intern_atom(conn, "XdndPosition")?,
-            xdnd_status: intern_atom(conn, "XdndStatus")?,
-            xdnd_leave: intern_atom(conn, "XdndLeave")?,
-            xdnd_drop: intern_atom(conn, "XdndDrop")?,
-            xdnd_finished: intern_atom(conn, "XdndFinished")?,
-            xdnd_action_copy: intern_atom(conn, "XdndActionCopy")?,
-            targets: intern_atom(conn, "TARGETS")?,
-            utf8_string: intern_atom(conn, "UTF8_STRING")?,
-            text_plain_utf8: intern_atom(conn, "text/plain;charset=utf-8")?,
-            text_uri_list: intern_atom(conn, "text/uri-list")?,
-            image_png: intern_atom(conn, "image/png")?,
+            xdnd_selection: c_sel.reply().ok()?.atom,
+            xdnd_aware: c_aware.reply().ok()?.atom,
+            xdnd_proxy: c_proxy.reply().ok()?.atom,
+            xdnd_type_list: c_list.reply().ok()?.atom,
+            xdnd_enter: c_enter.reply().ok()?.atom,
+            xdnd_position: c_pos.reply().ok()?.atom,
+            xdnd_status: c_status.reply().ok()?.atom,
+            xdnd_leave: c_leave.reply().ok()?.atom,
+            xdnd_drop: c_drop.reply().ok()?.atom,
+            xdnd_finished: c_fin.reply().ok()?.atom,
+            xdnd_action_copy: c_copy.reply().ok()?.atom,
+            targets: c_targets.reply().ok()?.atom,
+            incr: c_incr.reply().ok()?.atom,
+            utf8_string: c_utf8.reply().ok()?.atom,
+            text_plain_utf8: c_plain.reply().ok()?.atom,
+            text_uri_list: c_uri.reply().ok()?.atom,
+            image_png: c_png.reply().ok()?.atom,
+            drop_prop: c_dp.reply().ok()?.atom,
         })
     }
 }
 
+fn find_escape_keycode(conn: &RustConnection) -> Option<u8> {
+    let setup = conn.setup();
+    let min_kc = setup.min_keycode;
+    let count = setup.max_keycode.saturating_sub(min_kc).saturating_add(1);
+    let reply = conn.get_keyboard_mapping(min_kc, count).ok()?.reply().ok()?;
+    let per = reply.keysyms_per_keycode as usize;
+    if per == 0 {
+        return None;
+    }
+    for (i, chunk) in reply.keysyms.chunks_exact(per).enumerate() {
+        if chunk.first().copied() == Some(0xFF1B) {
+            return Some(min_kc.saturating_add(i as u8));
+        }
+    }
+    None
+}
+
+fn resolve_xdnd_proxy(conn: &RustConnection, win: Window, proxy_atom: Atom) -> Window {
+    if let Ok(c) = conn.get_property(false, win, proxy_atom, AtomEnum::WINDOW, 0, 1) {
+        if let Ok(r) = c.reply() {
+            if let Some(p) = r.value32().and_then(|mut it| it.next()) {
+                if p != 0 && p != win {
+                    if let Ok(c2) = conn.get_property(false, p, proxy_atom, AtomEnum::WINDOW, 0, 1) {
+                        if let Ok(r2) = c2.reply() {
+                            if r2.value32().and_then(|mut it| it.next()) == Some(p) {
+                                return p;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    win
+}
+
+/// Walks down from `root` to find the outermost `XdndAware` window (respecting `XdndProxy`).
 fn find_xdnd_target(
     conn: &RustConnection,
     root: Window,
     src_win: Window,
-    xdnd_aware: Atom,
+    atoms: &XdndAtoms,
     root_x: i16,
     root_y: i16,
 ) -> Option<(Window, u32)> {
     let mut cur = root;
-    let mut cur_x = root_x;
-    let mut cur_y = root_y;
-    let mut found = None;
-    for _ in 0..16 {
+    for _ in 0..12 {
         let Ok(tc) = conn.translate_coordinates(root, cur, root_x, root_y) else {
             break;
         };
         let Ok(tr) = tc.reply() else {
             break;
         };
-        let _ = (cur_x, cur_y);
-        cur_x = tr.dst_x;
-        cur_y = tr.dst_y;
         let child = tr.child;
         if child == 0 || child == src_win {
             break;
         }
-        if let Ok(pc) = conn.get_property(false, child, xdnd_aware, AtomEnum::ATOM, 0, 1) {
+        let target = resolve_xdnd_proxy(conn, child, atoms.xdnd_proxy);
+        if let Ok(pc) = conn.get_property(false, target, atoms.xdnd_aware, AtomEnum::ATOM, 0, 1) {
             if let Ok(pr) = pc.reply() {
                 if let Some(ver) = pr.value32().and_then(|mut it| it.next()) {
                     if ver >= 3 {
-                        found = Some((child, ver.min(5)));
+                        return Some((target, ver.min(5)));
                     }
                 }
             }
         }
         cur = child;
     }
-    found
+    None
 }
 
 fn send_client_msg(conn: &RustConnection, dst: Window, type_: Atom, data: [u32; 5]) {
@@ -119,6 +178,7 @@ fn serve_selection_request(
     } else {
         req.property
     };
+    let max_bytes = conn.maximum_request_bytes().saturating_sub(256).max(65536);
     let mut ok = false;
     if req.target == atoms.targets {
         let mut t = Vec::with_capacity(offered.len() + 1);
@@ -126,31 +186,38 @@ fn serve_selection_request(
         t.extend_from_slice(offered);
         ok = conn
             .change_property32(PropMode::REPLACE, req.requestor, prop, AtomEnum::ATOM, &t)
-            .is_ok();
+            .ok()
+            .and_then(|c| c.check().ok())
+            .is_some();
     } else if req.target == atoms.text_uri_list && !payload.uri_paths.is_empty() {
         let bytes = format_uri_list(&payload.uri_paths).into_bytes();
-        ok = conn
-            .change_property8(PropMode::REPLACE, req.requestor, prop, req.target, &bytes)
-            .is_ok();
+        if bytes.len() <= max_bytes {
+            ok = conn
+                .change_property8(PropMode::REPLACE, req.requestor, prop, req.target, &bytes)
+                .ok()
+                .and_then(|c| c.check().ok())
+                .is_some();
+        }
     } else if req.target == atoms.image_png {
         if let Some(ref png) = payload.image_png {
-            if !png.is_empty() {
+            if !png.is_empty() && png.len() <= max_bytes {
                 ok = conn
                     .change_property8(PropMode::REPLACE, req.requestor, prop, req.target, png)
-                    .is_ok();
+                    .ok()
+                    .and_then(|c| c.check().ok())
+                    .is_some();
             }
         }
     } else if req.target == atoms.text_plain_utf8 || req.target == atoms.utf8_string {
         if let Some(ref text) = payload.text {
-            ok = conn
-                .change_property8(
-                    PropMode::REPLACE,
-                    req.requestor,
-                    prop,
-                    req.target,
-                    text.as_bytes(),
-                )
-                .is_ok();
+            let b = text.as_bytes();
+            if b.len() <= max_bytes {
+                ok = conn
+                    .change_property8(PropMode::REPLACE, req.requestor, prop, req.target, b)
+                    .ok()
+                    .and_then(|c| c.check().ok())
+                    .is_some();
+            }
         }
     }
 
@@ -165,6 +232,37 @@ fn serve_selection_request(
     };
     let _ = conn.send_event(false, req.requestor, EventMask::NO_EVENT, notify);
     let _ = conn.flush();
+}
+
+struct XdndGrabGuard<'a> {
+    conn: &'a RustConnection,
+    selection: Atom,
+    pointer_grabbed: bool,
+    keyboard_grabbed: bool,
+}
+
+impl<'a> XdndGrabGuard<'a> {
+    fn ungrab_input(&mut self) {
+        if self.pointer_grabbed {
+            let _ = self.conn.ungrab_pointer(x11rb::CURRENT_TIME);
+            self.pointer_grabbed = false;
+        }
+        if self.keyboard_grabbed {
+            let _ = self.conn.ungrab_keyboard(x11rb::CURRENT_TIME);
+            self.keyboard_grabbed = false;
+        }
+        let _ = self.conn.flush();
+    }
+}
+
+impl<'a> Drop for XdndGrabGuard<'a> {
+    fn drop(&mut self) {
+        self.ungrab_input();
+        let _ = self
+            .conn
+            .set_selection_owner(x11rb::NONE, self.selection, x11rb::CURRENT_TIME);
+        let _ = self.conn.flush();
+    }
 }
 
 /// Runs a modal X11 XDND v5 copy-only drag loop until pointer release, Escape, or timeout.
@@ -207,8 +305,9 @@ pub fn run_x11_external_drag(
     let _ = conn.set_selection_owner(src_win, atoms.xdnd_selection, x11rb::CURRENT_TIME);
     let _ = conn.flush();
 
-    let grab_mask = EventMask::BUTTON_RELEASE | EventMask::POINTER_MOTION | EventMask::KEY_PRESS;
-    let grabbed = conn
+    // Pointer grab MUST only contain pointer event bits (never KEY_PRESS, which returns BadValue!).
+    let grab_mask = EventMask::BUTTON_RELEASE | EventMask::POINTER_MOTION;
+    let ptr_ok = conn
         .grab_pointer(
             false,
             root,
@@ -221,12 +320,32 @@ pub fn run_x11_external_drag(
         )
         .ok()
         .and_then(|c| c.reply().ok())
-        .is_some();
-    if !grabbed {
+        .is_some_and(|r| r.status == GrabStatus::SUCCESS);
+    if !ptr_ok {
         let _ = conn.set_selection_owner(x11rb::NONE, atoms.xdnd_selection, x11rb::CURRENT_TIME);
         let _ = conn.flush();
         return false;
     }
+
+    let kb_ok = conn
+        .grab_keyboard(
+            false,
+            root,
+            x11rb::CURRENT_TIME,
+            GrabMode::ASYNC,
+            GrabMode::ASYNC,
+        )
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .is_some_and(|r| r.status == GrabStatus::SUCCESS);
+    let esc_kc = find_escape_keycode(conn);
+
+    let mut guard = XdndGrabGuard {
+        conn,
+        selection: atoms.xdnd_selection,
+        pointer_grabbed: true,
+        keyboard_grabbed: kb_ok,
+    };
 
     let mut target_win: Option<Window> = None;
     let mut target_accepts = false;
@@ -234,15 +353,12 @@ pub fn run_x11_external_drag(
     let mut drop_at: Option<Instant> = None;
     let start = Instant::now();
 
-    while start.elapsed() < Duration::from_secs(20) {
-        if let Some(dt) = drop_at {
-            if dt.elapsed() >= Duration::from_millis(1500) {
-                break;
-            }
-        }
+    while (dropped && drop_at.is_some_and(|dt| dt.elapsed() < Duration::from_millis(1500)))
+        || (!dropped && start.elapsed() < Duration::from_secs(20))
+    {
         match conn.poll_for_event() {
             Ok(Some(Event::MotionNotify(m))) if !dropped => {
-                let next = find_xdnd_target(conn, root, src_win, atoms.xdnd_aware, m.root_x, m.root_y);
+                let next = find_xdnd_target(conn, root, src_win, &atoms, m.root_x, m.root_y);
                 let next_win = next.map(|(w, _)| w);
                 if next_win != target_win {
                     if let Some(old_w) = target_win {
@@ -288,29 +404,23 @@ pub fn run_x11_external_drag(
             Ok(Some(Event::SelectionRequest(req))) if req.selection == atoms.xdnd_selection => {
                 serve_selection_request(conn, &req, &atoms, &offered, payload);
             }
-            Ok(Some(Event::ButtonRelease(_))) if !dropped => {
-                let _ = conn.ungrab_pointer(x11rb::CURRENT_TIME);
-                let _ = conn.flush();
+            Ok(Some(Event::ButtonRelease(b))) if !dropped && b.detail == 1 => {
+                guard.ungrab_input();
                 if let Some(tw) = target_win {
                     if target_accepts {
-                        send_client_msg(
-                            conn,
-                            tw,
-                            atoms.xdnd_drop,
-                            [src_win, 0, x11rb::CURRENT_TIME, 0, 0],
-                        );
+                        send_client_msg(conn, tw, atoms.xdnd_drop, [src_win, 0, b.time, 0, 0]);
                         dropped = true;
                         drop_at = Some(Instant::now());
                         continue;
                     }
                     send_client_msg(conn, tw, atoms.xdnd_leave, [src_win, 0, 0, 0, 0]);
+                    target_win = None;
                 }
                 break;
             }
-            Ok(Some(Event::KeyPress(k))) => {
-                // Escape (commonly keycode 9 on evdev X11) cancels drag immediately
-                if k.detail == 9 {
-                    if let Some(tw) = target_win {
+            Ok(Some(Event::KeyPress(k))) if !dropped => {
+                if esc_kc.is_some_and(|e| k.detail == e) {
+                    if let Some(tw) = target_win.take() {
                         send_client_msg(conn, tw, atoms.xdnd_leave, [src_win, 0, 0, 0, 0]);
                     }
                     break;
@@ -325,10 +435,11 @@ pub fn run_x11_external_drag(
     }
 
     if !dropped {
-        let _ = conn.ungrab_pointer(x11rb::CURRENT_TIME);
+        if let Some(tw) = target_win.take() {
+            send_client_msg(conn, tw, atoms.xdnd_leave, [src_win, 0, 0, 0, 0]);
+        }
     }
-    let _ = conn.set_selection_owner(x11rb::NONE, atoms.xdnd_selection, x11rb::CURRENT_TIME);
-    let _ = conn.flush();
+    drop(guard);
     dropped
 }
 
@@ -340,9 +451,10 @@ pub fn register_x11_drop_target(conn: &RustConnection, win: Window) {
     }
 }
 
-/// Tracks inbound X11 XDND v5 drop negotiation for the main CopyBox window.
-#[derive(Debug, Default)]
+/// Tracks inbound X11 XDND v5 drop negotiation with cached atoms (0 per-event intern RTTs).
+#[derive(Default)]
 pub struct X11DropTargetState {
+    atoms: Option<XdndAtoms>,
     src_win: Option<Window>,
     offered_types: Vec<Atom>,
     pending_target_atom: Option<Atom>,
@@ -351,6 +463,15 @@ pub struct X11DropTargetState {
 }
 
 impl X11DropTargetState {
+    fn ensure_atoms(&mut self, conn: &RustConnection) -> Option<XdndAtoms> {
+        if let Some(a) = self.atoms {
+            return Some(a);
+        }
+        let a = XdndAtoms::intern_all(conn)?;
+        self.atoms = Some(a);
+        Some(a)
+    }
+
     pub fn clear(&mut self) {
         self.src_win = None;
         self.offered_types.clear();
@@ -379,7 +500,7 @@ impl X11DropTargetState {
         dst_win: Window,
         cm: &ClientMessageEvent,
     ) -> bool {
-        let Some(atoms) = XdndAtoms::intern_all(conn) else {
+        let Some(atoms) = self.ensure_atoms(conn) else {
             return false;
         };
         let d = cm.data.as_data32();
@@ -431,19 +552,17 @@ impl X11DropTargetState {
         if cm.type_ == atoms.xdnd_drop {
             if let Some(src) = self.src_win {
                 if let Some(target) = self.pick_best_target(&atoms) {
-                    if let Some(prop) = intern_atom(conn, "COPYBOX_XDND_DROP") {
-                        self.pending_target_atom = Some(target);
-                        self.pending_prop = Some(prop);
-                        let _ = conn.convert_selection(
-                            dst_win,
-                            atoms.xdnd_selection,
-                            target,
-                            prop,
-                            d[2],
-                        );
-                        let _ = conn.flush();
-                        return true;
-                    }
+                    self.pending_target_atom = Some(target);
+                    self.pending_prop = Some(atoms.drop_prop);
+                    let _ = conn.convert_selection(
+                        dst_win,
+                        atoms.xdnd_selection,
+                        target,
+                        atoms.drop_prop,
+                        d[2],
+                    );
+                    let _ = conn.flush();
+                    return true;
                 }
                 send_client_msg(conn, src, atoms.xdnd_finished, [dst_win, 0, 0, 0, 0]);
             }
@@ -459,7 +578,7 @@ impl X11DropTargetState {
         dst_win: Window,
         ev: &SelectionNotifyEvent,
     ) -> Option<ExternalDragPayload> {
-        let atoms = XdndAtoms::intern_all(conn)?;
+        let atoms = self.ensure_atoms(conn)?;
         if ev.selection != atoms.xdnd_selection {
             return None;
         }
@@ -468,12 +587,12 @@ impl X11DropTargetState {
         let target_atom = self.pending_target_atom;
         let mut payload = None;
         if ev.property != x11rb::NONE && Some(ev.property) == expected_prop {
-            // Read up to 8 MB (2M u32 words)
+            // Read up to 8 MB (2M u32 words) and guard against INCR 4-byte length headers
             if let Ok(c) =
                 conn.get_property(true, dst_win, ev.property, AtomEnum::ANY, 0, 2 * 1024 * 1024)
             {
                 if let Ok(r) = c.reply() {
-                    if !r.value.is_empty() {
+                    if r.type_ != atoms.incr && r.bytes_after == 0 && !r.value.is_empty() {
                         if Some(atoms.text_uri_list) == target_atom {
                             let txt = String::from_utf8_lossy(&r.value);
                             let paths = parse_uri_list(&txt);

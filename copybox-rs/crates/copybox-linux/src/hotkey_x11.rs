@@ -10,6 +10,8 @@ use crate::keymap::{strip_lock_masks, vk_to_keysym, win32_mods_to_x11_mask, IGNO
 
 #[derive(Clone, Copy)]
 struct RegisteredGrab {
+    mods: u32,
+    key_code: u32,
     keycode: Keycode,
     x11_mod: u16,
 }
@@ -44,6 +46,11 @@ impl X11HotkeyManager {
             return None;
         }
         for (i, chunk) in reply.keysyms.chunks_exact(per).enumerate() {
+            if chunk.first().copied() == Some(keysym) {
+                return Some(min_kc.saturating_add(i as u8));
+            }
+        }
+        for (i, chunk) in reply.keysyms.chunks_exact(per).enumerate() {
             if chunk.iter().any(|&ks| ks == keysym) {
                 return Some(min_kc.saturating_add(i as u8));
             }
@@ -60,6 +67,19 @@ impl X11HotkeyManager {
         }
         None
     }
+
+    /// Re-resolves and re-grabs all active hotkeys after an X11 `MappingNotify` layout change.
+    pub fn handle_mapping_notify(&mut self) {
+        let saved: Vec<(i32, u32, u32)> = self
+            .by_id
+            .iter()
+            .map(|(&id, g)| (id, g.mods, g.key_code))
+            .collect();
+        self.unregister_all();
+        for (id, mods, key_code) in saved {
+            let _ = self.register_hotkey(id, mods, key_code);
+        }
+    }
 }
 
 impl GlobalHotkeyBackend for X11HotkeyManager {
@@ -72,6 +92,7 @@ impl GlobalHotkeyBackend for X11HotkeyManager {
             return false;
         };
         let base_mod = win32_mods_to_x11_mask(mods);
+        let mut grabbed_masks = Vec::with_capacity(IGNORED_LOCK_MASKS.len());
         let mut ok = true;
         for lock_mask in IGNORED_LOCK_MASKS {
             let mask = ModMask::from(base_mod | lock_mask);
@@ -87,15 +108,17 @@ impl GlobalHotkeyBackend for X11HotkeyManager {
                 )
                 .ok()
                 .and_then(|c| c.check().ok());
-            if res.is_none() {
+            if res.is_some() {
+                grabbed_masks.push(mask);
+            } else {
                 ok = false;
                 break;
             }
         }
         let _ = self.conn.flush();
         if !ok {
-            for lock_mask in IGNORED_LOCK_MASKS {
-                let mask = ModMask::from(base_mod | lock_mask);
+            // Only ungrab masks we actually succeeded in grabbing (avoids releasing another id's grab).
+            for mask in grabbed_masks {
                 let _ = self.conn.ungrab_key(kc, self.root, mask);
             }
             let _ = self.conn.flush();
@@ -104,6 +127,8 @@ impl GlobalHotkeyBackend for X11HotkeyManager {
         self.by_id.insert(
             id,
             RegisteredGrab {
+                mods,
+                key_code,
                 keycode: kc,
                 x11_mod: base_mod,
             },
@@ -113,11 +138,17 @@ impl GlobalHotkeyBackend for X11HotkeyManager {
 
     fn unregister_hotkey(&mut self, id: i32) {
         if let Some(grab) = self.by_id.remove(&id) {
-            for lock_mask in IGNORED_LOCK_MASKS {
-                let mask = ModMask::from(grab.x11_mod | lock_mask);
-                let _ = self.conn.ungrab_key(grab.keycode, self.root, mask);
+            let still_used = self
+                .by_id
+                .values()
+                .any(|g| g.keycode == grab.keycode && g.x11_mod == grab.x11_mod);
+            if !still_used {
+                for lock_mask in IGNORED_LOCK_MASKS {
+                    let mask = ModMask::from(grab.x11_mod | lock_mask);
+                    let _ = self.conn.ungrab_key(grab.keycode, self.root, mask);
+                }
+                let _ = self.conn.flush();
             }
-            let _ = self.conn.flush();
         }
     }
 

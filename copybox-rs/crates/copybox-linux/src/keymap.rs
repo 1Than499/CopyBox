@@ -102,6 +102,7 @@ pub fn keysym_to_vk(keysym: u32) -> Option<u32> {
         // Modifiers
         0xFFE1 | 0xFFE2 => 0x10, // Shift_L / Shift_R
         0xFFE3 | 0xFFE4 => 0x11, // Control_L / Control_R
+        0xFFE5 => 0x14,          // Caps_Lock
         0xFFE9 | 0xFFEA => 0x12, // Alt_L / Alt_R
         0xFFEB => 0x5B,          // Super_L
         0xFFEC => 0x5C,          // Super_R
@@ -155,6 +156,7 @@ pub fn vk_to_keysym(vk: u32) -> Option<u32> {
         0xDE => 0x0027, // apostrophe
         0x10 => 0xFFE1, // Shift_L
         0x11 => 0xFFE3, // Control_L
+        0x14 => 0xFFE5, // Caps_Lock
         0x12 => 0xFFE9, // Alt_L
         0x5B => 0xFFEB, // Super_L
         0x5C => 0xFFEC, // Super_R

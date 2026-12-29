@@ -65,8 +65,17 @@ fn run_linux_self_test(settings_mgr: SettingsManager, db: Arc<DatabaseService>) 
 
     // Seed transient preview samples in a temp DB when the provided DB is empty so headless
     // screenshots clearly showcase cards, code, color swatch, link, and text layouts.
-    let tmp_db_dir = std::env::temp_dir().join("copybox_linux_selftest_db");
+    let tmp_db_dir = std::env::temp_dir().join(format!("copybox_linux_selftest_db_{}", std::process::id()));
+    struct TmpDirGuard(std::path::PathBuf, bool);
+    impl Drop for TmpDirGuard {
+        fn drop(&mut self) {
+            if self.1 {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+    }
     let use_temp_db = db.get_stats().total_count == 0;
+    let _tmp_guard = TmpDirGuard(tmp_db_dir.clone(), use_temp_db);
     let test_db = if use_temp_db {
         let _ = std::fs::remove_dir_all(&tmp_db_dir);
         std::fs::create_dir_all(&tmp_db_dir).map_err(|e| format!("create tmp db dir: {e}"))?;

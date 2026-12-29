@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use copybox_core::theme::get_spec;
+use copybox_core::theme::get_spec_with_system;
 use copybox_linux::x11_window_info::intern_atom;
 use copybox_platform::traits::ClipboardBackend;
 use copybox_platform::types::{MonitorBounds, ScreenRect};
@@ -54,6 +54,7 @@ pub struct X11SubWindowManager {
     visual_id: Visualid,
     cmap: Colormap,
     dpi_scale: f32,
+    system_is_light: bool,
     pins: HashMap<Window, X11PinWindow>,
     preview: Option<X11FloatingSurface>,
     hud: Option<X11FloatingSurface>,
@@ -178,7 +179,8 @@ impl X11SubWindowManager {
             depth,
             visual_id,
             cmap,
-            dpi_scale: dpi_scale.clamp(1.0, 3.0),
+            dpi_scale: dpi_scale.clamp(0.75, 4.0),
+            system_is_light: false,
             pins: HashMap::new(),
             preview: None,
             hud: None,
@@ -189,7 +191,30 @@ impl X11SubWindowManager {
     }
 
     pub fn set_dpi_scale(&mut self, scale: f32) {
-        self.dpi_scale = scale.clamp(1.0, 3.0);
+        let next = scale.clamp(0.75, 4.0);
+        if (self.dpi_scale - next).abs() > 0.005 {
+            self.dpi_scale = next;
+            for pin in self.pins.values_mut() {
+                pin.dirty = true;
+            }
+        }
+    }
+
+    pub fn set_system_is_light(&mut self, is_light: bool) {
+        self.system_is_light = is_light;
+    }
+
+    pub fn owns_window(&self, win: Window) -> bool {
+        if self.pins.contains_key(&win) {
+            return true;
+        }
+        if self.preview.as_ref().is_some_and(|ov| ov.win == win) {
+            return true;
+        }
+        if self.hud.as_ref().is_some_and(|ov| ov.win == win) {
+            return true;
+        }
+        false
     }
 
     fn ensure_floating_surface<'a>(
@@ -224,9 +249,19 @@ impl X11SubWindowManager {
                 &aux,
             )
             .ok()?;
-            let gc = conn.generate_id().ok()?;
-            conn.create_gc(gc, win, &Default::default()).ok()?;
-            let surface = SkiaSurface::new(w, h).ok()?;
+            let Ok(gc) = conn.generate_id() else {
+                let _ = conn.destroy_window(win);
+                return None;
+            };
+            if conn.create_gc(gc, win, &Default::default()).is_err() {
+                let _ = conn.destroy_window(win);
+                return None;
+            }
+            let Ok(surface) = SkiaSurface::new(w, h) else {
+                let _ = conn.free_gc(gc);
+                let _ = conn.destroy_window(win);
+                return None;
+            };
             *slot = Some(X11FloatingSurface {
                 win,
                 gc,
@@ -288,7 +323,7 @@ impl X11SubWindowManager {
                     let ph = (dip_h * self.dpi_scale).round() as u32;
                     let rect =
                         compute_hover_preview_rect(main_rect, card_rect_px, pw as i32, ph as i32, mon_work);
-                    let spec = get_spec(&theme_mode);
+                    let spec = get_spec_with_system(&theme_mode, self.system_is_light);
                     if let Some(ov) = Self::ensure_floating_surface(
                         &mut self.preview,
                         conn,
@@ -351,7 +386,7 @@ impl X11SubWindowManager {
                     let hw = (dip_w * self.dpi_scale).round() as u32;
                     let hh = (dip_h * self.dpi_scale).round() as u32;
                     let rect = compute_hud_rect(mon_work, hw as i32, hh as i32);
-                    let spec = get_spec(&theme_mode);
+                    let spec = get_spec_with_system(&theme_mode, self.system_is_light);
                     let hud_spec = QueueHudSpec {
                         tone,
                         title,
@@ -543,13 +578,19 @@ impl X11SubWindowManager {
             _ => return false,
         };
 
-        if let Some(ref ov) = self.preview {
+        if let Some(ref mut ov) = self.preview {
             if ov.win == target_win {
+                if matches!(event, Event::Expose(_)) {
+                    present_chunked(conn, ov.win, ov.gc, self.depth, &ov.surface, &mut ov.bgra);
+                }
                 return true;
             }
         }
-        if let Some(ref ov) = self.hud {
+        if let Some(ref mut ov) = self.hud {
             if ov.win == target_win {
+                if matches!(event, Event::Expose(_)) {
+                    present_chunked(conn, ov.win, ov.gc, self.depth, &ov.surface, &mut ov.bgra);
+                }
                 return true;
             }
         }
