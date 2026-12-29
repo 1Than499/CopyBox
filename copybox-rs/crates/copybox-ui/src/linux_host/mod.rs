@@ -18,8 +18,11 @@ use crate::sidebar_view::render_sidebar;
 use crate::state::{AppState, SidebarView, UiAction};
 
 pub mod driver;
+pub mod overlays;
+pub mod subwindows;
 mod wayland_host;
 mod x11_host;
+mod x11_subwindows;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LinuxBackendChoice {
@@ -181,7 +184,82 @@ fn run_linux_self_test(settings_mgr: SettingsManager, db: Arc<DatabaseService>) 
     })?;
     st.settings_search_input.clear();
 
-    for p in [&sb_dark, &sb_light, &ct_dark, &ct_light, &min_dark, &set_dark, &set_linux_tools] {
+    // Render themed Card Context Menu atop dark sidebar
+    st.sidebar_view = SidebarView::Clipboard;
+    st.refresh_cards();
+    let sample_item = st.cards.first().cloned().unwrap_or_default();
+    let mut ctx_menu = overlays::build_card_context_menu(
+        &sample_item,
+        (110.0, 140.0),
+        false,
+        true,
+        false,
+        st.lang(),
+    );
+    let menu_dark = out_dir.join("menu_context_dark.png");
+    gfx.render_offscreen_png(360, 680, 1.0, &menu_dark, |c| {
+        render_sidebar(c, &mut st, 360.0, 680.0, None);
+        let th = crate::widgets::ThemeRuntime::from_state(&st);
+        ctx_menu.render(c, &th, 360.0, 680.0, Some((180.0, 220.0)));
+    })?;
+
+    // Render independent Pin-to-Screen code card window (transparent rounded corners)
+    let mut code_sample = ClipboardItem::default();
+    code_sample.id = 99;
+    code_sample.item_type = "Code".to_string();
+    code_sample.source_app = "VSCode".to_string();
+    code_sample.content =
+        "fn main() {\n    println!(\"CopyBox Linux Pin\");\n    let ok = true;\n}".to_string();
+    let pin_spec = subwindows::PinCardSpec::from_item(
+        &code_sample,
+        &st.settings_mgr.storage_dir(),
+        &st.settings_mgr.settings,
+        false,
+    )
+    .expect("code card must be pinnable");
+    let (pw_f, ph_f) = pin_spec.initial_dip_size();
+    let (pw, ph) = (pw_f.round() as u32, ph_f.round() as u32);
+    let mut pin_state = subwindows::PinWindowState::new(pin_spec);
+    pin_state.hovered = true;
+    let mut pin_surf = crate::gfx::SkiaSurface::new(pw, ph)?;
+    let mut pin_thumbs = crate::gfx::ThumbCache::new();
+    subwindows::render_pin_window(&mut pin_surf, &gfx, &mut pin_thumbs, &mut pin_state, pw, ph, 1.0);
+    let pin_dark = out_dir.join("pin_card_dark.png");
+    pin_surf.save_png(&pin_dark)?;
+
+    // Render independent bottom Queue HUD capsule
+    let hud_spec = subwindows::QueueHudSpec {
+        tone: subwindows::HudTone::Paste,
+        title: "顺序粘贴 · 2 / 5".to_string(),
+        subtitle: "CopyBox Linux 独立悬浮 HUD 胶囊".to_string(),
+    };
+    let mut hud_surf = crate::gfx::SkiaSurface::new(370, 60)?;
+    let mut hud_thumbs = crate::gfx::ThumbCache::new();
+    subwindows::render_queue_hud(
+        &mut hud_surf,
+        &gfx,
+        &mut hud_thumbs,
+        &hud_spec,
+        copybox_core::theme::get_spec("Dark"),
+        370,
+        60,
+        1.0,
+    );
+    let hud_dark = out_dir.join("queue_hud_dark.png");
+    hud_surf.save_png(&hud_dark)?;
+
+    for p in [
+        &sb_dark,
+        &sb_light,
+        &ct_dark,
+        &ct_light,
+        &min_dark,
+        &set_dark,
+        &set_linux_tools,
+        &menu_dark,
+        &pin_dark,
+        &hud_dark,
+    ] {
         let len = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
         if len <= 2000 {
             return Err(format!("Rendered PNG {} is unexpectedly small ({len} bytes)", p.display()));

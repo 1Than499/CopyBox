@@ -807,6 +807,12 @@ impl SkiaSurface {
             d[3] = s[3];
         }
     }
+
+    pub fn save_png(&self, path: &Path) -> Result<(), String> {
+        self.pixmap
+            .save_png(path)
+            .map_err(|e| format!("save_png failed: {e}"))
+    }
 }
 
 fn build_rounded_rect_path(rect: RectF, radius: f32) -> Option<SkiaPath> {

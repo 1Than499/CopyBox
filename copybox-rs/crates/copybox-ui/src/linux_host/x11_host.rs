@@ -412,6 +412,9 @@ pub fn run_x11_host(
 
     let mut hk_mgr = X11HotkeyManager::new(Arc::clone(&conn), root);
     let mut hk_table = rebind_global_hotkeys(&mut hk_mgr, &driver);
+    let mut subwins = crate::linux_host::x11_subwindows::X11SubWindowManager::new(
+        &conn, root, depth, visual_id, cmap, dpi_scale,
+    );
 
     let mut surface = SkiaSurface::new(win_w, win_h)?;
     let mut bgra_buf = Vec::new();
@@ -533,7 +536,11 @@ pub fn run_x11_host(
         let mut pending_dir = HostDirective::default();
         loop {
             match conn.poll_for_event() {
-                Ok(Some(ev)) => match ev {
+                Ok(Some(ev)) => {
+                    if subwins.handle_event(&conn, &ev, driver.clipboard.as_deref()) {
+                        continue;
+                    }
+                    match ev {
                     Event::Expose(_) => {
                         driver.dirty = true;
                     }
@@ -615,7 +622,8 @@ pub fn run_x11_host(
                         }
                     }
                     _ => {}
-                },
+                }
+                }
                 Ok(None) => break,
                 Err(_) => {
                     driver.should_quit = true;
@@ -644,8 +652,25 @@ pub fn run_x11_host(
             last_present = Instant::now();
         }
 
+        let sub_cmds = driver.take_subwindow_commands();
+        if !sub_cmds.is_empty() {
+            let mons = query_monitors(&conn, screen_num);
+            subwins.set_dpi_scale(driver.effective_scale());
+            subwins.execute(
+                &conn,
+                sub_cmds,
+                &driver.gfx,
+                &mut driver.thumbs,
+                cur_rect,
+                &mons,
+            );
+        }
+        subwins.tick(&conn, &driver.gfx, &mut driver.thumbs);
+
         std::thread::sleep(Duration::from_millis(if mapped { 8 } else { 30 }));
     }
+
+    subwins.destroy_all(&conn);
 
     hk_mgr.unregister_all();
     let _ = conn.free_gc(gc);

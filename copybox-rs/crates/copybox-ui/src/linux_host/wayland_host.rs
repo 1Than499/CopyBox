@@ -659,6 +659,28 @@ pub fn run_wayland_host(
         if wl_state.pending_dir.show {
             wl_state.driver.on_shown();
         }
+        let sub_cmds = wl_state.driver.take_subwindow_commands();
+        for cmd in sub_cmds {
+            match cmd {
+                crate::linux_host::subwindows::SubWindowCommand::ShowHud {
+                    title,
+                    subtitle,
+                    ..
+                } => {
+                    wl_state.driver.state.set_toast(format!("{title} · {subtitle}"));
+                    wl_state.driver.dirty = true;
+                }
+                crate::linux_host::subwindows::SubWindowCommand::PinCard(_) => {
+                    wl_state.driver.state.set_toast(if wl_state.driver.state.lang().starts_with("en") {
+                        "Independent Pin window is supported on X11; content copied on Wayland"
+                    } else {
+                        "独立置顶贴图窗当前仅支持 X11，Wayland 下已保留在剪贴板"
+                    });
+                    wl_state.driver.dirty = true;
+                }
+                _ => {}
+            }
+        }
         wl_state.pending_dir = HostDirective::default();
 
         if wl_state.configured

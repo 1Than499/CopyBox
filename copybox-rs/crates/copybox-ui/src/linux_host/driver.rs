@@ -18,7 +18,8 @@ use copybox_core::lan_sync::{
     generate_random_lan_token, validate_lan_fixed_token, LanEvent, LanSyncServer, LanTokenError,
     DEFAULT_HTTP_PORT,
 };
-use copybox_core::macros::expand_macros;
+use copybox_core::macros::{expand_macros, has_input_prompts, extract_input_prompts};
+use copybox_core::text_transform::apply_text_transform;
 use copybox_core::models::{
     ClipboardItem, CustomActionItem, CustomCategoryDef, FileOutputMode, RichOutputMode,
     SnippetItem, CUSTOM_CATEGORY_PREFIX,
@@ -53,6 +54,12 @@ use copybox_platform::clipboard::{ClipboardCaptureResult, ClipboardGuard};
 use copybox_platform::traits::{ClipboardBackend, PasteBackend, TrayBackend};
 use copybox_platform::types::{MonitorBounds, NativeWindowHandle, ScreenPoint, ScreenRect};
 
+use crate::linux_host::overlays::{
+    build_assign_tag_menu, build_card_context_menu, build_minimal_tag_menu,
+    build_minimal_tools_menu, build_snippet_context_menu, LinuxMenuAction, LinuxPopupMenu,
+    MenuClick, MenuKeyOutcome, ModalEventOutcome, TemplateInputModal,
+};
+use crate::linux_host::subwindows::{HudTone, PinCardSpec, SubWindowCommand};
 use crate::centered_view::render_centered;
 use crate::controller::try_dispatch_pure_action;
 use crate::gfx::{GfxContext, SkiaSurface, ThumbCache};
@@ -149,6 +156,11 @@ pub struct LinuxAppDriver {
     lan_queue: Arc<Mutex<Vec<LanEvent>>>,
     active_slider: Option<UiAction>,
     active_scrollbar: Option<(ScrollbarTarget, f32, f32)>,
+    pub popup_menu: Option<LinuxPopupMenu>,
+    pub template_modal: Option<TemplateInputModal>,
+    pending_subwindows: Vec<SubWindowCommand>,
+    hover_card_since: Option<(i64, Instant)>,
+    hover_preview_shown_id: Option<i64>,
     pub hover_dip: Option<(f32, f32)>,
     pub visible: bool,
     pub should_quit: bool,
@@ -247,6 +259,11 @@ impl LinuxAppDriver {
             lan_queue: Arc::new(Mutex::new(Vec::new())),
             active_slider: None,
             active_scrollbar: None,
+            popup_menu: None,
+            template_modal: None,
+            pending_subwindows: Vec::new(),
+            hover_card_since: None,
+            hover_preview_shown_id: None,
             hover_dip: None,
             visible: false,
             should_quit: false,
@@ -418,6 +435,31 @@ impl LinuxAppDriver {
         clamp_pos(x, y, w, h)
     }
 
+    pub fn take_subwindow_commands(&mut self) -> Vec<SubWindowCommand> {
+        std::mem::take(&mut self.pending_subwindows)
+    }
+
+    fn emit_hud(&mut self, tone: HudTone, title: impl Into<String>, subtitle: impl Into<String>) {
+        if !self.state.settings_mgr.settings.enable_queue_hud {
+            return;
+        }
+        let persistent = self.state.settings_mgr.settings.queue_hud_persistent;
+        self.pending_subwindows.push(SubWindowCommand::ShowHud {
+            tone,
+            title: title.into(),
+            subtitle: subtitle.into(),
+            theme_mode: self.state.settings_mgr.settings.theme_mode.clone(),
+            persistent,
+        });
+    }
+
+    fn hide_hover_preview(&mut self) {
+        self.hover_card_since = None;
+        if self.hover_preview_shown_id.take().is_some() {
+            self.pending_subwindows.push(SubWindowCommand::HideHoverPreview);
+        }
+    }
+
     pub fn render_surface(&mut self, surface: &mut SkiaSurface, px_w: u32, px_h: u32) {
         let _ = surface.ensure_size(px_w, px_h);
         let eff_scale = self.effective_scale();
@@ -429,6 +471,8 @@ impl LinuxAppDriver {
         let st = &mut self.state;
         let is_minimal = st.settings_mgr.settings.uses_minimal_layout();
         let is_wide = st.settings_mgr.settings.uses_wide_layout();
+        let popup_menu = &mut self.popup_menu;
+        let template_modal = &mut self.template_modal;
 
         surface.render(&self.gfx, &mut self.thumbs, eff_scale, |c| {
             if is_minimal {
@@ -437,6 +481,16 @@ impl LinuxAppDriver {
                 render_centered(c, st, dip_w, dip_h, hover);
             } else {
                 render_sidebar(c, st, dip_w, dip_h, hover);
+            }
+            if popup_menu.is_some() || template_modal.is_some() {
+                let th = crate::widgets::ThemeRuntime::from_state(st);
+                let lang = st.lang().to_string();
+                if let Some(ref mut menu) = popup_menu {
+                    menu.render(c, &th, dip_w, dip_h, hover);
+                }
+                if let Some(ref mut modal) = template_modal {
+                    modal.render(c, &th, &lang, dip_w, dip_h, hover);
+                }
             }
         });
         self.dirty = false;
@@ -815,7 +869,62 @@ impl LinuxAppDriver {
             }
         }
 
-        // 11. Periodic RSS telemetry refresh (every 4s)
+        // 11. Hover preview dwell check (320ms over a clipboard card with no overlay/menu)
+        if self.visible
+            && self.state.settings_mgr.settings.enable_hover_preview
+            && self.popup_menu.is_none()
+            && self.template_modal.is_none()
+            && self.state.overlay == ActiveOverlay::None
+            && self.state.sidebar_view == SidebarView::Clipboard
+        {
+            let hovered_id = self
+                .state
+                .hovered_card_idx
+                .and_then(|idx| self.state.cards.get(idx))
+                .map(|c| c.id);
+            match (hovered_id, self.hover_card_since) {
+                (Some(hid), Some((sid, since))) if hid == sid => {
+                    if self.hover_preview_shown_id != Some(hid)
+                        && since.elapsed() >= Duration::from_millis(320)
+                    {
+                        if let (Some(item), Some(rect_dip)) = (
+                            self.state.cards.iter().find(|c| c.id == hid).cloned(),
+                            self.state.hovered_card_rect,
+                        ) {
+                            let sc = self.effective_scale();
+                            let card_rect_px = ScreenRect {
+                                left: (rect_dip.x * sc).round() as i32,
+                                top: (rect_dip.y * sc).round() as i32,
+                                right: ((rect_dip.x + rect_dip.w) * sc).round() as i32,
+                                bottom: ((rect_dip.y + rect_dip.h) * sc).round() as i32,
+                            };
+                            self.hover_preview_shown_id = Some(hid);
+                            let revealed = self.state.revealed_masks.contains(&hid);
+                            self.pending_subwindows.push(SubWindowCommand::ShowHoverPreview {
+                                item,
+                                storage_dir: self.state.settings_mgr.storage_dir(),
+                                card_rect_px,
+                                theme_mode: self.state.settings_mgr.settings.theme_mode.clone(),
+                                lang: self.state.lang().to_string(),
+                                auto_mask: self.state.settings_mgr.settings.auto_mask_sensitive_data,
+                                revealed,
+                            });
+                        }
+                    }
+                }
+                (Some(hid), _) => {
+                    self.hide_hover_preview();
+                    self.hover_card_since = Some((hid, Instant::now()));
+                }
+                (None, _) => {
+                    self.hide_hover_preview();
+                }
+            }
+        } else if self.hover_preview_shown_id.is_some() {
+            self.hide_hover_preview();
+        }
+
+        // 12. Periodic RSS telemetry refresh (every 4s)
         if self.last_mem_refresh.elapsed() >= Duration::from_secs(4) {
             self.last_mem_refresh = Instant::now();
             let mem = get_formatted_memory_usage();
@@ -992,6 +1101,9 @@ impl LinuxAppDriver {
         self.hover_dip = None;
         self.active_slider = None;
         self.active_scrollbar = None;
+        self.popup_menu = None;
+        self.template_modal = None;
+        self.hide_hover_preview();
         self.state.reclaim_light_idle_caches();
         self.thumbs.clear();
         trim_working_set();
@@ -1092,6 +1204,89 @@ impl LinuxAppDriver {
 
     pub fn on_mouse_down(&mut self, dip_x: f32, dip_y: f32, button: u8) -> HostDirective {
         self.hover_dip = Some((dip_x, dip_y));
+        self.hide_hover_preview();
+
+        // 1. Active TemplateInputModal intercepts pointer events first
+        if let Some(ref mut modal) = self.template_modal {
+            if button == 1 {
+                match modal.on_mouse_down(dip_x, dip_y) {
+                    ModalEventOutcome::Consumed => {
+                        self.dirty = true;
+                    }
+                    ModalEventOutcome::Cancelled => {
+                        self.template_modal = None;
+                        self.dirty = true;
+                    }
+                    ModalEventOutcome::Confirmed(values) => {
+                        let raw = modal.raw_template.clone();
+                        let paste_after = modal.paste_after;
+                        self.template_modal = None;
+                        return self.finish_snippet_with_values(&raw, Some(&values), paste_after);
+                    }
+                }
+            }
+            return HostDirective::default();
+        }
+
+        // 2. Active popup menu intercepts pointer events
+        if let Some(ref menu) = self.popup_menu {
+            match menu.hit_test(dip_x, dip_y) {
+                MenuClick::Triggered(act) => {
+                    self.popup_menu = None;
+                    self.dirty = true;
+                    return self.execute_menu_action(act, (dip_x, dip_y));
+                }
+                MenuClick::InsideMenu => {
+                    return HostDirective::default();
+                }
+                MenuClick::Outside => {
+                    self.popup_menu = None;
+                    self.dirty = true;
+                    if button == 1 {
+                        return HostDirective::default();
+                    }
+                }
+            }
+        }
+
+        // 3. Right-click opens themed context menu for cards or snippets
+        if button == 3 {
+            if let Some((_, zone)) = self.state.hit_test(dip_x, dip_y) {
+                match zone.action.clone() {
+                    UiAction::SelectCard(idx) => {
+                        if let Some(item) = self.state.cards.get(idx).cloned() {
+                            self.open_card_context_menu(&item, (dip_x, dip_y));
+                            return HostDirective::default();
+                        }
+                    }
+                    UiAction::CardCopy(id)
+                    | UiAction::CardContextMenu(id)
+                    | UiAction::PinnedFavContextMenu(id) => {
+                        if let Ok(Some(item)) = self.state.db.get_item_by_id(id) {
+                            self.open_card_context_menu(&item, (dip_x, dip_y));
+                            return HostDirective::default();
+                        }
+                    }
+                    UiAction::SnippetActivate(id)
+                    | UiAction::SnippetPaste(id)
+                    | UiAction::SnippetCopy(id)
+                    | UiAction::SnippetContextMenu(id) => {
+                        if let Ok(Some(sn)) = self.state.db.get_snippet_by_id(id) {
+                            self.popup_menu = Some(build_snippet_context_menu(
+                                &sn,
+                                (dip_x, dip_y),
+                                self.state.lang(),
+                            ));
+                            self.dirty = true;
+                            return HostDirective::default();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            return HostDirective::default();
+        }
+
         if button != 1 {
             return HostDirective::default();
         }
@@ -1143,6 +1338,7 @@ impl LinuxAppDriver {
     }
 
     pub fn on_mouse_wheel(&mut self, delta_lines: f32) {
+        self.hide_hover_preview();
         let step = delta_lines * 42.0;
         if self.state.overlay == ActiveOverlay::UpdateAvailable {
             self.state.update_modal_scroll_y = (self.state.update_modal_scroll_y - step)
@@ -1182,6 +1378,47 @@ impl LinuxAppDriver {
         win: bool,
         typed_char: Option<char>,
     ) -> HostDirective {
+        // 0. Active TemplateInputModal / LinuxPopupMenu keyboard routing
+        if let Some(ref mut modal) = self.template_modal {
+            let clip_txt = self.clipboard.as_ref().and_then(|c| c.get_text());
+            match modal.on_key_down(vk, ctrl, shift, typed_char, clip_txt) {
+                ModalEventOutcome::Consumed => {
+                    self.dirty = true;
+                    return HostDirective::default();
+                }
+                ModalEventOutcome::Cancelled => {
+                    self.template_modal = None;
+                    self.dirty = true;
+                    return HostDirective::default();
+                }
+                ModalEventOutcome::Confirmed(values) => {
+                    let raw = modal.raw_template.clone();
+                    let paste_after = modal.paste_after;
+                    self.template_modal = None;
+                    return self.finish_snippet_with_values(&raw, Some(&values), paste_after);
+                }
+            }
+        }
+        if let Some(ref mut menu) = self.popup_menu {
+            match menu.on_key_down(vk) {
+                MenuKeyOutcome::Consumed => {
+                    self.dirty = true;
+                    return HostDirective::default();
+                }
+                MenuKeyOutcome::Dismissed => {
+                    self.popup_menu = None;
+                    self.dirty = true;
+                    return HostDirective::default();
+                }
+                MenuKeyOutcome::Confirmed(act) => {
+                    let anchor = menu.anchor_dip;
+                    self.popup_menu = None;
+                    self.dirty = true;
+                    return self.execute_menu_action(act, anchor);
+                }
+            }
+        }
+
         // 1. Live global hotkey recording mode
         if let Some(target_action) = self.state.recording_hotkey {
             if vk == 0x1B {
@@ -1963,6 +2200,189 @@ impl LinuxAppDriver {
         }
     }
 
+    fn open_card_context_menu(&mut self, item: &ClipboardItem, anchor: (f32, f32)) {
+        let in_q = self.state.paste_queue.contains_card_id(item.id);
+        let auto_m = self.state.settings_mgr.settings.auto_mask_sensitive_data;
+        let rev = self.state.revealed_masks.contains(&item.id);
+        self.popup_menu = Some(build_card_context_menu(
+            item,
+            anchor,
+            in_q,
+            auto_m,
+            rev,
+            self.state.lang(),
+        ));
+        self.dirty = true;
+    }
+
+    fn finish_snippet_with_values(
+        &mut self,
+        raw: &str,
+        values: Option<&std::collections::HashMap<String, String>>,
+        paste_after: bool,
+    ) -> HostDirective {
+        let clip_txt = self
+            .clipboard
+            .as_ref()
+            .and_then(|c| c.get_text())
+            .unwrap_or_default();
+        let expanded = expand_macros(raw, Some(&clip_txt), values, self.state.lang());
+        if self.copy_text_with_feedback(&expanded) && paste_after {
+            let _ = self.trigger_paste_with_hint(false);
+            if !self.state.is_pinned {
+                return HostDirective {
+                    hide: true,
+                    ..HostDirective::default()
+                };
+            }
+        }
+        HostDirective::default()
+    }
+
+    fn execute_menu_action(&mut self, act: LinuxMenuAction, anchor: (f32, f32)) -> HostDirective {
+        match act {
+            LinuxMenuAction::CardCopy(id) => self.dispatch_action(UiAction::CardCopy(id)),
+            LinuxMenuAction::CardPastePlain(id) => self.paste_card(id, true),
+            LinuxMenuAction::CardEdit(id) => self.dispatch_action(UiAction::CardEdit(id)),
+            LinuxMenuAction::CardRename(id) => self.dispatch_action(UiAction::CardRename(id)),
+            LinuxMenuAction::CardOpenUrl(id) => self.dispatch_action(UiAction::CardOpenUrl(id)),
+            LinuxMenuAction::CardOpenFile(id) => self.dispatch_action(UiAction::CardOpenFile(id)),
+            LinuxMenuAction::CardRevealFile(id) => {
+                self.dispatch_action(UiAction::CardRevealFile(id))
+            }
+            LinuxMenuAction::CardCopyFilePath(id) => {
+                self.dispatch_action(UiAction::CardCopyFilePath(id))
+            }
+            LinuxMenuAction::CardFormatJson(id) => {
+                if let Ok(Some(it)) = self.state.db.get_item_by_id(id) {
+                    if let Some(pretty) = copybox_core::card_meta::try_format_json(&it.content) {
+                        let _ = self.copy_text_with_feedback(&pretty);
+                    } else {
+                        let lang = self.state.lang().to_string();
+                        self.state.set_toast(tr(&lang, "ToastJsonInvalid"));
+                    }
+                }
+                HostDirective::default()
+            }
+            LinuxMenuAction::CardTransform(id, kind) => {
+                if let Ok(Some(it)) = self.state.db.get_item_by_id(id) {
+                    if let Some(out) = apply_text_transform(&it.content, kind) {
+                        let _ = self.copy_text_with_feedback(&out);
+                    }
+                }
+                HostDirective::default()
+            }
+            LinuxMenuAction::CardPinScreen(id) => self.dispatch_action(UiAction::CardPinScreen(id)),
+            LinuxMenuAction::CardExtractOcr(id) => {
+                self.dispatch_action(UiAction::CardExtractOcr(id))
+            }
+            LinuxMenuAction::CardToggleMask(id) => {
+                self.dispatch_action(UiAction::CardToggleMask(id))
+            }
+            LinuxMenuAction::CardToggleQueue(id) => {
+                if let Ok(Some(it)) = self.state.db.get_item_by_id(id) {
+                    let added = self.state.paste_queue.toggle_card_by_id(it.clone());
+                    let qlen = self.state.paste_queue.len();
+                    let prev = copybox_core::queue::format_queue_preview(&it, true, 48);
+                    if qlen == 0 {
+                        self.pending_subwindows.push(SubWindowCommand::HideHud);
+                    } else {
+                        self.emit_hud(
+                            if added {
+                                HudTone::Collect
+                            } else {
+                                HudTone::Neutral
+                            },
+                            format!("粘贴队列 · {qlen}"),
+                            prev,
+                        );
+                    }
+                    play_pop_cue(&self.state.settings_mgr.settings);
+                    self.dirty = true;
+                }
+                HostDirective::default()
+            }
+            LinuxMenuAction::CardTogglePin(id) => self.dispatch_action(UiAction::CardTogglePin(id)),
+            LinuxMenuAction::CardSaveToSnippets(id) => {
+                self.dispatch_action(UiAction::SaveCardToSnippets(id))
+            }
+            LinuxMenuAction::CardShowQrCode(id) => {
+                self.dispatch_action(UiAction::ShowCardQrCode(id))
+            }
+            LinuxMenuAction::CardOpenAssignTag(id) => {
+                if let Ok(Some(it)) = self.state.db.get_item_by_id(id) {
+                    self.popup_menu = Some(build_assign_tag_menu(
+                        id,
+                        &it.custom_tag,
+                        &self.state.custom_tags,
+                        anchor,
+                        self.state.lang(),
+                    ));
+                    self.dirty = true;
+                }
+                HostDirective::default()
+            }
+            LinuxMenuAction::CardAssignTag(id, tag) => {
+                let _ = self.state.db.set_item_custom_tag(id, &tag);
+                self.state.reload_all();
+                play_pop_cue(&self.state.settings_mgr.settings);
+                HostDirective::default()
+            }
+            LinuxMenuAction::CardClearTag(id) => {
+                let _ = self.state.db.set_item_custom_tag(id, "");
+                self.state.reload_all();
+                HostDirective::default()
+            }
+            LinuxMenuAction::OpenNewTag => self.dispatch_action(UiAction::OpenAddTagOverlay),
+            LinuxMenuAction::CardDelete(id) => self.dispatch_action(UiAction::CardDelete(id)),
+
+            LinuxMenuAction::SnippetPaste(id) => self.dispatch_action(UiAction::SnippetPaste(id)),
+            LinuxMenuAction::SnippetCopy(id) => self.dispatch_action(UiAction::SnippetCopy(id)),
+            LinuxMenuAction::SnippetEdit(id) => {
+                self.dispatch_action(UiAction::OpenEditSnippetOverlay(id))
+            }
+            LinuxMenuAction::SnippetPinScreen(id) => {
+                self.dispatch_action(UiAction::SnippetPinScreen(id))
+            }
+            LinuxMenuAction::SnippetTogglePin(id) => {
+                self.dispatch_action(UiAction::SnippetTogglePin(id))
+            }
+            LinuxMenuAction::SnippetMove(id, delta) => {
+                self.dispatch_action(UiAction::SnippetMoveOrder(id, delta))
+            }
+            LinuxMenuAction::SnippetEnqueue(id) => {
+                self.dispatch_action(UiAction::SnippetEnqueue(id))
+            }
+            LinuxMenuAction::SnippetShowQrCode(id) => {
+                self.dispatch_action(UiAction::ShowSnippetQrCode(id))
+            }
+            LinuxMenuAction::SnippetDelete(id) => self.dispatch_action(UiAction::SnippetDelete(id)),
+
+            LinuxMenuAction::SelectCategory(cat) => {
+                self.dispatch_action(UiAction::SelectCategory(cat))
+            }
+            LinuxMenuAction::ToggleDensity => self.dispatch_action(UiAction::ToggleCompactListMode),
+            LinuxMenuAction::ToggleMultiSelect => {
+                self.dispatch_action(UiAction::ToggleMultiSelectMode)
+            }
+            LinuxMenuAction::ToggleExternalBatch => {
+                self.dispatch_action(UiAction::ToggleExternalBatch)
+            }
+            LinuxMenuAction::ToggleScratchpad => self.dispatch_action(UiAction::ToggleScratchpad),
+            LinuxMenuAction::TogglePause => self.dispatch_action(UiAction::TogglePauseMonitoring),
+            LinuxMenuAction::ToggleManualDnd => self.dispatch_action(UiAction::ToggleManualDnd),
+            LinuxMenuAction::OpenLanSync => self.dispatch_action(UiAction::ToggleLanOverlay),
+            LinuxMenuAction::OpenManageCategories => {
+                self.dispatch_action(UiAction::OpenManageCategoriesOverlay)
+            }
+            LinuxMenuAction::OpenManageToolbar => {
+                self.dispatch_action(UiAction::OpenManageToolbarButtonsOverlay)
+            }
+            LinuxMenuAction::ExitMinimalMode => self.dispatch_action(UiAction::ToggleMinimalUiMode),
+            LinuxMenuAction::OpenSettings => self.dispatch_action(UiAction::OpenSettings),
+        }
+    }
+
     pub fn dispatch_action(&mut self, action: UiAction) -> HostDirective {
         let pure = try_dispatch_pure_action(&mut self.state, &action);
         if pure.handled {
@@ -1971,6 +2391,22 @@ impl LinuxAppDriver {
             }
             if pure.play_pop_cue {
                 play_pop_cue(&self.state.settings_mgr.settings);
+            }
+            match action {
+                UiAction::ClearQueue => {
+                    self.pending_subwindows.push(SubWindowCommand::HideHud);
+                }
+                UiAction::MultiAddToQueue => {
+                    let qlen = self.state.paste_queue.len();
+                    if qlen > 0 {
+                        self.emit_hud(
+                            HudTone::Collect,
+                            format!("已加入粘贴队列 · 共 {qlen} 条"),
+                            "按队列快捷键依次粘贴".to_string(),
+                        );
+                    }
+                }
+                _ => {}
             }
             self.dirty = true;
             return HostDirective::default();
@@ -2275,15 +2711,16 @@ impl LinuxAppDriver {
                     .cloned()
                     .or_else(|| self.state.db.get_snippet_by_id(id).ok().flatten())
                 {
-                    let expanded = self.expand_snippet_text(&sn.content);
-                    if self.copy_text_with_feedback(&expanded) {
-                        let _ = self.trigger_paste_with_hint(false);
-                        if !self.state.is_pinned {
-                            return HostDirective {
-                                hide: true,
-                                ..HostDirective::default()
-                            };
-                        }
+                    if has_input_prompts(&sn.content) {
+                        let prompts = extract_input_prompts(&sn.content);
+                        self.template_modal = Some(TemplateInputModal::new(
+                            sn.id,
+                            true,
+                            sn.content,
+                            prompts,
+                        ));
+                    } else {
+                        return self.finish_snippet_with_values(&sn.content, None, true);
                     }
                 }
             }
@@ -2296,9 +2733,100 @@ impl LinuxAppDriver {
                     .cloned()
                     .or_else(|| self.state.db.get_snippet_by_id(id).ok().flatten())
                 {
-                    let expanded = self.expand_snippet_text(&sn.content);
-                    let _ = self.copy_text_with_feedback(&expanded);
+                    if has_input_prompts(&sn.content) {
+                        let prompts = extract_input_prompts(&sn.content);
+                        self.template_modal = Some(TemplateInputModal::new(
+                            sn.id,
+                            false,
+                            sn.content,
+                            prompts,
+                        ));
+                    } else {
+                        return self.finish_snippet_with_values(&sn.content, None, false);
+                    }
                 }
+            }
+            UiAction::CardPinScreen(id) => {
+                if let Ok(Some(it)) = self.state.db.get_item_by_id(id) {
+                    let rev = self.state.revealed_masks.contains(&id);
+                    if let Some(spec) = PinCardSpec::from_item(
+                        &it,
+                        &self.state.settings_mgr.storage_dir(),
+                        &self.state.settings_mgr.settings,
+                        rev,
+                    ) {
+                        self.pending_subwindows.push(SubWindowCommand::PinCard(spec));
+                        play_pop_cue(&self.state.settings_mgr.settings);
+                    }
+                }
+            }
+            UiAction::SnippetPinScreen(id) => {
+                if let Ok(Some(sn)) = self.state.db.get_snippet_by_id(id) {
+                    if let Some(spec) =
+                        PinCardSpec::from_snippet(&sn, &self.state.settings_mgr.settings)
+                    {
+                        self.pending_subwindows.push(SubWindowCommand::PinCard(spec));
+                        play_pop_cue(&self.state.settings_mgr.settings);
+                    }
+                }
+            }
+            UiAction::CardContextMenu(id) | UiAction::PinnedFavContextMenu(id) => {
+                if let Ok(Some(it)) = self.state.db.get_item_by_id(id) {
+                    let anchor = self.hover_dip.unwrap_or((100.0, 120.0));
+                    self.open_card_context_menu(&it, anchor);
+                }
+            }
+            UiAction::CardAssignTagMenu(id) => {
+                if let Ok(Some(it)) = self.state.db.get_item_by_id(id) {
+                    let anchor = self.hover_dip.unwrap_or((100.0, 120.0));
+                    self.popup_menu = Some(build_assign_tag_menu(
+                        id,
+                        &it.custom_tag,
+                        &self.state.custom_tags,
+                        anchor,
+                        self.state.lang(),
+                    ));
+                }
+            }
+            UiAction::SnippetContextMenu(id) => {
+                if let Ok(Some(sn)) = self.state.db.get_snippet_by_id(id) {
+                    let anchor = self.hover_dip.unwrap_or((100.0, 120.0));
+                    self.popup_menu = Some(build_snippet_context_menu(
+                        &sn,
+                        anchor,
+                        self.state.lang(),
+                    ));
+                }
+            }
+            UiAction::OpenMinimalTagFilterMenu => {
+                let anchor = self.hover_dip.unwrap_or((44.0, 120.0));
+                self.popup_menu = Some(build_minimal_tag_menu(&self.state, anchor));
+            }
+            UiAction::OpenMinimalQuickToolsMenu => {
+                let anchor = self.hover_dip.unwrap_or((44.0, 320.0));
+                self.popup_menu = Some(build_minimal_tools_menu(&self.state, anchor));
+            }
+            UiAction::ToggleQueueHud => {
+                self.state.settings_mgr.settings.enable_queue_hud =
+                    !self.state.settings_mgr.settings.enable_queue_hud;
+                self.save_settings();
+                if !self.state.settings_mgr.settings.enable_queue_hud {
+                    self.pending_subwindows.push(SubWindowCommand::HideHud);
+                }
+            }
+            UiAction::ToggleQueueHudPersistent => {
+                self.state.settings_mgr.settings.queue_hud_persistent =
+                    !self.state.settings_mgr.settings.queue_hud_persistent;
+                self.save_settings();
+            }
+            UiAction::SetDoubleClickAction(a) => {
+                self.state.settings_mgr.settings.double_click_action = a.to_string();
+                self.save_settings();
+            }
+            UiAction::ToggleFollowAppDir => {
+                self.state.settings_mgr.settings.follow_app_directory =
+                    !self.state.settings_mgr.settings.follow_app_directory;
+                self.save_settings();
             }
             UiAction::SnippetTogglePin(id) => {
                 let _ = self.state.db.toggle_snippet_pin(id);
@@ -2912,10 +3440,19 @@ impl LinuxAppDriver {
             }
             UiAction::PasteNextQueue => {
                 if let Some(next) = self.state.paste_queue.take_next() {
+                    let rem = self.state.paste_queue.len();
+                    let prev = copybox_core::queue::format_queue_preview(&next.item, true, 48);
+                    self.emit_hud(
+                        if rem == 0 { HudTone::Done } else { HudTone::Paste },
+                        format!("顺序粘贴 · 剩余 {rem}"),
+                        prev,
+                    );
                     return self.paste_card(
                         next.item.id,
                         self.state.settings_mgr.settings.queue_plain_text_only,
                     );
+                } else {
+                    self.emit_hud(HudTone::Warn, "粘贴队列已空", "请先加入条目再粘贴");
                 }
             }
             UiAction::QueueJumpPasteSlot(idx) => {
