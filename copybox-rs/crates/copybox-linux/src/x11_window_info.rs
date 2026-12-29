@@ -7,6 +7,8 @@ use x11rb::protocol::xproto::{
 };
 use x11rb::rust_connection::RustConnection;
 
+use crate::util::{parse_xft_dpi_scale, resolve_linux_dpi_scale};
+
 #[derive(Debug, Clone, Default)]
 pub struct ForegroundWindowInfo {
     pub handle: NativeWindowHandle,
@@ -157,9 +159,35 @@ fn intersect_rects(a: ScreenRect, b: ScreenRect) -> Option<ScreenRect> {
     }
 }
 
+/// Detects X11 HiDPI scale factor from `GDK_SCALE`, `QT_SCALE_FACTOR`, or root `RESOURCE_MANAGER` `Xft.dpi`.
+pub fn detect_x11_dpi_scale(conn: &RustConnection, root: Window) -> f32 {
+    let gdk = std::env::var("GDK_SCALE").ok();
+    let qt = std::env::var("QT_SCALE_FACTOR").ok();
+    let xft = conn
+        .get_property(
+            false,
+            root,
+            AtomEnum::RESOURCE_MANAGER,
+            AtomEnum::STRING,
+            0,
+            16 * 1024,
+        )
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .and_then(|r| {
+            if r.value.is_empty() {
+                None
+            } else {
+                parse_xft_dpi_scale(&String::from_utf8_lossy(&r.value))
+            }
+        });
+    resolve_linux_dpi_scale(gdk.as_deref(), qt.as_deref(), xft)
+}
+
 pub fn query_monitors(conn: &RustConnection, screen_num: usize) -> Vec<MonitorBounds> {
     let screen = &conn.setup().roots[screen_num];
     let root = screen.root;
+    let dpi_scale = detect_x11_dpi_scale(conn, root);
     let fallback_rect = ScreenRect {
         left: 0,
         top: 0,
@@ -194,7 +222,7 @@ pub fn query_monitors(conn: &RustConnection, screen_num: usize) -> Vec<MonitorBo
                                 monitors.push(MonitorBounds {
                                     monitor_rect: mr,
                                     work_rect: wr,
-                                    dpi_scale: 1.0,
+                                    dpi_scale,
                                 });
                             }
                         }
@@ -208,7 +236,7 @@ pub fn query_monitors(conn: &RustConnection, screen_num: usize) -> Vec<MonitorBo
         monitors.push(MonitorBounds {
             monitor_rect: fallback_rect,
             work_rect: workarea.unwrap_or(fallback_rect),
-            dpi_scale: 1.0,
+            dpi_scale,
         });
     }
     monitors

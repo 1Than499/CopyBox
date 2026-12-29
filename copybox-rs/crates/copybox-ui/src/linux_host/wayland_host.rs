@@ -1,29 +1,30 @@
 use std::collections::HashMap;
 use std::ffi::CString;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::fd::{AsFd, FromRawFd, OwnedFd};
 use std::ptr;
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use copybox_core::database::DatabaseService;
 use copybox_core::settings::SettingsManager;
 use copybox_linux::single_instance::IpcCommand;
-use copybox_linux::util::{format_uri_list, ExternalDragPayload};
+use copybox_linux::util::{format_uri_list, parse_uri_list, ExternalDragPayload, ResizeEdge};
 use wayland_client::protocol::{
     wl_buffer, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer,
-    wl_data_source, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool,
+    wl_data_source, wl_keyboard, wl_output, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool,
     wl_surface,
 };
-use wayland_client::{delegate_noop, Connection, Dispatch, QueueHandle, WEnum};
+use wayland_client::{delegate_noop, event_created_child, Connection, Dispatch, Proxy, QueueHandle, WEnum};
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 use wayland_protocols::wp::text_input::zv3::client::{
     zwp_text_input_manager_v3, zwp_text_input_v3,
 };
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 
-use crate::gfx::SkiaSurface;
+use crate::gfx::{SkiaSurface, ThumbCache};
 use crate::linux_host::driver::{HostDirective, LinuxAppDriver, LinuxClipboardMode};
+use crate::linux_host::subwindows::{self, QueueHudSpec, SubWindowCommand};
 
 fn create_shm_fd(size: usize) -> Result<OwnedFd, String> {
     let name = CString::new("copybox-wl-shm").map_err(|e| e.to_string())?;
@@ -230,6 +231,50 @@ fn configure_layer_geometry(
     }
 }
 
+struct WaylandHudOverlay {
+    surface: wl_surface::WlSurface,
+    layer_surface: zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
+    shm_buf: Option<ShmBuffer>,
+    spec: QueueHudSpec,
+    expires_at: Option<Instant>,
+    configured: bool,
+    drawn: bool,
+}
+
+impl WaylandHudOverlay {
+    fn destroy(self) {
+        self.layer_surface.destroy();
+        self.surface.destroy();
+    }
+}
+
+fn map_resize_edge_to_xdg(edge: ResizeEdge) -> xdg_toplevel::ResizeEdge {
+    match edge {
+        ResizeEdge::Top => xdg_toplevel::ResizeEdge::Top,
+        ResizeEdge::Bottom => xdg_toplevel::ResizeEdge::Bottom,
+        ResizeEdge::Left => xdg_toplevel::ResizeEdge::Left,
+        ResizeEdge::Right => xdg_toplevel::ResizeEdge::Right,
+        ResizeEdge::TopLeft => xdg_toplevel::ResizeEdge::TopLeft,
+        ResizeEdge::TopRight => xdg_toplevel::ResizeEdge::TopRight,
+        ResizeEdge::BottomLeft => xdg_toplevel::ResizeEdge::BottomLeft,
+        ResizeEdge::BottomRight => xdg_toplevel::ResizeEdge::BottomRight,
+    }
+}
+
+fn pick_preferred_drop_mime(mimes: &[String]) -> Option<&str> {
+    for cand in [
+        "text/uri-list",
+        "image/png",
+        "text/plain;charset=utf-8",
+        "UTF8_STRING",
+    ] {
+        if let Some(m) = mimes.iter().find(|s| s.as_str() == cand) {
+            return Some(m.as_str());
+        }
+    }
+    None
+}
+
 struct WaylandState {
     compositor: Option<wl_compositor::WlCompositor>,
     shm: Option<wl_shm::WlShm>,
@@ -242,6 +287,12 @@ struct WaylandState {
     last_pointer_press_serial: u32,
     active_drag_sources: HashMap<u64, ExternalDragPayload>,
     next_drag_id: u64,
+    offer_mimes: HashMap<wayland_client::backend::ObjectId, Vec<String>>,
+    active_drop_offer: Option<(wl_data_offer::WlDataOffer, String)>,
+    drop_tx: mpsc::Sender<ExternalDragPayload>,
+    drop_rx: mpsc::Receiver<ExternalDragPayload>,
+    hud_overlay: Option<WaylandHudOverlay>,
+    buffer_scale: i32,
     ime_pending_commit: Option<String>,
     ime_enabled: bool,
     seat: Option<wl_seat::WlSeat>,
@@ -263,22 +314,165 @@ delegate_noop!(WaylandState: ignore wl_compositor::WlCompositor);
 delegate_noop!(WaylandState: ignore wl_shm::WlShm);
 delegate_noop!(WaylandState: ignore wl_shm_pool::WlShmPool);
 delegate_noop!(WaylandState: ignore wl_buffer::WlBuffer);
-delegate_noop!(WaylandState: ignore wl_surface::WlSurface);
 delegate_noop!(WaylandState: ignore zwlr_layer_shell_v1::ZwlrLayerShellV1);
 delegate_noop!(WaylandState: ignore zwp_text_input_manager_v3::ZwpTextInputManagerV3);
 delegate_noop!(WaylandState: ignore wl_data_device_manager::WlDataDeviceManager);
-delegate_noop!(WaylandState: ignore wl_data_offer::WlDataOffer);
 
-impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandState {
+impl Dispatch<wl_surface::WlSurface, ()> for WaylandState {
     fn event(
-        _: &mut Self,
-        _: &wl_data_device::WlDataDevice,
-        _: wl_data_device::Event,
+        state: &mut Self,
+        _: &wl_surface::WlSurface,
+        event: wl_surface::Event,
         _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        // Outbound drag-only; inbound drops are ignored.
+        if let wl_surface::Event::PreferredBufferScale { factor } = event {
+            let s = factor.clamp(1, 3);
+            if s != state.buffer_scale {
+                state.buffer_scale = s;
+                state.driver.monitor_dpi_scale = s as f32;
+                state.driver.dirty = true;
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_output::WlOutput, ()> for WaylandState {
+    fn event(
+        state: &mut Self,
+        _: &wl_output::WlOutput,
+        event: wl_output::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_output::Event::Scale { factor } = event {
+            let s = factor.clamp(1, 3);
+            if s > state.buffer_scale {
+                state.buffer_scale = s;
+                state.driver.monitor_dpi_scale = s as f32;
+                state.driver.dirty = true;
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_data_offer::WlDataOffer, ()> for WaylandState {
+    fn event(
+        state: &mut Self,
+        offer: &wl_data_offer::WlDataOffer,
+        event: wl_data_offer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_data_offer::Event::Offer { mime_type } = event {
+            state
+                .offer_mimes
+                .entry(offer.id())
+                .or_default()
+                .push(mime_type);
+        }
+    }
+}
+
+impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandState {
+    event_created_child!(WaylandState, wl_data_device::WlDataDevice, [
+        wl_data_device::EVT_DATA_OFFER_OPCODE => (wl_data_offer::WlDataOffer, ()),
+    ]);
+
+    fn event(
+        state: &mut Self,
+        _: &wl_data_device::WlDataDevice,
+        event: wl_data_device::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_data_device::Event::Enter {
+                serial,
+                id: Some(offer),
+                ..
+            } => {
+                let best = state
+                    .offer_mimes
+                    .get(&offer.id())
+                    .and_then(|m| pick_preferred_drop_mime(m))
+                    .map(|s| s.to_string());
+                if let Some(ref mime) = best {
+                    offer.accept(serial, Some(mime.clone()));
+                    offer.set_actions(
+                        wl_data_device_manager::DndAction::Copy,
+                        wl_data_device_manager::DndAction::Copy,
+                    );
+                    state.active_drop_offer = Some((offer, mime.clone()));
+                } else {
+                    offer.accept(serial, None);
+                    state.active_drop_offer = None;
+                }
+            }
+            wl_data_device::Event::Leave => {
+                if let Some((offer, _)) = state.active_drop_offer.take() {
+                    state.offer_mimes.remove(&offer.id());
+                    offer.destroy();
+                }
+            }
+            wl_data_device::Event::Drop => {
+                if let Some((offer, mime)) = state.active_drop_offer.take() {
+                    state.offer_mimes.remove(&offer.id());
+                    let mut fds = [0i32; 2];
+                    if unsafe { libc::pipe(fds.as_mut_ptr()) } == 0 {
+                        let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+                        let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+                        offer.receive(mime.clone(), write_fd.as_fd());
+                        drop(write_fd);
+                        offer.finish();
+                        offer.destroy();
+                        let tx = state.drop_tx.clone();
+                        let _ = std::thread::Builder::new()
+                            .name("copybox-wl-drop-recv".to_string())
+                            .spawn(move || {
+                                let mut file = std::fs::File::from(read_fd);
+                                let mut buf = Vec::new();
+                                let _ = std::io::Read::by_ref(&mut file)
+                                    .take(8 * 1024 * 1024)
+                                    .read_to_end(&mut buf);
+                                if buf.is_empty() {
+                                    return;
+                                }
+                                let payload = if mime == "text/uri-list" {
+                                    let paths = parse_uri_list(&String::from_utf8_lossy(&buf));
+                                    (!paths.is_empty()).then_some(ExternalDragPayload {
+                                        uri_paths: paths,
+                                        ..Default::default()
+                                    })
+                                } else if mime == "image/png" {
+                                    Some(ExternalDragPayload {
+                                        image_png: Some(buf),
+                                        ..Default::default()
+                                    })
+                                } else {
+                                    let txt = String::from_utf8_lossy(&buf)
+                                        .trim_end_matches('\0')
+                                        .to_string();
+                                    (!txt.is_empty()).then_some(ExternalDragPayload {
+                                        text: Some(txt),
+                                        ..Default::default()
+                                    })
+                                };
+                                if let Some(p) = payload {
+                                    let _ = tx.send(p);
+                                }
+                            });
+                    } else {
+                        offer.destroy();
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -342,7 +536,10 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WaylandState {
             match interface.as_str() {
                 "wl_compositor" => {
                     state.compositor =
-                        Some(registry.bind::<wl_compositor::WlCompositor, _, _>(name, version.min(5), qh, ()));
+                        Some(registry.bind::<wl_compositor::WlCompositor, _, _>(name, version.min(6), qh, ()));
+                }
+                "wl_output" => {
+                    let _ = registry.bind::<wl_output::WlOutput, _, _>(name, version.min(4), qh, ());
                 }
                 "wl_shm" => {
                     state.shm = Some(registry.bind::<wl_shm::WlShm, _, _>(name, version.min(1), qh, ()));
@@ -436,6 +633,8 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for WaylandState {
                 if width > 0 && height > 0 {
                     state.width = width as u32;
                     state.height = height as u32;
+                    let s = state.buffer_scale.max(1) as u32;
+                    state.driver.on_window_resized_px(state.width * s, state.height * s);
                     state.driver.dirty = true;
                 }
             }
@@ -447,12 +646,12 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for WaylandState {
     }
 }
 
-impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ()> for WaylandState {
+impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, bool> for WaylandState {
     fn event(
         state: &mut Self,
         layer_surface: &zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
         event: zwlr_layer_surface_v1::Event,
-        _: &(),
+        is_hud: &bool,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
@@ -463,6 +662,13 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ()> for WaylandState {
                 height,
             } => {
                 layer_surface.ack_configure(serial);
+                if *is_hud {
+                    if let Some(ref mut hud) = state.hud_overlay {
+                        hud.configured = true;
+                        hud.drawn = false;
+                    }
+                    return;
+                }
                 if width > 0 {
                     state.width = width;
                 }
@@ -473,7 +679,13 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ()> for WaylandState {
                 state.driver.dirty = true;
             }
             zwlr_layer_surface_v1::Event::Closed => {
-                state.closed = true;
+                if *is_hud {
+                    if let Some(hud) = state.hud_overlay.take() {
+                        hud.destroy();
+                    }
+                } else {
+                    state.closed = true;
+                }
             }
             _ => {}
         }
@@ -588,6 +800,10 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandState {
                     }
                 }
             }
+            wl_pointer::Event::Leave { .. } => {
+                let d = state.driver.on_pointer_leave();
+                state.pending_dir.merge(d);
+            }
             wl_pointer::Event::Axis {
                 axis: WEnum::Value(wl_pointer::Axis::VerticalScroll),
                 value,
@@ -669,6 +885,7 @@ pub fn run_wayland_host(
     let init_h = driver.state.settings_mgr.settings.centered_height_dip.clamp(400, 900) as u32;
     driver.on_shown();
 
+    let (drop_tx, drop_rx) = mpsc::channel();
     let mut wl_state = WaylandState {
         compositor: None,
         shm: None,
@@ -681,6 +898,12 @@ pub fn run_wayland_host(
         last_pointer_press_serial: 0,
         active_drag_sources: HashMap::new(),
         next_drag_id: 1,
+        offer_mimes: HashMap::new(),
+        active_drop_offer: None,
+        drop_tx,
+        drop_rx,
+        hud_overlay: None,
+        buffer_scale: 1,
         ime_pending_commit: None,
         ime_enabled: false,
         seat: None,
@@ -725,7 +948,7 @@ pub fn run_wayland_host(
             zwlr_layer_shell_v1::Layer::Overlay,
             "copybox".to_string(),
             &qh,
-            (),
+            false,
         );
         let (lw, lh) = configure_layer_geometry(&ls, &wl_state.driver);
         wl_state.width = lw;
@@ -787,6 +1010,25 @@ pub fn run_wayland_host(
         if wl_state.pending_dir.quit || wl_state.driver.should_quit {
             break;
         }
+        while let Ok(dropped) = wl_state.drop_rx.try_recv() {
+            wl_state.driver.ingest_external_drop(dropped);
+        }
+        if wl_state.pending_dir.start_move_drag {
+            if let (WaylandShell::Xdg(_, ref tl), Some(ref seat)) = (&shell, &wl_state.seat) {
+                tl._move(seat, wl_state.last_pointer_press_serial);
+                let _ = conn.flush();
+            }
+        }
+        if let Some(edge) = wl_state.pending_dir.start_resize_drag {
+            if let (WaylandShell::Xdg(_, ref tl), Some(ref seat)) = (&shell, &wl_state.seat) {
+                tl.resize(
+                    seat,
+                    wl_state.last_pointer_press_serial,
+                    map_resize_edge_to_xdg(edge),
+                );
+                let _ = conn.flush();
+            }
+        }
         if wl_state.pending_dir.reconfigure_geometry {
             if let WaylandShell::Layer(ref ls) = shell {
                 let (lw, lh) = configure_layer_geometry(ls, &wl_state.driver);
@@ -832,15 +1074,62 @@ pub fn run_wayland_host(
         let sub_cmds = wl_state.driver.take_subwindow_commands();
         for cmd in sub_cmds {
             match cmd {
-                crate::linux_host::subwindows::SubWindowCommand::ShowHud {
+                SubWindowCommand::ShowHud {
+                    tone,
                     title,
                     subtitle,
-                    ..
+                    theme_mode: _,
+                    persistent,
                 } => {
-                    wl_state.driver.state.set_toast(format!("{title} · {subtitle}"));
-                    wl_state.driver.dirty = true;
+                    if let Some(ref ls_mgr) = wl_state.layer_shell {
+                        if let Some(old) = wl_state.hud_overlay.take() {
+                            old.destroy();
+                        }
+                        let hs = compositor.create_surface(&qh, ());
+                        let hls = ls_mgr.get_layer_surface(
+                            &hs,
+                            None,
+                            zwlr_layer_shell_v1::Layer::Overlay,
+                            "copybox-hud".to_string(),
+                            &qh,
+                            true,
+                        );
+                        hls.set_anchor(zwlr_layer_surface_v1::Anchor::Bottom);
+                        hls.set_size(370, 60);
+                        hls.set_margin(0, 0, 28, 0);
+                        hls.set_exclusive_zone(-1);
+                        hls.set_keyboard_interactivity(
+                            zwlr_layer_surface_v1::KeyboardInteractivity::None,
+                        );
+                        hs.commit();
+                        let expires_at = (!persistent)
+                            .then(|| Instant::now() + Duration::from_millis(2600));
+                        wl_state.hud_overlay = Some(WaylandHudOverlay {
+                            surface: hs,
+                            layer_surface: hls,
+                            shm_buf: None,
+                            spec: QueueHudSpec {
+                                tone,
+                                title,
+                                subtitle,
+                            },
+                            expires_at,
+                            configured: false,
+                            drawn: false,
+                        });
+                        let _ = conn.flush();
+                    } else {
+                        wl_state.driver.state.set_toast(format!("{title} · {subtitle}"));
+                        wl_state.driver.dirty = true;
+                    }
                 }
-                crate::linux_host::subwindows::SubWindowCommand::PinCard(_) => {
+                SubWindowCommand::HideHud => {
+                    if let Some(hud) = wl_state.hud_overlay.take() {
+                        hud.destroy();
+                        let _ = conn.flush();
+                    }
+                }
+                SubWindowCommand::PinCard(_) => {
                     wl_state.driver.state.set_toast(if wl_state.driver.state.lang().starts_with("en") {
                         "Independent Pin window is supported on X11; content copied on Wayland"
                     } else {
@@ -849,6 +1138,51 @@ pub fn run_wayland_host(
                     wl_state.driver.dirty = true;
                 }
                 _ => {}
+            }
+        }
+        let mut hud_expired = false;
+        if let Some(ref mut hud) = wl_state.hud_overlay {
+            if hud.expires_at.is_some_and(|exp| Instant::now() >= exp) {
+                hud_expired = true;
+            } else if hud.configured && !hud.drawn {
+                let scale = wl_state.buffer_scale.clamp(1, 3) as u32;
+                let pw = 370 * scale;
+                let ph = 60 * scale;
+                if let Ok(mut hs) = SkiaSurface::new(pw, ph) {
+                    let mut hthumbs = ThumbCache::new();
+                    let theme_spec = copybox_core::theme::get_spec_with_system(
+                        &wl_state.driver.state.settings_mgr.settings.theme_mode,
+                        wl_state.driver.state.system_is_light_theme,
+                    );
+                    subwindows::render_queue_hud(
+                        &mut hs,
+                        &wl_state.driver.gfx,
+                        &mut hthumbs,
+                        &hud.spec,
+                        theme_spec,
+                        370,
+                        60,
+                        scale as f32,
+                    );
+                    let mut hbgra = Vec::new();
+                    hs.write_premultiplied_bgra(&mut hbgra);
+                    if let Ok(mut hshm) = ShmBuffer::new(&shm, &qh, pw, ph) {
+                        hshm.write_bgra(&hbgra);
+                        hud.surface.set_buffer_scale(scale as i32);
+                        hud.surface.attach(Some(&hshm.buffer), 0, 0);
+                        hud.surface.damage_buffer(0, 0, pw as i32, ph as i32);
+                        hud.surface.commit();
+                        hud.shm_buf = Some(hshm);
+                        hud.drawn = true;
+                        let _ = conn.flush();
+                    }
+                }
+            }
+        }
+        if hud_expired {
+            if let Some(hud) = wl_state.hud_overlay.take() {
+                hud.destroy();
+                let _ = conn.flush();
             }
         }
         wl_state.pending_dir = HostDirective::default();
@@ -872,21 +1206,25 @@ pub fn run_wayland_host(
             && wl_state.driver.dirty
             && last_present.elapsed() >= Duration::from_millis(12)
         {
+            let scale = wl_state.buffer_scale.clamp(1, 3) as u32;
             let w = wl_state.width.max(240);
             let h = wl_state.height.max(240);
-            wl_state.driver.render_surface(&mut skia_surface, w, h);
+            let pw = w * scale;
+            let ph = h * scale;
+            wl_state.driver.render_surface(&mut skia_surface, pw, ph);
             skia_surface.write_premultiplied_bgra(&mut bgra_buf);
 
             let recreate = shm_buf
                 .as_ref()
-                .is_none_or(|b| b.width != w || b.height != h);
+                .is_none_or(|b| b.width != pw || b.height != ph);
             if recreate {
-                shm_buf = Some(ShmBuffer::new(&shm, &qh, w, h)?);
+                shm_buf = Some(ShmBuffer::new(&shm, &qh, pw, ph)?);
             }
             if let Some(ref mut sb) = shm_buf {
                 sb.write_bgra(&bgra_buf);
+                surface.set_buffer_scale(scale as i32);
                 surface.attach(Some(&sb.buffer), 0, 0);
-                surface.damage_buffer(0, 0, w as i32, h as i32);
+                surface.damage_buffer(0, 0, pw as i32, ph as i32);
                 surface.commit();
             }
             let _ = conn.flush();
@@ -896,6 +1234,9 @@ pub fn run_wayland_host(
         std::thread::sleep(Duration::from_millis(12));
     }
 
+    if let Some(hud) = wl_state.hud_overlay.take() {
+        hud.destroy();
+    }
     drop(shm_buf);
     shell.destroy();
     surface.destroy();

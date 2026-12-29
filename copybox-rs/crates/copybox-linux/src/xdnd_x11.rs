@@ -11,7 +11,7 @@ use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
-use crate::util::{format_uri_list, ExternalDragPayload};
+use crate::util::{format_uri_list, parse_uri_list, ExternalDragPayload};
 use crate::x11_window_info::intern_atom;
 
 struct XdndAtoms {
@@ -330,4 +330,194 @@ pub fn run_x11_external_drag(
     let _ = conn.set_selection_owner(x11rb::NONE, atoms.xdnd_selection, x11rb::CURRENT_TIME);
     let _ = conn.flush();
     dropped
+}
+
+/// Marks an X11 window as an XDND v5 copy-only drop target.
+pub fn register_x11_drop_target(conn: &RustConnection, win: Window) {
+    if let Some(xdnd_aware) = intern_atom(conn, "XdndAware") {
+        let _ = conn.change_property32(PropMode::REPLACE, win, xdnd_aware, AtomEnum::ATOM, &[5u32]);
+        let _ = conn.flush();
+    }
+}
+
+/// Tracks inbound X11 XDND v5 drop negotiation for the main CopyBox window.
+#[derive(Debug, Default)]
+pub struct X11DropTargetState {
+    src_win: Option<Window>,
+    offered_types: Vec<Atom>,
+    pending_target_atom: Option<Atom>,
+    pending_prop: Option<Atom>,
+    ver: u32,
+}
+
+impl X11DropTargetState {
+    pub fn clear(&mut self) {
+        self.src_win = None;
+        self.offered_types.clear();
+        self.pending_target_atom = None;
+        self.pending_prop = None;
+        self.ver = 0;
+    }
+
+    fn pick_best_target(&self, atoms: &XdndAtoms) -> Option<Atom> {
+        for cand in [
+            atoms.text_uri_list,
+            atoms.image_png,
+            atoms.text_plain_utf8,
+            atoms.utf8_string,
+        ] {
+            if self.offered_types.contains(&cand) {
+                return Some(cand);
+            }
+        }
+        None
+    }
+
+    pub fn handle_client_message(
+        &mut self,
+        conn: &RustConnection,
+        dst_win: Window,
+        cm: &ClientMessageEvent,
+    ) -> bool {
+        let Some(atoms) = XdndAtoms::intern_all(conn) else {
+            return false;
+        };
+        let d = cm.data.as_data32();
+        if cm.type_ == atoms.xdnd_enter {
+            self.clear();
+            let src = d[0];
+            if src == 0 || src == dst_win {
+                return true;
+            }
+            self.src_win = Some(src);
+            self.ver = (d[1] >> 24).min(5);
+            if (d[1] & 1) != 0 {
+                if let Ok(c) =
+                    conn.get_property(false, src, atoms.xdnd_type_list, AtomEnum::ATOM, 0, 64)
+                {
+                    if let Ok(r) = c.reply() {
+                        if let Some(it) = r.value32() {
+                            self.offered_types.extend(it.filter(|&a| a != 0));
+                        }
+                    }
+                }
+            } else {
+                for &a in &d[2..5] {
+                    if a != 0 {
+                        self.offered_types.push(a);
+                    }
+                }
+            }
+            return true;
+        }
+        if cm.type_ == atoms.xdnd_position {
+            if let Some(src) = self.src_win {
+                let accept = self.pick_best_target(&atoms).is_some();
+                let flags = if accept { 1u32 } else { 0u32 };
+                let action = if accept { atoms.xdnd_action_copy } else { 0 };
+                send_client_msg(
+                    conn,
+                    src,
+                    atoms.xdnd_status,
+                    [dst_win, flags, 0, 0, action],
+                );
+            }
+            return true;
+        }
+        if cm.type_ == atoms.xdnd_leave {
+            self.clear();
+            return true;
+        }
+        if cm.type_ == atoms.xdnd_drop {
+            if let Some(src) = self.src_win {
+                if let Some(target) = self.pick_best_target(&atoms) {
+                    if let Some(prop) = intern_atom(conn, "COPYBOX_XDND_DROP") {
+                        self.pending_target_atom = Some(target);
+                        self.pending_prop = Some(prop);
+                        let _ = conn.convert_selection(
+                            dst_win,
+                            atoms.xdnd_selection,
+                            target,
+                            prop,
+                            d[2],
+                        );
+                        let _ = conn.flush();
+                        return true;
+                    }
+                }
+                send_client_msg(conn, src, atoms.xdnd_finished, [dst_win, 0, 0, 0, 0]);
+            }
+            self.clear();
+            return true;
+        }
+        false
+    }
+
+    pub fn handle_selection_notify(
+        &mut self,
+        conn: &RustConnection,
+        dst_win: Window,
+        ev: &SelectionNotifyEvent,
+    ) -> Option<ExternalDragPayload> {
+        let atoms = XdndAtoms::intern_all(conn)?;
+        if ev.selection != atoms.xdnd_selection {
+            return None;
+        }
+        let src = self.src_win;
+        let expected_prop = self.pending_prop;
+        let target_atom = self.pending_target_atom;
+        let mut payload = None;
+        if ev.property != x11rb::NONE && Some(ev.property) == expected_prop {
+            // Read up to 8 MB (2M u32 words)
+            if let Ok(c) =
+                conn.get_property(true, dst_win, ev.property, AtomEnum::ANY, 0, 2 * 1024 * 1024)
+            {
+                if let Ok(r) = c.reply() {
+                    if !r.value.is_empty() {
+                        if Some(atoms.text_uri_list) == target_atom {
+                            let txt = String::from_utf8_lossy(&r.value);
+                            let paths = parse_uri_list(&txt);
+                            if !paths.is_empty() {
+                                payload = Some(ExternalDragPayload {
+                                    uri_paths: paths,
+                                    ..Default::default()
+                                });
+                            }
+                        } else if Some(atoms.image_png) == target_atom {
+                            payload = Some(ExternalDragPayload {
+                                image_png: Some(r.value),
+                                ..Default::default()
+                            });
+                        } else {
+                            let txt = String::from_utf8_lossy(&r.value)
+                                .trim_end_matches('\0')
+                                .to_string();
+                            if !txt.is_empty() {
+                                payload = Some(ExternalDragPayload {
+                                    text: Some(txt),
+                                    ..Default::default()
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(s) = src {
+            let accepted = if payload.is_some() { 1u32 } else { 0u32 };
+            let action = if payload.is_some() {
+                atoms.xdnd_action_copy
+            } else {
+                0
+            };
+            send_client_msg(
+                conn,
+                s,
+                atoms.xdnd_finished,
+                [dst_win, accepted, action, 0, 0],
+            );
+        }
+        self.clear();
+        payload
+    }
 }

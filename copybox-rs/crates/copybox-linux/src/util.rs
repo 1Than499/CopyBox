@@ -266,6 +266,163 @@ pub fn eval_edge_dwell_hit(
     }
 }
 
+/// Resize edges/corners for frameless Linux window dragging (matching `_NET_WM_MOVERESIZE`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResizeEdge {
+    TopLeft,
+    Top,
+    TopRight,
+    Right,
+    BottomRight,
+    Bottom,
+    BottomLeft,
+    Left,
+}
+
+impl ResizeEdge {
+    pub const fn x11_moveresize_dir(self) -> u32 {
+        match self {
+            Self::TopLeft => 0,
+            Self::Top => 1,
+            Self::TopRight => 2,
+            Self::Right => 3,
+            Self::BottomRight => 4,
+            Self::Bottom => 5,
+            Self::BottomLeft => 6,
+            Self::Left => 7,
+        }
+    }
+}
+
+/// Computes the updated UI/font scale percentage (`85..=140`) when `resize_scales_ui` is enabled.
+pub fn compute_border_resize_scale_pct(
+    edge: ResizeEdge,
+    start_w: f32,
+    start_h: f32,
+    cur_w: f32,
+    cur_h: f32,
+    start_pct: i32,
+) -> i32 {
+    let sw = start_w.max(1.0);
+    let sh = start_h.max(1.0);
+    let rw = cur_w.max(1.0) / sw;
+    let rh = cur_h.max(1.0) / sh;
+    let ratio = match edge {
+        ResizeEdge::Left | ResizeEdge::Right => rw,
+        ResizeEdge::Top | ResizeEdge::Bottom => rh,
+        _ => (rw * rh).sqrt(),
+    };
+    ((start_pct as f32) * ratio).round().clamp(85.0, 140.0) as i32
+}
+
+/// Hit-tests frameless window border/corner resize zones according to the active window mode.
+pub fn hit_test_window_resize_edge(
+    dip_x: f32,
+    dip_y: f32,
+    dip_w: f32,
+    dip_h: f32,
+    is_sidebar: bool,
+    dock_edge: &str,
+    is_minimal: bool,
+) -> Option<ResizeEdge> {
+    const EDGE: f32 = 6.0;
+    const CORNER: f32 = 14.0;
+    if dip_w <= 40.0 || dip_h <= 40.0 {
+        return None;
+    }
+    if is_minimal {
+        if dip_x <= EDGE {
+            return Some(ResizeEdge::Left);
+        }
+        if dip_x >= dip_w - EDGE {
+            return Some(ResizeEdge::Right);
+        }
+        return None;
+    }
+    if is_sidebar {
+        let edge = dock_edge.trim().to_ascii_lowercase();
+        if edge == "left" {
+            return (dip_x >= dip_w - EDGE).then_some(ResizeEdge::Right);
+        }
+        if edge == "top" {
+            return (dip_y >= dip_h - EDGE).then_some(ResizeEdge::Bottom);
+        }
+        return (dip_x <= EDGE).then_some(ResizeEdge::Left);
+    }
+    let left = dip_x <= EDGE;
+    let right = dip_x >= dip_w - EDGE;
+    let top = dip_y <= EDGE;
+    let bottom = dip_y >= dip_h - EDGE;
+    let near_l = dip_x <= CORNER;
+    let near_r = dip_x >= dip_w - CORNER;
+    let near_t = dip_y <= CORNER;
+    let near_b = dip_y >= dip_h - CORNER;
+    if (top && near_l) || (left && near_t) {
+        Some(ResizeEdge::TopLeft)
+    } else if (top && near_r) || (right && near_t) {
+        Some(ResizeEdge::TopRight)
+    } else if (bottom && near_l) || (left && near_b) {
+        Some(ResizeEdge::BottomLeft)
+    } else if (bottom && near_r) || (right && near_b) {
+        Some(ResizeEdge::BottomRight)
+    } else if left {
+        Some(ResizeEdge::Left)
+    } else if right {
+        Some(ResizeEdge::Right)
+    } else if top {
+        Some(ResizeEdge::Top)
+    } else if bottom {
+        Some(ResizeEdge::Bottom)
+    } else {
+        None
+    }
+}
+
+/// Parses `Xft.dpi: <value>` from X11 `RESOURCE_MANAGER` text into a clamped scale factor.
+pub fn parse_xft_dpi_scale(resources: &str) -> Option<f32> {
+    for raw in resources.lines() {
+        let line = raw.trim();
+        if let Some(rest) = line.strip_prefix("Xft.dpi:") {
+            if let Ok(dpi) = rest.trim().parse::<f32>() {
+                if dpi.is_finite() && (48.0..=576.0).contains(&dpi) {
+                    return Some((dpi / 96.0).clamp(1.0, 3.0));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Resolves Linux DPI scale factor (`GDK_SCALE` > `QT_SCALE_FACTOR` > `Xft.dpi` > `1.0`).
+pub fn resolve_linux_dpi_scale(
+    gdk_scale: Option<&str>,
+    qt_scale: Option<&str>,
+    xft_dpi_scale: Option<f32>,
+) -> f32 {
+    if let Some(v) = gdk_scale.and_then(|s| s.trim().parse::<f32>().ok()) {
+        if v.is_finite() && v > 0.5 {
+            return v.clamp(1.0, 3.0);
+        }
+    }
+    if let Some(v) = qt_scale.and_then(|s| s.trim().parse::<f32>().ok()) {
+        if v.is_finite() && v > 0.5 {
+            return v.clamp(1.0, 3.0);
+        }
+    }
+    if let Some(v) = xft_dpi_scale {
+        if v.is_finite() && v > 0.5 {
+            return v.clamp(1.0, 3.0);
+        }
+    }
+    1.0
+}
+
+#[inline]
+pub fn ease_out_cubic(t: f32) -> f32 {
+    let x = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - x).powi(3)
+}
+
 /// Cross-platform payload for native outbound drag-and-drop (X11 XDND v5 / Wayland wl_data_source).
 /// Strictly copy-only (`XdndActionCopy` / `DndAction::Copy`) to protect user source files.
 #[derive(Debug, Clone, Default)]
@@ -410,5 +567,97 @@ mod tests {
             txt.offered_mimes(),
             vec!["text/plain;charset=utf-8", "UTF8_STRING"]
         );
+    }
+
+    #[test]
+    fn test_hit_test_window_resize_edge_modes() {
+        // Minimal mode: only left and right edges
+        assert_eq!(
+            hit_test_window_resize_edge(2.0, 200.0, 300.0, 600.0, false, "Right", true),
+            Some(ResizeEdge::Left)
+        );
+        assert_eq!(
+            hit_test_window_resize_edge(298.0, 200.0, 300.0, 600.0, false, "Right", true),
+            Some(ResizeEdge::Right)
+        );
+        assert_eq!(
+            hit_test_window_resize_edge(150.0, 2.0, 300.0, 600.0, false, "Right", true),
+            None
+        );
+        // Sidebar Left / Right / Top
+        assert_eq!(
+            hit_test_window_resize_edge(358.0, 300.0, 360.0, 700.0, true, "Left", false),
+            Some(ResizeEdge::Right)
+        );
+        assert_eq!(
+            hit_test_window_resize_edge(2.0, 300.0, 360.0, 700.0, true, "Left", false),
+            None
+        );
+        assert_eq!(
+            hit_test_window_resize_edge(2.0, 300.0, 360.0, 700.0, true, "Right", false),
+            Some(ResizeEdge::Left)
+        );
+        assert_eq!(
+            hit_test_window_resize_edge(200.0, 318.0, 900.0, 320.0, true, "Top", false),
+            Some(ResizeEdge::Bottom)
+        );
+        // Centered mode: corners take precedence over edges
+        assert_eq!(
+            hit_test_window_resize_edge(2.0, 10.0, 800.0, 560.0, false, "Right", false),
+            Some(ResizeEdge::TopLeft)
+        );
+        assert_eq!(
+            hit_test_window_resize_edge(798.0, 558.0, 800.0, 560.0, false, "Right", false),
+            Some(ResizeEdge::BottomRight)
+        );
+        assert_eq!(
+            hit_test_window_resize_edge(400.0, 280.0, 800.0, 560.0, false, "Right", false),
+            None
+        );
+        assert_eq!(ResizeEdge::BottomRight.x11_moveresize_dir(), 4);
+    }
+
+    #[test]
+    fn test_compute_border_resize_scale_pct() {
+        assert_eq!(
+            compute_border_resize_scale_pct(ResizeEdge::Right, 400.0, 600.0, 480.0, 600.0, 100),
+            120
+        );
+        assert_eq!(
+            compute_border_resize_scale_pct(ResizeEdge::Bottom, 400.0, 500.0, 400.0, 600.0, 100),
+            120
+        );
+        assert_eq!(
+            compute_border_resize_scale_pct(ResizeEdge::BottomRight, 400.0, 500.0, 800.0, 1000.0, 100),
+            140
+        );
+        assert_eq!(
+            compute_border_resize_scale_pct(ResizeEdge::Left, 400.0, 500.0, 200.0, 500.0, 100),
+            85
+        );
+    }
+
+    #[test]
+    fn test_parse_and_resolve_linux_dpi_scale() {
+        let xrdb = "*customization: -color\nXft.dpi:\t144\nXft.antialias: 1\n";
+        assert_eq!(parse_xft_dpi_scale(xrdb), Some(1.5));
+        assert_eq!(parse_xft_dpi_scale("Xft.dpi: 192\n"), Some(2.0));
+        assert_eq!(parse_xft_dpi_scale("Xft.dpi: 12\n"), None);
+        assert_eq!(parse_xft_dpi_scale("empty"), None);
+
+        assert_eq!(resolve_linux_dpi_scale(Some("2"), Some("1.5"), Some(1.25)), 2.0);
+        assert_eq!(resolve_linux_dpi_scale(None, Some("1.5"), Some(1.25)), 1.5);
+        assert_eq!(resolve_linux_dpi_scale(None, Some("0"), Some(1.25)), 1.25);
+        assert_eq!(resolve_linux_dpi_scale(None, None, None), 1.0);
+        assert_eq!(resolve_linux_dpi_scale(Some("5"), None, None), 3.0);
+    }
+
+    #[test]
+    fn test_ease_out_cubic_bounds() {
+        assert_eq!(ease_out_cubic(-0.5), 0.0);
+        assert_eq!(ease_out_cubic(0.0), 0.0);
+        assert!((ease_out_cubic(0.5) - 0.875).abs() < 1e-5);
+        assert_eq!(ease_out_cubic(1.0), 1.0);
+        assert_eq!(ease_out_cubic(2.0), 1.0);
     }
 }

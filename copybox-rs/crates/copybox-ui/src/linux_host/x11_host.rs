@@ -7,11 +7,12 @@ use copybox_core::settings::SettingsManager;
 use copybox_linux::hotkey_x11::X11HotkeyManager;
 use copybox_linux::keymap::{keysym_to_vk, x11_state_to_mods};
 use copybox_linux::single_instance::IpcCommand;
-use copybox_linux::util::eval_edge_dwell_hit;
+use copybox_linux::util::{ease_out_cubic, eval_edge_dwell_hit, ResizeEdge};
 use copybox_linux::x11_window_info::{
     get_foreground_window_info, intern_atom, is_foreground_window_fullscreen, query_monitors,
     query_pointer_pos,
 };
+use copybox_linux::xdnd_x11::{register_x11_drop_target, X11DropTargetState};
 use copybox_platform::traits::GlobalHotkeyBackend;
 use copybox_platform::types::ScreenRect;
 use x11rb::connection::{Connection, RequestConnection};
@@ -214,6 +215,36 @@ fn initiate_window_move_drag(conn: &RustConnection, root: Window, win: Window) {
         window: win,
         type_: atom,
         data: [pt.x as u32, pt.y as u32, NET_WM_MOVERESIZE_MOVE, 1, 1].into(),
+    };
+    let _ = conn.send_event(
+        false,
+        root,
+        EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+        ev,
+    );
+    let _ = conn.flush();
+}
+
+fn initiate_window_resize_drag(
+    conn: &RustConnection,
+    root: Window,
+    win: Window,
+    edge: ResizeEdge,
+) {
+    let Some(atom) = intern_atom(conn, "_NET_WM_MOVERESIZE") else {
+        return;
+    };
+    let Some(pt) = query_pointer_pos(conn, root) else {
+        return;
+    };
+    let _ = conn.ungrab_pointer(x11rb::CURRENT_TIME);
+    let ev = ClientMessageEvent {
+        response_type: CLIENT_MESSAGE_EVENT,
+        format: 32,
+        sequence: 0,
+        window: win,
+        type_: atom,
+        data: [pt.x as u32, pt.y as u32, edge.x11_moveresize_dir(), 1, 1].into(),
     };
     let _ = conn.send_event(
         false,
@@ -435,6 +466,8 @@ pub fn run_x11_host(
     };
     apply_wm_state_hints(&conn, root, win, wants_taskbar(), false);
     apply_x11_backdrop_blur(&conn, win, &driver.state.settings_mgr.settings.backdrop_material);
+    register_x11_drop_target(&conn, win);
+    let mut drop_target = X11DropTargetState::default();
 
     // Ensure non-blocking key events on our window
     let _ = conn.change_window_attributes(
@@ -477,13 +510,64 @@ pub fn run_x11_host(
         *cur_rect = driver.compute_target_rect(&mons, ptr);
         *win_w = cur_rect.width().max(240) as u32;
         *win_h = cur_rect.height().max(240) as u32;
-        apply_geometry(conn, win, *cur_rect);
+        driver.last_window_pos = (cur_rect.left, cur_rect.top);
+        let was_mapped = *mapped;
+        let animate_slide = !was_mapped
+            && driver.state.settings_mgr.settings.enable_window_animations
+            && driver.state.settings_mgr.settings.is_sidebar_mode();
         let st = driver.state.settings_mgr.settings.is_centered_mode()
             && driver.state.settings_mgr.settings.centered_show_in_taskbar;
-        if !*mapped {
+        if animate_slide {
+            let edge = driver
+                .state
+                .settings_mgr
+                .settings
+                .dock_edge
+                .trim()
+                .to_ascii_lowercase();
+            let (sx, sy) = if edge == "left" {
+                (cur_rect.left - *win_w as i32, cur_rect.top)
+            } else if edge == "top" {
+                (cur_rect.left, cur_rect.top - *win_h as i32)
+            } else {
+                (cur_rect.right, cur_rect.top)
+            };
+            let _ = conn.configure_window(
+                win,
+                &ConfigureWindowAux::new()
+                    .x(sx)
+                    .y(sy)
+                    .width(*win_w)
+                    .height(*win_h),
+            );
             apply_wm_state_hints(conn, root, win, st, false);
             let _ = conn.map_window(win);
             *mapped = true;
+            driver.on_shown();
+            driver.render_surface(surface, *win_w, *win_h);
+            present_surface_chunked(conn, win, gc, depth, surface, bgra_buf);
+            for step in 1..=8 {
+                let p = ease_out_cubic(step as f32 / 8.0);
+                let cx = sx as f32 + (cur_rect.left - sx) as f32 * p;
+                let cy = sy as f32 + (cur_rect.top - sy) as f32 * p;
+                let _ = conn.configure_window(
+                    win,
+                    &ConfigureWindowAux::new().x(cx.round() as i32).y(cy.round() as i32),
+                );
+                let _ = conn.flush();
+                std::thread::sleep(Duration::from_millis(14));
+            }
+            apply_geometry(conn, win, *cur_rect);
+        } else {
+            apply_geometry(conn, win, *cur_rect);
+            if !*mapped {
+                apply_wm_state_hints(conn, root, win, st, false);
+                let _ = conn.map_window(win);
+                *mapped = true;
+            }
+            driver.on_shown();
+            driver.render_surface(surface, *win_w, *win_h);
+            present_surface_chunked(conn, win, gc, depth, surface, bgra_buf);
         }
         apply_wm_state_hints(conn, root, win, st, true);
         let _ = conn.set_input_focus(
@@ -491,9 +575,7 @@ pub fn run_x11_host(
             win,
             x11rb::CURRENT_TIME,
         );
-        driver.on_shown();
-        driver.render_surface(surface, *win_w, *win_h);
-        present_surface_chunked(conn, win, gc, depth, surface, bgra_buf);
+        let _ = conn.flush();
     };
 
     let hide_now = |conn: &RustConnection, driver: &mut LinuxAppDriver, mapped: &mut bool| {
@@ -571,6 +653,11 @@ pub fn run_x11_host(
         if dir.start_move_drag && *mapped {
             initiate_window_move_drag(conn, root, win);
         }
+        if let Some(edge) = dir.start_resize_drag {
+            if *mapped {
+                initiate_window_resize_drag(conn, root, win, edge);
+            }
+        }
         if dir.show && !*mapped {
             show_now(
                 conn, driver, surface, bgra_buf, cur_rect, win_w, win_h, mapped,
@@ -613,9 +700,15 @@ pub fn run_x11_host(
                     Event::ConfigureNotify(cfg) if cfg.window == win => {
                         let nw = (cfg.width as u32).max(240);
                         let nh = (cfg.height as u32).max(240);
+                        if let Ok(tc) = conn.translate_coordinates(win, root, 0, 0) {
+                            if let Ok(tr) = tc.reply() {
+                                driver.last_window_pos = (tr.dst_x as i32, tr.dst_y as i32);
+                            }
+                        }
                         if nw != win_w || nh != win_h {
                             win_w = nw;
                             win_h = nh;
+                            driver.on_window_resized_px(nw, nh);
                             driver.dirty = true;
                         }
                     }
@@ -671,7 +764,17 @@ pub fn run_x11_host(
                             pending_dir.hide = true;
                         }
                     }
+                    Event::SelectionNotify(sn) => {
+                        if let Some(payload) =
+                            drop_target.handle_selection_notify(&conn, win, &sn)
+                        {
+                            driver.ingest_external_drop(payload);
+                        }
+                    }
                     Event::ClientMessage(cm) => {
+                        if drop_target.handle_client_message(&conn, win, &cm) {
+                            continue;
+                        }
                         if let Some(wd) = wm_delete {
                             if cm.data.as_data32()[0] == wd {
                                 if driver

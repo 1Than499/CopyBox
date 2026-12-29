@@ -61,7 +61,9 @@ use copybox_linux::sys_ctrl::{
     resolve_app_icon_nonblocking, reveal_in_file_manager, set_start_with_linux, trim_working_set,
 };
 use copybox_linux::tray::{LinuxTray, TrayEvent};
-use copybox_linux::util::ExternalDragPayload;
+use copybox_linux::util::{
+    compute_border_resize_scale_pct, hit_test_window_resize_edge, ExternalDragPayload, ResizeEdge,
+};
 use copybox_platform::clipboard::{ClipboardCaptureResult, ClipboardGuard};
 use copybox_platform::media::{MediaAction, MediaInfo};
 use copybox_platform::traits::{ClipboardBackend, PasteBackend, TrayBackend};
@@ -79,8 +81,8 @@ use crate::gfx::{GfxContext, SkiaSurface, ThumbCache};
 use crate::minimal_view::render_minimal;
 use crate::sidebar_view::render_sidebar;
 use crate::state::{
-    ActiveOverlay, AppState, FocusedField, PendingDeleteConfirm, ScrollbarTarget, SidebarView,
-    UiAction,
+    ActiveOverlay, AppState, CardReorderDrag, FocusedField, PendingDeleteConfirm, ScrollbarTarget,
+    SidebarView, UiAction,
 };
 
 /// Imperative window-manager follow-ups emitted by `LinuxAppDriver` to `x11_host` / `wayland_host`.
@@ -93,6 +95,7 @@ pub struct HostDirective {
     pub reconfigure_backdrop: bool,
     pub rebind_hotkeys: bool,
     pub start_move_drag: bool,
+    pub start_resize_drag: Option<ResizeEdge>,
     pub start_external_drag: Option<ExternalDragPayload>,
     pub quit: bool,
 }
@@ -106,6 +109,9 @@ impl HostDirective {
         self.reconfigure_backdrop |= other.reconfigure_backdrop;
         self.rebind_hotkeys |= other.rebind_hotkeys;
         self.start_move_drag |= other.start_move_drag;
+        if other.start_resize_drag.is_some() {
+            self.start_resize_drag = other.start_resize_drag;
+        }
         if other.start_external_drag.is_some() {
             self.start_external_drag = other.start_external_drag;
         }
@@ -191,6 +197,9 @@ pub struct LinuxAppDriver {
     active_slider: Option<UiAction>,
     active_scrollbar: Option<(ScrollbarTarget, f32, f32)>,
     pending_card_press: Option<PendingCardPress>,
+    resize_start_snapshot: Option<(ResizeEdge, f32, f32, i32)>,
+    last_resize_save_at: Option<Instant>,
+    pub last_window_pos: (i32, i32),
     input_hooks: Option<LinuxInputHookHandle>,
     pending_vv_erase: u8,
     pub popup_menu: Option<LinuxPopupMenu>,
@@ -311,6 +320,9 @@ impl LinuxAppDriver {
             active_slider: None,
             active_scrollbar: None,
             pending_card_press: None,
+            resize_start_snapshot: None,
+            last_resize_save_at: None,
+            last_window_pos: (0, 0),
             input_hooks,
             pending_vv_erase: 0,
             popup_menu: None,
@@ -571,6 +583,71 @@ impl LinuxAppDriver {
     }
 
     fn build_drag_payload_for_item(&self, item_id: i64) -> Option<ExternalDragPayload> {
+        if self.state.selected_card_ids.len() >= 2
+            && self.state.selected_card_ids.contains(&item_id)
+        {
+            let multi = self.state.selected_multi_items();
+            if multi.len() >= 2 {
+                let all_files = multi.iter().all(|it| it.item_type == "File");
+                if all_files {
+                    let mut paths = Vec::new();
+                    for it in &multi {
+                        for line in it.content.lines() {
+                            let t = line.trim();
+                            if !t.is_empty() && !paths.iter().any(|p: &String| p == t) {
+                                paths.push(t.to_string());
+                            }
+                        }
+                    }
+                    let joined = paths.join("\n");
+                    let valid: Vec<String> = paths
+                        .iter()
+                        .filter(|p| std::path::Path::new(p).exists())
+                        .cloned()
+                        .collect();
+                    let mode = self.state.effective_file_mode(item_id);
+                    let p = match mode {
+                        FileOutputMode::Path => ExternalDragPayload {
+                            text: Some(joined),
+                            ..Default::default()
+                        },
+                        FileOutputMode::Both => ExternalDragPayload {
+                            text: Some(joined),
+                            uri_paths: valid,
+                            image_png: None,
+                        },
+                        _ if !valid.is_empty() => ExternalDragPayload {
+                            uri_paths: valid,
+                            ..Default::default()
+                        },
+                        _ => ExternalDragPayload {
+                            text: Some(joined),
+                            ..Default::default()
+                        },
+                    };
+                    return (!p.is_empty()).then_some(p);
+                }
+                let merged = multi
+                    .iter()
+                    .filter_map(|it| {
+                        let t = it.content.trim();
+                        if t.is_empty() {
+                            None
+                        } else {
+                            Some(t)
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if !merged.is_empty() {
+                    return Some(ExternalDragPayload {
+                        text: Some(merged),
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+
         let item = self.state.db.get_item_by_id(item_id).ok().flatten()?;
         if item.item_type == "Image" {
             let path_str = if !item.full_image_path.is_empty() {
@@ -687,8 +764,172 @@ impl LinuxAppDriver {
         HostDirective::default()
     }
 
+    /// Ingests an inbound external drop (files, PNG image, or text) into clipboard history.
+    pub fn ingest_external_drop(&mut self, payload: ExternalDragPayload) {
+        if payload.is_empty() {
+            return;
+        }
+        let storage_dir = self.state.settings_mgr.storage_dir();
+        let images_dir = storage_dir.join("images");
+        let lang = self.state.lang().to_string();
+        let mut item = ClipboardItem::default();
+        item.source_app = "DragDrop".to_string();
+        item.source_process = "dragdrop".to_string();
+        let toast_msg;
+        if !payload.uri_paths.is_empty() {
+            let count = payload.uri_paths.len();
+            let joined = payload.uri_paths.join("\n");
+            item.item_type = "File".to_string();
+            item.content = joined.clone();
+            item.char_count = joined.chars().count() as i64;
+            item.sha256 = sha256_hex(joined.as_bytes());
+            item.summary = item.default_auto_summary();
+            toast_msg = tr_fmt1(&lang, "ToastDroppedFiles", count.to_string());
+        } else if let Some(ref png) = payload.image_png {
+            if png.is_empty() {
+                return;
+            }
+            let _ = std::fs::create_dir_all(&images_dir);
+            let hash = sha256_hex(png);
+            let filename = format!("{}.png", &hash[..hash.len().min(24)]);
+            let full_path = images_dir.join(&filename);
+            if !full_path.exists() && std::fs::write(&full_path, png).is_err() {
+                return;
+            }
+            item.item_type = "Image".to_string();
+            item.content = full_path.to_string_lossy().into_owned();
+            item.full_image_path = item.content.clone();
+            item.char_count = png.len() as i64;
+            item.sha256 = hash;
+            item.summary = item.default_auto_summary();
+            toast_msg = tr_fmt1(&lang, "ToastDroppedFiles", "1");
+        } else if let Some(ref txt) = payload.text {
+            let trimmed = txt.trim_end_matches('\0');
+            if trimmed.is_empty() {
+                return;
+            }
+            item.item_type = classify_text_item_type(trimmed).to_string();
+            item.content = trimmed.to_string();
+            item.char_count = trimmed.chars().count() as i64;
+            item.sha256 = sha256_hex(trimmed.as_bytes());
+            item.summary = item.default_auto_summary();
+            toast_msg = tr(&lang, "ToastDroppedText").to_string();
+        } else {
+            return;
+        }
+
+        let rule_out = evaluate_auto_rules(&self.state.settings_mgr.settings, &item);
+        if let Some(cleaned) = rule_out.cleaned_content {
+            item.content = cleaned.clone();
+            if !item.is_image() && !item.is_file() {
+                item.item_type = classify_text_item_type(&cleaned).to_string();
+            }
+            item.char_count = cleaned.chars().count() as i64;
+            item.sha256 = sha256_hex(cleaned.as_bytes());
+            item.summary = item.default_auto_summary();
+        }
+        if let Some(tag) = rule_out.auto_tag {
+            let _ = self.state.db.add_custom_tag(&tag, "🏷️");
+            item.custom_tag = tag;
+        }
+        if rule_out.should_pin {
+            item.is_pinned = true;
+        }
+        let ok = if self.state.settings_mgr.settings.deduplicate_on_copy {
+            match self
+                .state
+                .db
+                .promote_duplicate_by_hash(&item.sha256, &item.source_app, &item.source_process)
+            {
+                Ok(Some(_)) => true,
+                _ => self.state.db.insert_item(&mut item).is_ok(),
+            }
+        } else {
+            self.state.db.insert_item(&mut item).is_ok()
+        };
+        if ok {
+            self.state.reload_all();
+            self.state.set_toast(toast_msg);
+            play_capture_cue(&self.state.settings_mgr.settings);
+            self.dirty = true;
+        }
+    }
+
+    /// Updates saved window dimensions (and live UI scale when `resize_scales_ui` is enabled).
+    pub fn on_window_resized_px(&mut self, px_w: u32, px_h: u32) {
+        let sc = self.effective_scale().max(0.75);
+        let dip_w_f = (px_w as f32) / sc;
+        let dip_h_f = (px_h as f32) / sc;
+        let dip_w = dip_w_f.round() as i32;
+        let dip_h = dip_h_f.round() as i32;
+        let mut need_font_sync = false;
+        let s = &mut self.state.settings_mgr.settings;
+        if s.resize_scales_ui {
+            if let Some((edge, sw, sh, start_pct)) = self.resize_start_snapshot {
+                let next_pct =
+                    compute_border_resize_scale_pct(edge, sw, sh, dip_w_f, dip_h_f, start_pct);
+                if next_pct != s.font_size_percent {
+                    s.font_size_percent = next_pct;
+                    need_font_sync = true;
+                }
+            }
+        }
+        let minimal = s.minimal_ui_mode;
+        if s.is_sidebar_top_dock() {
+            s.sidebar_top_height_dip = dip_h.clamp(220, 640);
+        } else if s.is_sidebar_mode() {
+            s.sidebar_width_dip = dip_w.clamp(if minimal { 300 } else { 320 }, 560);
+        } else if s.is_centered_mode() && !minimal {
+            s.centered_width_dip = dip_w.clamp(420, 1400);
+            s.centered_height_dip = dip_h.clamp(380, 1050);
+        } else {
+            s.cursor_compact_width_dip = dip_w.clamp(300, 560);
+            s.cursor_compact_height_dip = dip_h.clamp(360, 980);
+        }
+        if need_font_sync {
+            self.sync_font_scales();
+        }
+        self.last_resize_save_at = Some(Instant::now());
+        self.dirty = true;
+    }
+
+    fn handoff_reorder_to_external_drag(&mut self) -> HostDirective {
+        let Some(drag) = self.state.card_reorder.take() else {
+            return HostDirective::default();
+        };
+        let item_id = drag.item_id;
+        self.state.cards = drag.orig_cards;
+        self.state.bump_cards_version();
+        self.state.selected_index = drag.orig_index;
+        self.dirty = true;
+        if let Some(payload) = self.build_drag_payload_for_item(item_id) {
+            HostDirective {
+                start_external_drag: Some(payload),
+                ..HostDirective::default()
+            }
+        } else {
+            HostDirective::default()
+        }
+    }
+
+    /// Hands an in-progress card reorder drag off to native external drag when leaving the window.
+    pub fn on_pointer_leave(&mut self) -> HostDirective {
+        if self.state.card_reorder.is_some() {
+            return self.handoff_reorder_to_external_drag();
+        }
+        HostDirective::default()
+    }
+
     pub fn poll_background_events(&mut self) -> HostDirective {
         let mut dir = HostDirective::default();
+
+        if let Some(at) = self.last_resize_save_at {
+            if at.elapsed() >= Duration::from_millis(350) {
+                self.last_resize_save_at = None;
+                self.resize_start_snapshot = None;
+                self.save_settings();
+            }
+        }
 
         // 0. Global input hook events (XInput2 on X11 / optional evdev on Wayland)
         let mut hook_events = Vec::new();
@@ -1362,6 +1603,11 @@ impl LinuxAppDriver {
         self.active_slider = None;
         self.active_scrollbar = None;
         self.pending_card_press = None;
+        if let Some(drag) = self.state.card_reorder.take() {
+            self.state.cards = drag.orig_cards;
+            self.state.bump_cards_version();
+            self.state.selected_index = drag.orig_index;
+        }
         self.popup_menu = None;
         self.template_modal = None;
         self.hide_hover_preview();
@@ -1478,13 +1724,109 @@ impl LinuxAppDriver {
             self.dirty = true;
             return HostDirective::default();
         }
+        if self.state.card_reorder.is_some() {
+            let (w, h) = self.last_dip_size;
+            if dip_x < -8.0 || dip_x > w + 8.0 || dip_y < -8.0 || dip_y > h + 8.0 {
+                return self.handoff_reorder_to_external_drag();
+            }
+            let pinned_count = self.state.cards.iter().take_while(|c| c.is_pinned).count();
+            let total_cards = self.state.cards.len();
+            let is_pinned = self
+                .state
+                .card_reorder
+                .as_ref()
+                .map(|d| d.is_pinned)
+                .unwrap_or(false);
+            let group_bounds = if is_pinned {
+                (pinned_count > 0).then_some((0usize, pinned_count - 1))
+            } else {
+                (pinned_count < total_cards).then_some((pinned_count, total_cards - 1))
+            };
+            let hovered_idx = self
+                .state
+                .card_rects
+                .iter()
+                .find(|(_, r)| r.contains(dip_x, dip_y))
+                .map(|(i, _)| *i);
+            if let (Some((group_lo, group_hi)), Some(ref mut drag)) =
+                (group_bounds, &mut self.state.card_reorder)
+            {
+                drag.cursor_dip = (dip_x, dip_y);
+                if let Some(hi) = hovered_idx {
+                    let hovered_id = self.state.cards.get(hi).map(|c| c.id);
+                    let suppressed = drag.suppress_swap_with_id.is_some()
+                        && hovered_id == drag.suppress_swap_with_id;
+                    if !suppressed {
+                        drag.suppress_swap_with_id = None;
+                        drag.blocked_cross_pin = hi < group_lo || hi > group_hi;
+                        let target_idx = hi.clamp(group_lo, group_hi);
+                        if target_idx != drag.current_index
+                            && drag.current_index < self.state.cards.len()
+                        {
+                            let displaced_id = self.state.cards.get(target_idx).map(|c| c.id);
+                            let moved = self.state.cards.remove(drag.current_index);
+                            self.state.cards.insert(target_idx, moved);
+                            self.state.cards_version =
+                                self.state.cards_version.wrapping_add(1).max(1);
+                            self.state.selected_index = target_idx;
+                            drag.current_index = target_idx;
+                            drag.suppress_swap_with_id = displaced_id;
+                            drag.last_swap_cursor_dip = (dip_x, dip_y);
+                        }
+                    }
+                } else {
+                    drag.blocked_cross_pin = false;
+                }
+            }
+            self.dirty = true;
+            return HostDirective::default();
+        }
         if let Some(ref press) = self.pending_card_press {
             let dx = dip_x - press.start_dip.0;
             let dy = dip_y - press.start_dip.1;
             if dx * dx + dy * dy >= 49.0 {
                 let item_id = press.item_id;
+                let action = press.action.clone();
+                let start_dip = press.start_dip;
                 self.pending_card_press = None;
                 self.hide_hover_preview();
+
+                let can_reorder = !self.state.multi_select_mode
+                    && self.state.overlay == ActiveOverlay::None
+                    && (self.state.settings_mgr.settings.minimal_ui_mode
+                        || self.uses_wide_layout()
+                        || self.state.sidebar_view == SidebarView::Clipboard)
+                    && matches!(action, UiAction::SelectCard(_) | UiAction::CardCopy(_))
+                    && !self.state.card_rects.is_empty();
+                if can_reorder {
+                    if let Some(orig_idx) = self.state.cards.iter().position(|c| c.id == item_id) {
+                        let is_pinned = self.state.cards[orig_idx].is_pinned;
+                        let (rx, ry, rw, rh) = self
+                            .state
+                            .card_rects
+                            .iter()
+                            .find(|(i, _)| *i == orig_idx)
+                            .map(|(_, r)| (r.x, r.y, r.w, r.h))
+                            .unwrap_or((start_dip.0, start_dip.1, 240.0, 64.0));
+                        self.state.card_reorder = Some(CardReorderDrag {
+                            item_id,
+                            is_pinned,
+                            orig_cards: self.state.cards.clone(),
+                            orig_index: orig_idx,
+                            current_index: orig_idx,
+                            cursor_dip: (dip_x, dip_y),
+                            grab_offset_dip: (start_dip.0 - rx, start_dip.1 - ry),
+                            card_size_dip: (rw, rh),
+                            suppress_swap_with_id: None,
+                            last_swap_cursor_dip: (dip_x, dip_y),
+                            last_swap_move_dir: (0.0, 0.0),
+                            blocked_cross_pin: false,
+                        });
+                        self.dirty = true;
+                        return HostDirective::default();
+                    }
+                }
+
                 if let Some(payload) = self.build_drag_payload_for_item(item_id) {
                     self.dirty = true;
                     return HostDirective {
@@ -1603,6 +1945,30 @@ impl LinuxAppDriver {
             self.dirty = true;
             return HostDirective::default();
         }
+        // Check frameless window resize borders/corners
+        if self.state.overlay == ActiveOverlay::None {
+            let s = &self.state.settings_mgr.settings;
+            if let Some(edge) = hit_test_window_resize_edge(
+                dip_x,
+                dip_y,
+                self.last_dip_size.0,
+                self.last_dip_size.1,
+                s.is_sidebar_mode(),
+                &s.dock_edge,
+                s.minimal_ui_mode,
+            ) {
+                self.resize_start_snapshot = Some((
+                    edge,
+                    self.last_dip_size.0,
+                    self.last_dip_size.1,
+                    s.font_size_percent.clamp(85, 140),
+                ));
+                return HostDirective {
+                    start_resize_drag: Some(edge),
+                    ..HostDirective::default()
+                };
+            }
+        }
         let Some((_, zone)) = self.state.hit_test(dip_x, dip_y) else {
             self.state.focused = FocusedField::None;
             self.dirty = true;
@@ -1623,27 +1989,55 @@ impl LinuxAppDriver {
             self.dirty = true;
             return d;
         }
-        if !self.state.multi_select_mode {
-            let drag_item_id = match action {
-                UiAction::SelectCard(idx) => self.state.cards.get(idx).map(|c| c.id),
-                UiAction::CardCopy(id) | UiAction::PinnedFavActivate(id) => Some(id),
-                _ => None,
-            };
-            if let Some(item_id) = drag_item_id {
-                self.pending_card_press = Some(PendingCardPress {
-                    item_id,
-                    action,
-                    start_dip: (dip_x, dip_y),
-                });
-                self.dirty = true;
-                return HostDirective::default();
+        let drag_item_id = match action {
+            UiAction::SelectCard(idx) => {
+                let id_opt = self.state.cards.get(idx).map(|c| c.id);
+                if self.state.multi_select_mode {
+                    id_opt.filter(|id| {
+                        self.state.selected_card_ids.len() >= 2
+                            && self.state.selected_card_ids.contains(id)
+                    })
+                } else {
+                    id_opt
+                }
             }
+            UiAction::CardCopy(id) | UiAction::PinnedFavActivate(id) => Some(id),
+            _ => None,
+        };
+        if let Some(item_id) = drag_item_id {
+            self.pending_card_press = Some(PendingCardPress {
+                item_id,
+                action,
+                start_dip: (dip_x, dip_y),
+            });
+            self.dirty = true;
+            return HostDirective::default();
         }
         self.dirty = true;
         self.dispatch_action(action)
     }
 
     pub fn on_mouse_up(&mut self, _dip_x: f32, _dip_y: f32, _button: u8) -> HostDirective {
+        if let Some(drag) = self.state.card_reorder.take() {
+            let lang = self.state.lang().to_string();
+            if drag.current_index != drag.orig_index {
+                let group_ids: Vec<i64> = self
+                    .state
+                    .cards
+                    .iter()
+                    .filter(|c| c.is_pinned == drag.is_pinned)
+                    .map(|c| c.id)
+                    .collect();
+                let _ = self.state.db.reorder_items_order(&group_ids);
+                self.state.selected_index = drag.current_index;
+                self.state.set_toast(tr(&lang, "ToastCardReordered"));
+            } else if drag.blocked_cross_pin {
+                self.state
+                    .set_toast(tr(&lang, "ToastCardReorderPinBoundary"));
+            }
+            self.dirty = true;
+            return HostDirective::default();
+        }
         if let Some(press) = self.pending_card_press.take() {
             self.dirty = true;
             return self.dispatch_action(press.action);
@@ -2929,7 +3323,55 @@ impl LinuxAppDriver {
                 self.state.settings_mgr.settings.cursor_anchor = "CustomPosition".to_string();
             }
             UiAction::SaveCurrentAsCursorCustomPos | UiAction::ConfirmPickCursorCustomPos => {
+                let (x, y) = self.last_window_pos;
+                let s = &mut self.state.settings_mgr.settings;
+                s.cursor_anchor = "CustomPosition".to_string();
+                s.cursor_custom_x = Some(x);
+                s.cursor_custom_y = Some(y);
                 self.state.picking_cursor_custom_pos = false;
+                self.save_settings();
+                self.state.set_toast(tr_fmt2(
+                    &lang,
+                    "ToastCursorCustomPosSaved",
+                    x.to_string(),
+                    y.to_string(),
+                ));
+            }
+            UiAction::ClearSettingsSearch => {
+                self.state.settings_search_input.clear();
+                self.state.settings_scroll_y = 0.0;
+            }
+            UiAction::JumpSettingsSection(idx) => {
+                if !self.state.settings_search_input.text.is_empty() {
+                    self.state.settings_search_input.clear();
+                }
+                if let Some(&off) = self.state.settings_section_offsets.get(idx) {
+                    self.state.settings_scroll_y = off.clamp(0.0, self.state.settings_max_scroll);
+                }
+            }
+            UiAction::SetMainHotkey(mods, key) => {
+                self.state.recording_hotkey = None;
+                set_binding(
+                    &mut self.state.settings_mgr.settings,
+                    HotkeyAction::ToggleWindow,
+                    &format!("{mods}+{key}"),
+                );
+                self.save_settings();
+                dir.rebind_hotkeys = true;
+                self.refresh_tray_tooltip();
+            }
+            UiAction::SetExternalBatchMode(mode) => {
+                self.state.settings_mgr.settings.external_batch_mode = mode.to_string();
+                self.save_settings();
+            }
+            UiAction::ToggleShowTrayIcon => {
+                let s = &mut self.state.settings_mgr.settings;
+                let next_mode = if s.effective_tray_icon_mode() == "Hide" {
+                    "Always"
+                } else {
+                    "Hide"
+                };
+                s.set_tray_icon_mode(next_mode);
                 self.save_settings();
             }
             UiAction::CancelPickCursorCustomPos => {
