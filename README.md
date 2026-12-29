@@ -129,7 +129,14 @@ CopyBox Linux 适配已在 [`feat/linux-support`](https://github.com/1Than499/Co
 [![Download Portable x86 Zip](https://img.shields.io/badge/下载%2032位便携包-CopyBox--v5.2.3--x86--Portable.zip-6366F1?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/1Than499/CopyBox/releases/download/v5.2.3/CopyBox-v5.2.3-Windows-x86-Portable.zip)  
 [![Direct EXE](https://img.shields.io/badge/直接下载%2064位单文件-CopyBox.exe%20(v5.2.3%20%C2%B7%204.7MB)-10B981?style=for-the-badge&logo=rust&logoColor=white)](https://github.com/1Than499/CopyBox/releases/download/v5.2.3/CopyBox.exe)
 
-*(所有历史版本可在 [📦 GitHub Releases](https://github.com/1Than499/CopyBox/releases) 查阅与下载；[Release `v5.2.3`](https://github.com/1Than499/CopyBox/releases/tag/v5.2.3) 现已同步附带经 `Linux CI` 全绿验证的 Linux `.tar.gz` / `.deb` / `.AppImage` 预览包与校验文件)*
+### 🐧 Linux 原生版下载（X11 & Wayland · 零外部桌面 `.so` 依赖）
+纯 Rust 编译（`glibc >= 2.31`），经 GitHub Actions `Linux CI` 全绿验证（源自 `feat/linux-support` 分支，包内版本 `v5.2.2`）：
+
+[![Download Linux Portable](https://img.shields.io/badge/下载%20Linux%20便携包-CopyBox--v5.2.2--Linux--x86__64--Portable.tar.gz-E95420?style=for-the-badge&logo=linux&logoColor=white)](https://github.com/1Than499/CopyBox/releases/download/v5.2.3/CopyBox-v5.2.2-Linux-x86_64-Portable.tar.gz)  
+[![Download Linux Deb](https://img.shields.io/badge/下载%20Debian%20%2F%20Ubuntu-copybox__5.2.2__amd64.deb-A81D33?style=for-the-badge&logo=debian&logoColor=white)](https://github.com/1Than499/CopyBox/releases/download/v5.2.3/copybox_5.2.2_amd64.deb)  
+[![Download Linux AppImage](https://img.shields.io/badge/下载%20通用%20AppImage-CopyBox--v5.2.2--Linux--x86__64.AppImage-0EA5E9?style=for-the-badge&logo=linux&logoColor=white)](https://github.com/1Than499/CopyBox/releases/download/v5.2.3/CopyBox-v5.2.2-Linux-x86_64.AppImage)
+
+*(附：[Linux SHA-256 校验文件](https://github.com/1Than499/CopyBox/releases/download/v5.2.3/SHA256SUMS-Linux.txt) · Arch 用户可使用 [`feat/linux-support`](https://github.com/1Than499/CopyBox/tree/feat/linux-support) 分支的 `PKGBUILD`；全部历史版本见 [📦 GitHub Releases](https://github.com/1Than499/CopyBox/releases))*
 
 </div>
 
