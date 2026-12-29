@@ -3,7 +3,7 @@ name = "copybox-win"
 version.workspace = true
 edition.workspace = true
 
-[dependencies]
+[target.'cfg(windows)'.dependencies]
 copybox-core = { path = "../copybox-core" }
 copybox-platform = { path = "../copybox-platform" }
 windows.workspace = true

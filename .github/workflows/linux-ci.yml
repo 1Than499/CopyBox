@@ -22,7 +22,7 @@ jobs:
       - name: Install runtime verification tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends xvfb fonts-noto-cjk dpkg file curl
+          sudo apt-get install -y --no-install-recommends xvfb xauth fonts-noto-cjk dpkg file curl
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
