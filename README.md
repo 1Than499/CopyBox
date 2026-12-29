@@ -8,6 +8,7 @@
 [![Rust](https://img.shields.io/badge/Rust-Native%20Win32%20%2F%20Direct2D-DEA584?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Single File](https://img.shields.io/badge/Single--File-4.6%20MB%20%7C%20~0.04%20MB%20Idle-10B981)](#)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011%20(x64%20%2F%20x86)-0078D4?logo=windows&logoColor=white)](https://microsoft.com/windows)
+[![Linux](https://img.shields.io/badge/Linux-X11%20%7C%20Wayland%20(Source%20%2F%20CI)-FCC624?logo=linux&logoColor=black)](#-linux-支持x11--wayland)
 [![Release](https://img.shields.io/badge/Release-v5.2.2-success?logo=github&logoColor=white)](https://github.com/1Than499/CopyBox/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Offline First](https://img.shields.io/badge/Privacy-100%25%20Local%20Data-success.svg)](#)
@@ -134,8 +135,9 @@
 
 ## 🛠️ 技术栈与本地编译
 
-- **语言与架构**：纯 [Rust](https://www.rust-lang.org/) 四包 Workspace（`copybox-core` / `copybox-win` / `copybox-ui` / `copybox-app`）
-- **渲染与系统层**：原生 **Win32 + Direct2D 1.1 + DirectWrite + WIC + `UpdateLayeredWindow`**、COM OLE 拖放、IMM32 输入法跟随、`Windows.Media.Ocr` 离线识图、DWM Mica/Acrylic、Per-Monitor V2 HiDPI
+- **语言与架构**：纯 [Rust](https://www.rust-lang.org/) 六包 Workspace（`copybox-core` / `copybox-platform` / `copybox-win` / `copybox-linux` / `copybox-ui` / `copybox-app`）
+- **Windows 渲染与系统层**：原生 **Win32 + Direct2D 1.1 + DirectWrite + WIC + `UpdateLayeredWindow`**、COM OLE 拖放、IMM32 输入法跟随、`Windows.Media.Ocr` 离线识图、DWM Mica/Acrylic、Per-Monitor V2 HiDPI
+- **Linux 渲染与系统层**：纯 Rust **`tiny-skia` + `cosmic-text` + `x11rb` + `wayland-client` + `wlr-layer-shell` + `wlr-data-control` + `ksni`**（零外部桌面 `.so` 依赖，基础基线 `glibc >= 2.31`）
 - **本地存储**：`rusqlite (bundled)` 静态内嵌 SQLite 3（WAL 模式）与 `aes-gcm` 加密备份
 
 ```bash
@@ -146,6 +148,18 @@ cargo build -p copybox-app --release
 ```
 
 编译产物位于 `copybox-rs/target/release/CopyBox.exe`（发布副本同步位于 `publish/CopyBox.exe`）。
+
+### 🐧 Linux 支持（X11 & Wayland）
+
+- **X11 桌面环境**：完整支持透明圆角窗口、全局快捷键、XFixes 后台剪贴板监听、跨窗口自动粘贴与贴边抽屉。
+- **Wayland 桌面环境**：KDE / Hyprland / Sway 等支持 `wlroots` 协议的合成器启用 `wlr-layer-shell` 贴边停靠与 `wlr-data-control` 后台剪贴板监听；GNOME 自动降级为居中窗口模式。Wayland 下推荐在桌面设置中绑定 `copybox --toggle` 全局快捷键。
+- **一键构建与跨发行版打包**：运行以下脚本可完成单测、零外部桌面库检查、`--self-test` 自检并产出 `.tar.gz` 便携包、`.deb` 安装包与 `AppImage`（如环境提供 `appimagetool`）；Arch 用户可使用 `copybox-rs/packaging/linux/PKGBUILD`。
+
+```bash
+cd copybox-rs
+./scripts/build-linux.sh
+# 产物输出至 copybox-rs/target/linux-dist/
+```
 
 ### 📁 便携数据目录结构
 ```text
@@ -196,6 +210,19 @@ cargo build -p copybox-app --release
 ```
 
 The zero-dependency executable is built to `copybox-rs/target/release/CopyBox.exe` (and staged at `publish/CopyBox.exe`).
+
+### 🐧 Linux Support (X11 & Wayland)
+
+- Pure-Rust backend (`tiny-skia` + `cosmic-text` + `x11rb` + `wayland-client` + `wlr-layer-shell` + `wlr-data-control` + `ksni`) with zero external desktop `.so` dependencies (`glibc >= 2.31`).
+- **X11**: Full rounded transparent windows, global hotkeys, `XFixes` background clipboard monitoring, cross-window paste, and edge-docked sidebar.
+- **Wayland**: `wlr-layer-shell` edge docking and `wlr-data-control` clipboard monitoring on KDE / Hyprland / Sway; GNOME automatically falls back to centered mode. Binding `copybox --toggle` in desktop shortcuts is recommended.
+- Build and package `.tar.gz` / `.deb` / `AppImage` (Arch `PKGBUILD` included at `copybox-rs/packaging/linux/PKGBUILD`):
+
+```bash
+cd copybox-rs
+./scripts/build-linux.sh
+# Outputs staged in copybox-rs/target/linux-dist/
+```
 
 ---
 

@@ -1,0 +1,38 @@
+# Maintainer: 1Than499
+pkgname=copybox
+pkgver=5.2.2
+pkgrel=1
+pkgdesc='Fast, offline-first clipboard manager and snippet workbench built in pure Rust'
+arch=('x86_64')
+url='https://github.com/1Than499/CopyBox'
+license=('MIT')
+depends=('glibc')
+optdepends=(
+    'noto-fonts-cjk: CJK font rendering'
+    'xdg-utils: open links and reveal files'
+)
+makedepends=('cargo')
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+prepare() {
+    cd "$srcdir/CopyBox-$pkgver/copybox-rs"
+    export RUSTUP_TOOLCHAIN=stable
+    cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+    cd "$srcdir/CopyBox-$pkgver/copybox-rs"
+    export RUSTUP_TOOLCHAIN=stable
+    export CARGO_TARGET_DIR=target
+    cargo build --frozen --release -p copybox-app
+}
+
+package() {
+    local root="$srcdir/CopyBox-$pkgver"
+    install -Dm755 "$root/copybox-rs/target/release/CopyBox" "$pkgdir/usr/bin/copybox"
+    ln -s copybox "$pkgdir/usr/bin/CopyBox"
+    install -Dm644 "$root/copybox-rs/packaging/linux/copybox.desktop" "$pkgdir/usr/share/applications/copybox.desktop"
+    install -Dm644 "$root/copybox-rs/packaging/linux/copybox.png" "$pkgdir/usr/share/icons/hicolor/256x256/apps/copybox.png"
+    install -Dm644 "$root/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

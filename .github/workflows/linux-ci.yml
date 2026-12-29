@@ -1,0 +1,87 @@
+name: Linux CI
+
+on:
+  push:
+    branches:
+      - main
+      - feat/linux-support
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  build-and-verify:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install runtime verification tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb fonts-noto-cjk dpkg file curl
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: copybox-rs -> target
+
+      - name: Run workspace unit tests
+        working-directory: copybox-rs
+        run: cargo test --workspace
+
+      - name: Build release binary
+        working-directory: copybox-rs
+        run: cargo build --release -p copybox-app
+
+      - name: Verify zero external desktop shared libraries
+        run: |
+          ldd copybox-rs/target/release/CopyBox
+          for forbidden in libX11 libwayland libgtk libgdk libfontconfig libdbus libsqlite libxcb libGL; do
+            if ldd copybox-rs/target/release/CopyBox | grep -q "$forbidden"; then
+              echo "Unexpected external library dependency: $forbidden" >&2
+              exit 1
+            fi
+          done
+
+      - name: Run Xvfb self-test
+        run: xvfb-run -a ./copybox-rs/target/release/CopyBox --self-test
+
+      - name: Download appimagetool
+        run: |
+          curl -fsSL -o /tmp/appimagetool "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
+          chmod +x /tmp/appimagetool
+
+      - name: Package .tar.gz, .deb, and .AppImage
+        env:
+          APPIMAGETOOL: /tmp/appimagetool
+        run: |
+          bash copybox-rs/scripts/package-linux.sh \
+            --binary copybox-rs/target/release/CopyBox \
+            --out copybox-rs/target/linux-dist \
+            --arch amd64
+
+      - name: Verify checksums and .deb install/remove cycle
+        run: |
+          cd copybox-rs/target/linux-dist
+          sha256sum -c SHA256SUMS.txt
+          DEB_FILE="$(ls copybox_*_amd64.deb)"
+          sudo dpkg -i "$DEB_FILE"
+          /usr/bin/copybox --version
+          /usr/bin/CopyBox --version
+          xvfb-run -a /usr/bin/copybox --self-test
+          sudo dpkg -r copybox
+          test ! -e /usr/bin/copybox
+
+      - name: Upload Linux release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: copybox-linux-x86_64
+          path: copybox-rs/target/linux-dist/*
+          if-no-files-found: error

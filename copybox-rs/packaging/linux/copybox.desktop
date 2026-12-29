@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=CopyBox
+GenericName=Clipboard Manager
+GenericName[zh_CN]=剪贴板管理器
+Comment=Fast, offline-first clipboard manager and snippet workbench
+Comment[zh_CN]=纯 Rust 轻量本地离线剪贴板管理器与常用短语工作台
+Exec=copybox
+Icon=copybox
+Terminal=false
+Categories=Utility;
+Keywords=clipboard;snippets;paste;history;copybox;
+StartupNotify=false
+StartupWMClass=copybox
