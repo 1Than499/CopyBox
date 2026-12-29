@@ -107,6 +107,7 @@ fn run_linux_self_test(settings_mgr: SettingsManager, db: Arc<DatabaseService>) 
     };
 
     let mut st = AppState::new(st_mgr, test_db, Arc::new(ClipboardGuard::new()));
+    st.memory_text = copybox_linux::sys_ctrl::get_formatted_memory_usage();
     let gfx = GfxContext::new().map_err(|e| format!("GfxContext::new: {e}"))?;
 
     // Pure controller smoke check

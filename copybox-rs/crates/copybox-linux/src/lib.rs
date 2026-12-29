@@ -2,6 +2,8 @@ pub mod keymap;
 pub mod util;
 
 #[cfg(target_os = "linux")]
+pub mod clipboard_wayland;
+#[cfg(target_os = "linux")]
 pub mod clipboard_x11;
 #[cfg(target_os = "linux")]
 pub mod hotkey_x11;

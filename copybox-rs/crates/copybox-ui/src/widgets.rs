@@ -2082,7 +2082,7 @@ const QUICK_IDX_LABELS: [&str; 9] = ["1", "2", "3", "4", "5", "6", "7", "8", "9"
         let bar_x = (rect.x + rect.w - 6.0 - bar_w).max(rect.x + 6.0);
         let bar_y = rect.y + 4.0;
         let bar_r = RectF::new(bar_x, bar_y, bar_w.min(rect.w - 12.0), bar_h);
-        let pill_bg = th.spec.surface_hover.with_alpha(if th.spec.is_light { 246 } else { 242 });
+        let pill_bg = th.spec.surface_hover.with_alpha(253);
         c.fill_rounded(bar_r, 6.5, pill_bg);
         c.stroke_rounded(bar_r.inset(0.5), 6.0, 0.9, th.border.with_alpha_override(170));
 

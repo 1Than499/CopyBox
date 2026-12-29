@@ -46,8 +46,8 @@ impl PlatformCapabilities {
             supports_edge_dock: true,
             supports_background_clipboard: true,
             supports_auto_paste: true,
-            supports_mouse_wake_hook: true,
-            supports_text_expander_hook: true,
+            supports_mouse_wake_hook: false,
+            supports_text_expander_hook: false,
             supports_system_backdrop: false,
             supports_native_ocr: false,
         }

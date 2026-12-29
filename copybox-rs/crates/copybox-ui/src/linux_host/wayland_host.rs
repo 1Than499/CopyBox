@@ -13,9 +13,10 @@ use wayland_client::protocol::{
 };
 use wayland_client::{delegate_noop, Connection, Dispatch, QueueHandle, WEnum};
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 
 use crate::gfx::SkiaSurface;
-use crate::linux_host::driver::{HostDirective, LinuxAppDriver};
+use crate::linux_host::driver::{HostDirective, LinuxAppDriver, LinuxClipboardMode};
 
 fn create_shm_fd(size: usize) -> Result<OwnedFd, String> {
     let name = CString::new("copybox-wl-shm").map_err(|e| e.to_string())?;
@@ -110,20 +111,19 @@ impl Drop for ShmBuffer {
 }
 
 fn evdev_to_vk_and_char(evdev: u32, shift: bool) -> (u32, Option<char>) {
-    // Linux evdev keycodes -> canonical VK & printable ASCII char
     match evdev {
-        1 => (0x1B, None), // Esc
-        14 => (0x08, None), // Backspace
-        15 => (0x09, None), // Tab
-        28 => (0x0D, None), // Enter
-        57 => (0x20, Some(' ')), // Space
-        103 => (0x26, None), // Up
-        108 => (0x28, None), // Down
-        105 => (0x25, None), // Left
-        106 => (0x27, None), // Right
-        102 => (0x24, None), // Home
-        107 => (0x23, None), // End
-        111 => (0x2E, None), // Delete
+        1 => (0x1B, None),
+        14 => (0x08, None),
+        15 => (0x09, None),
+        28 => (0x0D, None),
+        57 => (0x20, Some(' ')),
+        103 => (0x26, None),
+        108 => (0x28, None),
+        105 => (0x25, None),
+        106 => (0x27, None),
+        102 => (0x24, None),
+        107 => (0x23, None),
+        111 => (0x2E, None),
         16 => (b'Q' as u32, Some(if shift { 'Q' } else { 'q' })),
         17 => (b'W' as u32, Some(if shift { 'W' } else { 'w' })),
         18 => (b'E' as u32, Some(if shift { 'E' } else { 'e' })),
@@ -169,10 +169,65 @@ fn evdev_to_vk_and_char(evdev: u32, shift: bool) -> (u32, Option<char>) {
     }
 }
 
+enum WaylandShell {
+    Layer(zwlr_layer_surface_v1::ZwlrLayerSurfaceV1),
+    Xdg(xdg_surface::XdgSurface, xdg_toplevel::XdgToplevel),
+}
+
+impl WaylandShell {
+    fn destroy(self) {
+        match self {
+            Self::Layer(ls) => ls.destroy(),
+            Self::Xdg(xs, tl) => {
+                tl.destroy();
+                xs.destroy();
+            }
+        }
+    }
+}
+
+fn configure_layer_geometry(
+    layer_surface: &zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
+    driver: &LinuxAppDriver,
+) -> (u32, u32) {
+    let s = &driver.state.settings_mgr.settings;
+    let is_top = s.is_sidebar_top_dock();
+    let is_left = s.dock_edge.eq_ignore_ascii_case("Left");
+
+    if is_top {
+        let w = 920u32;
+        let h = 320u32;
+        layer_surface.set_anchor(zwlr_layer_surface_v1::Anchor::Top);
+        layer_surface.set_size(w, h);
+        layer_surface.set_margin(8, 0, 0, 0);
+        (w, h)
+    } else {
+        let w = if s.uses_minimal_layout() {
+            340u32
+        } else {
+            s.sidebar_width_dip.clamp(280, 560) as u32
+        };
+        let anchor = if is_left {
+            zwlr_layer_surface_v1::Anchor::Left
+                | zwlr_layer_surface_v1::Anchor::Top
+                | zwlr_layer_surface_v1::Anchor::Bottom
+        } else {
+            zwlr_layer_surface_v1::Anchor::Right
+                | zwlr_layer_surface_v1::Anchor::Top
+                | zwlr_layer_surface_v1::Anchor::Bottom
+        };
+        layer_surface.set_anchor(anchor);
+        layer_surface.set_size(w, 0);
+        layer_surface.set_margin(12, 8, 12, 8);
+        (w, 720)
+    }
+}
+
 struct WaylandState {
     compositor: Option<wl_compositor::WlCompositor>,
     shm: Option<wl_shm::WlShm>,
     wm_base: Option<xdg_wm_base::XdgWmBase>,
+    layer_shell: Option<zwlr_layer_shell_v1::ZwlrLayerShellV1>,
     seat: Option<wl_seat::WlSeat>,
     configured: bool,
     closed: bool,
@@ -193,6 +248,7 @@ delegate_noop!(WaylandState: ignore wl_shm::WlShm);
 delegate_noop!(WaylandState: ignore wl_shm_pool::WlShmPool);
 delegate_noop!(WaylandState: ignore wl_buffer::WlBuffer);
 delegate_noop!(WaylandState: ignore wl_surface::WlSurface);
+delegate_noop!(WaylandState: ignore zwlr_layer_shell_v1::ZwlrLayerShellV1);
 
 impl Dispatch<wl_registry::WlRegistry, ()> for WaylandState {
     fn event(
@@ -220,6 +276,16 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WaylandState {
                 "xdg_wm_base" => {
                     state.wm_base =
                         Some(registry.bind::<xdg_wm_base::XdgWmBase, _, _>(name, version.min(3), qh, ()));
+                }
+                "zwlr_layer_shell_v1" => {
+                    state.layer_shell = Some(
+                        registry.bind::<zwlr_layer_shell_v1::ZwlrLayerShellV1, _, _>(
+                            name,
+                            version.min(4),
+                            qh,
+                            (),
+                        ),
+                    );
                 }
                 "wl_seat" => {
                     state.seat = Some(registry.bind::<wl_seat::WlSeat, _, _>(name, version.min(5), qh, ()));
@@ -280,6 +346,39 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for WaylandState {
                 }
             }
             xdg_toplevel::Event::Close => {
+                state.closed = true;
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ()> for WaylandState {
+    fn event(
+        state: &mut Self,
+        layer_surface: &zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
+        event: zwlr_layer_surface_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwlr_layer_surface_v1::Event::Configure {
+                serial,
+                width,
+                height,
+            } => {
+                layer_surface.ack_configure(serial);
+                if width > 0 {
+                    state.width = width;
+                }
+                if height > 0 {
+                    state.height = height;
+                }
+                state.configured = true;
+                state.driver.dirty = true;
+            }
+            zwlr_layer_surface_v1::Event::Closed => {
                 state.closed = true;
             }
             _ => {}
@@ -419,17 +518,22 @@ pub fn run_wayland_host(
         .map(|v| v.clamp(1.0, 3.0))
         .unwrap_or(1.0);
 
-    let mut driver = LinuxAppDriver::new(settings_mgr, db, ipc_rx, dpi_scale, false)?;
+    let mut driver = LinuxAppDriver::new(
+        settings_mgr,
+        db,
+        ipc_rx,
+        dpi_scale,
+        LinuxClipboardMode::Wayland,
+    )?;
     let init_w = driver.state.settings_mgr.settings.centered_width_dip.clamp(560, 1280) as u32;
     let init_h = driver.state.settings_mgr.settings.centered_height_dip.clamp(400, 900) as u32;
-    // Basic Wayland session defaults to Centered mode for reliable compositor placement
-    driver.state.settings_mgr.settings.window_mode = "Centered".to_string();
     driver.on_shown();
 
     let mut wl_state = WaylandState {
         compositor: None,
         shm: None,
         wm_base: None,
+        layer_shell: None,
         seat: None,
         configured: false,
         closed: false,
@@ -459,16 +563,44 @@ pub fn run_wayland_host(
         .shm
         .clone()
         .ok_or_else(|| "Wayland compositor missing wl_shm global".to_string())?;
-    let wm_base = wl_state
-        .wm_base
-        .clone()
-        .ok_or_else(|| "Wayland compositor missing xdg_wm_base global".to_string())?;
+
+    let want_layer = wl_state.layer_shell.is_some()
+        && !wl_state.driver.state.settings_mgr.settings.is_centered_mode();
 
     let surface = compositor.create_surface(&qh, ());
-    let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
-    let toplevel = xdg_surface.get_toplevel(&qh, ());
-    toplevel.set_title("CopyBox".to_string());
-    toplevel.set_app_id("copybox".to_string());
+    let shell = if want_layer {
+        let ls_mgr = wl_state.layer_shell.clone().unwrap();
+        let ls = ls_mgr.get_layer_surface(
+            &surface,
+            None,
+            zwlr_layer_shell_v1::Layer::Overlay,
+            "copybox".to_string(),
+            &qh,
+            (),
+        );
+        let (lw, lh) = configure_layer_geometry(&ls, &wl_state.driver);
+        wl_state.width = lw;
+        wl_state.height = lh;
+        ls.set_exclusive_zone(0);
+        ls.set_keyboard_interactivity(zwlr_layer_surface_v1::KeyboardInteractivity::OnDemand);
+        wl_state.driver.state.capabilities =
+            copybox_platform::capabilities::PlatformCapabilities::wayland_layer_shell_default();
+        WaylandShell::Layer(ls)
+    } else {
+        let wm_base = wl_state
+            .wm_base
+            .clone()
+            .ok_or_else(|| "Wayland compositor missing xdg_wm_base global".to_string())?;
+        // Basic Wayland session without layer-shell defaults to Centered mode
+        if wl_state.layer_shell.is_none() {
+            wl_state.driver.state.settings_mgr.settings.window_mode = "Centered".to_string();
+        }
+        let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
+        let toplevel = xdg_surface.get_toplevel(&qh, ());
+        toplevel.set_title("CopyBox".to_string());
+        toplevel.set_app_id("copybox".to_string());
+        WaylandShell::Xdg(xdg_surface, toplevel)
+    };
     surface.commit();
 
     event_queue
@@ -494,8 +626,22 @@ pub fn run_wayland_host(
         if wl_state.pending_dir.quit || wl_state.driver.should_quit {
             break;
         }
+        if wl_state.pending_dir.reconfigure_geometry {
+            if let WaylandShell::Layer(ref ls) = shell {
+                let (lw, lh) = configure_layer_geometry(ls, &wl_state.driver);
+                wl_state.width = lw;
+                wl_state.height = lh;
+                surface.commit();
+            }
+            wl_state.driver.dirty = true;
+        }
         if wl_state.pending_dir.hide {
-            toplevel.set_minimized();
+            if let WaylandShell::Xdg(_, ref tl) = shell {
+                tl.set_minimized();
+            } else {
+                surface.attach(None, 0, 0);
+                surface.commit();
+            }
             wl_state.driver.on_hidden();
         }
         if wl_state.pending_dir.show {
@@ -504,6 +650,7 @@ pub fn run_wayland_host(
         wl_state.pending_dir = HostDirective::default();
 
         if wl_state.configured
+            && wl_state.driver.visible
             && wl_state.driver.dirty
             && last_present.elapsed() >= Duration::from_millis(12)
         {
@@ -532,8 +679,7 @@ pub fn run_wayland_host(
     }
 
     drop(shm_buf);
-    toplevel.destroy();
-    xdg_surface.destroy();
+    shell.destroy();
     surface.destroy();
     let _ = conn.flush();
     Ok(())

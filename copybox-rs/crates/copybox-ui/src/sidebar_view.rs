@@ -2953,7 +2953,8 @@ pub fn draw_settings_content(
             "快捷键 热键 双击 快唤 vv v+v ctrl alt 连按 前导 清理 仿 zsclip double tap wake hotkey",
         ],
     );
-    let m_mouse_wake = settings_match(
+    let m_mouse_wake = st.capabilities.supports_mouse_wake_hook
+        && settings_match(
         &q,
         &[
             tr(&lang, "MouseWakeTitle"),
@@ -3064,7 +3065,8 @@ pub fn draw_settings_content(
             "置顶 隐藏 重复 霸屏 常用 剪贴板 时间流 pin hide pinned timeline snippets",
         ],
     );
-    let m_text_expander = settings_match(
+    let m_text_expander = st.capabilities.supports_text_expander_hook
+        && settings_match(
         &q,
         &[
             tr(&lang, "AutoRulesSectionTitle"),
@@ -3208,7 +3210,8 @@ pub fn draw_settings_content(
             "透明 透明度 不透明度 opacity transparent alpha",
         ],
     );
-    let m_backdrop = settings_match(
+    let m_backdrop = st.capabilities.supports_system_backdrop
+        && settings_match(
         &q,
         &[
             tr(&lang, "BackdropLabel"),
@@ -3829,26 +3832,30 @@ pub fn draw_settings_content(
         );
         y += 34.0;
 
-        draw_toggle_row(
-            c,
-            st,
-            th,
-            RectF::new(scroll_area.x + pad, y, w, 28.0),
-            tr(&lang, "TakeoverWinVCheck"),
-            s.takeover_win_v,
-            hover_in,
-            UiAction::ToggleTakeoverWinV,
-        );
-        y += 28.0;
-        c.draw_text(
-            tr(&lang, "TakeoverWinVHint"),
-            RectF::new(scroll_area.x + pad + 4.0, y, (w - 8.0).max(40.0), 16.0),
-            FontRole::Ui10,
-            th.text_secondary,
-            TextAlign::Left,
-            true,
-        );
-        y += 22.0;
+        if st.capabilities.display_server
+            == copybox_platform::capabilities::DisplayServerKind::Windows
+        {
+            draw_toggle_row(
+                c,
+                st,
+                th,
+                RectF::new(scroll_area.x + pad, y, w, 28.0),
+                tr(&lang, "TakeoverWinVCheck"),
+                s.takeover_win_v,
+                hover_in,
+                UiAction::ToggleTakeoverWinV,
+            );
+            y += 28.0;
+            c.draw_text(
+                tr(&lang, "TakeoverWinVHint"),
+                RectF::new(scroll_area.x + pad + 4.0, y, (w - 8.0).max(40.0), 16.0),
+                FontRole::Ui10,
+                th.text_secondary,
+                TextAlign::Left,
+                true,
+            );
+            y += 22.0;
+        }
     }
 
     if m_double_tap {
@@ -4584,43 +4591,60 @@ pub fn draw_settings_content(
             );
             y += status_h + 6.0;
 
-            let (btn_key, btn_action, btn_primary) = match diag_health {
-                StartupHealth::BlockedByRunAsAdmin | StartupHealth::NotRegistered | StartupHealth::Disabled => (
-                    "BtnStartupUseTaskScheduler",
-                    UiAction::SwitchStartupToTaskScheduler,
-                    true,
-                ),
-                StartupHealth::BlockedByStartupApproved
-                | StartupHealth::PathMismatchOrTaskDisabled => (
-                    "BtnStartupRepairNow",
-                    UiAction::RepairStartupNow,
-                    true,
-                ),
-                StartupHealth::RegistryRunOk => (
-                    "BtnStartupUseTaskScheduler",
-                    UiAction::SwitchStartupToTaskScheduler,
-                    false,
-                ),
-                StartupHealth::TaskSchedulerOk { .. } => (
-                    "BtnStartupUseRegistry",
-                    UiAction::SwitchStartupToRegistry,
-                    false,
-                ),
+            let is_win_startup = st.capabilities.display_server
+                == copybox_platform::capabilities::DisplayServerKind::Windows;
+            let startup_btn: Option<(&str, UiAction, bool)> = if is_win_startup {
+                Some(match diag_health {
+                    StartupHealth::BlockedByRunAsAdmin
+                    | StartupHealth::NotRegistered
+                    | StartupHealth::Disabled => (
+                        "BtnStartupUseTaskScheduler",
+                        UiAction::SwitchStartupToTaskScheduler,
+                        true,
+                    ),
+                    StartupHealth::BlockedByStartupApproved
+                    | StartupHealth::PathMismatchOrTaskDisabled => (
+                        "BtnStartupRepairNow",
+                        UiAction::RepairStartupNow,
+                        true,
+                    ),
+                    StartupHealth::RegistryRunOk => (
+                        "BtnStartupUseTaskScheduler",
+                        UiAction::SwitchStartupToTaskScheduler,
+                        false,
+                    ),
+                    StartupHealth::TaskSchedulerOk { .. } => (
+                        "BtnStartupUseRegistry",
+                        UiAction::SwitchStartupToRegistry,
+                        false,
+                    ),
+                })
+            } else {
+                match diag_health {
+                    StartupHealth::PathMismatchOrTaskDisabled
+                    | StartupHealth::NotRegistered
+                    | StartupHealth::BlockedByStartupApproved => {
+                        Some(("BtnStartupRepairNow", UiAction::RepairStartupNow, true))
+                    }
+                    _ => None,
+                }
             };
-            let btn_r = RectF::new(scroll_area.x + pad, y, w, 26.0);
-            draw_pill_btn(
-                c,
-                st,
-                th,
-                btn_r,
-                tr(&lang, btn_key),
-                false,
-                btn_primary,
-                false,
-                hover_in.map(|(x, y)| btn_r.contains(x, y)).unwrap_or(false),
-                btn_action,
-            );
-            y += 32.0;
+            if let Some((btn_key, btn_action, btn_primary)) = startup_btn {
+                let btn_r = RectF::new(scroll_area.x + pad, y, w, 26.0);
+                draw_pill_btn(
+                    c,
+                    st,
+                    th,
+                    btn_r,
+                    tr(&lang, btn_key),
+                    false,
+                    btn_primary,
+                    false,
+                    hover_in.map(|(x, y)| btn_r.contains(x, y)).unwrap_or(false),
+                    btn_action,
+                );
+                y += 32.0;
+            }
         } else {
             y += 4.0;
         }
@@ -7100,46 +7124,50 @@ pub fn draw_hotkeys_content(
     let start_y = scroll_area.y + 2.0 - st.hotkeys_scroll_y;
     let mut y = start_y;
 
-    // Dedicated Win + V dual-track takeover card right at top of Hotkeys settings
-    let winv_card_r = RectF::new(scroll_area.x + pad, y, w, 52.0);
-    if winv_card_r.y + winv_card_r.h >= scroll_area.y - 20.0
-        && winv_card_r.y <= scroll_area.y + scroll_area.h + 20.0
+    // Dedicated Win + V dual-track takeover card right at top of Hotkeys settings (Windows only)
+    if st.capabilities.display_server
+        == copybox_platform::capabilities::DisplayServerKind::Windows
     {
-        c.fill_rounded(
-            winv_card_r,
-            8.0,
-            if s.takeover_win_v {
-                th.accent_soft
-            } else {
-                th.card_bg
-            },
-        );
-        c.stroke_rounded(
-            winv_card_r.inset(0.5),
-            8.0,
-            1.0,
-            if s.takeover_win_v { th.accent } else { th.border },
-        );
-        draw_toggle_row(
-            c,
-            st,
-            th,
-            RectF::new(winv_card_r.x + 6.0, winv_card_r.y + 4.0, (winv_card_r.w - 12.0).max(40.0), 26.0),
-            tr(&lang, "TakeoverWinVCheck"),
-            s.takeover_win_v,
-            hover_in,
-            UiAction::ToggleTakeoverWinV,
-        );
-        c.draw_text(
-            tr(&lang, "TakeoverWinVHint"),
-            RectF::new(winv_card_r.x + 10.0, winv_card_r.y + 31.0, (winv_card_r.w - 20.0).max(40.0), 16.0),
-            FontRole::Ui10,
-            th.text_secondary,
-            TextAlign::Left,
-            true,
-        );
+        let winv_card_r = RectF::new(scroll_area.x + pad, y, w, 52.0);
+        if winv_card_r.y + winv_card_r.h >= scroll_area.y - 20.0
+            && winv_card_r.y <= scroll_area.y + scroll_area.h + 20.0
+        {
+            c.fill_rounded(
+                winv_card_r,
+                8.0,
+                if s.takeover_win_v {
+                    th.accent_soft
+                } else {
+                    th.card_bg
+                },
+            );
+            c.stroke_rounded(
+                winv_card_r.inset(0.5),
+                8.0,
+                1.0,
+                if s.takeover_win_v { th.accent } else { th.border },
+            );
+            draw_toggle_row(
+                c,
+                st,
+                th,
+                RectF::new(winv_card_r.x + 6.0, winv_card_r.y + 4.0, (winv_card_r.w - 12.0).max(40.0), 26.0),
+                tr(&lang, "TakeoverWinVCheck"),
+                s.takeover_win_v,
+                hover_in,
+                UiAction::ToggleTakeoverWinV,
+            );
+            c.draw_text(
+                tr(&lang, "TakeoverWinVHint"),
+                RectF::new(winv_card_r.x + 10.0, winv_card_r.y + 31.0, (winv_card_r.w - 20.0).max(40.0), 16.0),
+                FontRole::Ui10,
+                th.text_secondary,
+                TextAlign::Left,
+                true,
+            );
+        }
+        y += 60.0;
     }
-    y += 60.0;
 
     let groups: [(&str, &[HotkeyAction]); 2] = [
         (tr(&lang, "HotkeysGlobalGroup"), HotkeyAction::ALL_GLOBAL),

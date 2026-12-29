@@ -12,6 +12,7 @@ use copybox_core::models::{FileOutputMode, RichOutputMode};
 use copybox_core::settings::SettingsManager;
 use copybox_core::text_transform::{clean_url_tracking_params, merge_pdf_broken_lines};
 use copybox_core::updater::{UpdateCheckError, UpdateCheckOutcome};
+use copybox_linux::clipboard_wayland::{WaylandClipboardBackend, WaylandClipboardService};
 use copybox_linux::clipboard_x11::{
     start_clipboard_watcher, X11ClipboardBackend, X11ClipboardService,
 };
@@ -59,12 +60,19 @@ impl HostDirective {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinuxClipboardMode {
+    X11,
+    Wayland,
+}
+
 pub struct LinuxAppDriver {
     pub state: AppState,
     pub gfx: GfxContext,
     pub thumbs: ThumbCache,
     pub clipboard_svc: Option<Arc<X11ClipboardService>>,
-    pub clipboard: Option<X11ClipboardBackend>,
+    pub wl_clipboard_svc: Option<Arc<WaylandClipboardService>>,
+    pub clipboard: Option<Box<dyn ClipboardBackend>>,
     pub paste: X11PasteBackend,
     pub tray: Option<LinuxTray>,
     pub tray_rx: Option<mpsc::Receiver<TrayEvent>>,
@@ -88,7 +96,7 @@ impl LinuxAppDriver {
         db: Arc<DatabaseService>,
         ipc_rx: Option<mpsc::Receiver<IpcCommand>>,
         dpi_scale: f32,
-        enable_x11_clipboard: bool,
+        clip_mode: LinuxClipboardMode,
     ) -> Result<Self, String> {
         let guard = Arc::new(ClipboardGuard::new());
         let mut state = AppState::new(settings_mgr, db, Arc::clone(&guard));
@@ -101,16 +109,35 @@ impl LinuxAppDriver {
         let clip_changed = Arc::new(AtomicBool::new(false));
         let clip_watch_stop = Arc::new(AtomicBool::new(false));
 
-        let (clipboard_svc, clipboard) = if enable_x11_clipboard {
-            let svc = Arc::new(X11ClipboardService::start());
-            let backend = X11ClipboardBackend::new(Arc::clone(&svc), Arc::clone(&guard));
-            let changed_flag = Arc::clone(&clip_changed);
-            let _ = start_clipboard_watcher(Arc::clone(&clip_watch_stop), move || {
-                changed_flag.store(true, Ordering::SeqCst);
-            });
-            (Some(svc), Some(backend))
-        } else {
-            (None, None)
+        let (clipboard_svc, wl_clipboard_svc, clipboard): (
+            Option<Arc<X11ClipboardService>>,
+            Option<Arc<WaylandClipboardService>>,
+            Option<Box<dyn ClipboardBackend>>,
+        ) = match clip_mode {
+            LinuxClipboardMode::X11 => {
+                let svc = Arc::new(X11ClipboardService::start());
+                let backend: Box<dyn ClipboardBackend> =
+                    Box::new(X11ClipboardBackend::new(Arc::clone(&svc), Arc::clone(&guard)));
+                let changed_flag = Arc::clone(&clip_changed);
+                let _ = start_clipboard_watcher(Arc::clone(&clip_watch_stop), move || {
+                    changed_flag.store(true, Ordering::SeqCst);
+                });
+                (Some(svc), None, Some(backend))
+            }
+            LinuxClipboardMode::Wayland => {
+                let changed_flag = Arc::clone(&clip_changed);
+                let svc = Arc::new(WaylandClipboardService::start(move || {
+                    changed_flag.store(true, Ordering::SeqCst);
+                }));
+                if svc.is_available() {
+                    let backend: Box<dyn ClipboardBackend> = Box::new(
+                        WaylandClipboardBackend::new(Arc::clone(&svc), Arc::clone(&guard)),
+                    );
+                    (None, Some(svc), Some(backend))
+                } else {
+                    (None, None, None)
+                }
+            }
         };
 
         let tooltip = format_tray_tooltip(
@@ -132,6 +159,7 @@ impl LinuxAppDriver {
             gfx,
             thumbs: ThumbCache::new(),
             clipboard_svc,
+            wl_clipboard_svc,
             clipboard,
             paste: X11PasteBackend::new(),
             tray,
@@ -1342,6 +1370,13 @@ impl LinuxAppDriver {
                 let next = !self.state.settings_mgr.settings.start_with_windows;
                 if set_start_with_linux(next) {
                     self.state.settings_mgr.settings.start_with_windows = next;
+                    self.save_settings();
+                }
+                self.state.refresh_startup_diagnostics();
+            }
+            UiAction::RepairStartupNow => {
+                if set_start_with_linux(true) {
+                    self.state.settings_mgr.settings.start_with_windows = true;
                     self.save_settings();
                 }
                 self.state.refresh_startup_diagnostics();

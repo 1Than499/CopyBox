@@ -21,4 +21,5 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 x11rb = { version = "0.14", features = ["randr"] }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 libc = "0.2"

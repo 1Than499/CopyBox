@@ -58,7 +58,7 @@ fn role_spec(role: FontRole, content_scale: f32, ui_scale: f32) -> RoleSpec {
             let fs = 12.0 * content_scale;
             RoleSpec {
                 font_size: fs,
-                line_height: (fs * 1.42).max(fs + 3.0),
+                line_height: (fs * 1.36).max(fs + 2.5),
                 weight: Weight::NORMAL,
                 mono: false,
                 wrap: true,
@@ -108,7 +108,7 @@ fn role_spec(role: FontRole, content_scale: f32, ui_scale: f32) -> RoleSpec {
             let fs = 11.0 * content_scale;
             RoleSpec {
                 font_size: fs,
-                line_height: (fs * 1.38).max(fs + 3.0),
+                line_height: (fs * 1.24).max(fs + 2.0),
                 weight: Weight::NORMAL,
                 mono: true,
                 wrap: true,

@@ -23,7 +23,7 @@ use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
 use crate::gfx::SkiaSurface;
-use crate::linux_host::driver::{HostDirective, LinuxAppDriver};
+use crate::linux_host::driver::{HostDirective, LinuxAppDriver, LinuxClipboardMode};
 
 const NET_WM_STATE_REMOVE: u32 = 0;
 const NET_WM_STATE_ADD: u32 = 1;
@@ -342,7 +342,7 @@ pub fn run_x11_host(
     let (depth, visual_id, _has_argb) = pick_argb_visual(&conn, screen_num);
     let dpi_scale = detect_x11_dpi_scale(&conn, root);
 
-    let mut driver = LinuxAppDriver::new(settings_mgr, db, ipc_rx, dpi_scale, true)?;
+    let mut driver = LinuxAppDriver::new(settings_mgr, db, ipc_rx, dpi_scale, LinuxClipboardMode::X11)?;
     let monitors = query_monitors(&conn, screen_num);
     let mut cur_rect = driver.compute_target_rect(&monitors, query_pointer_pos(&conn, root));
     let mut win_w = cur_rect.width().max(240) as u32;
