@@ -48,3 +48,4 @@ copybox-rs/dist/
 /assets/preview.png
 /assets/v2_clipboard.png
 /assets/v2_dashboard.png
+/copybox-rs/scripts/build-x86.ps1
