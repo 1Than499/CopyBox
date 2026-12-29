@@ -349,6 +349,37 @@ mod linux_probe {
             install_cmd_fedora: "sudo dnf install gnome-screenshot",
         });
 
+        // 11. Global input hooks (X11 XInput2 native / Wayland optional evdev input group)
+        let evdev_ok = !is_x11 && crate::input_hooks_linux::probe_evdev_readable();
+        tools.push(OptionalToolInfo {
+            id: "input_hooks",
+            title_zh: "全局输入钩子（双击/鼠标/短语展开）",
+            title_en: "Global Input Hooks (Double-Tap / Mouse / Expander)",
+            purpose_zh: if is_x11 {
+                "当前 X11 会话已原生支持 XInput2 被动监听，无需额外权限"
+            } else {
+                "可选：加入 input 组在 Wayland 启用双击快唤、鼠标长按与 ;; 展开（纯内存匹配，重登生效，可随时 gpasswd -d 撤销）"
+            },
+            purpose_en: if is_x11 {
+                "Native X11 XInput2 passive hook active; no extra permissions needed"
+            } else {
+                "Optional: join input group for Wayland double-tap, mouse hold & ;; expander (in-memory only; relogin required)"
+            },
+            installed: is_x11 || evdev_ok,
+            partial_note_zh: String::new(),
+            partial_note_en: String::new(),
+            detected_bin: if is_x11 {
+                "X11 XInput2 原生".to_string()
+            } else if evdev_ok {
+                "evdev 只读".to_string()
+            } else {
+                String::new()
+            },
+            install_cmd_debian: "sudo usermod -aG input $USER",
+            install_cmd_arch: "sudo usermod -aG input $USER",
+            install_cmd_fedora: "sudo usermod -aG input $USER",
+        });
+
         LinuxEnvDiagnostics {
             distro_family,
             distro_name,

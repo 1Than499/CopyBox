@@ -1,4 +1,6 @@
+use std::collections::HashMap;
 use std::ffi::CString;
+use std::io::Write;
 use std::os::fd::{AsFd, FromRawFd, OwnedFd};
 use std::ptr;
 use std::sync::Arc;
@@ -7,8 +9,10 @@ use std::time::{Duration, Instant};
 use copybox_core::database::DatabaseService;
 use copybox_core::settings::SettingsManager;
 use copybox_linux::single_instance::IpcCommand;
+use copybox_linux::util::{format_uri_list, ExternalDragPayload};
 use wayland_client::protocol::{
-    wl_buffer, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool,
+    wl_buffer, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer,
+    wl_data_source, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool,
     wl_surface,
 };
 use wayland_client::{delegate_noop, Connection, Dispatch, QueueHandle, WEnum};
@@ -233,6 +237,11 @@ struct WaylandState {
     layer_shell: Option<zwlr_layer_shell_v1::ZwlrLayerShellV1>,
     text_input_mgr: Option<zwp_text_input_manager_v3::ZwpTextInputManagerV3>,
     text_input: Option<zwp_text_input_v3::ZwpTextInputV3>,
+    data_device_mgr: Option<wl_data_device_manager::WlDataDeviceManager>,
+    data_device: Option<wl_data_device::WlDataDevice>,
+    last_pointer_press_serial: u32,
+    active_drag_sources: HashMap<u64, ExternalDragPayload>,
+    next_drag_id: u64,
     ime_pending_commit: Option<String>,
     ime_enabled: bool,
     seat: Option<wl_seat::WlSeat>,
@@ -257,6 +266,63 @@ delegate_noop!(WaylandState: ignore wl_buffer::WlBuffer);
 delegate_noop!(WaylandState: ignore wl_surface::WlSurface);
 delegate_noop!(WaylandState: ignore zwlr_layer_shell_v1::ZwlrLayerShellV1);
 delegate_noop!(WaylandState: ignore zwp_text_input_manager_v3::ZwpTextInputManagerV3);
+delegate_noop!(WaylandState: ignore wl_data_device_manager::WlDataDeviceManager);
+delegate_noop!(WaylandState: ignore wl_data_offer::WlDataOffer);
+
+impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandState {
+    fn event(
+        _: &mut Self,
+        _: &wl_data_device::WlDataDevice,
+        _: wl_data_device::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        // Outbound drag-only; inbound drops are ignored.
+    }
+}
+
+impl Dispatch<wl_data_source::WlDataSource, u64> for WaylandState {
+    fn event(
+        state: &mut Self,
+        source: &wl_data_source::WlDataSource,
+        event: wl_data_source::Event,
+        id: &u64,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_data_source::Event::Send { mime_type, fd } => {
+                let bytes = state.active_drag_sources.get(id).and_then(|p| {
+                    if mime_type == "text/uri-list" && !p.uri_paths.is_empty() {
+                        Some(format_uri_list(&p.uri_paths).into_bytes())
+                    } else if mime_type == "image/png" {
+                        p.image_png.clone()
+                    } else if mime_type == "text/plain;charset=utf-8"
+                        || mime_type == "UTF8_STRING"
+                    {
+                        p.text.as_ref().map(|t| t.as_bytes().to_vec())
+                    } else {
+                        None
+                    }
+                });
+                let mut file = std::fs::File::from(fd);
+                if let Some(buf) = bytes {
+                    let _ = std::thread::Builder::new()
+                        .name("copybox-wl-dnd-send".to_string())
+                        .spawn(move || {
+                            let _ = file.write_all(&buf);
+                        });
+                }
+            }
+            wl_data_source::Event::DndFinished | wl_data_source::Event::Cancelled => {
+                state.active_drag_sources.remove(id);
+                source.destroy();
+            }
+            _ => {}
+        }
+    }
+}
 
 impl Dispatch<wl_registry::WlRegistry, ()> for WaylandState {
     fn event(
@@ -300,6 +366,16 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WaylandState {
                         registry.bind::<zwp_text_input_manager_v3::ZwpTextInputManagerV3, _, _>(
                             name,
                             version.min(1),
+                            qh,
+                            (),
+                        ),
+                    );
+                }
+                "wl_data_device_manager" => {
+                    state.data_device_mgr = Some(
+                        registry.bind::<wl_data_device_manager::WlDataDeviceManager, _, _>(
+                            name,
+                            version.min(3),
                             qh,
                             (),
                         ),
@@ -474,14 +550,19 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandState {
             } => {
                 state.pointer_x = surface_x as f32;
                 state.pointer_y = surface_y as f32;
-                state.driver.on_mouse_move(state.pointer_x / sc, state.pointer_y / sc);
+                let d = state
+                    .driver
+                    .on_mouse_move(state.pointer_x / sc, state.pointer_y / sc);
+                state.pending_dir.merge(d);
             }
             wl_pointer::Event::Button {
+                serial,
                 button,
                 state: WEnum::Value(btn_state),
                 ..
             } => {
                 if btn_state == wl_pointer::ButtonState::Pressed {
+                    state.last_pointer_press_serial = serial;
                     let b = match button {
                         0x110 => 1,
                         0x111 => 3,
@@ -595,6 +676,11 @@ pub fn run_wayland_host(
         layer_shell: None,
         text_input_mgr: None,
         text_input: None,
+        data_device_mgr: None,
+        data_device: None,
+        last_pointer_press_serial: 0,
+        active_drag_sources: HashMap::new(),
+        next_drag_id: 1,
         ime_pending_commit: None,
         ime_enabled: false,
         seat: None,
@@ -646,8 +732,13 @@ pub fn run_wayland_host(
         wl_state.height = lh;
         ls.set_exclusive_zone(0);
         ls.set_keyboard_interactivity(zwlr_layer_surface_v1::KeyboardInteractivity::OnDemand);
-        wl_state.driver.state.capabilities =
+        let probed = copybox_linux::sys_ctrl::detect_platform_capabilities();
+        let mut caps =
             copybox_platform::capabilities::PlatformCapabilities::wayland_layer_shell_default();
+        caps.supports_mouse_wake_hook = probed.supports_mouse_wake_hook;
+        caps.supports_text_expander_hook = probed.supports_text_expander_hook;
+        caps.supports_system_backdrop = probed.supports_system_backdrop;
+        wl_state.driver.state.capabilities = caps;
         WaylandShell::Layer(ls)
     } else {
         let wm_base = wl_state
@@ -672,6 +763,9 @@ pub fn run_wayland_host(
 
     if let (Some(ref mgr), Some(ref seat)) = (&wl_state.text_input_mgr, &wl_state.seat) {
         wl_state.text_input = Some(mgr.get_text_input(seat, &qh, ()));
+    }
+    if let (Some(ref mgr), Some(ref seat)) = (&wl_state.data_device_mgr, &wl_state.seat) {
+        wl_state.data_device = Some(mgr.get_data_device(seat, &qh, ()));
     }
 
     let mut skia_surface = SkiaSurface::new(wl_state.width, wl_state.height)?;
@@ -713,6 +807,27 @@ pub fn run_wayland_host(
         }
         if wl_state.pending_dir.show {
             wl_state.driver.on_shown();
+        }
+        if let Some(payload) = wl_state.pending_dir.start_external_drag.take() {
+            if let (Some(ref mgr), Some(ref dd)) =
+                (&wl_state.data_device_mgr, &wl_state.data_device)
+            {
+                let drag_id = wl_state.next_drag_id;
+                wl_state.next_drag_id = wl_state.next_drag_id.wrapping_add(1).max(1);
+                let src = mgr.create_data_source(&qh, drag_id);
+                for mime in payload.offered_mimes() {
+                    src.offer(mime.to_string());
+                }
+                src.set_actions(wl_data_device_manager::DndAction::Copy);
+                wl_state.active_drag_sources.insert(drag_id, payload);
+                dd.start_drag(
+                    Some(&src),
+                    &surface,
+                    None,
+                    wl_state.last_pointer_press_serial,
+                );
+                let _ = conn.flush();
+            }
         }
         let sub_cmds = wl_state.driver.take_subwindow_commands();
         for cmd in sub_cmds {

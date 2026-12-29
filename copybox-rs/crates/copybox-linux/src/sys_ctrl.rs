@@ -38,13 +38,26 @@ pub fn detect_platform_capabilities() -> PlatformCapabilities {
             || desktop.contains("wayfire")
             || desktop.contains("wlroots")
             || desktop.contains("cosmic");
-        if supports_layer_shell {
+        let mut caps = if supports_layer_shell {
             PlatformCapabilities::wayland_layer_shell_default()
         } else {
             PlatformCapabilities::wayland_basic_default()
-        }
+        };
+        let has_evdev = crate::input_hooks_linux::probe_evdev_readable();
+        caps.supports_mouse_wake_hook = has_evdev;
+        caps.supports_text_expander_hook = has_evdev;
+        caps.supports_system_backdrop = desktop.contains("kde")
+            || desktop.contains("hyprland")
+            || desktop.contains("sway")
+            || desktop.contains("cosmic")
+            || desktop.contains("deepin");
+        caps
     } else if x11 {
-        PlatformCapabilities::x11_default()
+        let mut caps = PlatformCapabilities::x11_default();
+        caps.supports_mouse_wake_hook = true;
+        caps.supports_text_expander_hook = true;
+        caps.supports_system_backdrop = true;
+        caps
     } else {
         PlatformCapabilities::wayland_basic_default()
     }

@@ -75,7 +75,7 @@ impl GlobalHotkeyBackend for X11HotkeyManager {
         let mut ok = true;
         for lock_mask in IGNORED_LOCK_MASKS {
             let mask = ModMask::from(base_mod | lock_mask);
-            if self
+            let res = self
                 .conn
                 .grab_key(
                     false,
@@ -85,22 +85,30 @@ impl GlobalHotkeyBackend for X11HotkeyManager {
                     GrabMode::ASYNC,
                     GrabMode::ASYNC,
                 )
-                .is_err()
-            {
+                .ok()
+                .and_then(|c| c.check().ok());
+            if res.is_none() {
                 ok = false;
+                break;
             }
         }
         let _ = self.conn.flush();
-        if ok {
-            self.by_id.insert(
-                id,
-                RegisteredGrab {
-                    keycode: kc,
-                    x11_mod: base_mod,
-                },
-            );
+        if !ok {
+            for lock_mask in IGNORED_LOCK_MASKS {
+                let mask = ModMask::from(base_mod | lock_mask);
+                let _ = self.conn.ungrab_key(kc, self.root, mask);
+            }
+            let _ = self.conn.flush();
+            return false;
         }
-        ok
+        self.by_id.insert(
+            id,
+            RegisteredGrab {
+                keycode: kc,
+                x11_mod: base_mod,
+            },
+        );
+        true
     }
 
     fn unregister_hotkey(&mut self, id: i32) {

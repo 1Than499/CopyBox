@@ -4,12 +4,12 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+copybox-core = { path = "../copybox-core" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-copybox-core = { path = "../copybox-core" }
 copybox-platform = { path = "../copybox-platform" }
 chrono.workspace = true
-x11rb = { version = "0.14", features = ["xfixes", "xtest", "randr"] }
+x11rb = { version = "0.14", features = ["xfixes", "xtest", "randr", "xinput"] }
 wayland-client = "0.31"
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 ksni = { version = "0.4", default-features = false, features = ["blocking", "zruntime", "ayatana"] }

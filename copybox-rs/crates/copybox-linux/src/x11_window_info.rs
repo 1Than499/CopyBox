@@ -70,6 +70,13 @@ fn read_proc_comm(pid: u32) -> String {
         .unwrap_or_default()
 }
 
+pub fn get_active_window_id(conn: &RustConnection, root: Window) -> u64 {
+    let Some(active_atom) = intern_atom(conn, "_NET_ACTIVE_WINDOW") else {
+        return 0;
+    };
+    read_window_prop(conn, root, active_atom).unwrap_or(0) as u64
+}
+
 pub fn get_foreground_window_info(conn: &RustConnection, root: Window) -> ForegroundWindowInfo {
     let mut info = ForegroundWindowInfo::default();
     let Some(active_atom) = intern_atom(conn, "_NET_ACTIVE_WINDOW") else {

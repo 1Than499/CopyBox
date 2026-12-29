@@ -46,6 +46,35 @@ impl X11PasteBackend {
     }
 }
 
+pub fn send_backspaces_x11(count: usize) -> bool {
+    let n = count.min(64);
+    if n == 0 {
+        return true;
+    }
+    let Ok((conn, _)) = x11rb::connect(None) else {
+        return false;
+    };
+    let has_xtest = conn
+        .extension_information(xtest::X11_EXTENSION_NAME)
+        .ok()
+        .flatten()
+        .is_some();
+    if !has_xtest {
+        return false;
+    }
+    let Some(bs_kc) = find_keycode_for_keysym(&conn, 0xFF08) else {
+        return false;
+    };
+    crate::input_hooks_linux::suppress_hooks_for_ms(300 + (n as u64) * 6);
+    for _ in 0..n {
+        send_key(&conn, true, bs_kc);
+        send_key(&conn, false, bs_kc);
+        let _ = conn.flush();
+        std::thread::sleep(Duration::from_millis(4));
+    }
+    true
+}
+
 impl PasteBackend for X11PasteBackend {
     fn trigger_paste(&self, target: NativeWindowHandle, prefer_plain: bool) -> bool {
         let Ok((conn, screen_num)) = x11rb::connect(None) else {
@@ -91,6 +120,9 @@ impl PasteBackend for X11PasteBackend {
         let Some(v_kc) = find_keycode_for_keysym(&conn, v_ks) else {
             return false;
         };
+
+        // Prevent XInput2 global hooks from reacting to our own synthetic paste chord
+        crate::input_hooks_linux::suppress_hooks_for_ms(300);
 
         // Release any lingering hotkey modifiers before injecting paste chord
         if let Some(kc) = alt_l {

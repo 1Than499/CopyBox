@@ -21,8 +21,8 @@ use copybox_core::lan_sync::{
 use copybox_core::macros::{expand_macros, has_input_prompts, extract_input_prompts};
 use copybox_core::text_transform::apply_text_transform;
 use copybox_core::models::{
-    ClipboardItem, CustomActionItem, CustomCategoryDef, FileOutputMode, RichOutputMode,
-    SnippetItem, CUSTOM_CATEGORY_PREFIX,
+    ClipboardItem, CustomActionItem, CustomCategoryDef, DoubleTapWakeMode, FileOutputMode,
+    MouseWakeMode, RichOutputMode, SnippetItem, CUSTOM_CATEGORY_PREFIX,
 };
 use copybox_core::profile_backup::{
     build_backup_package, is_encrypted_backup_file, read_and_decrypt_backup_package,
@@ -37,9 +37,14 @@ use copybox_linux::clipboard_x11::{
     start_clipboard_watcher, X11ClipboardBackend, X11ClipboardService,
 };
 use copybox_linux::file_dialog::{pick_directory, pick_open_file, pick_save_file, FileDialogOutcome};
+use copybox_linux::input_hooks::LinuxInputHookEvent;
+use copybox_linux::input_hooks_linux::{
+    probe_evdev_readable, start_evdev_input_hook, start_x11_input_hook, InputHookConfig,
+    LinuxInputHookHandle,
+};
 use copybox_linux::ocr::{extract_image_text, is_tesseract_available, OcrOutcome};
 use copybox_linux::paste_wayland::WaylandPasteBackend;
-use copybox_linux::paste_x11::X11PasteBackend;
+use copybox_linux::paste_x11::{send_backspaces_x11, X11PasteBackend};
 use copybox_linux::quick_actions::{
     control_media, get_brightness, get_volume_and_mute, open_bluetooth_settings,
     open_system_settings, open_wifi_settings, query_media_info, set_brightness,
@@ -51,11 +56,12 @@ use copybox_linux::sound::{
     play_capture_cue, play_capture_cue_preview, play_copy_cue, play_paste_cue, play_pop_cue,
 };
 use copybox_linux::sys_ctrl::{
-    check_latest_release, execute_custom_action, get_best_lan_ip, get_formatted_memory_usage,
-    is_system_light_theme, open_url_or_path, resolve_app_icon_nonblocking, reveal_in_file_manager,
-    set_start_with_linux, trim_working_set,
+    check_latest_release, detect_platform_capabilities, execute_custom_action, get_best_lan_ip,
+    get_formatted_memory_usage, is_system_light_theme, open_url_or_path,
+    resolve_app_icon_nonblocking, reveal_in_file_manager, set_start_with_linux, trim_working_set,
 };
 use copybox_linux::tray::{LinuxTray, TrayEvent};
+use copybox_linux::util::ExternalDragPayload;
 use copybox_platform::clipboard::{ClipboardCaptureResult, ClipboardGuard};
 use copybox_platform::media::{MediaAction, MediaInfo};
 use copybox_platform::traits::{ClipboardBackend, PasteBackend, TrayBackend};
@@ -78,14 +84,16 @@ use crate::state::{
 };
 
 /// Imperative window-manager follow-ups emitted by `LinuxAppDriver` to `x11_host` / `wayland_host`.
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone)]
 pub struct HostDirective {
     pub show: bool,
     pub hide: bool,
     pub reconfigure_geometry: bool,
     pub reconfigure_taskbar: bool,
+    pub reconfigure_backdrop: bool,
     pub rebind_hotkeys: bool,
     pub start_move_drag: bool,
+    pub start_external_drag: Option<ExternalDragPayload>,
     pub quit: bool,
 }
 
@@ -95,10 +103,20 @@ impl HostDirective {
         self.hide |= other.hide;
         self.reconfigure_geometry |= other.reconfigure_geometry;
         self.reconfigure_taskbar |= other.reconfigure_taskbar;
+        self.reconfigure_backdrop |= other.reconfigure_backdrop;
         self.rebind_hotkeys |= other.rebind_hotkeys;
         self.start_move_drag |= other.start_move_drag;
+        if other.start_external_drag.is_some() {
+            self.start_external_drag = other.start_external_drag;
+        }
         self.quit |= other.quit;
     }
+}
+
+struct PendingCardPress {
+    item_id: i64,
+    action: UiAction,
+    start_dip: (f32, f32),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -172,6 +190,9 @@ pub struct LinuxAppDriver {
     lan_queue: Arc<Mutex<Vec<LanEvent>>>,
     active_slider: Option<UiAction>,
     active_scrollbar: Option<(ScrollbarTarget, f32, f32)>,
+    pending_card_press: Option<PendingCardPress>,
+    input_hooks: Option<LinuxInputHookHandle>,
+    pending_vv_erase: u8,
     pub popup_menu: Option<LinuxPopupMenu>,
     pub template_modal: Option<TemplateInputModal>,
     pending_subwindows: Vec<SubWindowCommand>,
@@ -252,6 +273,18 @@ impl LinuxAppDriver {
             (None, None)
         };
 
+        let init_hook_cfg = build_input_hook_config(&state, false);
+        let input_hooks = match clip_mode {
+            LinuxClipboardMode::X11 => start_x11_input_hook(init_hook_cfg),
+            LinuxClipboardMode::Wayland => {
+                if probe_evdev_readable() {
+                    start_evdev_input_hook(init_hook_cfg)
+                } else {
+                    None
+                }
+            }
+        };
+
         Ok(Self {
             state,
             gfx,
@@ -277,6 +310,9 @@ impl LinuxAppDriver {
             lan_queue: Arc::new(Mutex::new(Vec::new())),
             active_slider: None,
             active_scrollbar: None,
+            pending_card_press: None,
+            input_hooks,
+            pending_vv_erase: 0,
             popup_menu: None,
             template_modal: None,
             pending_subwindows: Vec::new(),
@@ -526,8 +562,171 @@ impl LinuxAppDriver {
         self.dirty = false;
     }
 
+    fn sync_input_hook_config(&self) {
+        if let Some(ref handle) = self.input_hooks {
+            if let Ok(mut guard) = handle.config.write() {
+                *guard = build_input_hook_config(&self.state, self.visible);
+            }
+        }
+    }
+
+    fn build_drag_payload_for_item(&self, item_id: i64) -> Option<ExternalDragPayload> {
+        let item = self.state.db.get_item_by_id(item_id).ok().flatten()?;
+        if item.item_type == "Image" {
+            let path_str = if !item.full_image_path.is_empty() {
+                &item.full_image_path
+            } else {
+                &item.content
+            };
+            let png = std::fs::read(path_str).ok().filter(|b| !b.is_empty());
+            let uris = if std::path::Path::new(path_str).exists() {
+                vec![path_str.to_string()]
+            } else {
+                Vec::new()
+            };
+            let p = ExternalDragPayload {
+                text: None,
+                uri_paths: uris,
+                image_png: png,
+            };
+            return (!p.is_empty()).then_some(p);
+        }
+        if item.item_type == "File" {
+            let paths: Vec<String> = item
+                .content
+                .lines()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+                .collect();
+            let valid: Vec<String> = paths
+                .iter()
+                .filter(|p| std::path::Path::new(p).exists())
+                .cloned()
+                .collect();
+            let mode = self.state.effective_file_mode(item_id);
+            let p = match mode {
+                FileOutputMode::Path => ExternalDragPayload {
+                    text: Some(item.content),
+                    ..Default::default()
+                },
+                FileOutputMode::Both => ExternalDragPayload {
+                    text: Some(item.content),
+                    uri_paths: valid,
+                    image_png: None,
+                },
+                _ => {
+                    if valid.is_empty() {
+                        ExternalDragPayload {
+                            text: Some(item.content),
+                            ..Default::default()
+                        }
+                    } else {
+                        ExternalDragPayload {
+                            uri_paths: valid,
+                            ..Default::default()
+                        }
+                    }
+                }
+            };
+            return (!p.is_empty()).then_some(p);
+        }
+        let p = ExternalDragPayload {
+            text: Some(item.content),
+            ..Default::default()
+        };
+        (!p.is_empty()).then_some(p)
+    }
+
+    fn execute_text_expander_trigger(
+        &mut self,
+        snippet_id: i64,
+        backspace_count: usize,
+    ) -> HostDirective {
+        let Ok(Some(sn)) = self.state.db.get_snippet_by_id(snippet_id) else {
+            return HostDirective::default();
+        };
+        let _ = self.state.db.increment_snippet_use_count(snippet_id);
+        let lang = self.state.lang().to_string();
+        if has_input_prompts(&sn.content) {
+            let prompts = extract_input_prompts(&sn.content);
+            self.template_modal = Some(TemplateInputModal::new(
+                sn.id,
+                true,
+                sn.content,
+                prompts,
+            ));
+            self.dirty = true;
+            return HostDirective {
+                show: true,
+                ..HostDirective::default()
+            };
+        }
+        let expanded = self.expand_snippet_text(&sn.content);
+        if let Some(ref clip) = self.clipboard {
+            let _ = clip.set_text(&expanded);
+        }
+        match self.clip_mode {
+            LinuxClipboardMode::X11 => {
+                let _ = send_backspaces_x11(backspace_count);
+                let target = self.state.target_window;
+                let _ = self.paste.trigger_paste(target, false);
+                play_paste_cue(&self.state.settings_mgr.settings);
+            }
+            LinuxClipboardMode::Wayland => {
+                if self.wl_paste.is_available() {
+                    let _ = self.wl_paste.send_backspaces(backspace_count);
+                    let _ = self.wl_paste.trigger_paste(false);
+                    play_paste_cue(&self.state.settings_mgr.settings);
+                } else {
+                    play_copy_cue(&self.state.settings_mgr.settings);
+                    self.state.set_toast(tr(&lang, "ToastExpanderNeedWaylandPaste"));
+                    self.dirty = true;
+                }
+            }
+        }
+        HostDirective::default()
+    }
+
     pub fn poll_background_events(&mut self) -> HostDirective {
         let mut dir = HostDirective::default();
+
+        // 0. Global input hook events (XInput2 on X11 / optional evdev on Wayland)
+        let mut hook_events = Vec::new();
+        if let Some(ref handle) = self.input_hooks {
+            while let Ok(ev) = handle.rx.try_recv() {
+                hook_events.push(ev);
+            }
+        }
+        for ev in hook_events {
+            match ev {
+                LinuxInputHookEvent::DoubleTapWake { vv_erase_backspaces } => {
+                    if self.visible {
+                        if self.state.settings_mgr.settings.effective_double_tap_wake_mode()
+                            != DoubleTapWakeMode::DoubleV
+                        {
+                            dir.hide = true;
+                        }
+                    } else {
+                        self.pending_vv_erase = vv_erase_backspaces;
+                        dir.show = true;
+                    }
+                }
+                LinuxInputHookEvent::MouseWakeToggle => {
+                    if self.visible {
+                        dir.hide = true;
+                    } else {
+                        dir.show = true;
+                    }
+                }
+                LinuxInputHookEvent::TextExpand {
+                    snippet_id,
+                    backspace_count,
+                } => {
+                    let d = self.execute_text_expander_trigger(snippet_id, backspace_count);
+                    dir.merge(d);
+                }
+            }
+        }
 
         // 1. Clipboard change captured by background X11/Wayland watcher
         if self.clip_changed.swap(false, Ordering::SeqCst) {
@@ -1148,6 +1347,7 @@ impl LinuxAppDriver {
 
     pub fn on_shown(&mut self) {
         self.visible = true;
+        self.sync_input_hook_config();
         if self.state.settings_mgr.settings.reset_view_on_show {
             let _ = self.state.reset_to_default_view();
         }
@@ -1157,9 +1357,11 @@ impl LinuxAppDriver {
 
     pub fn on_hidden(&mut self) {
         self.visible = false;
+        self.sync_input_hook_config();
         self.hover_dip = None;
         self.active_slider = None;
         self.active_scrollbar = None;
+        self.pending_card_press = None;
         self.popup_menu = None;
         self.template_modal = None;
         self.hide_hover_preview();
@@ -1255,11 +1457,11 @@ impl LinuxAppDriver {
         }
     }
 
-    pub fn on_mouse_move(&mut self, dip_x: f32, dip_y: f32) {
+    pub fn on_mouse_move(&mut self, dip_x: f32, dip_y: f32) -> HostDirective {
         self.hover_dip = Some((dip_x, dip_y));
         if let Some(ref slider) = self.active_slider.clone() {
             let _ = self.apply_slider_at(slider, dip_x);
-            return;
+            return HostDirective::default();
         }
         if let Some((target, grab_y, start_scroll)) = self.active_scrollbar {
             if let Some(sb) = self
@@ -1273,8 +1475,27 @@ impl LinuxAppDriver {
                 let delta = ((dip_y - grab_y) / travel) * sb.max_scroll;
                 self.set_scroll_for_target(target, start_scroll + delta);
             }
+            self.dirty = true;
+            return HostDirective::default();
+        }
+        if let Some(ref press) = self.pending_card_press {
+            let dx = dip_x - press.start_dip.0;
+            let dy = dip_y - press.start_dip.1;
+            if dx * dx + dy * dy >= 49.0 {
+                let item_id = press.item_id;
+                self.pending_card_press = None;
+                self.hide_hover_preview();
+                if let Some(payload) = self.build_drag_payload_for_item(item_id) {
+                    self.dirty = true;
+                    return HostDirective {
+                        start_external_drag: Some(payload),
+                        ..HostDirective::default()
+                    };
+                }
+            }
         }
         self.dirty = true;
+        HostDirective::default()
     }
 
     pub fn on_mouse_down(&mut self, dip_x: f32, dip_y: f32, button: u8) -> HostDirective {
@@ -1402,11 +1623,31 @@ impl LinuxAppDriver {
             self.dirty = true;
             return d;
         }
+        if !self.state.multi_select_mode {
+            let drag_item_id = match action {
+                UiAction::SelectCard(idx) => self.state.cards.get(idx).map(|c| c.id),
+                UiAction::CardCopy(id) | UiAction::PinnedFavActivate(id) => Some(id),
+                _ => None,
+            };
+            if let Some(item_id) = drag_item_id {
+                self.pending_card_press = Some(PendingCardPress {
+                    item_id,
+                    action,
+                    start_dip: (dip_x, dip_y),
+                });
+                self.dirty = true;
+                return HostDirective::default();
+            }
+        }
         self.dirty = true;
         self.dispatch_action(action)
     }
 
     pub fn on_mouse_up(&mut self, _dip_x: f32, _dip_y: f32, _button: u8) -> HostDirective {
+        if let Some(press) = self.pending_card_press.take() {
+            self.dirty = true;
+            return self.dispatch_action(press.action);
+        }
         if let Some(slider) = self.active_slider.take() {
             match slider {
                 UiAction::SliderVolume => {
@@ -2058,6 +2299,18 @@ impl LinuxAppDriver {
         if !self.copy_card(id, force_plain) {
             return HostDirective::default();
         }
+        let erase_n = self.pending_vv_erase as usize;
+        self.pending_vv_erase = 0;
+        if erase_n > 0 {
+            match self.clip_mode {
+                LinuxClipboardMode::X11 => {
+                    let _ = send_backspaces_x11(erase_n);
+                }
+                LinuxClipboardMode::Wayland => {
+                    let _ = self.wl_paste.send_backspaces(erase_n);
+                }
+            }
+        }
         let _ = self.trigger_paste_with_hint(force_plain);
         if !self.state.is_pinned {
             HostDirective {
@@ -2146,6 +2399,7 @@ impl LinuxAppDriver {
         self.state.edit_snippet_id = None;
         self.state.clear_editor_buffers();
         self.state.refresh_snippets();
+        self.sync_input_hook_config();
         if paste_after {
             let expanded = self.expand_snippet_text(&body);
             if self.copy_text_with_feedback(&expanded) {
@@ -3937,11 +4191,13 @@ impl LinuxAppDriver {
                 self.state.settings_mgr.settings.enable_fullscreen_dnd =
                     !self.state.settings_mgr.settings.enable_fullscreen_dnd;
                 self.save_settings();
+                self.sync_input_hook_config();
             }
             UiAction::ToggleManualDnd => {
                 self.state.settings_mgr.settings.is_manual_dnd_mode =
                     !self.state.settings_mgr.settings.is_manual_dnd_mode;
                 self.save_settings();
+                self.sync_input_hook_config();
             }
             UiAction::ToggleAutoCleanUrl => {
                 self.state.settings_mgr.settings.auto_clean_url_tracking =
@@ -4136,8 +4392,121 @@ impl LinuxAppDriver {
 
             // Optional Linux tools diagnostics card actions
             UiAction::RefreshLinuxOptionalTools => {
+                self.state.capabilities = detect_platform_capabilities();
                 self.state.refresh_linux_env_diagnostics();
+                if self.clip_mode == LinuxClipboardMode::Wayland
+                    && self.input_hooks.is_none()
+                    && probe_evdev_readable()
+                {
+                    let cfg = build_input_hook_config(&self.state, self.visible);
+                    self.input_hooks = start_evdev_input_hook(cfg);
+                }
+                self.sync_input_hook_config();
                 self.state.set_toast(tr(&lang, "ToastLinuxToolsRefreshed"));
+            }
+            UiAction::ToggleTakeoverWinV => {
+                let next = !self.state.settings_mgr.settings.takeover_win_v;
+                self.state.settings_mgr.settings.takeover_win_v = next;
+                self.save_settings();
+                dir.rebind_hotkeys = true;
+                self.state.set_toast(tr(
+                    &lang,
+                    if next {
+                        "TakeoverSuperVOnToast"
+                    } else {
+                        "TakeoverSuperVOffToast"
+                    },
+                ));
+            }
+            UiAction::SetDoubleTapWakeMode(mode) => {
+                self.state.settings_mgr.settings.double_tap_wake_mode = mode.as_str().to_string();
+                self.save_settings();
+                self.sync_input_hook_config();
+                if mode.is_enabled() && self.input_hooks.is_none() {
+                    self.state.set_toast(tr(&lang, "ToastWaylandNeedInputGroup"));
+                } else {
+                    let key = match mode {
+                        DoubleTapWakeMode::Off => "ToastDoubleTapOff",
+                        DoubleTapWakeMode::DoubleV => "ToastDoubleTapV",
+                        DoubleTapWakeMode::DoubleCtrl => "ToastDoubleTapCtrl",
+                        DoubleTapWakeMode::DoubleAlt => "ToastDoubleTapAlt",
+                    };
+                    self.state.set_toast(tr(&lang, key));
+                }
+            }
+            UiAction::SetDoubleTapIntervalMs(ms) => {
+                self.state.settings_mgr.settings.double_tap_interval_ms = ms.clamp(150, 550);
+                self.save_settings();
+                self.sync_input_hook_config();
+            }
+            UiAction::ToggleVvAutoEraseChar => {
+                let s = &mut self.state.settings_mgr.settings;
+                s.vv_auto_erase_char = !s.vv_auto_erase_char;
+                self.save_settings();
+                self.sync_input_hook_config();
+            }
+            UiAction::SetMouseWakeMode(mode) => {
+                self.state.settings_mgr.settings.mouse_wake_mode = mode.as_str().to_string();
+                self.save_settings();
+                self.sync_input_hook_config();
+                if mode.is_enabled() && self.input_hooks.is_none() {
+                    self.state.set_toast(tr(&lang, "ToastWaylandNeedInputGroup"));
+                } else {
+                    let key = match mode {
+                        MouseWakeMode::Off => "ToastMouseWakeOff",
+                        MouseWakeMode::MiddleHold => "ToastMouseWakeMiddleHold",
+                        MouseWakeMode::MiddleDouble => "ToastMouseWakeMiddleDouble",
+                        MouseWakeMode::XButton1Hold => "ToastMouseWakeX1Hold",
+                        MouseWakeMode::XButton2Hold => "ToastMouseWakeX2Hold",
+                    };
+                    self.state.set_toast(tr(&lang, key));
+                }
+            }
+            UiAction::SetMouseWakeHoldMs(ms) => {
+                self.state.settings_mgr.settings.mouse_wake_hold_ms = ms.clamp(200, 700);
+                self.save_settings();
+                self.sync_input_hook_config();
+            }
+            UiAction::ToggleTextExpander => {
+                let next = !self.state.settings_mgr.settings.enable_text_expander;
+                self.state.settings_mgr.settings.enable_text_expander = next;
+                self.save_settings();
+                self.sync_input_hook_config();
+                if next && self.input_hooks.is_none() {
+                    self.state.set_toast(tr(&lang, "ToastWaylandNeedInputGroup"));
+                } else if next {
+                    let pref = self.state.effective_expander_prefix().to_string();
+                    self.state
+                        .set_toast(tr_fmt1(&lang, "ToastExpanderEnabledFmt", &pref));
+                }
+            }
+            UiAction::SetTextExpanderPrefix(pref) => {
+                self.state.settings_mgr.settings.text_expander_prefix = pref.to_string();
+                self.state.expander_prefix_input.set_text(pref);
+                self.save_settings();
+                self.sync_input_hook_config();
+                self.state
+                    .set_toast(tr_fmt1(&lang, "ToastExpanderPrefixUpdatedFmt", pref));
+            }
+            UiAction::CycleTextExpanderPrefix => {
+                let cur = self.state.effective_expander_prefix();
+                let next = match cur {
+                    ";;" => "//",
+                    "//" => "::",
+                    "::" => ",,",
+                    _ => ";;",
+                };
+                self.state.settings_mgr.settings.text_expander_prefix = next.to_string();
+                self.state.expander_prefix_input.set_text(next);
+                self.save_settings();
+                self.sync_input_hook_config();
+                self.state
+                    .set_toast(tr_fmt1(&lang, "ToastExpanderPrefixUpdatedFmt", next));
+            }
+            UiAction::SetBackdrop(mat) => {
+                self.state.settings_mgr.settings.backdrop_material = mat.to_string();
+                self.save_settings();
+                dir.reconfigure_backdrop = true;
             }
             UiAction::CopyLinuxToolInstallCmd(tool_id) => {
                 if let Some(tool) = self.state.linux_env_diag.find_tool(tool_id) {
@@ -4517,6 +4886,41 @@ impl LinuxAppDriver {
 #[inline]
 fn py_safe(px_h: u32) -> f32 {
     px_h.max(1) as f32
+}
+
+fn build_input_hook_config(state: &AppState, visible: bool) -> InputHookConfig {
+    let s = &state.settings_mgr.settings;
+    let aliases = if s.enable_text_expander {
+        state
+            .db
+            .get_all_snippets()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|sn| {
+                let a = sn.shortcut_alias.trim().to_string();
+                if a.is_empty() {
+                    None
+                } else {
+                    Some((sn.id, a))
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    InputHookConfig {
+        double_tap_mode: s.effective_double_tap_wake_mode(),
+        double_tap_interval_ms: s.effective_double_tap_interval_ms(),
+        vv_auto_erase_char: s.vv_auto_erase_char,
+        mouse_wake_mode: s.effective_mouse_wake_mode(),
+        mouse_wake_hold_ms: s.effective_mouse_wake_hold_ms(),
+        enable_text_expander: s.enable_text_expander,
+        text_expander_prefix: state.effective_expander_prefix().to_string(),
+        text_expander_aliases: aliases,
+        enable_fullscreen_dnd: s.enable_fullscreen_dnd,
+        is_manual_dnd_mode: s.is_manual_dnd_mode,
+        copybox_visible: visible,
+    }
 }
 
 impl Drop for LinuxAppDriver {

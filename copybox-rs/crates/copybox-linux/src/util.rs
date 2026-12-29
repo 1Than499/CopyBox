@@ -266,6 +266,38 @@ pub fn eval_edge_dwell_hit(
     }
 }
 
+/// Cross-platform payload for native outbound drag-and-drop (X11 XDND v5 / Wayland wl_data_source).
+/// Strictly copy-only (`XdndActionCopy` / `DndAction::Copy`) to protect user source files.
+#[derive(Debug, Clone, Default)]
+pub struct ExternalDragPayload {
+    pub text: Option<String>,
+    pub uri_paths: Vec<String>,
+    pub image_png: Option<Vec<u8>>,
+}
+
+impl ExternalDragPayload {
+    pub fn is_empty(&self) -> bool {
+        self.text.as_deref().is_none_or(|t| t.is_empty())
+            && self.uri_paths.is_empty()
+            && self.image_png.as_deref().is_none_or(|b| b.is_empty())
+    }
+
+    pub fn offered_mimes(&self) -> Vec<&'static str> {
+        let mut mimes = Vec::with_capacity(4);
+        if !self.uri_paths.is_empty() {
+            mimes.push("text/uri-list");
+        }
+        if self.image_png.as_deref().is_some_and(|b| !b.is_empty()) {
+            mimes.push("image/png");
+        }
+        if self.text.as_deref().is_some_and(|t| !t.is_empty()) {
+            mimes.push("text/plain;charset=utf-8");
+            mimes.push("UTF8_STRING");
+        }
+        mimes
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -353,5 +385,30 @@ mod tests {
         let dual = [(0, 0, 1920, 1080), (1920, 0, 3840, 1080)];
         assert!(!eval_edge_dwell_hit(3839, 500, &dual, "Right", true));
         assert!(eval_edge_dwell_hit(0, 500, &dual, "Left", true));
+    }
+
+    #[test]
+    fn test_external_drag_payload_offered_mimes() {
+        let empty = ExternalDragPayload::default();
+        assert!(empty.is_empty());
+        assert!(empty.offered_mimes().is_empty());
+
+        let img = ExternalDragPayload {
+            text: None,
+            uri_paths: vec!["/tmp/a.png".to_string()],
+            image_png: Some(vec![0x89, 0x50, 0x4E, 0x47]),
+        };
+        assert!(!img.is_empty());
+        assert_eq!(img.offered_mimes(), vec!["text/uri-list", "image/png"]);
+
+        let txt = ExternalDragPayload {
+            text: Some("hello".to_string()),
+            uri_paths: vec![],
+            image_png: None,
+        };
+        assert_eq!(
+            txt.offered_mimes(),
+            vec!["text/plain;charset=utf-8", "UTF8_STRING"]
+        );
     }
 }

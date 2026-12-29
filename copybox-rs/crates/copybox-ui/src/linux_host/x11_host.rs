@@ -224,10 +224,31 @@ fn initiate_window_move_drag(conn: &RustConnection, root: Window, win: Window) {
     let _ = conn.flush();
 }
 
+const SUPER_V_HOTKEY_ID: i32 = 9001;
+
+fn apply_x11_backdrop_blur(conn: &RustConnection, win: Window, material: &str) {
+    let Some(blur_atom) = intern_atom(conn, "_KDE_NET_WM_BLUR_BEHIND_REGION") else {
+        return;
+    };
+    if material.eq_ignore_ascii_case("Mica") || material.eq_ignore_ascii_case("Acrylic") {
+        // Empty CARDINAL array tells KWin to blur behind the full ARGB window contour.
+        let _ = conn.change_property32(
+            PropMode::REPLACE,
+            win,
+            blur_atom,
+            AtomEnum::CARDINAL,
+            &[],
+        );
+    } else {
+        let _ = conn.delete_property(win, blur_atom);
+    }
+    let _ = conn.flush();
+}
+
 fn rebind_global_hotkeys(
     hk_mgr: &mut X11HotkeyManager,
     driver: &LinuxAppDriver,
-) -> Vec<(i32, HotkeyAction)> {
+) -> (Vec<(i32, HotkeyAction)>, bool) {
     hk_mgr.unregister_all();
     let mut table = Vec::new();
     let settings = &driver.state.settings_mgr.settings;
@@ -243,7 +264,15 @@ fn rebind_global_hotkeys(
             }
         }
     }
-    table
+    let mut super_v_conflict = false;
+    if settings.takeover_win_v {
+        if hk_mgr.register_hotkey(SUPER_V_HOTKEY_ID, 0x0008, b'V' as u32) {
+            table.push((SUPER_V_HOTKEY_ID, HotkeyAction::ToggleWindow));
+        } else {
+            super_v_conflict = true;
+        }
+    }
+    (table, super_v_conflict)
 }
 
 fn lookup_keysym(
@@ -405,6 +434,7 @@ pub fn run_x11_host(
             && driver.state.settings_mgr.settings.centered_show_in_taskbar
     };
     apply_wm_state_hints(&conn, root, win, wants_taskbar(), false);
+    apply_x11_backdrop_blur(&conn, win, &driver.state.settings_mgr.settings.backdrop_material);
 
     // Ensure non-blocking key events on our window
     let _ = conn.change_window_attributes(
@@ -413,7 +443,13 @@ pub fn run_x11_host(
     );
 
     let mut hk_mgr = X11HotkeyManager::new(Arc::clone(&conn), root);
-    let mut hk_table = rebind_global_hotkeys(&mut hk_mgr, &driver);
+    let (mut hk_table, init_super_v_conflict) = rebind_global_hotkeys(&mut hk_mgr, &driver);
+    if init_super_v_conflict {
+        let lang = driver.state.lang().to_string();
+        driver
+            .state
+            .set_toast(copybox_core::i18n::tr(&lang, "TakeoverSuperVConflictToast"));
+    }
     let mut subwins = crate::linux_host::x11_subwindows::X11SubWindowManager::new(
         &conn, root, depth, visual_id, cmap, dpi_scale,
     );
@@ -494,7 +530,30 @@ pub fn run_x11_host(
                            win_h: &mut u32,
                            mapped: &mut bool| {
         if dir.rebind_hotkeys {
-            *hk_table = rebind_global_hotkeys(hk_mgr, driver);
+            let (table, conflict) = rebind_global_hotkeys(hk_mgr, driver);
+            *hk_table = table;
+            if conflict {
+                let lang = driver.state.lang().to_string();
+                driver
+                    .state
+                    .set_toast(copybox_core::i18n::tr(&lang, "TakeoverSuperVConflictToast"));
+                driver.dirty = true;
+            }
+        }
+        if dir.reconfigure_backdrop {
+            apply_x11_backdrop_blur(conn, win, &driver.state.settings_mgr.settings.backdrop_material);
+            driver.dirty = true;
+        }
+        if let Some(payload) = dir.start_external_drag {
+            if *mapped {
+                let _ = copybox_linux::xdnd_x11::run_x11_external_drag(
+                    conn,
+                    screen_num,
+                    win,
+                    &payload,
+                );
+                driver.dirty = true;
+            }
         }
         if dir.reconfigure_geometry {
             let mons = query_monitors(conn, screen_num);
@@ -562,7 +621,8 @@ pub fn run_x11_host(
                     }
                     Event::MotionNotify(m) => {
                         let sc = driver.effective_scale();
-                        driver.on_mouse_move(m.event_x as f32 / sc, m.event_y as f32 / sc);
+                        let d = driver.on_mouse_move(m.event_x as f32 / sc, m.event_y as f32 / sc);
+                        pending_dir.merge(d);
                     }
                     Event::ButtonPress(b) => {
                         let sc = driver.effective_scale();

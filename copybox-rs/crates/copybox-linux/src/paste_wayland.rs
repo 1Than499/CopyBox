@@ -19,6 +19,42 @@ impl WaylandPasteBackend {
     }
 
     #[cfg(target_os = "linux")]
+    pub fn send_backspaces(&self, count: usize) -> bool {
+        use std::process::{Command, Stdio};
+
+        let n = count.min(64);
+        if n == 0 {
+            return true;
+        }
+        let Some((tool, bin)) = crate::optional_tools::first_available_bin(&["wtype", "ydotool"])
+        else {
+            return false;
+        };
+        crate::input_hooks_linux::suppress_hooks_for_ms(300 + (n as u64) * 10);
+        let mut cmd = Command::new(bin);
+        if tool == "wtype" {
+            for _ in 0..n {
+                cmd.args(["-k", "BackSpace"]);
+            }
+        } else {
+            cmd.arg("key");
+            for _ in 0..n {
+                cmd.args(["14:1", "14:0"]);
+            }
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn send_backspaces(&self, _count: usize) -> bool {
+        false
+    }
+
+    #[cfg(target_os = "linux")]
     pub fn trigger_paste(&self, force_plain: bool) -> bool {
         use std::process::{Command, Stdio};
         use std::time::Duration;
@@ -27,6 +63,8 @@ impl WaylandPasteBackend {
         else {
             return false;
         };
+
+        crate::input_hooks_linux::suppress_hooks_for_ms(300);
 
         // Spawn briefly after hiding so the compositor returns keyboard focus to the target app.
         let _ = std::thread::Builder::new()

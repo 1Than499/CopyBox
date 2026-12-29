@@ -182,7 +182,7 @@ fn run_linux_self_test(settings_mgr: SettingsManager, db: Arc<DatabaseService>) 
     gfx.render_offscreen_png(360, 680, 1.0, &set_linux_tools, |c| {
         render_sidebar(c, &mut st, 360.0, 680.0, None);
     })?;
-    st.settings_scroll_y = 600.0;
+    st.settings_scroll_y = 900.0;
     let set_linux_tools_bottom = out_dir.join("settings_linux_tools_bottom_dark.png");
     gfx.render_offscreen_png(360, 680, 1.0, &set_linux_tools_bottom, |c| {
         render_sidebar(c, &mut st, 360.0, 680.0, None);

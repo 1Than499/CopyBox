@@ -3841,22 +3841,40 @@ pub fn draw_settings_content(
         );
         y += 34.0;
 
-        if st.capabilities.display_server
-            == copybox_platform::capabilities::DisplayServerKind::Windows
-        {
+        if matches!(
+            st.capabilities.display_server,
+            copybox_platform::capabilities::DisplayServerKind::Windows
+                | copybox_platform::capabilities::DisplayServerKind::X11
+        ) {
+            let is_win = st.capabilities.display_server
+                == copybox_platform::capabilities::DisplayServerKind::Windows;
             draw_toggle_row(
                 c,
                 st,
                 th,
                 RectF::new(scroll_area.x + pad, y, w, 28.0),
-                tr(&lang, "TakeoverWinVCheck"),
+                tr(
+                    &lang,
+                    if is_win {
+                        "TakeoverWinVCheck"
+                    } else {
+                        "TakeoverSuperVCheck"
+                    },
+                ),
                 s.takeover_win_v,
                 hover_in,
                 UiAction::ToggleTakeoverWinV,
             );
             y += 28.0;
             c.draw_text(
-                tr(&lang, "TakeoverWinVHint"),
+                tr(
+                    &lang,
+                    if is_win {
+                        "TakeoverWinVHint"
+                    } else {
+                        "TakeoverSuperVHint"
+                    },
+                ),
                 RectF::new(scroll_area.x + pad + 4.0, y, (w - 8.0).max(40.0), 16.0),
                 FontRole::Ui10,
                 th.text_secondary,
