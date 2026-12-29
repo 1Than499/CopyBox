@@ -1,5 +1,6 @@
 param(
-    [string]$Target = "x86_64-unknown-linux-gnu"
+    [string]$Target = "x86_64-unknown-linux-gnu",
+    [switch]$BuildRelease
 )
 
 $ErrorActionPreference = "Stop"
@@ -77,9 +78,28 @@ Set-Item -Path "Env:CARGO_TARGET_$($envKey.ToUpper())_LINKER" -Value $wrapperExe
 Write-Host "[linux] Using Zig ($zigTarget): $zig" -ForegroundColor Cyan
 Push-Location $RepoRoot
 try {
-    cargo check -p copybox-core -p copybox-platform -p copybox-linux -p copybox-ui --target $Target
+    cargo check -p copybox-core -p copybox-platform -p copybox-linux -p copybox-ui -p copybox-app --target $Target
     if ($LASTEXITCODE -ne 0) { throw "Linux cross-check failed with exit code $LASTEXITCODE" }
-    Write-Host "[linux] CHECK_OK: copybox-core, copybox-platform, copybox-linux & copybox-ui compile cleanly for $Target!" -ForegroundColor Green
+    Write-Host "[linux] CHECK_OK: copybox-core, copybox-platform, copybox-linux, copybox-ui & copybox-app compile cleanly for $Target!" -ForegroundColor Green
+
+    if ($BuildRelease) {
+        Write-Host "[linux] Building release ELF binary for $Target..." -ForegroundColor Cyan
+        cargo build --release -p copybox-app --target $Target
+        if ($LASTEXITCODE -ne 0) { throw "Linux release build failed with exit code $LASTEXITCODE" }
+        $elfPath = Join-Path $RepoRoot "target\$Target\release\CopyBox"
+        if (-not (Test-Path $elfPath)) { throw "Expected ELF binary not found at $elfPath" }
+        $bytes = [System.IO.File]::ReadAllBytes($elfPath)
+        if ($bytes.Length -lt 20 -or $bytes[0] -ne 0x7F -or $bytes[1] -ne 0x45 -or $bytes[2] -ne 0x4C -or $bytes[3] -ne 0x46) {
+            throw "Invalid ELF magic header in $elfPath"
+        }
+        $elfClass = $bytes[4]
+        $machine = [System.BitConverter]::ToUInt16($bytes, 18)
+        $sizeMb = [Math]::Round($bytes.Length / 1MB, 2)
+        if ($elfClass -ne 2 -or $machine -ne 0x003E) {
+            throw "Unexpected ELF class/machine in ${elfPath}: class=$elfClass machine=0x$($machine.ToString('X4'))"
+        }
+        Write-Host "[linux] ELF_OK: $elfPath ($sizeMb MB, ELF64 x86-64, machine=0x003E)" -ForegroundColor Green
+    }
 } finally {
     Pop-Location
 }

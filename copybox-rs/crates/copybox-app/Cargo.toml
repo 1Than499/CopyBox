@@ -9,6 +9,12 @@ path = "src/main.rs"
 
 [dependencies]
 copybox-core = { path = "../copybox-core" }
-copybox-win = { path = "../copybox-win" }
 copybox-ui = { path = "../copybox-ui" }
+
+[target.'cfg(windows)'.dependencies]
+copybox-win = { path = "../copybox-win" }
 windows.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+copybox-linux = { path = "../copybox-linux" }
+copybox-platform = { path = "../copybox-platform" }

@@ -1,0 +1,218 @@
+use std::path::PathBuf;
+use std::sync::mpsc::Receiver;
+use std::sync::Arc;
+use std::time::Instant;
+
+use copybox_core::database::DatabaseService;
+use copybox_core::models::ClipboardItem;
+use copybox_core::settings::SettingsManager;
+use copybox_linux::single_instance::IpcCommand;
+use copybox_linux::sys_ctrl::{detect_platform_capabilities, get_private_working_set_bytes};
+use copybox_platform::clipboard::ClipboardGuard;
+
+use crate::centered_view::render_centered;
+use crate::controller::try_dispatch_pure_action;
+use crate::gfx::GfxContext;
+use crate::minimal_view::render_minimal;
+use crate::sidebar_view::render_sidebar;
+use crate::state::{AppState, SidebarView, UiAction};
+
+pub mod driver;
+mod wayland_host;
+mod x11_host;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LinuxBackendChoice {
+    X11,
+    Wayland,
+}
+
+fn select_backend() -> Result<LinuxBackendChoice, String> {
+    if let Ok(forced) = std::env::var("COPYBOX_BACKEND") {
+        let low = forced.trim().to_ascii_lowercase();
+        if low == "wayland" {
+            return Ok(LinuxBackendChoice::Wayland);
+        }
+        if low == "x11" {
+            return Ok(LinuxBackendChoice::X11);
+        }
+    }
+    let has_display = std::env::var("DISPLAY")
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false);
+    let has_wayland = std::env::var("WAYLAND_DISPLAY")
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false);
+
+    if has_display {
+        Ok(LinuxBackendChoice::X11)
+    } else if has_wayland {
+        Ok(LinuxBackendChoice::Wayland)
+    } else {
+        Err("Neither DISPLAY nor WAYLAND_DISPLAY is set. Start an X11 or Wayland session (or pass --self-test for headless verification).".to_string())
+    }
+}
+
+fn run_linux_self_test(settings_mgr: SettingsManager, db: Arc<DatabaseService>) -> Result<(), String> {
+    let t0 = Instant::now();
+    let caps = detect_platform_capabilities();
+
+    let mut st_mgr = settings_mgr;
+    st_mgr.settings.window_opacity = 1.0;
+
+    // Seed transient preview samples in a temp DB when the provided DB is empty so headless
+    // screenshots clearly showcase cards, code, color swatch, link, and text layouts.
+    let tmp_db_dir = std::env::temp_dir().join("copybox_linux_selftest_db");
+    let use_temp_db = db.get_stats().total_count == 0;
+    let test_db = if use_temp_db {
+        let _ = std::fs::remove_dir_all(&tmp_db_dir);
+        std::fs::create_dir_all(&tmp_db_dir).map_err(|e| format!("create tmp db dir: {e}"))?;
+        let d = Arc::new(DatabaseService::open(&tmp_db_dir).map_err(|e| format!("open tmp db: {e}"))?);
+        let mut samples = vec![
+            (
+                "Code",
+                "fn main() {\n    println!(\"CopyBox Linux\");\n}",
+                "VSCode",
+                "lnx_code1",
+                true,
+            ),
+            ("Text", "#3B82F6", "Figma", "lnx_color1", false),
+            (
+                "Link",
+                "https://github.com/1Than499/CopyBox",
+                "Firefox",
+                "lnx_url1",
+                false,
+            ),
+            (
+                "Text",
+                "CopyBox Linux 原生纯 Rust 自绘版 (tiny-skia + cosmic-text)。",
+                "gedit",
+                "lnx_text1",
+                false,
+            ),
+        ];
+        for (ty, content, app, hash, pinned) in samples.drain(..) {
+            let mut it = ClipboardItem::default();
+            it.item_type = ty.to_string();
+            it.content = content.to_string();
+            it.source_app = app.to_string();
+            it.sha256 = hash.to_string();
+            it.is_pinned = pinned;
+            let _ = d.insert_item(&mut it);
+        }
+        d
+    } else {
+        db
+    };
+
+    let mut st = AppState::new(st_mgr, test_db, Arc::new(ClipboardGuard::new()));
+    let gfx = GfxContext::new().map_err(|e| format!("GfxContext::new: {e}"))?;
+
+    // Pure controller smoke check
+    let ctrl_out = try_dispatch_pure_action(&mut st, &UiAction::ToggleMultiSelectMode);
+    let ctrl_ok = ctrl_out.handled && st.multi_select_mode;
+    let _ = try_dispatch_pure_action(&mut st, &UiAction::ClearMultiSelect);
+
+    let out_dir: PathBuf = std::env::temp_dir().join("copybox_linux_selftest");
+    std::fs::create_dir_all(&out_dir).map_err(|e| format!("create selftest out dir: {e}"))?;
+
+    // Render Sidebar Dark & Light
+    st.settings_mgr.settings.window_mode = "Sidebar".to_string();
+    st.settings_mgr.settings.minimal_ui_mode = false;
+    st.sidebar_view = SidebarView::Clipboard;
+    st.settings_mgr.settings.theme_mode = "Dark".to_string();
+    let sb_dark = out_dir.join("sidebar_dark.png");
+    gfx.render_offscreen_png(360, 680, 1.0, &sb_dark, |c| {
+        render_sidebar(c, &mut st, 360.0, 680.0, Some((180.0, 150.0)));
+    })?;
+
+    st.settings_mgr.settings.theme_mode = "Light".to_string();
+    let sb_light = out_dir.join("sidebar_light.png");
+    gfx.render_offscreen_png(360, 680, 1.0, &sb_light, |c| {
+        render_sidebar(c, &mut st, 360.0, 680.0, None);
+    })?;
+
+    // Render Centered Dark & Light + verify 4 rounded corners have alpha == 0
+    st.settings_mgr.settings.window_mode = "Centered".to_string();
+    st.settings_mgr.settings.theme_mode = "Dark".to_string();
+    let ct_dark = out_dir.join("centered_dark.png");
+    gfx.render_offscreen_png(860, 560, 1.0, &ct_dark, |c| {
+        render_centered(c, &mut st, 860.0, 560.0, Some((220.0, 160.0)));
+    })?;
+    let alphas = gfx.sample_offscreen_corner_alphas(860, 560, |c| {
+        render_centered(c, &mut st, 860.0, 560.0, None);
+    })?;
+    if alphas[0..4] != [0, 0, 0, 0] || alphas[4] < 200 {
+        return Err(format!("Centered R-corner alpha check failed: {alphas:?}"));
+    }
+
+    st.settings_mgr.settings.theme_mode = "Light".to_string();
+    let ct_light = out_dir.join("centered_light.png");
+    gfx.render_offscreen_png(860, 560, 1.0, &ct_light, |c| {
+        render_centered(c, &mut st, 860.0, 560.0, None);
+    })?;
+
+    // Render Minimal Dark
+    st.settings_mgr.settings.theme_mode = "Dark".to_string();
+    st.settings_mgr.settings.minimal_ui_mode = true;
+    let min_dark = out_dir.join("minimal_dark.png");
+    gfx.render_offscreen_png(340, 600, 1.0, &min_dark, |c| {
+        render_minimal(c, &mut st, 340.0, 600.0, None);
+    })?;
+
+    // Render Settings Dark
+    st.settings_mgr.settings.minimal_ui_mode = false;
+    st.settings_mgr.settings.window_mode = "Sidebar".to_string();
+    st.sidebar_view = SidebarView::Settings;
+    let set_dark = out_dir.join("settings_dark.png");
+    gfx.render_offscreen_png(360, 680, 1.0, &set_dark, |c| {
+        render_sidebar(c, &mut st, 360.0, 680.0, None);
+    })?;
+
+    for p in [&sb_dark, &sb_light, &ct_dark, &ct_light, &min_dark, &set_dark] {
+        let len = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+        if len <= 2000 {
+            return Err(format!("Rendered PNG {} is unexpectedly small ({len} bytes)", p.display()));
+        }
+    }
+
+    if use_temp_db {
+        drop(st);
+        let _ = std::fs::remove_dir_all(&tmp_db_dir);
+    }
+
+    let rss_mb = get_private_working_set_bytes() as f64 / (1024.0 * 1024.0);
+    let elapsed_ms = t0.elapsed().as_millis();
+    let report = format!(
+        "SELF_TEST_OK|platform=linux|display={:?}|elapsed_ms={elapsed_ms}|rss_mb={rss_mb:.2}|ctrl_ok={ctrl_ok}|corners_alpha={:?}|center_alpha={}|out_dir={}",
+        caps.display_server,
+        &alphas[0..4],
+        alphas[4],
+        out_dir.display()
+    );
+    let _ = std::fs::write(std::env::temp_dir().join("copybox_v4_selftest.txt"), &report);
+    println!("{report}");
+    Ok(())
+}
+
+pub fn run_app(
+    settings_mgr: SettingsManager,
+    db: Arc<DatabaseService>,
+    self_test: bool,
+    start_silent: bool,
+    ipc_rx: Option<Receiver<IpcCommand>>,
+) -> Result<(), String> {
+    if self_test {
+        return run_linux_self_test(settings_mgr, db);
+    }
+
+    match select_backend()? {
+        LinuxBackendChoice::X11 => {
+            x11_host::run_x11_host(settings_mgr, db, start_silent, ipc_rx)
+        }
+        LinuxBackendChoice::Wayland => {
+            wayland_host::run_wayland_host(settings_mgr, db, start_silent, ipc_rx)
+        }
+    }
+}

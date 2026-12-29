@@ -1,0 +1,540 @@
+use std::ffi::CString;
+use std::os::fd::{AsFd, FromRawFd, OwnedFd};
+use std::ptr;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use copybox_core::database::DatabaseService;
+use copybox_core::settings::SettingsManager;
+use copybox_linux::single_instance::IpcCommand;
+use wayland_client::protocol::{
+    wl_buffer, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool,
+    wl_surface,
+};
+use wayland_client::{delegate_noop, Connection, Dispatch, QueueHandle, WEnum};
+use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+
+use crate::gfx::SkiaSurface;
+use crate::linux_host::driver::{HostDirective, LinuxAppDriver};
+
+fn create_shm_fd(size: usize) -> Result<OwnedFd, String> {
+    let name = CString::new("copybox-wl-shm").map_err(|e| e.to_string())?;
+    let raw_fd = unsafe { libc::syscall(libc::SYS_memfd_create, name.as_ptr(), 0u32) as i32 };
+    let fd = if raw_fd >= 0 {
+        unsafe { OwnedFd::from_raw_fd(raw_fd) }
+    } else {
+        let dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_string());
+        let path = format!("{dir}/copybox-shm-{}", std::process::id());
+        let c_path = CString::new(path).map_err(|e| e.to_string())?;
+        let f = unsafe { libc::open(c_path.as_ptr(), libc::O_RDWR | libc::O_CREAT | libc::O_EXCL, 0o600) };
+        if f < 0 {
+            return Err("Failed to create Wayland shm backing file".to_string());
+        }
+        unsafe {
+            libc::unlink(c_path.as_ptr());
+            OwnedFd::from_raw_fd(f)
+        }
+    };
+    let rc = unsafe { libc::ftruncate(std::os::fd::AsRawFd::as_raw_fd(&fd), size as libc::off_t) };
+    if rc != 0 {
+        return Err("ftruncate failed for Wayland shm buffer".to_string());
+    }
+    Ok(fd)
+}
+
+struct ShmBuffer {
+    fd: OwnedFd,
+    map_ptr: *mut u8,
+    size: usize,
+    width: u32,
+    height: u32,
+    pool: wl_shm_pool::WlShmPool,
+    buffer: wl_buffer::WlBuffer,
+}
+
+impl ShmBuffer {
+    fn new(
+        shm: &wl_shm::WlShm,
+        qh: &QueueHandle<WaylandState>,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, String> {
+        let w = width.max(1);
+        let h = height.max(1);
+        let stride = (w * 4) as i32;
+        let size = (w as usize) * (h as usize) * 4;
+        let fd = create_shm_fd(size)?;
+        let map_ptr = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                std::os::fd::AsRawFd::as_raw_fd(&fd),
+                0,
+            )
+        };
+        if map_ptr == libc::MAP_FAILED {
+            return Err("mmap failed for Wayland shm buffer".to_string());
+        }
+        let pool = shm.create_pool(fd.as_fd(), size as i32, qh, ());
+        let buffer = pool.create_buffer(0, w as i32, h as i32, stride, wl_shm::Format::Argb8888, qh, ());
+        Ok(Self {
+            fd,
+            map_ptr: map_ptr as *mut u8,
+            size,
+            width: w,
+            height: h,
+            pool,
+            buffer,
+        })
+    }
+
+    fn write_bgra(&mut self, bgra: &[u8]) {
+        let n = bgra.len().min(self.size);
+        unsafe {
+            ptr::copy_nonoverlapping(bgra.as_ptr(), self.map_ptr, n);
+        }
+    }
+}
+
+impl Drop for ShmBuffer {
+    fn drop(&mut self) {
+        self.buffer.destroy();
+        self.pool.destroy();
+        unsafe {
+            let _ = libc::munmap(self.map_ptr as *mut libc::c_void, self.size);
+        }
+        let _ = &self.fd;
+    }
+}
+
+fn evdev_to_vk_and_char(evdev: u32, shift: bool) -> (u32, Option<char>) {
+    // Linux evdev keycodes -> canonical VK & printable ASCII char
+    match evdev {
+        1 => (0x1B, None), // Esc
+        14 => (0x08, None), // Backspace
+        15 => (0x09, None), // Tab
+        28 => (0x0D, None), // Enter
+        57 => (0x20, Some(' ')), // Space
+        103 => (0x26, None), // Up
+        108 => (0x28, None), // Down
+        105 => (0x25, None), // Left
+        106 => (0x27, None), // Right
+        102 => (0x24, None), // Home
+        107 => (0x23, None), // End
+        111 => (0x2E, None), // Delete
+        16 => (b'Q' as u32, Some(if shift { 'Q' } else { 'q' })),
+        17 => (b'W' as u32, Some(if shift { 'W' } else { 'w' })),
+        18 => (b'E' as u32, Some(if shift { 'E' } else { 'e' })),
+        19 => (b'R' as u32, Some(if shift { 'R' } else { 'r' })),
+        20 => (b'T' as u32, Some(if shift { 'T' } else { 't' })),
+        21 => (b'Y' as u32, Some(if shift { 'Y' } else { 'y' })),
+        22 => (b'U' as u32, Some(if shift { 'U' } else { 'u' })),
+        23 => (b'I' as u32, Some(if shift { 'I' } else { 'i' })),
+        24 => (b'O' as u32, Some(if shift { 'O' } else { 'o' })),
+        25 => (b'P' as u32, Some(if shift { 'P' } else { 'p' })),
+        30 => (b'A' as u32, Some(if shift { 'A' } else { 'a' })),
+        31 => (b'S' as u32, Some(if shift { 'S' } else { 's' })),
+        32 => (b'D' as u32, Some(if shift { 'D' } else { 'd' })),
+        33 => (b'F' as u32, Some(if shift { 'F' } else { 'f' })),
+        34 => (b'G' as u32, Some(if shift { 'G' } else { 'g' })),
+        35 => (b'H' as u32, Some(if shift { 'H' } else { 'h' })),
+        36 => (b'J' as u32, Some(if shift { 'J' } else { 'j' })),
+        37 => (b'K' as u32, Some(if shift { 'K' } else { 'k' })),
+        38 => (b'L' as u32, Some(if shift { 'L' } else { 'l' })),
+        44 => (b'Z' as u32, Some(if shift { 'Z' } else { 'z' })),
+        45 => (b'X' as u32, Some(if shift { 'X' } else { 'x' })),
+        46 => (b'C' as u32, Some(if shift { 'C' } else { 'c' })),
+        47 => (b'V' as u32, Some(if shift { 'V' } else { 'v' })),
+        48 => (b'B' as u32, Some(if shift { 'B' } else { 'b' })),
+        49 => (b'N' as u32, Some(if shift { 'N' } else { 'n' })),
+        50 => (b'M' as u32, Some(if shift { 'M' } else { 'm' })),
+        2 => (b'1' as u32, Some(if shift { '!' } else { '1' })),
+        3 => (b'2' as u32, Some(if shift { '@' } else { '2' })),
+        4 => (b'3' as u32, Some(if shift { '#' } else { '3' })),
+        5 => (b'4' as u32, Some(if shift { '$' } else { '4' })),
+        6 => (b'5' as u32, Some(if shift { '%' } else { '5' })),
+        7 => (b'6' as u32, Some(if shift { '^' } else { '6' })),
+        8 => (b'7' as u32, Some(if shift { '&' } else { '7' })),
+        9 => (b'8' as u32, Some(if shift { '*' } else { '8' })),
+        10 => (b'9' as u32, Some(if shift { '(' } else { '9' })),
+        11 => (b'0' as u32, Some(if shift { ')' } else { '0' })),
+        12 => (0xBD, Some(if shift { '_' } else { '-' })),
+        13 => (0xBB, Some(if shift { '+' } else { '=' })),
+        51 => (0xBC, Some(if shift { '<' } else { ',' })),
+        52 => (0xBE, Some(if shift { '>' } else { '.' })),
+        53 => (0xBF, Some(if shift { '?' } else { '/' })),
+        _ => (0, None),
+    }
+}
+
+struct WaylandState {
+    compositor: Option<wl_compositor::WlCompositor>,
+    shm: Option<wl_shm::WlShm>,
+    wm_base: Option<xdg_wm_base::XdgWmBase>,
+    seat: Option<wl_seat::WlSeat>,
+    configured: bool,
+    closed: bool,
+    width: u32,
+    height: u32,
+    pointer_x: f32,
+    pointer_y: f32,
+    mod_ctrl: bool,
+    mod_alt: bool,
+    mod_shift: bool,
+    mod_super: bool,
+    pending_dir: HostDirective,
+    driver: LinuxAppDriver,
+}
+
+delegate_noop!(WaylandState: ignore wl_compositor::WlCompositor);
+delegate_noop!(WaylandState: ignore wl_shm::WlShm);
+delegate_noop!(WaylandState: ignore wl_shm_pool::WlShmPool);
+delegate_noop!(WaylandState: ignore wl_buffer::WlBuffer);
+delegate_noop!(WaylandState: ignore wl_surface::WlSurface);
+
+impl Dispatch<wl_registry::WlRegistry, ()> for WaylandState {
+    fn event(
+        state: &mut Self,
+        registry: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        {
+            match interface.as_str() {
+                "wl_compositor" => {
+                    state.compositor =
+                        Some(registry.bind::<wl_compositor::WlCompositor, _, _>(name, version.min(5), qh, ()));
+                }
+                "wl_shm" => {
+                    state.shm = Some(registry.bind::<wl_shm::WlShm, _, _>(name, version.min(1), qh, ()));
+                }
+                "xdg_wm_base" => {
+                    state.wm_base =
+                        Some(registry.bind::<xdg_wm_base::XdgWmBase, _, _>(name, version.min(3), qh, ()));
+                }
+                "wl_seat" => {
+                    state.seat = Some(registry.bind::<wl_seat::WlSeat, _, _>(name, version.min(5), qh, ()));
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl Dispatch<xdg_wm_base::XdgWmBase, ()> for WaylandState {
+    fn event(
+        _: &mut Self,
+        wm_base: &xdg_wm_base::XdgWmBase,
+        event: xdg_wm_base::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_wm_base::Event::Ping { serial } = event {
+            wm_base.pong(serial);
+        }
+    }
+}
+
+impl Dispatch<xdg_surface::XdgSurface, ()> for WaylandState {
+    fn event(
+        state: &mut Self,
+        xdg_surface: &xdg_surface::XdgSurface,
+        event: xdg_surface::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_surface::Event::Configure { serial } = event {
+            xdg_surface.ack_configure(serial);
+            state.configured = true;
+            state.driver.dirty = true;
+        }
+    }
+}
+
+impl Dispatch<xdg_toplevel::XdgToplevel, ()> for WaylandState {
+    fn event(
+        state: &mut Self,
+        _: &xdg_toplevel::XdgToplevel,
+        event: xdg_toplevel::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            xdg_toplevel::Event::Configure { width, height, .. } => {
+                if width > 0 && height > 0 {
+                    state.width = width as u32;
+                    state.height = height as u32;
+                    state.driver.dirty = true;
+                }
+            }
+            xdg_toplevel::Event::Close => {
+                state.closed = true;
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_seat::WlSeat, ()> for WaylandState {
+    fn event(
+        _: &mut Self,
+        seat: &wl_seat::WlSeat,
+        event: wl_seat::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_seat::Event::Capabilities {
+            capabilities: WEnum::Value(caps),
+        } = event
+        {
+            if caps.contains(wl_seat::Capability::Pointer) {
+                let _ = seat.get_pointer(qh, ());
+            }
+            if caps.contains(wl_seat::Capability::Keyboard) {
+                let _ = seat.get_keyboard(qh, ());
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_pointer::WlPointer, ()> for WaylandState {
+    fn event(
+        state: &mut Self,
+        _: &wl_pointer::WlPointer,
+        event: wl_pointer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let sc = state.driver.effective_scale();
+        match event {
+            wl_pointer::Event::Motion {
+                surface_x,
+                surface_y,
+                ..
+            } => {
+                state.pointer_x = surface_x as f32;
+                state.pointer_y = surface_y as f32;
+                state.driver.on_mouse_move(state.pointer_x / sc, state.pointer_y / sc);
+            }
+            wl_pointer::Event::Button {
+                button,
+                state: WEnum::Value(btn_state),
+                ..
+            } => {
+                if btn_state == wl_pointer::ButtonState::Pressed {
+                    let b = match button {
+                        0x110 => 1,
+                        0x111 => 3,
+                        _ => 0,
+                    };
+                    if b != 0 {
+                        let d = state
+                            .driver
+                            .on_mouse_down(state.pointer_x / sc, state.pointer_y / sc, b);
+                        state.pending_dir.merge(d);
+                    }
+                }
+            }
+            wl_pointer::Event::Axis {
+                axis: WEnum::Value(wl_pointer::Axis::VerticalScroll),
+                value,
+                ..
+            } => {
+                let lines = -(value as f32) / 15.0;
+                if lines.abs() > 0.01 {
+                    state.driver.on_mouse_wheel(lines);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandState {
+    fn event(
+        state: &mut Self,
+        _: &wl_keyboard::WlKeyboard,
+        event: wl_keyboard::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_keyboard::Event::Modifiers { mods_depressed, .. } => {
+                state.mod_shift = (mods_depressed & 0x01) != 0;
+                state.mod_ctrl = (mods_depressed & 0x04) != 0;
+                state.mod_alt = (mods_depressed & 0x08) != 0;
+                state.mod_super = (mods_depressed & 0x40) != 0;
+            }
+            wl_keyboard::Event::Key {
+                key,
+                state: WEnum::Value(wl_keyboard::KeyState::Pressed),
+                ..
+            } => {
+                let (vk, ch) = evdev_to_vk_and_char(key, state.mod_shift);
+                let d = state.driver.on_key_down(
+                    vk,
+                    state.mod_ctrl,
+                    state.mod_alt,
+                    state.mod_shift,
+                    state.mod_super,
+                    ch,
+                );
+                state.pending_dir.merge(d);
+            }
+            _ => {}
+        }
+    }
+}
+
+pub fn run_wayland_host(
+    settings_mgr: SettingsManager,
+    db: Arc<DatabaseService>,
+    _start_silent: bool,
+    ipc_rx: Option<std::sync::mpsc::Receiver<IpcCommand>>,
+) -> Result<(), String> {
+    let conn =
+        Connection::connect_to_env().map_err(|e| format!("Wayland connect_to_env failed: {e}"))?;
+    let mut event_queue = conn.new_event_queue();
+    let qh = event_queue.handle();
+
+    let dpi_scale = std::env::var("COPYBOX_SCALE")
+        .ok()
+        .and_then(|v| v.parse::<f32>().ok())
+        .filter(|v| v.is_finite() && (0.5..=4.0).contains(v))
+        .map(|v| v.clamp(1.0, 3.0))
+        .unwrap_or(1.0);
+
+    let mut driver = LinuxAppDriver::new(settings_mgr, db, ipc_rx, dpi_scale, false)?;
+    let init_w = driver.state.settings_mgr.settings.centered_width_dip.clamp(560, 1280) as u32;
+    let init_h = driver.state.settings_mgr.settings.centered_height_dip.clamp(400, 900) as u32;
+    // Basic Wayland session defaults to Centered mode for reliable compositor placement
+    driver.state.settings_mgr.settings.window_mode = "Centered".to_string();
+    driver.on_shown();
+
+    let mut wl_state = WaylandState {
+        compositor: None,
+        shm: None,
+        wm_base: None,
+        seat: None,
+        configured: false,
+        closed: false,
+        width: init_w,
+        height: init_h,
+        pointer_x: 0.0,
+        pointer_y: 0.0,
+        mod_ctrl: false,
+        mod_alt: false,
+        mod_shift: false,
+        mod_super: false,
+        pending_dir: HostDirective::default(),
+        driver,
+    };
+
+    let display = conn.display();
+    let _registry = display.get_registry(&qh, ());
+    event_queue
+        .roundtrip(&mut wl_state)
+        .map_err(|e| format!("Wayland roundtrip failed: {e}"))?;
+
+    let compositor = wl_state
+        .compositor
+        .clone()
+        .ok_or_else(|| "Wayland compositor missing wl_compositor global".to_string())?;
+    let shm = wl_state
+        .shm
+        .clone()
+        .ok_or_else(|| "Wayland compositor missing wl_shm global".to_string())?;
+    let wm_base = wl_state
+        .wm_base
+        .clone()
+        .ok_or_else(|| "Wayland compositor missing xdg_wm_base global".to_string())?;
+
+    let surface = compositor.create_surface(&qh, ());
+    let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
+    let toplevel = xdg_surface.get_toplevel(&qh, ());
+    toplevel.set_title("CopyBox".to_string());
+    toplevel.set_app_id("copybox".to_string());
+    surface.commit();
+
+    event_queue
+        .roundtrip(&mut wl_state)
+        .map_err(|e| format!("Wayland initial configure roundtrip failed: {e}"))?;
+
+    let mut skia_surface = SkiaSurface::new(wl_state.width, wl_state.height)?;
+    let mut bgra_buf = Vec::new();
+    let mut shm_buf: Option<ShmBuffer> = None;
+    let mut last_present = Instant::now() - Duration::from_secs(1);
+
+    while !wl_state.closed && !wl_state.driver.should_quit {
+        let bg = wl_state.driver.poll_background_events();
+        wl_state.pending_dir.merge(bg);
+
+        if let Some(guard) = conn.prepare_read() {
+            let _ = guard.read();
+        }
+        event_queue
+            .dispatch_pending(&mut wl_state)
+            .map_err(|e| format!("Wayland dispatch_pending failed: {e}"))?;
+
+        if wl_state.pending_dir.quit || wl_state.driver.should_quit {
+            break;
+        }
+        if wl_state.pending_dir.hide {
+            toplevel.set_minimized();
+            wl_state.driver.on_hidden();
+        }
+        if wl_state.pending_dir.show {
+            wl_state.driver.on_shown();
+        }
+        wl_state.pending_dir = HostDirective::default();
+
+        if wl_state.configured
+            && wl_state.driver.dirty
+            && last_present.elapsed() >= Duration::from_millis(12)
+        {
+            let w = wl_state.width.max(240);
+            let h = wl_state.height.max(240);
+            wl_state.driver.render_surface(&mut skia_surface, w, h);
+            skia_surface.write_premultiplied_bgra(&mut bgra_buf);
+
+            let recreate = shm_buf
+                .as_ref()
+                .is_none_or(|b| b.width != w || b.height != h);
+            if recreate {
+                shm_buf = Some(ShmBuffer::new(&shm, &qh, w, h)?);
+            }
+            if let Some(ref mut sb) = shm_buf {
+                sb.write_bgra(&bgra_buf);
+                surface.attach(Some(&sb.buffer), 0, 0);
+                surface.damage_buffer(0, 0, w as i32, h as i32);
+                surface.commit();
+            }
+            let _ = conn.flush();
+            last_present = Instant::now();
+        }
+
+        std::thread::sleep(Duration::from_millis(12));
+    }
+
+    drop(shm_buf);
+    toplevel.destroy();
+    xdg_surface.destroy();
+    surface.destroy();
+    let _ = conn.flush();
+    Ok(())
+}

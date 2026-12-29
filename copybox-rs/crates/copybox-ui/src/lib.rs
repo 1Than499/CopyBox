@@ -6,6 +6,8 @@ pub mod gfx;
 #[cfg(windows)]
 pub mod hud_window;
 pub mod icons;
+#[cfg(target_os = "linux")]
+pub mod linux_host;
 pub mod minimal_view;
 pub mod multiline_input;
 #[cfg(windows)]
