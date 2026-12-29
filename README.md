@@ -47,6 +47,52 @@
 
 ---
 
+## 🐧 Linux 支持（X11 & Wayland）
+
+CopyBox Linux 适配已在 [`feat/linux-support`](https://github.com/1Than499/CopyBox/tree/feat/linux-support) 分支完成 Stage 0 ~ Stage 7（纯 Rust 六包架构：新增 `copybox-platform` 与 `copybox-linux`，基于 `tiny-skia` + `cosmic-text` + `x11rb` + `wayland-client` + `wlr-layer-shell` + `wlr-data-control` + `ksni`，零外部桌面 `.so` 依赖，`glibc >= 2.31`）。
+
+### 📸 Linux 原生实机渲染效果
+
+以下截图均由真实编译的 Linux x86_64 原生程序（`tiny-skia + cosmic-text` 自绘引擎）在 Wayland（Ubuntu）环境下直接渲染输出：
+
+<p align="center">
+  <img src="assets/linux_centered_dark.png" alt="CopyBox Linux 居中宽屏深色双列界面（代码高亮、#3B82F6 色块、链接、文件四态与 # 标签筛选）" width="66%" />
+  <img src="assets/linux_minimal_dark.png" alt="CopyBox Linux 极简流式模式深色视图（左轨图标、清晰卡片分隔与文件四态 pill）" width="27%" />
+</p>
+<p align="center">
+  <em>上左：Linux 居中宽屏深色双列界面（代码高亮 + 色值色块 + 链接 + 文件四态 + <code>#</code> 标签） &nbsp;|&nbsp; 上右：Linux 极简流式模式深色视图（清爽左轨 + 无框流式卡片）</em><br/>
+  <em>Top Left: Linux Centered Wide Dark UI (syntax highlight, color swatch, link, file modes &amp; <code>#</code> tags) &nbsp;|&nbsp; Top Right: Linux Minimal Stream Mode (Dark)</em>
+</p>
+
+<p align="center">
+  <img src="assets/linux_sidebar_light.png" alt="CopyBox Linux 侧边栏浅色视图（自定义标签、代码高亮与色值卡片）" width="31%" />
+  <img src="assets/linux_settings_tools_dark.png" alt="CopyBox Linux 设置页：Linux 环境检测（Wayland / Ubuntu）与可选增强组件一键复制安装命令" width="31%" />
+  <img src="assets/linux_menu_context_dark.png" alt="CopyBox Linux 纯 Rust 自绘主题右键菜单叠加在深色侧边栏上" width="31%" />
+</p>
+<p align="center">
+  <em>下左：侧边栏浅色主题视图 &nbsp;|&nbsp; 下中：Linux 环境与可选增强组件管理页（自动识别 Wayland / Ubuntu，附一键复制安装命令） &nbsp;|&nbsp; 下右：纯 Rust 自绘主题右键菜单</em><br/>
+  <em>Bottom Left: Sidebar Light theme &nbsp;|&nbsp; Bottom Center: Linux Environment &amp; Optional Components panel &nbsp;|&nbsp; Bottom Right: Pure-Rust themed context menu</em>
+</p>
+
+### 📊 Linux 版与 Windows 版功能对比
+
+| 功能域 | Windows 版（`v5.2.3` · x64 / x86） | Linux · X11（`feat/linux-support`） | Linux · Wayland（`feat/linux-support`） |
+| :--- | :--- | :--- | :--- |
+| **渲染与零依赖基线** | 原生 Win32 + Direct2D / DirectWrite，单文件零依赖 | 纯 Rust `tiny-skia` + `cosmic-text` + `x11rb`，零外部桌面 `.so`（`glibc >= 2.31`） | 纯 Rust `tiny-skia` + `cosmic-text` + `wayland-client`，零外部桌面 `.so`（`glibc >= 2.31`） |
+| **核心能力引擎（`copybox-core`）** | 拼音/结构化秒搜、常用短语与宏、顺序粘贴队列、自动规则、阅后即焚、AES-256-GCM 备份、Ditto 导入、局域网快传、7 大主题 | ✅ **100% 共享同一核心引擎**，功能一致 | ✅ **100% 共享同一核心引擎**，功能一致 |
+| **后台剪贴板监听** | ✅ 原生 `WM_CLIPBOARDUPDATE`（文本/富文本/透明PNG/文件/色值） | ✅ 原生 `XFixes` 后台监听完整支持 | 🟡 KDE / Hyprland / Sway / Niri 等 `wlroots` 合成器通过 `wlr-data-control` 完整支持；GNOME 无该协议时受限 |
+| **窗口形态与贴边停靠** | ✅ 侧边栏（左/右/顶三向 + 贴边悬停唤出）、居中宽屏、跟随鼠标/光标、极简模式 | ✅ 侧边栏（左/右/顶 + 贴边悬停）、居中宽屏、跟随鼠标、极简模式、滑入动画与 HiDPI | 🟡 `wlroots` 合成器通过 `wlr-layer-shell` 支持贴边停靠与悬浮 HUD；GNOME 自动降级居中模式（Wayland 协议限制任意定位鼠标浮窗） |
+| **独立子窗口** | ✅ 钉在屏幕、悬停预览、队列悬浮 HUD、主题右键菜单 | ✅ 独立 X11 子窗口与自绘主题菜单完整支持 | ✅ 独立 Wayland 子窗口（`wlr-layer-shell` 支持悬浮 HUD）与自绘主题菜单 |
+| **全局快捷键与快唤 / 短语快输** | ✅ `Alt+V` / 免注册表 `Win+V` / 双击 `VV` / 鼠标快唤 / 全局 `;;` 展开 | ✅ `Alt+V` / `Super+V` 接管；经 **XInput2** 完整支持双击 `VV`、鼠标快唤与全局短语展开 | 🟡 推荐桌面绑定 `copybox --toggle`；用户加入 `input` 组启用 `evdev` 后可支持双击 `VV`、鼠标快唤与全局短语展开 |
+| **点击后自动粘贴至目标窗口** | ✅ 原生无焦点直贴（含 Excel / Win10 文件管理器保护） | ✅ 原生 XTest 自动粘贴回目标窗口 | 🟡 安装可选工具 `wtype` 或 `ydotool` 后支持自动粘贴；未安装时自动降级为写入剪贴板 |
+| **拖放与内部排序** | ✅ COM OLE 跨应用拖放 + 卡片拖拽排序 | ✅ 原生 XDND 跨应用拖入/拖出 + 卡片拖拽排序 | ✅ Wayland 拖放协议 + 卡片拖拽排序 |
+| **离线图片 OCR 识图** | ✅ 内置 `Windows.Media.Ocr`（开箱即用） | 🟡 调用系统可选 `tesseract`（零链接 C 库，设置内附发行版安装指引） | 🟡 同左（安装 `tesseract` + `chi_sim`/`eng` 即自动启用） |
+| **输入法（IME）与背景模糊** | ✅ 原生 IMM32 跟随 + Win11 Mica / Acrylic | ✅ X11 输入 + KDE/KWin 等背景模糊属性 | ✅ `zwp_text_input_v3` 输入法 + 合成器背景模糊 |
+| **托盘、快捷控制与自启** | ✅ Win32 托盘三态 + WASAPI 音量/亮度/媒体 + 任务计划自启 | ✅ `ksni` 托盘 + 快捷控制面板 + XDG Autostart | ✅ `ksni` 托盘 + 快捷控制面板 + XDG Autostart |
+| **v5.2.3 新特性（#42 / #41 / 首击加固）** | ✅ 已完整落地并通过 x64 & x86 180 项测试 | ⏳ 当前处于 `main` v5.2.3，后续合入 `feat/linux-support` | ⏳ 同左 |
+
+---
+
 <p align="center">
   <img src="assets/v521_wide_dark.png" alt="CopyBox v5.2.🎄 居中宽屏深色界面（自定义微信/发票/链接分类、主界面直达编辑、右侧实机应用图标、富文本双态与透明圆角 PNG 预览）" width="66%" />
   <img src="assets/v521_minimal_dark.png" alt="CopyBox v5.2.🎄 极简流式模式深色视图（9 键清爽留白左轨、清晰卡片分隔、右侧应用图标与右下角悬浮回到顶部按钮）" width="27%" />
@@ -83,7 +129,7 @@
 [![Download Portable x86 Zip](https://img.shields.io/badge/下载%2032位便携包-CopyBox--v5.2.3--x86--Portable.zip-6366F1?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/1Than499/CopyBox/releases/download/v5.2.3/CopyBox-v5.2.3-Windows-x86-Portable.zip)  
 [![Direct EXE](https://img.shields.io/badge/直接下载%2064位单文件-CopyBox.exe%20(v5.2.3%20%C2%B7%204.7MB)-10B981?style=for-the-badge&logo=rust&logoColor=white)](https://github.com/1Than499/CopyBox/releases/download/v5.2.3/CopyBox.exe)
 
-*(所有历史版本可在 [📦 GitHub Releases](https://github.com/1Than499/CopyBox/releases) 查阅与下载；Linux 适配体验见 [`feat/linux-support`](https://github.com/1Than499/CopyBox/tree/feat/linux-support) 分支与 GitHub Actions `Linux CI` 制品)*
+*(所有历史版本可在 [📦 GitHub Releases](https://github.com/1Than499/CopyBox/releases) 查阅与下载；[Release `v5.2.3`](https://github.com/1Than499/CopyBox/releases/tag/v5.2.3) 现已同步附带经 `Linux CI` 全绿验证的 Linux `.tar.gz` / `.deb` / `.AppImage` 预览包与校验文件)*
 
 </div>
 
@@ -151,49 +197,9 @@ cargo build -p copybox-app --release
 
 编译产物位于 `copybox-rs/target/release/CopyBox.exe`（发布副本同步位于 `publish/CopyBox.exe`）。
 
-### 🐧 Linux 支持（X11 & Wayland）
+### 🐧 Linux 本地编译
 
-CopyBox Linux 适配已在 [`feat/linux-support`](https://github.com/1Than499/CopyBox/tree/feat/linux-support) 分支完成 Stage 0 ~ Stage 7（纯 Rust 六包架构：新增 `copybox-platform` 与 `copybox-linux`，基于 `tiny-skia` + `cosmic-text` + `x11rb` + `wayland-client` + `wlr-layer-shell` + `wlr-data-control` + `ksni`，零外部桌面 `.so` 依赖，`glibc >= 2.31`）。
-
-#### 📸 Linux 原生实机渲染效果
-
-以下截图均由真实编译的 Linux x86_64 原生程序（`tiny-skia + cosmic-text` 自绘引擎）在 Wayland（Ubuntu）环境下直接渲染输出：
-
-<p align="center">
-  <img src="assets/linux_centered_dark.png" alt="CopyBox Linux 居中宽屏深色双列界面（代码高亮、#3B82F6 色块、链接、文件四态与 # 标签筛选）" width="66%" />
-  <img src="assets/linux_minimal_dark.png" alt="CopyBox Linux 极简流式模式深色视图（左轨图标、清晰卡片分隔与文件四态 pill）" width="27%" />
-</p>
-<p align="center">
-  <em>上左：Linux 居中宽屏深色双列界面（代码高亮 + 色值色块 + 链接 + 文件四态 + <code>#</code> 标签） &nbsp;|&nbsp; 上右：Linux 极简流式模式深色视图（清爽左轨 + 无框流式卡片）</em><br/>
-  <em>Top Left: Linux Centered Wide Dark UI (syntax highlight, color swatch, link, file modes &amp; <code>#</code> tags) &nbsp;|&nbsp; Top Right: Linux Minimal Stream Mode (Dark)</em>
-</p>
-
-<p align="center">
-  <img src="assets/linux_sidebar_light.png" alt="CopyBox Linux 侧边栏浅色视图（自定义标签、代码高亮与色值卡片）" width="31%" />
-  <img src="assets/linux_settings_tools_dark.png" alt="CopyBox Linux 设置页：Linux 环境检测（Wayland / Ubuntu）与可选增强组件一键复制安装命令" width="31%" />
-  <img src="assets/linux_menu_context_dark.png" alt="CopyBox Linux 纯 Rust 自绘主题右键菜单叠加在深色侧边栏上" width="31%" />
-</p>
-<p align="center">
-  <em>下左：侧边栏浅色主题视图 &nbsp;|&nbsp; 下中：Linux 环境与可选增强组件管理页（自动识别 Wayland / Ubuntu，附一键复制安装命令） &nbsp;|&nbsp; 下右：纯 Rust 自绘主题右键菜单</em><br/>
-  <em>Bottom Left: Sidebar Light theme &nbsp;|&nbsp; Bottom Center: Linux Environment &amp; Optional Components panel &nbsp;|&nbsp; Bottom Right: Pure-Rust themed context menu</em>
-</p>
-
-#### 📊 Linux 版与 Windows 版功能对比
-
-| 功能域 | Windows 版（`v5.2.3` · x64 / x86） | Linux · X11（`feat/linux-support`） | Linux · Wayland（`feat/linux-support`） |
-| :--- | :--- | :--- | :--- |
-| **渲染与零依赖基线** | 原生 Win32 + Direct2D / DirectWrite，单文件零依赖 | 纯 Rust `tiny-skia` + `cosmic-text` + `x11rb`，零外部桌面 `.so`（`glibc >= 2.31`） | 纯 Rust `tiny-skia` + `cosmic-text` + `wayland-client`，零外部桌面 `.so`（`glibc >= 2.31`） |
-| **核心能力引擎（`copybox-core`）** | 拼音/结构化秒搜、常用短语与宏、顺序粘贴队列、自动规则、阅后即焚、AES-256-GCM 备份、Ditto 导入、局域网快传、7 大主题 | ✅ **100% 共享同一核心引擎**，功能一致 | ✅ **100% 共享同一核心引擎**，功能一致 |
-| **后台剪贴板监听** | ✅ 原生 `WM_CLIPBOARDUPDATE`（文本/富文本/透明PNG/文件/色值） | ✅ 原生 `XFixes` 后台监听完整支持 | 🟡 KDE / Hyprland / Sway / Niri 等 `wlroots` 合成器通过 `wlr-data-control` 完整支持；GNOME 无该协议时受限 |
-| **窗口形态与贴边停靠** | ✅ 侧边栏（左/右/顶三向 + 贴边悬停唤出）、居中宽屏、跟随鼠标/光标、极简模式 | ✅ 侧边栏（左/右/顶 + 贴边悬停）、居中宽屏、跟随鼠标、极简模式、滑入动画与 HiDPI | 🟡 `wlroots` 合成器通过 `wlr-layer-shell` 支持贴边停靠与悬浮 HUD；GNOME 自动降级居中模式（Wayland 协议限制任意定位鼠标浮窗） |
-| **独立子窗口** | ✅ 钉在屏幕、悬停预览、队列悬浮 HUD、主题右键菜单 | ✅ 独立 X11 子窗口与自绘主题菜单完整支持 | ✅ 独立 Wayland 子窗口（`wlr-layer-shell` 支持悬浮 HUD）与自绘主题菜单 |
-| **全局快捷键与快唤 / 短语快输** | ✅ `Alt+V` / 免注册表 `Win+V` / 双击 `VV` / 鼠标快唤 / 全局 `;;` 展开 | ✅ `Alt+V` / `Super+V` 接管；经 **XInput2** 完整支持双击 `VV`、鼠标快唤与全局短语展开 | 🟡 推荐桌面绑定 `copybox --toggle`；用户加入 `input` 组启用 `evdev` 后可支持双击 `VV`、鼠标快唤与全局短语展开 |
-| **点击后自动粘贴至目标窗口** | ✅ 原生无焦点直贴（含 Excel / Win10 文件管理器保护） | ✅ 原生 XTest 自动粘贴回目标窗口 | 🟡 安装可选工具 `wtype` 或 `ydotool` 后支持自动粘贴；未安装时自动降级为写入剪贴板 |
-| **拖放与内部排序** | ✅ COM OLE 跨应用拖放 + 卡片拖拽排序 | ✅ 原生 XDND 跨应用拖入/拖出 + 卡片拖拽排序 | ✅ Wayland 拖放协议 + 卡片拖拽排序 |
-| **离线图片 OCR 识图** | ✅ 内置 `Windows.Media.Ocr`（开箱即用） | 🟡 调用系统可选 `tesseract`（零链接 C 库，设置内附发行版安装指引） | 🟡 同左（安装 `tesseract` + `chi_sim`/`eng` 即自动启用） |
-| **输入法（IME）与背景模糊** | ✅ 原生 IMM32 跟随 + Win11 Mica / Acrylic | ✅ X11 输入 + KDE/KWin 等背景模糊属性 | ✅ `zwp_text_input_v3` 输入法 + 合成器背景模糊 |
-| **托盘、快捷控制与自启** | ✅ Win32 托盘三态 + WASAPI 音量/亮度/媒体 + 任务计划自启 | ✅ `ksni` 托盘 + 快捷控制面板 + XDG Autostart | ✅ `ksni` 托盘 + 快捷控制面板 + XDG Autostart |
-| **v5.2.3 新特性（#42 / #41 / 首击加固）** | ✅ 已完整落地并通过 x64 & x86 180 项测试 | ⏳ 当前处于 `main` v5.2.3，后续合入 `feat/linux-support` | ⏳ 同左 |
+实机渲染效果与功能对比见上方 [Linux 支持（X11 & Wayland）](#-linux-支持x11--wayland)。
 
 ```bash
 git clone -b feat/linux-support https://github.com/1Than499/CopyBox.git
