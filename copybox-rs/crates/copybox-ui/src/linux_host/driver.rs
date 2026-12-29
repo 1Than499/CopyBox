@@ -1,26 +1,52 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use copybox_core::card_meta::{classify_text_item_type, try_format_json};
+use copybox_core::auto_rules::{evaluate_auto_rules, validate_rule_regex, AutoRuleItem};
+use copybox_core::card_meta::{classify_text_item_type, format_file_size};
 use copybox_core::database::DatabaseService;
+use copybox_core::ditto_import::{import_ditto_db, DittoImportReport};
+use copybox_core::full_data_backup::{
+    export_full_data_archive, import_full_data_archive, merge_imported_full_data_settings,
+    serialize_settings_json, FullDataExportReport, FullDataImportReport,
+};
 use copybox_core::hotkeys::{format_tray_tooltip, match_in_app_hotkey, set_binding, HotkeyAction};
-use copybox_core::i18n::tr;
+use copybox_core::i18n::{tr, tr_fmt1, tr_fmt2};
 use copybox_core::lan_crypto::sha256_hex;
-use copybox_core::models::{FileOutputMode, RichOutputMode};
+use copybox_core::lan_sync::{
+    generate_random_lan_token, validate_lan_fixed_token, LanEvent, LanSyncServer, LanTokenError,
+    DEFAULT_HTTP_PORT,
+};
+use copybox_core::macros::expand_macros;
+use copybox_core::models::{
+    ClipboardItem, CustomActionItem, CustomCategoryDef, FileOutputMode, RichOutputMode,
+    SnippetItem, CUSTOM_CATEGORY_PREFIX,
+};
+use copybox_core::profile_backup::{
+    build_backup_package, is_encrypted_backup_file, read_and_decrypt_backup_package,
+    write_backup_package_to_file, ProfileBackupPackage,
+};
+use copybox_core::qrcode::encode_to_matrix;
+use copybox_core::sensitive::inspect_if_sensitive;
 use copybox_core::settings::SettingsManager;
-use copybox_core::text_transform::{clean_url_tracking_params, merge_pdf_broken_lines};
 use copybox_core::updater::{UpdateCheckError, UpdateCheckOutcome};
 use copybox_linux::clipboard_wayland::{WaylandClipboardBackend, WaylandClipboardService};
 use copybox_linux::clipboard_x11::{
     start_clipboard_watcher, X11ClipboardBackend, X11ClipboardService,
 };
+use copybox_linux::file_dialog::{pick_directory, pick_open_file, pick_save_file, FileDialogOutcome};
+use copybox_linux::ocr::{extract_image_text, is_tesseract_available, OcrOutcome};
+use copybox_linux::paste_wayland::WaylandPasteBackend;
 use copybox_linux::paste_x11::X11PasteBackend;
 use copybox_linux::single_instance::IpcCommand;
+use copybox_linux::sound::{
+    play_capture_cue, play_capture_cue_preview, play_copy_cue, play_paste_cue, play_pop_cue,
+};
 use copybox_linux::sys_ctrl::{
-    check_latest_release, execute_custom_action, get_formatted_memory_usage, open_url_or_path,
-    reveal_in_file_manager, set_start_with_linux, trim_working_set,
+    check_latest_release, execute_custom_action, get_best_lan_ip, get_formatted_memory_usage,
+    open_url_or_path, resolve_app_icon_nonblocking, reveal_in_file_manager, set_start_with_linux,
+    trim_working_set,
 };
 use copybox_linux::tray::{LinuxTray, TrayEvent};
 use copybox_platform::clipboard::{ClipboardCaptureResult, ClipboardGuard};
@@ -33,7 +59,8 @@ use crate::gfx::{GfxContext, SkiaSurface, ThumbCache};
 use crate::minimal_view::render_minimal;
 use crate::sidebar_view::render_sidebar;
 use crate::state::{
-    ActiveOverlay, AppState, FocusedField, PendingDeleteConfirm, SidebarView, UiAction,
+    ActiveOverlay, AppState, FocusedField, PendingDeleteConfirm, ScrollbarTarget, SidebarView,
+    UiAction,
 };
 
 /// Imperative window-manager follow-ups emitted by `LinuxAppDriver` to `x11_host` / `wayland_host`.
@@ -66,6 +93,39 @@ pub enum LinuxClipboardMode {
     Wayland,
 }
 
+enum BackupJobResult {
+    ExportOk {
+        tags: usize,
+        snips: usize,
+        encrypted: bool,
+    },
+    ExportErr,
+    ImportOk(ProfileBackupPackage),
+    ImportWrongPwd,
+    ImportInvalidFile,
+}
+
+enum FullDataJobResult {
+    ExportOk(FullDataExportReport),
+    ImportOk(FullDataImportReport),
+    Err(String),
+}
+
+enum OcrJobResult {
+    Single {
+        item_id: i64,
+        silent: bool,
+        outcome: OcrOutcome,
+    },
+    BackfillProgress {
+        done: usize,
+        total: usize,
+    },
+    BackfillDone {
+        updated: usize,
+    },
+}
+
 pub struct LinuxAppDriver {
     pub state: AppState,
     pub gfx: GfxContext,
@@ -74,12 +134,21 @@ pub struct LinuxAppDriver {
     pub wl_clipboard_svc: Option<Arc<WaylandClipboardService>>,
     pub clipboard: Option<Box<dyn ClipboardBackend>>,
     pub paste: X11PasteBackend,
+    pub wl_paste: WaylandPasteBackend,
+    pub clip_mode: LinuxClipboardMode,
     pub tray: Option<LinuxTray>,
     pub tray_rx: Option<mpsc::Receiver<TrayEvent>>,
     pub ipc_rx: Option<mpsc::Receiver<IpcCommand>>,
     pub clip_changed: Arc<AtomicBool>,
     pub clip_watch_stop: Arc<AtomicBool>,
     pub update_rx: Option<mpsc::Receiver<Result<UpdateCheckOutcome, UpdateCheckError>>>,
+    backup_rx: Option<mpsc::Receiver<BackupJobResult>>,
+    full_data_rx: Option<mpsc::Receiver<FullDataJobResult>>,
+    ditto_rx: Option<mpsc::Receiver<Result<DittoImportReport, String>>>,
+    ocr_rx: Option<mpsc::Receiver<OcrJobResult>>,
+    lan_queue: Arc<Mutex<Vec<LanEvent>>>,
+    active_slider: Option<UiAction>,
+    active_scrollbar: Option<(ScrollbarTarget, f32, f32)>,
     pub hover_dip: Option<(f32, f32)>,
     pub visible: bool,
     pub should_quit: bool,
@@ -87,6 +156,7 @@ pub struct LinuxAppDriver {
     pub monitor_dpi_scale: f32,
     pub last_dip_size: (f32, f32),
     last_mem_refresh: Instant,
+    last_burn_check: Instant,
     last_click_card: Option<(i64, Instant)>,
 }
 
@@ -162,12 +232,21 @@ impl LinuxAppDriver {
             wl_clipboard_svc,
             clipboard,
             paste: X11PasteBackend::new(),
+            wl_paste: WaylandPasteBackend::new(),
+            clip_mode,
             tray,
             tray_rx,
             ipc_rx,
             clip_changed,
             clip_watch_stop,
             update_rx: None,
+            backup_rx: None,
+            full_data_rx: None,
+            ditto_rx: None,
+            ocr_rx: None,
+            lan_queue: Arc::new(Mutex::new(Vec::new())),
+            active_slider: None,
+            active_scrollbar: None,
             hover_dip: None,
             visible: false,
             should_quit: false,
@@ -175,6 +254,7 @@ impl LinuxAppDriver {
             monitor_dpi_scale: dpi_scale.clamp(1.0, 3.0),
             last_dip_size: (360.0, 680.0),
             last_mem_refresh: Instant::now(),
+            last_burn_check: Instant::now(),
             last_click_card: None,
         })
     }
@@ -192,6 +272,10 @@ impl LinuxAppDriver {
         let mode = self.state.settings_mgr.settings.effective_scale_mode();
         self.gfx
             .apply_scale_mode(self.state.settings_mgr.settings.font_size_percent, mode);
+    }
+
+    fn uses_wide_layout(&self) -> bool {
+        self.state.settings_mgr.settings.uses_wide_layout()
     }
 
     fn refresh_tray_tooltip(&self) {
@@ -307,7 +391,6 @@ impl LinuxAppDriver {
             return clamp_pos(x, y, w, h);
         }
 
-        // Sidebar / Top-dock mode
         if s.is_sidebar_top_dock() {
             let w = ((wr.width() as f32) * 0.72).round() as i32;
             let h = (320.0 * dpr).round() as i32;
@@ -362,12 +445,12 @@ impl LinuxAppDriver {
     pub fn poll_background_events(&mut self) -> HostDirective {
         let mut dir = HostDirective::default();
 
-        // 1. Clipboard change captured by background XFixes watcher
+        // 1. Clipboard change captured by background X11/Wayland watcher
         if self.clip_changed.swap(false, Ordering::SeqCst) {
             self.capture_clipboard_now();
         }
 
-        // 2. System tray events (drain first to release immutable borrow on `self.tray_rx`)
+        // 2. System tray events
         let mut tray_events = Vec::new();
         if let Some(ref rx) = self.tray_rx {
             while let Ok(ev) = rx.try_recv() {
@@ -435,10 +518,17 @@ impl LinuxAppDriver {
                     }
                     Ok(UpdateCheckOutcome::UpToDate { .. }) => {
                         self.state.available_update = None;
-                        self.state.set_toast(tr(&lang, "ToastUpdateUpToDate"));
+                        self.state.set_toast(tr_fmt1(
+                            &lang,
+                            "UpdateStatusUpToDateFmt",
+                            copybox_core::APP_VERSION,
+                        ));
+                    }
+                    Err(UpdateCheckError::RateLimited) => {
+                        self.state.set_toast(tr(&lang, "UpdateStatusRateLimited"));
                     }
                     Err(_) => {
-                        self.state.set_toast(tr(&lang, "ToastUpdateCheckFailed"));
+                        self.state.set_toast(tr(&lang, "UpdateStatusFailedNet"));
                     }
                 }
                 self.dirty = true;
@@ -448,7 +538,284 @@ impl LinuxAppDriver {
             self.update_rx = None;
         }
 
-        // 5. Periodic RSS telemetry refresh (every 4s)
+        // 5. Async encrypted/plain backup job result
+        let mut backup_done = false;
+        if let Some(ref rx) = self.backup_rx {
+            if let Ok(res) = rx.try_recv() {
+                backup_done = true;
+                self.state.backup_pwd_busy = false;
+                let lang = self.state.lang().to_string();
+                match res {
+                    BackupJobResult::ExportOk {
+                        tags,
+                        snips,
+                        encrypted,
+                    } => {
+                        self.state.overlay = ActiveOverlay::None;
+                        self.state.focused = FocusedField::None;
+                        self.state.backup_pwd_input.clear();
+                        let key = if encrypted {
+                            "BackupExportEncryptedDone"
+                        } else {
+                            "BackupExportDone"
+                        };
+                        self.state.set_toast(tr_fmt2(&lang, key, tags, snips));
+                        play_pop_cue(&self.state.settings_mgr.settings);
+                    }
+                    BackupJobResult::ExportErr => {
+                        self.state.set_toast(tr(&lang, "ToastBackupExportFailed"));
+                    }
+                    BackupJobResult::ImportOk(pkg) => {
+                        self.state.overlay = ActiveOverlay::None;
+                        self.state.focused = FocusedField::None;
+                        self.state.backup_pwd_input.clear();
+                        match copybox_core::profile_backup::apply_backup_package(
+                            pkg,
+                            &mut self.state.settings_mgr,
+                            &self.state.db,
+                        ) {
+                            Ok((tags, snips, _)) => {
+                                self.sync_font_scales();
+                                self.state.invalidate_minimal_layout();
+                                self.state.reload_all();
+                                dir.reconfigure_geometry = true;
+                                dir.reconfigure_taskbar = true;
+                                dir.rebind_hotkeys = true;
+                                self.state
+                                    .set_toast(tr_fmt2(&lang, "BackupImportDone", tags, snips));
+                                play_pop_cue(&self.state.settings_mgr.settings);
+                            }
+                            Err(_) => {
+                                self.state.set_toast(tr(&lang, "ToastBackupInvalidFile"));
+                            }
+                        }
+                    }
+                    BackupJobResult::ImportWrongPwd => {
+                        self.state.set_toast(tr(&lang, "ToastBackupWrongPwd"));
+                    }
+                    BackupJobResult::ImportInvalidFile => {
+                        self.state.set_toast(tr(&lang, "ToastBackupInvalidFile"));
+                    }
+                }
+                self.dirty = true;
+            }
+        }
+        if backup_done {
+            self.backup_rx = None;
+        }
+
+        // 6. Async full-data ZIP backup/restore job result
+        let mut fd_done = false;
+        if let Some(ref rx) = self.full_data_rx {
+            if let Ok(res) = rx.try_recv() {
+                fd_done = true;
+                self.state.full_data_busy = false;
+                let lang = self.state.lang().to_string();
+                match res {
+                    FullDataJobResult::ExportOk(rep) => {
+                        self.state.set_toast(tr_fmt2(
+                            &lang,
+                            "ToastFullDataExportDoneFmt",
+                            rep.item_count,
+                            rep.image_count,
+                        ));
+                        play_pop_cue(&self.state.settings_mgr.settings);
+                    }
+                    FullDataJobResult::ImportOk(rep) => {
+                        if let Some(ref parsed) = rep.imported_settings {
+                            merge_imported_full_data_settings(
+                                &mut self.state.settings_mgr.settings,
+                                parsed,
+                            );
+                            self.save_settings();
+                        }
+                        self.sync_font_scales();
+                        self.state.invalidate_minimal_layout();
+                        self.state.reload_all();
+                        self.state.refresh_storage_usage();
+                        dir.reconfigure_geometry = true;
+                        dir.reconfigure_taskbar = true;
+                        dir.rebind_hotkeys = true;
+                        self.state.set_toast(tr_fmt2(
+                            &lang,
+                            "ToastFullDataImportDoneFmt",
+                            rep.items_added,
+                            rep.images_copied,
+                        ));
+                        play_pop_cue(&self.state.settings_mgr.settings);
+                    }
+                    FullDataJobResult::Err(e) => {
+                        self.state.set_toast(format!("Backup error: {e}"));
+                    }
+                }
+                self.dirty = true;
+            }
+        }
+        if fd_done {
+            self.full_data_rx = None;
+        }
+
+        // 7. Async Ditto import result
+        let mut ditto_done = false;
+        if let Some(ref rx) = self.ditto_rx {
+            if let Ok(res) = rx.try_recv() {
+                ditto_done = true;
+                self.state.ditto_import_busy = false;
+                let lang = self.state.lang().to_string();
+                match res {
+                    Ok(rep) => {
+                        self.state.reload_all();
+                        self.state.refresh_storage_usage();
+                        self.state.set_toast(tr_fmt2(
+                            &lang,
+                            "ToastDittoImportDoneFmt",
+                            rep.imported,
+                            rep.skipped_duplicate,
+                        ));
+                    }
+                    Err(e) => {
+                        self.state.set_toast(format!("Ditto import error: {e}"));
+                    }
+                }
+                self.dirty = true;
+            }
+        }
+        if ditto_done {
+            self.ditto_rx = None;
+        }
+
+        // 8. Async OCR results
+        let mut ocr_done = false;
+        let mut ocr_msgs = Vec::new();
+        if let Some(ref rx) = self.ocr_rx {
+            while let Ok(msg) = rx.try_recv() {
+                ocr_msgs.push(msg);
+            }
+        }
+        for msg in ocr_msgs {
+            let lang = self.state.lang().to_string();
+            match msg {
+                OcrJobResult::Single {
+                    item_id,
+                    silent,
+                    outcome,
+                } => {
+                    match outcome {
+                        OcrOutcome::Text(txt) => {
+                            let chars = txt.chars().count();
+                            let _ = self.state.db.update_item_ocr_text(item_id, &txt);
+                            self.state.reload_all();
+                            if !silent {
+                                self.state
+                                    .set_toast(tr_fmt1(&lang, "ToastOcrExtractedFmt", chars));
+                            }
+                        }
+                        OcrOutcome::Empty => {
+                            if !silent {
+                                self.state.set_toast(tr(&lang, "ToastOcrNoText"));
+                            }
+                        }
+                        OcrOutcome::NoToolAvailable => {
+                            if !silent {
+                                self.state.set_toast(tr(&lang, "ToastNeedOcrTool"));
+                            }
+                        }
+                        OcrOutcome::Failed(e) => {
+                            if !silent {
+                                self.state.set_toast(format!("OCR error: {e}"));
+                            }
+                        }
+                    }
+                    ocr_done = true;
+                    self.dirty = true;
+                }
+                OcrJobResult::BackfillProgress { done, total } => {
+                    self.state.ocr_backfill_progress = Some((done, total));
+                    self.dirty = true;
+                }
+                OcrJobResult::BackfillDone { updated } => {
+                    self.state.ocr_backfill_progress = None;
+                    self.state.reload_all();
+                    self.state
+                        .set_toast(tr_fmt1(&lang, "ToastOcrBackfillDoneFmt", updated));
+                    ocr_done = true;
+                    self.dirty = true;
+                }
+            }
+        }
+        if ocr_done {
+            self.ocr_rx = None;
+        }
+
+        // 9. LAN sync events received from mobile browsers
+        let lan_events: Vec<LanEvent> = self
+            .lan_queue
+            .lock()
+            .map(|mut q| std::mem::take(&mut *q))
+            .unwrap_or_default();
+        if !lan_events.is_empty() {
+            let lang = self.state.lang().to_string();
+            let mut changed = false;
+            for ev in lan_events {
+                match ev {
+                    LanEvent::TextReceived { mut item, text } => {
+                        let _ = self.state.db.insert_item(&mut item);
+                        if let Some(ref clip) = self.clipboard {
+                            let _ = clip.set_text(&text);
+                        }
+                        self.state.set_toast(tr(&lang, "ToastLanReceivedText"));
+                        changed = true;
+                    }
+                    LanEvent::ImageReceived {
+                        mut item,
+                        full_path,
+                        ..
+                    } => {
+                        let _ = self.state.db.insert_item(&mut item);
+                        if let Some(ref clip) = self.clipboard {
+                            let _ = clip.set_image_file(&PathBuf::from(&full_path));
+                        }
+                        self.state.set_toast(tr(&lang, "ToastLanReceivedImage"));
+                        changed = true;
+                    }
+                    LanEvent::Status(s) => {
+                        self.state.lan_status = s;
+                        self.dirty = true;
+                    }
+                }
+            }
+            if changed {
+                self.state.reload_all();
+                play_capture_cue(&self.state.settings_mgr.settings);
+                self.dirty = true;
+            }
+        }
+
+        // 10. Periodic burn-after-reading expiry sweep (every 5s)
+        if self.last_burn_check.elapsed() >= Duration::from_secs(5) {
+            self.last_burn_check = Instant::now();
+            if self.state.db.has_pending_burn_items() {
+                if let Ok(purged) = self.state.db.purge_expired_items_detailed() {
+                    if !purged.is_empty() {
+                        let img_dir = self.state.settings_mgr.storage_dir().join("images");
+                        for (_, p) in purged {
+                            if !p.is_empty() {
+                                let fp = if PathBuf::from(&p).is_absolute() {
+                                    PathBuf::from(&p)
+                                } else {
+                                    img_dir.join(&p)
+                                };
+                                let _ = std::fs::remove_file(fp);
+                            }
+                        }
+                        self.state.reload_all();
+                        self.dirty = true;
+                    }
+                }
+            }
+        }
+
+        // 11. Periodic RSS telemetry refresh (every 4s)
         if self.last_mem_refresh.elapsed() >= Duration::from_secs(4) {
             self.last_mem_refresh = Instant::now();
             let mem = get_formatted_memory_usage();
@@ -467,36 +834,148 @@ impl LinuxAppDriver {
         let Some(ref backend) = self.clipboard else {
             return;
         };
-        let images_dir = self.state.settings_mgr.storage_dir().join("images");
+        let storage_dir = self.state.settings_mgr.storage_dir();
+        let images_dir = storage_dir.join("images");
         let res = backend.capture_current(&self.state.settings_mgr.settings, &images_dir);
         match res {
             ClipboardCaptureResult::Captured(mut item) => {
-                if item.item_type == "Link"
-                    && self.state.settings_mgr.settings.auto_clean_url_tracking
-                {
-                    if let Some(cleaned) = clean_url_tracking_params(&item.content) {
-                        item.content = cleaned;
+                // Warm desktop app icon cache asynchronously
+                if !item.source_process.is_empty() {
+                    let _ = resolve_app_icon_nonblocking(&storage_dir, &item.source_process);
+                }
+
+                // Evaluate full auto-rules engine (URL clean, PDF merge, custom regex/tag/pin)
+                let rule_out = evaluate_auto_rules(&self.state.settings_mgr.settings, &item);
+                if let Some(cleaned) = rule_out.cleaned_content {
+                    item.content = cleaned.clone();
+                    if !item.is_image() && !item.is_file() {
+                        item.item_type = classify_text_item_type(&cleaned).to_string();
                     }
-                } else if item.item_type == "Text"
-                    && self.state.settings_mgr.settings.auto_merge_pdf_lines
-                {
-                    if let Some(merged) = merge_pdf_broken_lines(&item.content) {
-                        item.content = merged;
+                    item.char_count = cleaned.chars().count() as i64;
+                    item.sha256 = sha256_hex(cleaned.as_bytes());
+                    item.summary = item.default_auto_summary();
+                    item.pending_rich_formats.clear();
+                    item.rich_format_mask = 0;
+                    item.rich_total_bytes = 0;
+                    self.state.clip_guard.suppress_internal(1200);
+                    if let Some(ref clip) = self.clipboard {
+                        let _ = clip.set_text(&cleaned);
                     }
                 }
-                item.char_count = item.content.chars().count() as i64;
-                if self.state.db.insert_item(&mut item).is_ok() {
+
+                // Privacy guard: strip rich formats when plain text holds sensitive secrets
+                if !item.pending_rich_formats.is_empty()
+                    && self.state.settings_mgr.settings.auto_mask_sensitive_data
+                    && !item.is_image()
+                    && !item.is_file()
+                {
+                    let mut end = item.content.len().min(65_536);
+                    while end > 0 && !item.content.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    if inspect_if_sensitive(&item.content[..end]).is_some() {
+                        item.pending_rich_formats.clear();
+                        item.rich_format_mask = 0;
+                        item.rich_total_bytes = 0;
+                    }
+                }
+
+                if let Some(tag) = rule_out.auto_tag {
+                    let _ = self.state.db.add_custom_tag(&tag, "🏷️");
+                    item.custom_tag = tag;
+                }
+                if rule_out.should_pin {
+                    item.is_pinned = true;
+                }
+
+                // External batch collection hook
+                if self.state.external_batch_active && !item.content.trim().is_empty() {
+                    self.state.external_batch_items.push(item.clone());
+                    self.refresh_tray_tooltip();
+                }
+
+                let inserted_id = if self.state.settings_mgr.settings.deduplicate_on_copy {
+                    if let Ok(Some(promoted)) = self.state.db.promote_duplicate_by_hash(
+                        &item.sha256,
+                        &item.source_app,
+                        &item.source_process,
+                    ) {
+                        Some(promoted.id)
+                    } else {
+                        self.state.db.insert_item(&mut item).ok()
+                    }
+                } else {
+                    self.state.db.insert_item(&mut item).ok()
+                };
+
+                if let Some(id) = inserted_id {
+                    // Save rich formats if present and allowed
+                    if !item.pending_rich_formats.is_empty()
+                        && self.state.settings_mgr.settings.preserve_rich_text
+                    {
+                        let _ = self
+                            .state
+                            .db
+                            .save_item_rich_formats(id, &item.pending_rich_formats);
+                        let _ = self.state.db.prune_excess_rich_formats(
+                            self.state.settings_mgr.settings.rich_text_max_items,
+                        );
+                    }
+
+                    // Burn-after-reading expiry for sensitive text
+                    let burn_mins = self.state.settings_mgr.settings.sensitive_burn_after_mins;
+                    if burn_mins > 0
+                        && !item.is_image()
+                        && !item.is_file()
+                        && inspect_if_sensitive(&item.content).is_some()
+                    {
+                        let exp = chrono::Local::now()
+                            + chrono::Duration::minutes(burn_mins.clamp(1, 1440) as i64);
+                        let _ = self.state.db.set_item_expires_at(id, &exp.to_rfc3339());
+                    }
+
+                    // Auto background OCR when image captured and optional `tesseract` is installed
+                    if item.is_image() && is_tesseract_available() && self.ocr_rx.is_none() {
+                        let img_path = if PathBuf::from(&item.content).is_absolute() {
+                            PathBuf::from(&item.content)
+                        } else {
+                            images_dir.join(&item.content)
+                        };
+                        self.spawn_single_ocr(id, img_path, true);
+                    }
+
+                    let _ = self
+                        .state
+                        .db
+                        .prune_old_items_and_orphan_images(self.state.settings_mgr.settings.max_history_count);
                     self.state.reload_all();
+                    play_capture_cue(&self.state.settings_mgr.settings);
                     self.dirty = true;
                 }
             }
             ClipboardCaptureResult::SkippedTooLarge { .. } => {
                 let lang = self.state.lang().to_string();
-                self.state.set_toast(tr(&lang, "ToastClipTooLarge"));
+                self.state
+                    .set_toast(tr(&lang, "ToastClipboardTooLargeSkipped"));
                 self.dirty = true;
             }
             ClipboardCaptureResult::None => {}
         }
+    }
+
+    fn spawn_single_ocr(&mut self, item_id: i64, image_path: PathBuf, silent: bool) {
+        let (tx, rx) = mpsc::channel();
+        self.ocr_rx = Some(rx);
+        let _ = std::thread::Builder::new()
+            .name("copybox-ocr".to_string())
+            .spawn(move || {
+                let outcome = extract_image_text(&image_path);
+                let _ = tx.send(OcrJobResult::Single {
+                    item_id,
+                    silent,
+                    outcome,
+                });
+            });
     }
 
     pub fn on_shown(&mut self) {
@@ -511,13 +990,103 @@ impl LinuxAppDriver {
     pub fn on_hidden(&mut self) {
         self.visible = false;
         self.hover_dip = None;
+        self.active_slider = None;
+        self.active_scrollbar = None;
         self.state.reclaim_light_idle_caches();
         self.thumbs.clear();
         trim_working_set();
     }
 
+    fn apply_slider_at(&mut self, action: &UiAction, dip_x: f32) -> HostDirective {
+        let track = self.state.slider_track_rect;
+        if track.w <= 1.0 {
+            return HostDirective::default();
+        }
+        let ratio = ((dip_x - track.x) / track.w).clamp(0.0, 1.0);
+        let mut dir = HostDirective::default();
+        match action {
+            UiAction::SliderOpacity => {
+                let v = (0.15 + ratio * 0.85) as f64;
+                self.state.settings_mgr.settings.window_opacity = (v * 100.0).round() / 100.0;
+                self.dirty = true;
+            }
+            UiAction::SliderFontSize => {
+                let pct = (85.0 + ratio * 55.0).round() as i32;
+                self.state.settings_mgr.settings.font_size_percent = pct.clamp(85, 140);
+                self.sync_font_scales();
+                self.state.invalidate_minimal_layout();
+                self.dirty = true;
+            }
+            UiAction::SliderSidebarHeight => {
+                let pct = (45.0 + ratio * 55.0).round() as i32;
+                self.state.settings_mgr.settings.sidebar_height_percent = pct.clamp(45, 100);
+                dir.reconfigure_geometry = true;
+                self.dirty = true;
+            }
+            _ => {}
+        }
+        dir
+    }
+
+    fn set_scroll_for_target(&mut self, target: ScrollbarTarget, val: f32) {
+        match target {
+            ScrollbarTarget::CardList => {
+                self.state.list_scroll_y = val.clamp(0.0, self.state.list_max_scroll);
+            }
+            ScrollbarTarget::SnippetList => {
+                self.state.snippet_scroll_y = val.clamp(0.0, self.state.snippet_max_scroll);
+            }
+            ScrollbarTarget::Settings => {
+                self.state.settings_scroll_y = val.clamp(0.0, self.state.settings_max_scroll);
+            }
+            ScrollbarTarget::Hotkeys => {
+                self.state.hotkeys_scroll_y = val.clamp(0.0, self.state.hotkeys_max_scroll);
+            }
+            ScrollbarTarget::EditCardBody => {
+                self.state.edit_body_input.scroll_y = val.max(0.0);
+            }
+            ScrollbarTarget::ManageModal => {
+                self.state.manage_modal_scroll_y =
+                    val.clamp(0.0, self.state.manage_modal_max_scroll);
+            }
+            ScrollbarTarget::UpdateModal => {
+                self.state.update_modal_scroll_y =
+                    val.clamp(0.0, self.state.update_modal_max_scroll);
+            }
+        }
+    }
+
+    fn current_scroll_for_target(&self, target: ScrollbarTarget) -> f32 {
+        match target {
+            ScrollbarTarget::CardList => self.state.list_scroll_y,
+            ScrollbarTarget::SnippetList => self.state.snippet_scroll_y,
+            ScrollbarTarget::Settings => self.state.settings_scroll_y,
+            ScrollbarTarget::Hotkeys => self.state.hotkeys_scroll_y,
+            ScrollbarTarget::EditCardBody => self.state.edit_body_input.scroll_y,
+            ScrollbarTarget::ManageModal => self.state.manage_modal_scroll_y,
+            ScrollbarTarget::UpdateModal => self.state.update_modal_scroll_y,
+        }
+    }
+
     pub fn on_mouse_move(&mut self, dip_x: f32, dip_y: f32) {
         self.hover_dip = Some((dip_x, dip_y));
+        if let Some(ref slider) = self.active_slider.clone() {
+            let _ = self.apply_slider_at(slider, dip_x);
+            return;
+        }
+        if let Some((target, grab_y, start_scroll)) = self.active_scrollbar {
+            if let Some(sb) = self
+                .state
+                .active_scrollbars
+                .iter()
+                .find(|g| g.target == target)
+                .copied()
+            {
+                let travel = (sb.track.h - sb.thumb_rect.h).max(1.0);
+                let delta = ((dip_y - grab_y) / travel) * sb.max_scroll;
+                self.set_scroll_for_target(target, start_scroll + delta);
+            }
+        }
         self.dirty = true;
     }
 
@@ -526,19 +1095,65 @@ impl LinuxAppDriver {
         if button != 1 {
             return HostDirective::default();
         }
+        // Check active scrollbar tracks first
+        if let Some(sb) = self.state.hit_test_scrollbar(dip_x, dip_y) {
+            let cur = self.current_scroll_for_target(sb.target);
+            if sb.thumb_rect.contains(dip_x, dip_y) {
+                self.active_scrollbar = Some((sb.target, dip_y, cur));
+            } else {
+                let ratio = ((dip_y - sb.track.y) / sb.track.h.max(1.0)).clamp(0.0, 1.0);
+                self.set_scroll_for_target(sb.target, ratio * sb.max_scroll);
+                self.active_scrollbar = Some((
+                    sb.target,
+                    dip_y,
+                    self.current_scroll_for_target(sb.target),
+                ));
+            }
+            self.dirty = true;
+            return HostDirective::default();
+        }
         let Some((_, zone)) = self.state.hit_test(dip_x, dip_y) else {
             self.state.focused = FocusedField::None;
             self.dirty = true;
             return HostDirective::default();
         };
         let action = zone.action.clone();
+        if matches!(
+            action,
+            UiAction::SliderOpacity | UiAction::SliderFontSize | UiAction::SliderSidebarHeight
+        ) {
+            let d = self.apply_slider_at(&action, dip_x);
+            self.active_slider = Some(action);
+            self.dirty = true;
+            return d;
+        }
         self.dirty = true;
         self.dispatch_action(action)
     }
 
+    pub fn on_mouse_up(&mut self, _dip_x: f32, _dip_y: f32, _button: u8) -> HostDirective {
+        if self.active_slider.take().is_some() {
+            self.save_settings();
+            self.dirty = true;
+        }
+        if self.active_scrollbar.take().is_some() {
+            self.dirty = true;
+        }
+        HostDirective::default()
+    }
+
     pub fn on_mouse_wheel(&mut self, delta_lines: f32) {
         let step = delta_lines * 42.0;
-        if self.state.overlay == ActiveOverlay::CenteredSettings
+        if self.state.overlay == ActiveOverlay::UpdateAvailable {
+            self.state.update_modal_scroll_y = (self.state.update_modal_scroll_y - step)
+                .clamp(0.0, self.state.update_modal_max_scroll);
+        } else if matches!(
+            self.state.overlay,
+            ActiveOverlay::ManageCategories | ActiveOverlay::ManageToolbarButtons
+        ) {
+            self.state.manage_modal_scroll_y = (self.state.manage_modal_scroll_y - step)
+                .clamp(0.0, self.state.manage_modal_max_scroll);
+        } else if self.state.overlay == ActiveOverlay::CenteredSettings
             || self.state.sidebar_view == SidebarView::Settings
         {
             self.state.settings_scroll_y = (self.state.settings_scroll_y - step)
@@ -593,7 +1208,10 @@ impl LinuxAppDriver {
         // 2. Escape dismisses overlay/view or hides main window
         if vk == 0x1B {
             if self.state.overlay != ActiveOverlay::None {
-                self.state.overlay = ActiveOverlay::None;
+                return self.dispatch_action(UiAction::OverlayCancel);
+            }
+            if self.state.multi_select_mode || !self.state.selected_card_ids.is_empty() {
+                self.state.clear_multi_select();
                 self.dirty = true;
                 return HostDirective::default();
             }
@@ -610,9 +1228,12 @@ impl LinuxAppDriver {
             };
         }
 
-        // 3. Multiline editor input
+        // 3. Multiline editor input (EditCard & EditSnippet)
         if self.state.focused == FocusedField::EditCardBody
-            && self.state.overlay == ActiveOverlay::EditCard
+            && matches!(
+                self.state.overlay,
+                ActiveOverlay::EditCard | ActiveOverlay::EditSnippet
+            )
         {
             match vk {
                 0x08 => {
@@ -626,17 +1247,39 @@ impl LinuxAppDriver {
                     return HostDirective::default();
                 }
                 0x0D => {
-                    if !ctrl {
-                        self.state.edit_body_input.insert_str("\n");
-                        self.dirty = true;
-                        return HostDirective::default();
+                    if ctrl {
+                        let act = if self.state.overlay == ActiveOverlay::EditSnippet {
+                            UiAction::SnippetSave
+                        } else {
+                            UiAction::EditCardSave
+                        };
+                        return self.dispatch_action(act);
                     }
+                    self.state.edit_body_input.insert_str("\n");
+                    self.dirty = true;
+                    return HostDirective::default();
                 }
                 _ => {}
             }
             if ctrl && vk == b'A' as u32 {
                 self.state.edit_body_input.select_all();
                 self.dirty = true;
+                return HostDirective::default();
+            }
+            if ctrl && vk == b'V' as u32 {
+                if let Some(txt) = self.clipboard.as_ref().and_then(|c| c.get_text()) {
+                    self.state.edit_body_input.insert_str(&txt);
+                    self.dirty = true;
+                }
+                return HostDirective::default();
+            }
+            if ctrl && vk == b'C' as u32 {
+                let sel = self.state.edit_body_input.selected_text();
+                if !sel.is_empty() {
+                    if let Some(ref c) = self.clipboard {
+                        c.set_text(&sel);
+                    }
+                }
                 return HostDirective::default();
             }
             if !ctrl && !alt && !win {
@@ -652,7 +1295,8 @@ impl LinuxAppDriver {
         }
 
         // 4. Focused single-line text field editing
-        if self.state.focused != FocusedField::None && self.state.focused != FocusedField::EditCardBody
+        if self.state.focused != FocusedField::None
+            && self.state.focused != FocusedField::EditCardBody
         {
             let focused_kind = self.state.focused;
             let mut changed = false;
@@ -721,13 +1365,35 @@ impl LinuxAppDriver {
                         }
                         return HostDirective::default();
                     }
-                    0x0D => {
-                        if focused_kind == FocusedField::Search && !self.state.cards.is_empty() {
-                            let idx = self.state.selected_index.min(self.state.cards.len() - 1);
-                            let id = self.state.cards[idx].id;
-                            return self.paste_card(id, shift);
+                    0x0D => match self.state.overlay {
+                        ActiveOverlay::RenameCard => {
+                            return self.dispatch_action(UiAction::RenameCardSave);
                         }
-                    }
+                        ActiveOverlay::AddTag => {
+                            return self.dispatch_action(UiAction::AddTagSave);
+                        }
+                        ActiveOverlay::AddAction => {
+                            return self.dispatch_action(UiAction::AddActionSave);
+                        }
+                        ActiveOverlay::AddAutoRule => {
+                            return self.dispatch_action(UiAction::RuleSave);
+                        }
+                        ActiveOverlay::EditCategory => {
+                            return self.dispatch_action(UiAction::CategoryModalSave);
+                        }
+                        ActiveOverlay::BackupPassword => {
+                            return self.dispatch_action(UiAction::BackupPasswordSubmitEncrypted);
+                        }
+                        _ => {
+                            if focused_kind == FocusedField::Search && !self.state.cards.is_empty()
+                            {
+                                let idx =
+                                    self.state.selected_index.min(self.state.cards.len() - 1);
+                                let id = self.state.cards[idx].id;
+                                return self.paste_card(id, shift);
+                            }
+                        }
+                    },
                     _ => {
                         if !ctrl && !alt && !win {
                             if let Some(ch) = typed_char.filter(|c| !c.is_control()) {
@@ -746,7 +1412,27 @@ impl LinuxAppDriver {
             }
         }
 
-        // 5. Navigation arrows for clipboard cards
+        // 5. Undo delete via Ctrl+Z
+        if ctrl && !alt && !shift && vk == b'Z' as u32 && self.state.undo_delete.is_some() {
+            return self.dispatch_action(UiAction::UndoLastDelete);
+        }
+
+        // 6. Quick paste 1..=9 when no input field or overlay is active
+        if self.state.focused == FocusedField::None
+            && self.state.overlay == ActiveOverlay::None
+            && self.state.sidebar_view == SidebarView::Clipboard
+            && !ctrl
+            && !alt
+            && !win
+            && (b'1' as u32..=b'9' as u32).contains(&vk)
+        {
+            let idx = (vk - b'1' as u32) as usize;
+            if let Some(it) = self.state.cards.get(idx) {
+                return self.paste_card(it.id, shift);
+            }
+        }
+
+        // 7. Navigation arrows for clipboard cards
         if vk == 0x26 && !self.state.cards.is_empty() {
             self.state.selected_index = self.state.selected_index.saturating_sub(1);
             self.dirty = true;
@@ -759,7 +1445,7 @@ impl LinuxAppDriver {
             return HostDirective::default();
         }
 
-        // 6. Configured in-app hotkeys
+        // 8. Configured in-app hotkeys
         if let Some(act) =
             match_in_app_hotkey(&self.state.settings_mgr.settings, ctrl, alt, shift, win, vk)
         {
@@ -851,6 +1537,11 @@ impl LinuxAppDriver {
             FocusedField::SettingsSearch => {
                 self.state.settings_scroll_y = 0.0;
             }
+            FocusedField::Scratchpad => {
+                self.state.settings_mgr.settings.scratchpad_content =
+                    self.state.scratchpad_input.text.clone();
+                self.save_settings();
+            }
             _ => {}
         }
     }
@@ -899,6 +1590,52 @@ impl LinuxAppDriver {
         }
     }
 
+    fn copy_text_with_feedback(&mut self, text: &str) -> bool {
+        let Some(ref clip) = self.clipboard else {
+            return false;
+        };
+        let ok = clip.set_text(text);
+        if ok {
+            play_copy_cue(&self.state.settings_mgr.settings);
+            let lang = self.state.lang().to_string();
+            self.state.set_toast(tr(&lang, "ToastCopied"));
+            self.dirty = true;
+        }
+        ok
+    }
+
+    fn trigger_paste_with_hint(&mut self, force_plain: bool) -> bool {
+        let lang = self.state.lang().to_string();
+        match self.clip_mode {
+            LinuxClipboardMode::X11 => {
+                let target = self.state.target_window;
+                if self.state.capabilities.supports_auto_paste && target.is_valid() {
+                    let ok = self.paste.trigger_paste(target, force_plain);
+                    if ok {
+                        play_paste_cue(&self.state.settings_mgr.settings);
+                    }
+                    ok
+                } else {
+                    play_copy_cue(&self.state.settings_mgr.settings);
+                    false
+                }
+            }
+            LinuxClipboardMode::Wayland => {
+                if self.wl_paste.is_available() {
+                    let ok = self.wl_paste.trigger_paste(force_plain);
+                    if ok {
+                        play_paste_cue(&self.state.settings_mgr.settings);
+                    }
+                    ok
+                } else {
+                    play_copy_cue(&self.state.settings_mgr.settings);
+                    self.state.set_toast(tr(&lang, "ToastWaylandManualPasteHint"));
+                    false
+                }
+            }
+        }
+    }
+
     fn copy_card(&mut self, id: i64, force_plain: bool) -> bool {
         let Ok(Some(item)) = self.state.db.get_item_by_id(id) else {
             return false;
@@ -940,6 +1677,7 @@ impl LinuxAppDriver {
             }
         };
         if ok {
+            play_copy_cue(&self.state.settings_mgr.settings);
             let lang = self.state.lang().to_string();
             self.state.set_toast(tr(&lang, "ToastCopied"));
             self.dirty = true;
@@ -951,10 +1689,7 @@ impl LinuxAppDriver {
         if !self.copy_card(id, force_plain) {
             return HostDirective::default();
         }
-        let target = self.state.target_window;
-        if self.state.capabilities.supports_auto_paste && target.is_valid() {
-            let _ = self.paste.trigger_paste(target, force_plain);
-        }
+        let _ = self.trigger_paste_with_hint(force_plain);
         if !self.state.is_pinned {
             HostDirective {
                 hide: true,
@@ -963,6 +1698,15 @@ impl LinuxAppDriver {
         } else {
             HostDirective::default()
         }
+    }
+
+    fn expand_snippet_text(&self, raw: &str) -> String {
+        let clip_txt = self
+            .clipboard
+            .as_ref()
+            .and_then(|c| c.get_text())
+            .unwrap_or_default();
+        expand_macros(raw, Some(&clip_txt), None, self.state.lang())
     }
 
     fn request_delete_card(&mut self, id: i64) -> HostDirective {
@@ -985,18 +1729,257 @@ impl LinuxAppDriver {
         HostDirective::default()
     }
 
+    fn save_snippet_from_modal(&mut self, paste_after: bool) -> HostDirective {
+        let lang = self.state.lang().to_string();
+        let body = self.state.edit_body_input.text.clone();
+        if body.trim().is_empty() {
+            self.state.set_toast(tr(&lang, "ToastSnippetNeedBody"));
+            self.state.focused = FocusedField::EditCardBody;
+            return HostDirective::default();
+        }
+        let title = self.state.edit_snippet_title.text.trim().to_string();
+        let folder = self.state.edit_snippet_folder.text.trim().to_string();
+        let alias = self
+            .state
+            .normalize_snippet_alias(&self.state.edit_snippet_alias.text);
+        if let Some(conflict_name) = self
+            .state
+            .find_conflicting_snippet_alias(&alias, self.state.edit_snippet_id)
+            .map(|s| s.to_string())
+        {
+            self.state.set_toast(tr_fmt1(
+                &lang,
+                "ToastSnippetAliasConflictFmt",
+                conflict_name,
+            ));
+            self.state.focused = FocusedField::SnippetAlias;
+            return HostDirective::default();
+        }
+        if let Some(id) = self.state.edit_snippet_id {
+            let _ = self
+                .state
+                .db
+                .update_snippet(id, &title, &body, &folder, &alias);
+            self.state.set_toast(tr(&lang, "ToastSnippetUpdated"));
+        } else {
+            let mut item = SnippetItem {
+                title,
+                content: body.clone(),
+                folder,
+                shortcut_alias: alias,
+                ..Default::default()
+            };
+            let _ = self.state.db.insert_snippet(&mut item);
+            self.state.set_toast(tr(&lang, "ToastSnippetSaved"));
+        }
+        self.state.overlay = ActiveOverlay::None;
+        self.state.focused = FocusedField::None;
+        self.state.edit_snippet_id = None;
+        self.state.clear_editor_buffers();
+        self.state.refresh_snippets();
+        if paste_after {
+            let expanded = self.expand_snippet_text(&body);
+            if self.copy_text_with_feedback(&expanded) {
+                let _ = self.trigger_paste_with_hint(false);
+                if !self.state.is_pinned {
+                    return HostDirective {
+                        hide: true,
+                        ..HostDirective::default()
+                    };
+                }
+            }
+        }
+        HostDirective::default()
+    }
+
+    fn save_edited_card(&mut self, as_new: bool, paste_after: bool) -> HostDirective {
+        let body = self.state.edit_body_input.text.clone();
+        let summary = self.state.edit_summary_input.text.clone();
+        let item_type = classify_text_item_type(&body);
+        let hash = sha256_hex(body.as_bytes());
+        let saved_id = if as_new {
+            let mut item = ClipboardItem::default();
+            item.item_type = item_type.to_string();
+            item.content = body.clone();
+            item.summary = summary;
+            item.source_app = "CopyBox".to_string();
+            item.char_count = body.chars().count() as i64;
+            item.sha256 = hash;
+            self.state.db.insert_item(&mut item).ok()
+        } else if let Some(id) = self.state.edit_card_id.take() {
+            let _ = self
+                .state
+                .db
+                .update_item_content_and_summary(id, item_type, &body, &summary, &hash);
+            Some(id)
+        } else {
+            None
+        };
+        self.state.overlay = ActiveOverlay::None;
+        self.state.focused = FocusedField::None;
+        self.state.edit_card_id = None;
+        self.state.clear_editor_buffers();
+        self.state.reload_all();
+        if paste_after {
+            if let Some(id) = saved_id {
+                return self.paste_card(id, false);
+            }
+        }
+        HostDirective::default()
+    }
+
+    fn save_renamed_card(&mut self, clear: bool) {
+        let lang = self.state.lang().to_string();
+        if let Some(id) = self.state.rename_card_id.take() {
+            if let Ok(Some(it)) = self.state.db.get_item_by_id(id) {
+                let trimmed = if clear {
+                    ""
+                } else {
+                    self.state.rename_card_input.text.trim()
+                };
+                if trimmed.is_empty() {
+                    let def_sum = it.default_auto_summary();
+                    let _ = self.state.db.update_item_summary(id, &def_sum);
+                    self.state.set_toast(tr(&lang, "ToastCardRenameCleared"));
+                } else {
+                    let _ = self.state.db.update_item_summary(id, trimmed);
+                    self.state.set_toast(tr(&lang, "ToastCardRenamed"));
+                }
+            }
+        }
+        self.state.overlay = ActiveOverlay::None;
+        self.state.focused = FocusedField::None;
+        self.state.reload_all();
+        play_copy_cue(&self.state.settings_mgr.settings);
+    }
+
+    fn toggle_lan_server(&mut self) {
+        if let Some(ref srv) = self.state.lan_server {
+            if self.state.overlay == ActiveOverlay::LanSync {
+                self.state.overlay = ActiveOverlay::None;
+                self.state.focused = FocusedField::None;
+            } else {
+                let tok = srv.session_token.clone();
+                self.state.lan_token_input.set_text(&tok);
+                self.state.overlay = ActiveOverlay::LanSync;
+            }
+            return;
+        }
+        let ip = get_best_lan_ip();
+        let db = self.state.db.clone();
+        let auto_mask = self.state.settings_mgr.settings.auto_mask_sensitive_data;
+        let fixed_token = self.state.settings_mgr.settings.lan_fixed_token.clone();
+        let fixed_opt = if fixed_token.is_empty() {
+            None
+        } else {
+            Some(fixed_token.as_str())
+        };
+        let q = self.lan_queue.clone();
+        let cb: Arc<dyn Fn(LanEvent) + Send + Sync> = Arc::new(move |ev| {
+            if let Ok(mut guard) = q.lock() {
+                guard.push(ev);
+            }
+        });
+        match LanSyncServer::start_with_token(db, ip, DEFAULT_HTTP_PORT, auto_mask, fixed_opt, cb) {
+            Ok(srv) => {
+                let url = srv.pairing_url();
+                let tok = srv.session_token.clone();
+                self.state.lan_qr = Some(encode_to_matrix(&url));
+                self.state.lan_status = url;
+                self.state.lan_token_input.set_text(&tok);
+                self.state.lan_server = Some(srv);
+                self.state.overlay = ActiveOverlay::LanSync;
+            }
+            Err(e) => {
+                self.state.set_toast(format!("LAN Error: {e}"));
+            }
+        }
+    }
+
+    fn open_qr_overlay_for_text(&mut self, text: &str, source_card_id: Option<i64>) {
+        if text.trim().is_empty() {
+            return;
+        }
+        let mat = encode_to_matrix(text);
+        self.state.qr_truncated = text.len() > 1000;
+        self.state.qr_matrix = Some(mat);
+        self.state.qr_text = text.to_string();
+        self.state.qr_source_card_id = source_card_id;
+        self.state.overlay = ActiveOverlay::CardQrCode;
+    }
+
+    fn submit_backup_password(&mut self, use_password: bool) {
+        if self.state.backup_pwd_busy {
+            return;
+        }
+        let lang = self.state.lang().to_string();
+        let path_str = self.state.backup_pwd_target_path.clone();
+        if path_str.is_empty() {
+            self.state.overlay = ActiveOverlay::None;
+            self.state.focused = FocusedField::None;
+            return;
+        }
+        let pwd = self.state.backup_pwd_input.text.trim().to_string();
+        if use_password && pwd.is_empty() {
+            self.state.set_toast(tr(&lang, "ToastBackupPwdRequired"));
+            return;
+        }
+        let pwd_opt = if use_password { Some(pwd) } else { None };
+        let path_buf = PathBuf::from(&path_str);
+        let (tx, rx) = mpsc::channel();
+        self.backup_rx = Some(rx);
+        self.state.backup_pwd_busy = true;
+        self.state.set_toast(tr(&lang, "ToastBackupWorking"));
+        if self.state.backup_pwd_mode_export {
+            let pkg_opt = build_backup_package(&self.state.settings_mgr, &self.state.db).ok();
+            let encrypted = pwd_opt.is_some();
+            std::thread::spawn(move || {
+                let outcome = match pkg_opt {
+                    Some(pkg) => {
+                        match write_backup_package_to_file(&path_buf, &pkg, pwd_opt.as_deref()) {
+                            Ok((tags, snips, _)) => BackupJobResult::ExportOk {
+                                tags,
+                                snips,
+                                encrypted,
+                            },
+                            Err(_) => BackupJobResult::ExportErr,
+                        }
+                    }
+                    None => BackupJobResult::ExportErr,
+                };
+                let _ = tx.send(outcome);
+            });
+        } else {
+            std::thread::spawn(move || {
+                let outcome = match read_and_decrypt_backup_package(&path_buf, pwd_opt.as_deref()) {
+                    Ok(pkg) => BackupJobResult::ImportOk(pkg),
+                    Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                        BackupJobResult::ImportWrongPwd
+                    }
+                    Err(_) => BackupJobResult::ImportInvalidFile,
+                };
+                let _ = tx.send(outcome);
+            });
+        }
+    }
+
     pub fn dispatch_action(&mut self, action: UiAction) -> HostDirective {
         let pure = try_dispatch_pure_action(&mut self.state, &action);
         if pure.handled {
             if pure.save_settings {
                 self.save_settings();
             }
+            if pure.play_pop_cue {
+                play_pop_cue(&self.state.settings_mgr.settings);
+            }
             self.dirty = true;
             return HostDirective::default();
         }
 
         let mut dir = HostDirective::default();
+        let lang = self.state.lang().to_string();
         match action {
+            // Navigation & Chrome
             UiAction::SwitchTab(tab) => {
                 self.state.sidebar_view = tab;
                 if tab == SidebarView::Snippets && !self.state.snippets_loaded {
@@ -1004,12 +1987,13 @@ impl LinuxAppDriver {
                 }
             }
             UiAction::OpenSettings => {
-                if self.state.settings_mgr.settings.uses_wide_layout() {
+                if self.uses_wide_layout() {
                     self.state.overlay = ActiveOverlay::CenteredSettings;
                 } else {
                     self.state.sidebar_view = SidebarView::Settings;
                 }
                 self.state.refresh_startup_diagnostics();
+                self.state.refresh_linux_env_diagnostics();
                 self.state.refresh_storage_usage();
             }
             UiAction::CloseSettings => {
@@ -1022,6 +2006,7 @@ impl LinuxAppDriver {
             UiAction::TogglePinWindow => {
                 self.state.is_pinned = !self.state.is_pinned;
             }
+            UiAction::ToggleLanOverlay => self.toggle_lan_server(),
             UiAction::QuickToggleTheme => {
                 let next = if self
                     .state
@@ -1051,12 +2036,88 @@ impl LinuxAppDriver {
                 self.state.list_scroll_y = 0.0;
                 self.state.refresh_cards();
             }
+
+            // Scratchpad & External batch
+            UiAction::ToggleScratchpad => {
+                self.state.scratchpad_expanded = !self.state.scratchpad_expanded;
+                if self.state.scratchpad_expanded {
+                    self.state.scratchpad_input.set_text(
+                        self.state.settings_mgr.settings.scratchpad_content.clone(),
+                    );
+                    self.state.focused = FocusedField::Scratchpad;
+                }
+            }
+            UiAction::CopyScratchpad => {
+                let txt = self.state.scratchpad_input.text.clone();
+                if !txt.is_empty() {
+                    let _ = self.copy_text_with_feedback(&txt);
+                }
+            }
+            UiAction::ToggleExternalBatch => {
+                if self.state.external_batch_active {
+                    self.state.external_batch_active = false;
+                } else {
+                    self.state.external_batch_active = true;
+                    self.state.external_batch_items.clear();
+                }
+                self.refresh_tray_tooltip();
+            }
+            UiAction::ExternalBatchToggleMode => {
+                let next = if self
+                    .state
+                    .settings_mgr
+                    .settings
+                    .external_batch_mode
+                    .eq_ignore_ascii_case("Queue")
+                {
+                    "Merge"
+                } else {
+                    "Queue"
+                };
+                self.state.settings_mgr.settings.external_batch_mode = next.to_string();
+                self.save_settings();
+            }
+            UiAction::ExternalBatchUndoLast => {
+                let _ = self.state.external_batch_items.pop();
+                self.refresh_tray_tooltip();
+            }
+            UiAction::ExternalBatchCopyMerged => {
+                let sep = self.state.settings_mgr.settings.multi_copy_separator.clone();
+                let merged = self
+                    .state
+                    .external_batch_items
+                    .iter()
+                    .map(|i| i.content.as_str())
+                    .collect::<Vec<_>>()
+                    .join(&sep);
+                if !merged.is_empty() {
+                    let _ = self.copy_text_with_feedback(&merged);
+                }
+                self.state.external_batch_active = false;
+                self.state.external_batch_items.clear();
+                self.refresh_tray_tooltip();
+            }
+            UiAction::ExternalBatchQueue => {
+                let items = std::mem::take(&mut self.state.external_batch_items);
+                for it in items {
+                    self.state.paste_queue.push_back(it);
+                }
+                self.state.external_batch_active = false;
+                self.refresh_tray_tooltip();
+            }
+            UiAction::ExternalBatchStop => {
+                self.state.external_batch_active = false;
+                self.state.external_batch_items.clear();
+                self.refresh_tray_tooltip();
+            }
+
+            // Clipboard Cards
             UiAction::SelectCard(idx) => {
                 self.state.selected_index = idx;
                 if let Some(item) = self.state.cards.get(idx).cloned() {
-                    let is_double = self
-                        .last_click_card
-                        .is_some_and(|(lid, at)| lid == item.id && at.elapsed() < Duration::from_millis(380));
+                    let is_double = self.last_click_card.is_some_and(|(lid, at)| {
+                        lid == item.id && at.elapsed() < Duration::from_millis(380)
+                    });
                     self.last_click_card = Some((item.id, Instant::now()));
                     if self.state.settings_mgr.settings.single_click_paste || is_double {
                         return self.paste_card(item.id, false);
@@ -1070,9 +2131,23 @@ impl LinuxAppDriver {
             UiAction::CardTogglePin(id) => {
                 let _ = self.state.db.toggle_pin(id);
                 self.state.reload_all();
+                play_pop_cue(&self.state.settings_mgr.settings);
             }
             UiAction::CardDelete(id) => {
                 return self.request_delete_card(id);
+            }
+            UiAction::CardExtractOcr(id) => {
+                if !is_tesseract_available() {
+                    self.state.set_toast(tr(&lang, "ToastNeedOcrTool"));
+                } else if let Ok(Some(it)) = self.state.db.get_item_by_id(id) {
+                    let img_dir = self.state.settings_mgr.storage_dir().join("images");
+                    let path = if PathBuf::from(&it.content).is_absolute() {
+                        PathBuf::from(&it.content)
+                    } else {
+                        img_dir.join(&it.content)
+                    };
+                    self.spawn_single_ocr(id, path, false);
+                }
             }
             UiAction::CardOpenUrl(id) => {
                 if let Ok(Some(it)) = self.state.db.get_item_by_id(id) {
@@ -1095,9 +2170,7 @@ impl LinuxAppDriver {
             }
             UiAction::CardCopyFilePath(id) => {
                 if let Ok(Some(it)) = self.state.db.get_item_by_id(id) {
-                    if let Some(ref clip) = self.clipboard {
-                        clip.set_text(&it.content);
-                    }
+                    let _ = self.copy_text_with_feedback(&it.content);
                 }
             }
             UiAction::SetCardFileMode(id, mode) => {
@@ -1118,31 +2191,642 @@ impl LinuxAppDriver {
                     self.state.focused = FocusedField::EditCardBody;
                 }
             }
-            UiAction::EditCardSave => {
-                if let Some(id) = self.state.edit_card_id.take() {
-                    let body = self.state.edit_body_input.text.clone();
-                    let summary = self.state.edit_summary_input.text.clone();
-                    let item_type = classify_text_item_type(&body);
-                    let hash = sha256_hex(body.as_bytes());
-                    let _ = self.state.db.update_item_content_and_summary(
-                        id, item_type, &body, &summary, &hash,
-                    );
-                    self.state.overlay = ActiveOverlay::None;
-                    self.state.focused = FocusedField::None;
-                    self.state.reload_all();
+            UiAction::CardRename(id) => {
+                if let Ok(Some(it)) = self.state.db.get_item_by_id(id) {
+                    self.state.rename_card_id = Some(id);
+                    self.state.rename_card_input.set_text(it.summary);
+                    self.state.overlay = ActiveOverlay::RenameCard;
+                    self.state.focused = FocusedField::RenameCardInput;
                 }
             }
+            UiAction::RenameCardSave => self.save_renamed_card(false),
+            UiAction::RenameCardClear => self.save_renamed_card(true),
+            UiAction::EditCardSave => return self.save_edited_card(false, false),
+            UiAction::EditCardSaveAsNew => return self.save_edited_card(true, false),
+            UiAction::EditCardSaveAndPaste => return self.save_edited_card(false, true),
             UiAction::EditCardFormatJson => {
-                let raw = self.state.edit_body_input.text.clone();
-                if let Some(pretty) = try_format_json(&raw) {
-                    self.state.edit_body_input.set_text(pretty);
+                if self.state.edit_body_input.apply_format_json() {
+                    self.state.edit_card_is_code = true;
+                } else {
+                    self.state.set_toast(tr(&lang, "ToastJsonInvalid"));
                 }
             }
+            UiAction::EditCardStripBlanks => {
+                let _ = self.state.edit_body_input.apply_strip_blank_lines();
+            }
+            UiAction::EditCardTrimLines => {
+                let _ = self.state.edit_body_input.apply_trim_lines();
+            }
+            UiAction::EditCardRestore => {
+                let orig = self.state.edit_orig_content.clone();
+                let sum = self.state.edit_orig_summary.clone();
+                let _ = self.state.edit_body_input.restore_text(&orig);
+                self.state.edit_summary_input.set_text(sum);
+            }
+            UiAction::ShowCardQrCode(id) => {
+                if let Ok(Some(it)) = self.state.db.get_item_by_id(id) {
+                    self.open_qr_overlay_for_text(&it.content, Some(id));
+                }
+            }
+
+            // Snippets & Favorites Workbench
+            UiAction::OpenNewSnippetOverlay => {
+                self.state.edit_snippet_id = None;
+                self.state.edit_snippet_title.clear();
+                self.state.edit_snippet_folder.clear();
+                self.state.edit_snippet_alias.clear();
+                self.state.edit_body_input.clear_and_shrink();
+                self.state.overlay = ActiveOverlay::EditSnippet;
+                self.state.focused = FocusedField::EditCardBody;
+            }
+            UiAction::OpenEditSnippetOverlay(id) => {
+                if let Ok(Some(sn)) = self.state.db.get_snippet_by_id(id) {
+                    self.state.edit_snippet_id = Some(id);
+                    self.state.edit_snippet_title.set_text(sn.title);
+                    self.state.edit_snippet_folder.set_text(sn.folder);
+                    self.state.edit_snippet_alias.set_text(sn.shortcut_alias);
+                    self.state.edit_body_input.set_text(sn.content);
+                    self.state.overlay = ActiveOverlay::EditSnippet;
+                    self.state.focused = FocusedField::EditCardBody;
+                }
+            }
+            UiAction::SaveCardToSnippets(id) => {
+                if let Ok(Some(it)) = self.state.db.get_item_by_id(id) {
+                    self.state.edit_snippet_id = None;
+                    self.state.edit_snippet_title.set_text(it.summary);
+                    self.state.edit_snippet_folder.clear();
+                    self.state.edit_snippet_alias.clear();
+                    self.state.edit_body_input.set_text(it.content);
+                    self.state.overlay = ActiveOverlay::EditSnippet;
+                    self.state.focused = FocusedField::SnippetTitle;
+                }
+            }
+            UiAction::SeedStarterSnippets => {
+                let _ = self.state.db.insert_starter_snippets(&lang);
+                self.state.refresh_snippets();
+                play_pop_cue(&self.state.settings_mgr.settings);
+            }
+            UiAction::SnippetActivate(id) | UiAction::SnippetPaste(id) => {
+                if let Some(sn) = self
+                    .state
+                    .snippets
+                    .iter()
+                    .find(|s| s.id == id)
+                    .cloned()
+                    .or_else(|| self.state.db.get_snippet_by_id(id).ok().flatten())
+                {
+                    let expanded = self.expand_snippet_text(&sn.content);
+                    if self.copy_text_with_feedback(&expanded) {
+                        let _ = self.trigger_paste_with_hint(false);
+                        if !self.state.is_pinned {
+                            return HostDirective {
+                                hide: true,
+                                ..HostDirective::default()
+                            };
+                        }
+                    }
+                }
+            }
+            UiAction::SnippetCopy(id) => {
+                if let Some(sn) = self
+                    .state
+                    .snippets
+                    .iter()
+                    .find(|s| s.id == id)
+                    .cloned()
+                    .or_else(|| self.state.db.get_snippet_by_id(id).ok().flatten())
+                {
+                    let expanded = self.expand_snippet_text(&sn.content);
+                    let _ = self.copy_text_with_feedback(&expanded);
+                }
+            }
+            UiAction::SnippetTogglePin(id) => {
+                let _ = self.state.db.toggle_snippet_pin(id);
+                self.state.refresh_snippets();
+            }
+            UiAction::SnippetMoveOrder(id, delta) => {
+                let _ = self.state.db.move_snippet_order(id, delta);
+                self.state.refresh_snippets();
+            }
+            UiAction::SnippetEnqueue(id) => {
+                if let Some(sn) = self
+                    .state
+                    .snippets
+                    .iter()
+                    .find(|s| s.id == id)
+                    .cloned()
+                    .or_else(|| self.state.db.get_snippet_by_id(id).ok().flatten())
+                {
+                    for step in sn.queue_steps() {
+                        let mut it = ClipboardItem::default();
+                        it.item_type = "Text".to_string();
+                        it.content = self.expand_snippet_text(&step);
+                        it.summary = it.default_auto_summary();
+                        it.source_app = "Snippet".to_string();
+                        self.state.paste_queue.push_back(it);
+                    }
+                    play_pop_cue(&self.state.settings_mgr.settings);
+                }
+            }
+            UiAction::SnippetInsertMacro(token) => {
+                let _ = self.state.edit_body_input.insert_str(token);
+                self.state.focused = FocusedField::EditCardBody;
+            }
+            UiAction::SnippetSave => return self.save_snippet_from_modal(false),
+            UiAction::SnippetSaveAndPaste => return self.save_snippet_from_modal(true),
+            UiAction::SnippetDelete(id) => {
+                if let Some(sn) = self.state.snippets.iter().find(|s| s.id == id).cloned() {
+                    self.state.pending_delete_confirm = Some(PendingDeleteConfirm::Snippet {
+                        id,
+                        title: if sn.title.trim().is_empty() {
+                            sn.content.chars().take(40).collect()
+                        } else {
+                            sn.title
+                        },
+                    });
+                    self.state.overlay = ActiveOverlay::ConfirmDelete;
+                }
+            }
+            UiAction::ShowSnippetQrCode(id) => {
+                if let Ok(Some(sn)) = self.state.db.get_snippet_by_id(id) {
+                    let txt = if sn.is_queue_group() {
+                        sn.queue_steps().join("\n")
+                    } else {
+                        sn.content
+                    };
+                    self.open_qr_overlay_for_text(&txt, None);
+                }
+            }
+            UiAction::QrCopyContent => {
+                let txt = self.state.qr_text.clone();
+                if !txt.is_empty() {
+                    let _ = self.copy_text_with_feedback(&txt);
+                }
+            }
+            UiAction::PinnedFavActivate(id) | UiAction::LinkedClipActivate(id) => {
+                if self.state.settings_mgr.settings.single_click_paste {
+                    return self.paste_card(id, false);
+                }
+                self.copy_card(id, false);
+            }
+            UiAction::PinnedFavCopy(id) => {
+                self.copy_card(id, false);
+            }
+            UiAction::PinnedFavUnpin(id) => {
+                let _ = self.state.db.toggle_pin(id);
+                self.state.reload_all();
+            }
+            UiAction::JumpLinkedSnippets => {
+                let q = self.state.search_input.text.clone();
+                self.state.snippet_search_input.set_text(&q);
+                self.state.snippet_filter = "all".to_string();
+                self.state.snippet_scroll_y = 0.0;
+                self.state.sidebar_view = SidebarView::Snippets;
+                self.state.focused = FocusedField::None;
+                self.state.refresh_snippets();
+            }
+
+            // Overlays, Tags, Actions, Rules, Categories, Toolbar
             UiAction::OverlayCancel => {
                 self.state.overlay = ActiveOverlay::None;
                 self.state.focused = FocusedField::None;
                 self.state.pending_delete_confirm = None;
+                self.state.edit_card_id = None;
+                self.state.edit_snippet_id = None;
+                self.state.rename_card_id = None;
+                self.state.edit_auto_rule_idx = None;
+                self.state.edit_cat_target_id = None;
+                self.state.backup_pwd_input.clear();
+                self.state.backup_pwd_target_path.clear();
+                self.state.backup_pwd_busy = false;
+                self.state.qr_matrix = None;
+                self.state.qr_text.clear();
             }
+            UiAction::OpenAddTagOverlay => {
+                self.state.add_tag_name.clear();
+                self.state.add_tag_icon.clear();
+                self.state.add_tag_template.clear();
+                self.state.overlay = ActiveOverlay::AddTag;
+                self.state.focused = FocusedField::AddTagName;
+            }
+            UiAction::AddTagSave => {
+                let name = self.state.add_tag_name.text.trim().to_string();
+                let icon = self.state.add_tag_icon.text.trim().to_string();
+                let tpl = self.state.add_tag_template.text.trim().to_string();
+                if !name.is_empty() {
+                    let _ = self.state.db.add_custom_tag(&name, &icon);
+                    if !tpl.is_empty() {
+                        let mut it = ClipboardItem::default();
+                        it.item_type = "Text".to_string();
+                        it.content = tpl.clone();
+                        it.summary = tpl.chars().take(60).collect();
+                        it.source_app = "Template".to_string();
+                        it.custom_tag = name;
+                        it.char_count = tpl.chars().count() as i64;
+                        it.sha256 = sha256_hex(tpl.as_bytes());
+                        let _ = self.state.db.insert_item(&mut it);
+                    }
+                    self.state.reload_all();
+                }
+                self.state.overlay = ActiveOverlay::None;
+                self.state.focused = FocusedField::None;
+            }
+            UiAction::OpenAddActionOverlay => {
+                self.state.add_action_name.clear();
+                self.state.add_action_cmd.clear();
+                self.state.add_action_hotkey.clear();
+                self.state.add_action_activate = false;
+                self.state.overlay = ActiveOverlay::AddAction;
+                self.state.focused = FocusedField::AddActionName;
+            }
+            UiAction::AddActionToggleActivate => {
+                self.state.add_action_activate = !self.state.add_action_activate;
+            }
+            UiAction::AddActionSave => {
+                let name = self.state.add_action_name.text.trim().to_string();
+                let cmd = self.state.add_action_cmd.text.trim().to_string();
+                let hk = self.state.add_action_hotkey.text.trim().to_string();
+                if !name.is_empty() && !cmd.is_empty() {
+                    let mut item = CustomActionItem::default();
+                    item.name = name;
+                    item.command_or_path = cmd;
+                    item.hotkey = hk;
+                    item.activate_existing_instance = self.state.add_action_activate;
+                    self.state.settings_mgr.settings.custom_actions.push(item);
+                    self.save_settings();
+                    dir.rebind_hotkeys = true;
+                }
+                self.state.overlay = ActiveOverlay::None;
+                self.state.focused = FocusedField::None;
+            }
+            UiAction::DeleteCustomAction(idx) => {
+                if idx < self.state.settings_mgr.settings.custom_actions.len() {
+                    self.state.settings_mgr.settings.custom_actions.remove(idx);
+                    self.save_settings();
+                    dir.rebind_hotkeys = true;
+                }
+            }
+            UiAction::OpenAddAutoRuleOverlay => {
+                self.state.edit_auto_rule_idx = None;
+                self.state.add_rule_name.clear();
+                self.state.add_rule_proc.clear();
+                self.state.add_rule_keyword.clear();
+                self.state.add_rule_tag.clear();
+                self.state.add_rule_regex = false;
+                self.state.add_rule_clean_url = false;
+                self.state.add_rule_pin = false;
+                self.state.overlay = ActiveOverlay::AddAutoRule;
+                self.state.focused = FocusedField::RuleName;
+            }
+            UiAction::OpenEditAutoRuleOverlay(idx) => {
+                if let Some(r) = self
+                    .state
+                    .settings_mgr
+                    .settings
+                    .custom_auto_rules
+                    .get(idx)
+                    .cloned()
+                {
+                    self.state.edit_auto_rule_idx = Some(idx);
+                    self.state.add_rule_name.set_text(r.name);
+                    self.state.add_rule_proc.set_text(r.match_process);
+                    self.state.add_rule_keyword.set_text(r.match_keyword);
+                    self.state.add_rule_tag.set_text(r.action_tag);
+                    self.state.add_rule_regex = r.is_regex;
+                    self.state.add_rule_clean_url = r.action_clean_url;
+                    self.state.add_rule_pin = r.action_pin;
+                    self.state.overlay = ActiveOverlay::AddAutoRule;
+                    self.state.focused = FocusedField::RuleName;
+                }
+            }
+            UiAction::RuleToggleRegex => {
+                self.state.add_rule_regex = !self.state.add_rule_regex;
+            }
+            UiAction::RuleToggleCleanUrl => {
+                self.state.add_rule_clean_url = !self.state.add_rule_clean_url;
+            }
+            UiAction::RuleTogglePin => {
+                self.state.add_rule_pin = !self.state.add_rule_pin;
+            }
+            UiAction::RuleSave => {
+                let kw = self.state.add_rule_keyword.text.trim().to_string();
+                if self.state.add_rule_regex && !kw.is_empty() && validate_rule_regex(&kw).is_err() {
+                    self.state.set_toast(tr(&lang, "ToastRuleInvalidRegex"));
+                    self.dirty = true;
+                    return HostDirective::default();
+                }
+                let rule = AutoRuleItem {
+                    enabled: true,
+                    name: self.state.add_rule_name.text.trim().to_string(),
+                    match_process: self.state.add_rule_proc.text.trim().to_string(),
+                    match_keyword: kw,
+                    is_regex: self.state.add_rule_regex,
+                    action_clean_url: self.state.add_rule_clean_url,
+                    action_tag: self.state.add_rule_tag.text.trim().to_string(),
+                    action_pin: self.state.add_rule_pin,
+                    ..AutoRuleItem::default()
+                };
+                if let Some(idx) = self.state.edit_auto_rule_idx.take() {
+                    if let Some(slot) = self
+                        .state
+                        .settings_mgr
+                        .settings
+                        .custom_auto_rules
+                        .get_mut(idx)
+                    {
+                        let orig_id = slot.id.clone();
+                        let orig_enabled = slot.enabled;
+                        *slot = rule;
+                        slot.id = orig_id;
+                        slot.enabled = orig_enabled;
+                    }
+                } else {
+                    self.state
+                        .settings_mgr
+                        .settings
+                        .custom_auto_rules
+                        .push(rule);
+                }
+                self.save_settings();
+                self.state.overlay = if self.uses_wide_layout() {
+                    ActiveOverlay::CenteredSettings
+                } else {
+                    ActiveOverlay::None
+                };
+                self.state.focused = FocusedField::None;
+            }
+            UiAction::ToggleAutoRuleEnabled(idx) => {
+                if let Some(r) = self
+                    .state
+                    .settings_mgr
+                    .settings
+                    .custom_auto_rules
+                    .get_mut(idx)
+                {
+                    r.enabled = !r.enabled;
+                    self.save_settings();
+                }
+            }
+            UiAction::DeleteAutoRule(idx) => {
+                if idx < self.state.settings_mgr.settings.custom_auto_rules.len() {
+                    self.state
+                        .settings_mgr
+                        .settings
+                        .custom_auto_rules
+                        .remove(idx);
+                    self.save_settings();
+                }
+            }
+            UiAction::OpenManageToolbarButtonsOverlay => {
+                self.state.manage_modal_scroll_y = 0.0;
+                self.state.overlay = ActiveOverlay::ManageToolbarButtons;
+                self.state.focused = FocusedField::None;
+            }
+            UiAction::ToggleSearchToolbarButton(id) => {
+                self.state
+                    .settings_mgr
+                    .settings
+                    .toggle_search_toolbar_button(id);
+                self.save_settings();
+            }
+            UiAction::MoveSearchToolbarButton(id, delta) => {
+                if self
+                    .state
+                    .settings_mgr
+                    .settings
+                    .move_search_toolbar_button(id, delta)
+                {
+                    self.save_settings();
+                }
+            }
+            UiAction::ResetSearchToolbarButtons => {
+                self.state
+                    .settings_mgr
+                    .settings
+                    .reset_search_toolbar_buttons();
+                self.save_settings();
+                self.state.set_toast(tr(&lang, "ToastCustomizeReset"));
+            }
+            UiAction::OpenManageCategoriesOverlay => {
+                self.state.manage_modal_scroll_y = 0.0;
+                self.state.overlay = ActiveOverlay::ManageCategories;
+                self.state.focused = FocusedField::None;
+            }
+            UiAction::ToggleVisibleCategory(id) => {
+                self.state
+                    .settings_mgr
+                    .settings
+                    .toggle_visible_category(&id);
+                self.save_settings();
+            }
+            UiAction::ToggleMinimalRailCategory(id) => {
+                self.state
+                    .settings_mgr
+                    .settings
+                    .toggle_minimal_rail_category(&id);
+                self.save_settings();
+            }
+            UiAction::MoveVisibleCategory(id, delta) => {
+                if self
+                    .state
+                    .settings_mgr
+                    .settings
+                    .move_visible_category(&id, delta)
+                {
+                    self.save_settings();
+                }
+            }
+            UiAction::OpenAddCategoryOverlay => {
+                self.state.edit_cat_target_id = None;
+                self.state.edit_cat_is_builtin = false;
+                self.state.edit_cat_return_to_manage =
+                    self.state.overlay == ActiveOverlay::ManageCategories;
+                self.state.edit_cat_name.clear();
+                self.state.edit_cat_base_type = "all".to_string();
+                self.state.edit_cat_keywords.clear();
+                self.state.edit_cat_apps.clear();
+                self.state.edit_cat_tag.clear();
+                self.state.overlay = ActiveOverlay::EditCategory;
+                self.state.focused = FocusedField::CategoryName;
+            }
+            UiAction::OpenEditCategoryOverlay(id) => {
+                self.state.edit_cat_return_to_manage =
+                    self.state.overlay == ActiveOverlay::ManageCategories;
+                if id.starts_with(CUSTOM_CATEGORY_PREFIX) {
+                    if let Some(cat) = self
+                        .state
+                        .settings_mgr
+                        .settings
+                        .custom_categories
+                        .iter()
+                        .find(|c| c.id == id)
+                        .cloned()
+                    {
+                        self.state.edit_cat_target_id = Some(cat.id);
+                        self.state.edit_cat_is_builtin = false;
+                        self.state.edit_cat_name.set_text(cat.name);
+                        self.state.edit_cat_base_type = cat.base_type;
+                        self.state.edit_cat_keywords.set_text(cat.match_keywords);
+                        self.state.edit_cat_apps.set_text(cat.match_apps);
+                        self.state.edit_cat_tag.set_text(cat.match_tag);
+                    }
+                } else {
+                    let cur = self
+                        .state
+                        .settings_mgr
+                        .settings
+                        .category_custom_labels
+                        .get(&id)
+                        .cloned()
+                        .unwrap_or_default();
+                    self.state.edit_cat_target_id = Some(id);
+                    self.state.edit_cat_is_builtin = true;
+                    self.state.edit_cat_name.set_text(cur);
+                }
+                self.state.overlay = ActiveOverlay::EditCategory;
+                self.state.focused = FocusedField::CategoryName;
+            }
+            UiAction::DeleteCustomCategory(id) => {
+                if self
+                    .state
+                    .settings_mgr
+                    .settings
+                    .delete_custom_category(&id)
+                {
+                    self.save_settings();
+                    if self.state.active_category == id {
+                        self.state.active_category = "all".to_string();
+                        self.state.refresh_cards();
+                    }
+                    self.state.set_toast(tr(&lang, "ToastCategoryDeleted"));
+                }
+            }
+            UiAction::CategoryModalSetBaseType(bt) => {
+                self.state.edit_cat_base_type = bt.to_string();
+            }
+            UiAction::CategoryModalSave => {
+                if self.state.edit_cat_is_builtin {
+                    if let Some(bid) = self.state.edit_cat_target_id.clone() {
+                        let custom = self.state.edit_cat_name.text.clone();
+                        self.state
+                            .settings_mgr
+                            .settings
+                            .set_builtin_category_label(&bid, &custom);
+                        self.save_settings();
+                        self.state.set_toast(tr(&lang, "ToastCategorySaved"));
+                    }
+                } else {
+                    let name = self.state.edit_cat_name.text.trim().to_string();
+                    if name.is_empty() {
+                        self.state.set_toast(tr(&lang, "ToastCategoryNeedName"));
+                        self.dirty = true;
+                        return HostDirective::default();
+                    }
+                    let def = CustomCategoryDef {
+                        id: self.state.edit_cat_target_id.clone().unwrap_or_default(),
+                        name,
+                        base_type: self.state.edit_cat_base_type.clone(),
+                        match_keywords: self.state.edit_cat_keywords.text.clone(),
+                        match_apps: self.state.edit_cat_apps.text.clone(),
+                        match_tag: self.state.edit_cat_tag.text.clone(),
+                    };
+                    self.state
+                        .settings_mgr
+                        .settings
+                        .upsert_custom_category(def);
+                    self.save_settings();
+                    self.state.refresh_cards();
+                    self.state.set_toast(tr(&lang, "ToastCategorySaved"));
+                }
+                let ret = self.state.edit_cat_return_to_manage;
+                self.state.edit_cat_target_id = None;
+                self.state.edit_cat_is_builtin = false;
+                self.state.edit_cat_return_to_manage = false;
+                self.state.overlay = if ret {
+                    ActiveOverlay::ManageCategories
+                } else if self.uses_wide_layout() {
+                    ActiveOverlay::CenteredSettings
+                } else {
+                    ActiveOverlay::None
+                };
+                self.state.focused = FocusedField::None;
+            }
+            UiAction::ResetVisibleCategories => {
+                self.state.settings_mgr.settings.reset_visible_categories();
+                self.save_settings();
+                self.state.set_toast(tr(&lang, "ToastCustomizeReset"));
+            }
+
+            // LAN Sync modal controls
+            UiAction::LanCopyUrl => {
+                let url = self.state.lan_status.clone();
+                if !url.is_empty() {
+                    let _ = self.copy_text_with_feedback(&url);
+                }
+            }
+            UiAction::LanSaveFixedToken => {
+                let raw = self.state.lan_token_input.text.clone();
+                match validate_lan_fixed_token(&raw) {
+                    Ok(None) => {
+                        self.state.settings_mgr.settings.lan_fixed_token.clear();
+                        self.save_settings();
+                        let rnd = generate_random_lan_token();
+                        self.state.lan_token_input.set_text(&rnd);
+                        if let Some(ref mut srv) = self.state.lan_server {
+                            let _ = srv.set_session_token(&rnd);
+                            let url = srv.pairing_url();
+                            self.state.lan_qr = Some(encode_to_matrix(&url));
+                            self.state.lan_status = url;
+                        }
+                    }
+                    Ok(Some(tok)) => {
+                        self.state.settings_mgr.settings.lan_fixed_token = tok.clone();
+                        self.save_settings();
+                        if let Some(ref mut srv) = self.state.lan_server {
+                            let _ = srv.set_session_token(&tok);
+                            let url = srv.pairing_url();
+                            self.state.lan_qr = Some(encode_to_matrix(&url));
+                            self.state.lan_status = url;
+                        }
+                        self.state.set_toast(tr(&lang, "ToastLanTokenFixed"));
+                    }
+                    Err(LanTokenError::TooShort) => {
+                        self.state.set_toast(tr(&lang, "ToastLanTokenTooShort"));
+                    }
+                    Err(LanTokenError::TooLong) => {
+                        self.state.set_toast(tr(&lang, "ToastLanTokenTooLong"));
+                    }
+                    Err(LanTokenError::InvalidChars) => {
+                        self.state.set_toast(tr(&lang, "ToastLanTokenInvalidChar"));
+                    }
+                }
+            }
+            UiAction::LanResetRandomToken => {
+                self.state.settings_mgr.settings.lan_fixed_token.clear();
+                self.save_settings();
+                let rnd = generate_random_lan_token();
+                self.state.lan_token_input.set_text(&rnd);
+                if let Some(ref mut srv) = self.state.lan_server {
+                    let _ = srv.set_session_token(&rnd);
+                    let url = srv.pairing_url();
+                    self.state.lan_qr = Some(encode_to_matrix(&url));
+                    self.state.lan_status = url;
+                }
+            }
+            UiAction::LanHideOverlay => {
+                self.state.overlay = ActiveOverlay::None;
+                self.state.focused = FocusedField::None;
+            }
+            UiAction::LanStopService => {
+                if let Some(mut srv) = self.state.lan_server.take() {
+                    srv.stop();
+                }
+                self.state.lan_qr = None;
+                self.state.overlay = ActiveOverlay::None;
+                self.state.focused = FocusedField::None;
+            }
+
+            // Confirm delete & undo
             UiAction::ConfirmDeleteProceedAll => {
                 if let Some(pending) = self.state.pending_delete_confirm.take() {
                     match pending {
@@ -1187,6 +2871,8 @@ impl LinuxAppDriver {
                     self.state.reload_all();
                 }
             }
+
+            // Multi-select & Sequential Paste Queue
             UiAction::MultiCopyMerged => {
                 let items = self.state.selected_multi_items();
                 let sep = self.state.settings_mgr.settings.multi_copy_separator.clone();
@@ -1195,9 +2881,7 @@ impl LinuxAppDriver {
                     .map(|i| i.content.as_str())
                     .collect::<Vec<_>>()
                     .join(&sep);
-                if let Some(ref clip) = self.clipboard {
-                    clip.set_text(&merged);
-                }
+                let _ = self.copy_text_with_feedback(&merged);
                 self.state.clear_multi_select();
             }
             UiAction::MultiPasteMerged => {
@@ -1208,16 +2892,12 @@ impl LinuxAppDriver {
                     .map(|i| i.content.as_str())
                     .collect::<Vec<_>>()
                     .join(&sep);
-                if let Some(ref clip) = self.clipboard {
-                    clip.set_text(&merged);
-                }
                 self.state.clear_multi_select();
-                if self.state.capabilities.supports_auto_paste && self.state.target_window.is_valid()
-                {
-                    let _ = self.paste.trigger_paste(self.state.target_window, false);
-                }
-                if !self.state.is_pinned {
-                    dir.hide = true;
+                if self.copy_text_with_feedback(&merged) {
+                    let _ = self.trigger_paste_with_hint(false);
+                    if !self.state.is_pinned {
+                        dir.hide = true;
+                    }
                 }
             }
             UiAction::MultiDeleteSelected => {
@@ -1238,8 +2918,22 @@ impl LinuxAppDriver {
                     );
                 }
             }
+            UiAction::QueueJumpPasteSlot(idx) => {
+                if let Some(res) = self.state.paste_queue.take_display_slot(idx) {
+                    return self.paste_card(
+                        res.item.id,
+                        self.state.settings_mgr.settings.queue_plain_text_only,
+                    );
+                }
+            }
             UiAction::StepBackQueue => {
                 self.state.paste_queue.step_back();
+            }
+            UiAction::UndoLastQueue => {
+                self.state.paste_queue.step_back();
+            }
+            UiAction::DismissStepBackBanner => {
+                self.state.paste_queue.clear();
             }
             UiAction::SkipNextQueue => {
                 let _ = self.state.paste_queue.skip_next();
@@ -1256,20 +2950,36 @@ impl LinuxAppDriver {
                     .map(|i| i.content.as_str())
                     .collect::<Vec<_>>()
                     .join(sep);
-                if !joined.is_empty() {
-                    if let Some(ref clip) = self.clipboard {
-                        clip.set_text(&joined);
-                    }
-                    if self.state.capabilities.supports_auto_paste
-                        && self.state.target_window.is_valid()
-                    {
-                        let _ = self.paste.trigger_paste(self.state.target_window, false);
-                    }
+                if !joined.is_empty() && self.copy_text_with_feedback(&joined) {
+                    let _ = self.trigger_paste_with_hint(false);
                     if !self.state.is_pinned {
                         dir.hide = true;
                     }
                 }
             }
+            UiAction::SaveQueueAsSnippetGroup => {
+                let steps: Vec<String> = self
+                    .state
+                    .paste_queue
+                    .display_order_raw_indices()
+                    .into_iter()
+                    .filter_map(|ri| self.state.paste_queue.items().get(ri))
+                    .map(|i| i.content.clone())
+                    .collect();
+                if !steps.is_empty() {
+                    let mut sn = SnippetItem {
+                        title: format!("Queue ({})", steps.len()),
+                        content: steps.join("\n---\n"),
+                        folder: "Queue".to_string(),
+                        ..Default::default()
+                    };
+                    let _ = self.state.db.insert_snippet(&mut sn);
+                    self.state.refresh_snippets();
+                    self.state.set_toast(tr(&lang, "ToastSnippetSaved"));
+                }
+            }
+
+            // Window layout, theme, scale & settings
             UiAction::SetWindowMode(mode) => {
                 self.state.settings_mgr.settings.window_mode = mode.to_string();
                 self.save_settings();
@@ -1288,8 +2998,8 @@ impl LinuxAppDriver {
                 dir.reconfigure_taskbar = true;
             }
             UiAction::ToggleCenteredShowInTaskbar => {
-                let next = !self.state.settings_mgr.settings.centered_show_in_taskbar;
-                self.state.settings_mgr.settings.centered_show_in_taskbar = next;
+                self.state.settings_mgr.settings.centered_show_in_taskbar =
+                    !self.state.settings_mgr.settings.centered_show_in_taskbar;
                 self.save_settings();
                 dir.reconfigure_taskbar = true;
             }
@@ -1315,6 +3025,12 @@ impl LinuxAppDriver {
                 self.save_settings();
                 dir.reconfigure_geometry = true;
             }
+            UiAction::ToggleMinimalSearch => {
+                self.state.minimal_search_open = !self.state.minimal_search_open;
+                if self.state.minimal_search_open {
+                    self.state.focused = FocusedField::Search;
+                }
+            }
             UiAction::SetDockEdge(edge) => {
                 self.state.settings_mgr.settings.dock_edge = edge.to_string();
                 self.save_settings();
@@ -1334,8 +3050,8 @@ impl LinuxAppDriver {
                 self.state.settings_mgr.settings.theme_mode = theme.to_string();
                 self.save_settings();
             }
-            UiAction::SetLanguage(lang) => {
-                self.state.settings_mgr.settings.language = lang.to_string();
+            UiAction::SetLanguage(lang_str) => {
+                self.state.settings_mgr.settings.language = lang_str.to_string();
                 self.save_settings();
                 self.refresh_tray_tooltip();
             }
@@ -1351,9 +3067,16 @@ impl LinuxAppDriver {
                 self.state.invalidate_minimal_layout();
                 self.save_settings();
             }
+            UiAction::SetResizeScalesUi(val) => {
+                self.state.settings_mgr.settings.resize_scales_ui = val;
+                self.save_settings();
+            }
             UiAction::TogglePauseMonitoring => {
                 let cur = self.state.clip_guard.is_paused.load(Ordering::Relaxed);
-                self.state.clip_guard.is_paused.store(!cur, Ordering::Relaxed);
+                self.state
+                    .clip_guard
+                    .is_paused
+                    .store(!cur, Ordering::Relaxed);
                 self.refresh_tray_tooltip();
             }
             UiAction::ToggleSingleClickPaste => {
@@ -1365,6 +3088,203 @@ impl LinuxAppDriver {
                 self.state.settings_mgr.settings.hide_on_deactivate =
                     !self.state.settings_mgr.settings.hide_on_deactivate;
                 self.save_settings();
+            }
+            UiAction::ToggleHidePinnedInList => {
+                self.state.settings_mgr.settings.hide_pinned_in_clipboard_list =
+                    !self.state.settings_mgr.settings.hide_pinned_in_clipboard_list;
+                self.save_settings();
+                self.state.refresh_cards();
+            }
+            UiAction::ToggleHoverPreview => {
+                self.state.settings_mgr.settings.enable_hover_preview =
+                    !self.state.settings_mgr.settings.enable_hover_preview;
+                self.save_settings();
+            }
+            UiAction::ToggleAutoFocusSearch => {
+                self.state.settings_mgr.settings.auto_focus_search_on_open =
+                    !self.state.settings_mgr.settings.auto_focus_search_on_open;
+                self.save_settings();
+            }
+            UiAction::ToggleResetViewOnShow => {
+                self.state.settings_mgr.settings.reset_view_on_show =
+                    !self.state.settings_mgr.settings.reset_view_on_show;
+                self.save_settings();
+            }
+            UiAction::ToggleWindowAnimations => {
+                self.state.settings_mgr.settings.enable_window_animations =
+                    !self.state.settings_mgr.settings.enable_window_animations;
+                self.save_settings();
+            }
+            UiAction::ResetWindowSizes => {
+                let d = copybox_core::models::AppSettings::default();
+                self.state.settings_mgr.settings.sidebar_width_dip = d.sidebar_width_dip;
+                self.state.settings_mgr.settings.centered_width_dip = d.centered_width_dip;
+                self.state.settings_mgr.settings.centered_height_dip = d.centered_height_dip;
+                self.save_settings();
+                dir.reconfigure_geometry = true;
+            }
+            UiAction::ToggleSoundEffects => {
+                self.state.settings_mgr.settings.enable_sound_effects =
+                    !self.state.settings_mgr.settings.enable_sound_effects;
+                self.save_settings();
+                play_pop_cue(&self.state.settings_mgr.settings);
+            }
+            UiAction::ToggleCopyCaptureSound => {
+                let next = !self.state.settings_mgr.settings.copy_capture_sound;
+                self.state.settings_mgr.settings.copy_capture_sound = next;
+                self.save_settings();
+                if next {
+                    play_capture_cue_preview(&self.state.settings_mgr.settings);
+                }
+            }
+            UiAction::ToggleFullscreenDnd => {
+                self.state.settings_mgr.settings.enable_fullscreen_dnd =
+                    !self.state.settings_mgr.settings.enable_fullscreen_dnd;
+                self.save_settings();
+            }
+            UiAction::ToggleManualDnd => {
+                self.state.settings_mgr.settings.is_manual_dnd_mode =
+                    !self.state.settings_mgr.settings.is_manual_dnd_mode;
+                self.save_settings();
+            }
+            UiAction::ToggleAutoCleanUrl => {
+                self.state.settings_mgr.settings.auto_clean_url_tracking =
+                    !self.state.settings_mgr.settings.auto_clean_url_tracking;
+                self.save_settings();
+            }
+            UiAction::ToggleAutoMergePdf => {
+                self.state.settings_mgr.settings.auto_merge_pdf_lines =
+                    !self.state.settings_mgr.settings.auto_merge_pdf_lines;
+                self.save_settings();
+            }
+            UiAction::ToggleAutoTagApp => {
+                self.state.settings_mgr.settings.auto_tag_by_source_app =
+                    !self.state.settings_mgr.settings.auto_tag_by_source_app;
+                self.save_settings();
+            }
+            UiAction::SetSensitiveBurnMins(m) => {
+                self.state.settings_mgr.settings.sensitive_burn_after_mins = m.max(0);
+                self.save_settings();
+            }
+            UiAction::SetCloseAction(a) => {
+                self.state.settings_mgr.settings.close_action = a.to_string();
+                self.save_settings();
+            }
+            UiAction::SetDefaultFileOutputMode(m) => {
+                self.state.settings_mgr.settings.default_file_output_mode = m.to_string();
+                self.save_settings();
+            }
+            UiAction::ToggleDetectTextFilePaths => {
+                self.state.settings_mgr.settings.detect_text_file_paths =
+                    !self.state.settings_mgr.settings.detect_text_file_paths;
+                self.save_settings();
+            }
+            UiAction::TogglePreserveRichText => {
+                self.state.settings_mgr.settings.preserve_rich_text =
+                    !self.state.settings_mgr.settings.preserve_rich_text;
+                self.save_settings();
+            }
+            UiAction::SetDefaultRichOutputMode(m) => {
+                self.state.settings_mgr.settings.default_rich_output_mode = m.to_string();
+                self.save_settings();
+            }
+            UiAction::ToggleRichDefaultOutputMode => {
+                let next = if self
+                    .state
+                    .settings_mgr
+                    .settings
+                    .default_rich_output_mode
+                    .eq_ignore_ascii_case("Plain")
+                {
+                    "Rich"
+                } else {
+                    "Plain"
+                };
+                self.state.settings_mgr.settings.default_rich_output_mode = next.to_string();
+                self.save_settings();
+            }
+            UiAction::ToggleCardSourceDisplayQuick => {
+                let next = if self
+                    .state
+                    .settings_mgr
+                    .settings
+                    .is_card_source_icon_mode()
+                {
+                    "Text"
+                } else {
+                    "Icon"
+                };
+                self.state
+                    .settings_mgr
+                    .settings
+                    .set_card_source_display_mode(next);
+                self.state.bump_cards_version();
+                self.save_settings();
+            }
+            UiAction::SetRichMaxItemMb(mb) => {
+                self.state.settings_mgr.settings.rich_text_max_item_mb = mb.clamp(1, 64);
+                self.save_settings();
+            }
+            UiAction::SetRichMaxItems(n) => {
+                self.state.settings_mgr.settings.rich_text_max_items = n.clamp(10, 5000);
+                self.save_settings();
+            }
+            UiAction::CleanRichCacheNow => {
+                let _ = self.state.db.clear_all_rich_formats();
+                self.state.refresh_storage_usage();
+                self.state.reload_all();
+                play_pop_cue(&self.state.settings_mgr.settings);
+            }
+            UiAction::ToggleQueuePlainText => {
+                self.state.settings_mgr.settings.queue_plain_text_only =
+                    !self.state.settings_mgr.settings.queue_plain_text_only;
+                self.save_settings();
+            }
+            UiAction::ToggleQueueTrimNewline => {
+                self.state.settings_mgr.settings.queue_trim_trailing_newline =
+                    !self.state.settings_mgr.settings.queue_trim_trailing_newline;
+                self.save_settings();
+            }
+            UiAction::SetQueueOrder(rev) => {
+                self.state.settings_mgr.settings.queue_paste_reverse = rev;
+                self.save_settings();
+            }
+            UiAction::SetQueueBatchSep(sep) => {
+                self.state.settings_mgr.settings.queue_batch_paste_separator = sep.to_string();
+                self.save_settings();
+            }
+            UiAction::SetQueueBatchSpeed(sp) => {
+                self.state.settings_mgr.settings.queue_batch_speed = sp.to_string();
+                self.save_settings();
+            }
+            UiAction::SetQueueAutoAdvance(adv) => {
+                self.state.settings_mgr.settings.queue_single_auto_advance = adv.to_string();
+                self.save_settings();
+            }
+            UiAction::ToggleQueuePersistLoop => {
+                self.state.settings_mgr.settings.queue_persist_in_loop =
+                    !self.state.settings_mgr.settings.queue_persist_in_loop;
+                self.save_settings();
+            }
+            UiAction::ToggleLinkClipboardSnippetsSearch => {
+                let next = !self
+                    .state
+                    .settings_mgr
+                    .settings
+                    .link_clipboard_and_snippets_search;
+                self.state
+                    .settings_mgr
+                    .settings
+                    .link_clipboard_and_snippets_search = next;
+                self.save_settings();
+                if next {
+                    let q = self.state.search_input.text.clone();
+                    self.state.snippet_search_input.set_text(q);
+                    self.state.refresh_snippets();
+                } else {
+                    self.state.linked_snippet_hits.clear();
+                    self.state.linked_clipboard_hits.clear();
+                }
             }
             UiAction::ToggleStartWithWindows => {
                 let next = !self.state.settings_mgr.settings.start_with_windows;
@@ -1417,39 +3337,304 @@ impl LinuxAppDriver {
                     let _ = execute_custom_action(act);
                 }
             }
-            UiAction::SnippetActivate(id) | UiAction::SnippetPaste(id) => {
-                if let Some(sn) = self.state.snippets.iter().find(|s| s.id == id).cloned() {
+
+            // Optional Linux tools diagnostics card actions
+            UiAction::RefreshLinuxOptionalTools => {
+                self.state.refresh_linux_env_diagnostics();
+                self.state.set_toast(tr(&lang, "ToastLinuxToolsRefreshed"));
+            }
+            UiAction::CopyLinuxToolInstallCmd(tool_id) => {
+                if let Some(tool) = self.state.linux_env_diag.find_tool(tool_id) {
+                    let cmd = self
+                        .state
+                        .linux_env_diag
+                        .recommended_install_cmd(tool)
+                        .to_string();
                     if let Some(ref clip) = self.clipboard {
-                        clip.set_text(&sn.content);
+                        if clip.set_text(&cmd) {
+                            play_copy_cue(&self.state.settings_mgr.settings);
+                        }
                     }
-                    if self.state.capabilities.supports_auto_paste
-                        && self.state.target_window.is_valid()
-                    {
-                        let _ = self.paste.trigger_paste(self.state.target_window, false);
+                    self.state
+                        .set_toast(tr_fmt1(&lang, "ToastInstallCmdCopiedFmt", &cmd));
+                }
+            }
+
+            // File-dialog-backed workflows (gracefully report optional `zenity`/`kdialog` when absent)
+            UiAction::BrowseWallpaper => {
+                match pick_open_file(
+                    "Select Wallpaper",
+                    "Images",
+                    &["*.png", "*.jpg", "*.jpeg", "*.webp", "*.bmp"],
+                ) {
+                    FileDialogOutcome::Selected(p) => {
+                        self.state.settings_mgr.settings.custom_background_image_path =
+                            p.to_string_lossy().into_owned();
+                        self.state.settings_mgr.settings.theme_mode = "Custom".to_string();
+                        self.thumbs.clear();
+                        self.save_settings();
                     }
-                    if !self.state.is_pinned {
-                        dir.hide = true;
+                    FileDialogOutcome::NoToolAvailable => {
+                        self.state.set_toast(tr(&lang, "ToastNeedFileDialogTool"));
+                    }
+                    FileDialogOutcome::Cancelled => {}
+                }
+            }
+            UiAction::BrowseStorageDir => match pick_directory("Select CopyBox Storage Directory") {
+                FileDialogOutcome::Selected(p) => {
+                    self.state.settings_mgr.settings.storage_directory =
+                        p.to_string_lossy().into_owned();
+                    self.save_settings();
+                    self.state.set_toast(tr(&lang, "ToastStorageDirChangedRestart"));
+                }
+                FileDialogOutcome::NoToolAvailable => {
+                    self.state.set_toast(tr(&lang, "ToastNeedFileDialogTool"));
+                }
+                FileDialogOutcome::Cancelled => {}
+            },
+            UiAction::ExportBackup => {
+                match pick_save_file(
+                    "Export CopyBox Backup",
+                    "copybox-backup.copybox.json",
+                    "CopyBox Backup",
+                    &["*.copybox.json", "*.json"],
+                ) {
+                    FileDialogOutcome::Selected(p) => {
+                        self.state.backup_pwd_mode_export = true;
+                        self.state.backup_pwd_target_path = p.to_string_lossy().into_owned();
+                        self.state.backup_pwd_input.clear();
+                        self.state.overlay = ActiveOverlay::BackupPassword;
+                        self.state.focused = FocusedField::BackupPassword;
+                    }
+                    FileDialogOutcome::NoToolAvailable => {
+                        self.state.set_toast(tr(&lang, "ToastNeedFileDialogTool"));
+                    }
+                    FileDialogOutcome::Cancelled => {}
+                }
+            }
+            UiAction::ImportBackup => {
+                match pick_open_file(
+                    "Import CopyBox Backup",
+                    "CopyBox Backup",
+                    &["*.copybox.json", "*.json"],
+                ) {
+                    FileDialogOutcome::Selected(p) => {
+                        if is_encrypted_backup_file(&p) {
+                            self.state.backup_pwd_mode_export = false;
+                            self.state.backup_pwd_target_path = p.to_string_lossy().into_owned();
+                            self.state.backup_pwd_input.clear();
+                            self.state.overlay = ActiveOverlay::BackupPassword;
+                            self.state.focused = FocusedField::BackupPassword;
+                        } else {
+                            match copybox_core::profile_backup::import_package_with_password(
+                                &p,
+                                &mut self.state.settings_mgr,
+                                &self.state.db,
+                                None,
+                            ) {
+                                Ok((tags, snips, _)) => {
+                                    self.sync_font_scales();
+                                    self.state.invalidate_minimal_layout();
+                                    self.state.reload_all();
+                                    dir.reconfigure_geometry = true;
+                                    dir.reconfigure_taskbar = true;
+                                    dir.rebind_hotkeys = true;
+                                    self.state.set_toast(tr_fmt2(
+                                        &lang,
+                                        "BackupImportDone",
+                                        tags,
+                                        snips,
+                                    ));
+                                }
+                                Err(_) => {
+                                    self.state.set_toast(tr(&lang, "ToastBackupInvalidFile"));
+                                }
+                            }
+                        }
+                    }
+                    FileDialogOutcome::NoToolAvailable => {
+                        self.state.set_toast(tr(&lang, "ToastNeedFileDialogTool"));
+                    }
+                    FileDialogOutcome::Cancelled => {}
+                }
+            }
+            UiAction::BackupPasswordSubmitPlain => self.submit_backup_password(false),
+            UiAction::BackupPasswordSubmitEncrypted => self.submit_backup_password(true),
+            UiAction::ExportFullData => {
+                if self.state.full_data_busy {
+                    self.state.set_toast(tr(&lang, "ToastFullDataBusy"));
+                } else {
+                    let date_tag = chrono::Local::now().format("%Y%m%d").to_string();
+                    let def_name = format!("CopyBox-FullData-{date_tag}.zip");
+                    match pick_save_file(
+                        "Export CopyBox Full Data",
+                        &def_name,
+                        "ZIP Archive",
+                        &["*.zip"],
+                    ) {
+                        FileDialogOutcome::Selected(dest) => {
+                            let (tx, rx) = mpsc::channel();
+                            self.full_data_rx = Some(rx);
+                            self.state.full_data_busy = true;
+                            self.state.set_toast(tr(&lang, "ToastFullDataExporting"));
+                            let db_c = self.state.db.clone();
+                            let s_json = serialize_settings_json(&self.state.settings_mgr.settings);
+                            std::thread::spawn(move || {
+                                let res = match export_full_data_archive(&dest, &db_c, &s_json) {
+                                    Ok(rep) => FullDataJobResult::ExportOk(rep),
+                                    Err(e) => FullDataJobResult::Err(e),
+                                };
+                                let _ = tx.send(res);
+                            });
+                        }
+                        FileDialogOutcome::NoToolAvailable => {
+                            self.state.set_toast(tr(&lang, "ToastNeedFileDialogTool"));
+                        }
+                        FileDialogOutcome::Cancelled => {}
                     }
                 }
             }
-            UiAction::SnippetCopy(id) => {
-                if let Some(sn) = self.state.snippets.iter().find(|s| s.id == id).cloned() {
-                    if let Some(ref clip) = self.clipboard {
-                        clip.set_text(&sn.content);
+            UiAction::ImportFullData => {
+                if self.state.full_data_busy {
+                    self.state.set_toast(tr(&lang, "ToastFullDataBusy"));
+                } else {
+                    match pick_open_file("Import CopyBox Full Data", "ZIP Archive", &["*.zip"]) {
+                        FileDialogOutcome::Selected(src) => {
+                            let (tx, rx) = mpsc::channel();
+                            self.full_data_rx = Some(rx);
+                            self.state.full_data_busy = true;
+                            self.state.set_toast(tr(&lang, "ToastFullDataImporting"));
+                            let db_c = self.state.db.clone();
+                            std::thread::spawn(move || {
+                                let res = match import_full_data_archive(&src, &db_c) {
+                                    Ok(rep) => FullDataJobResult::ImportOk(rep),
+                                    Err(e) => FullDataJobResult::Err(e),
+                                };
+                                let _ = tx.send(res);
+                            });
+                        }
+                        FileDialogOutcome::NoToolAvailable => {
+                            self.state.set_toast(tr(&lang, "ToastNeedFileDialogTool"));
+                        }
+                        FileDialogOutcome::Cancelled => {}
                     }
                 }
             }
-            UiAction::SnippetDelete(id) => {
-                let _ = self.state.db.delete_snippet(id);
-                self.state.refresh_snippets();
+            UiAction::ImportDitto => {
+                if self.state.ditto_import_busy {
+                    self.state.set_toast(tr(&lang, "ToastDittoImportBusy"));
+                } else {
+                    match pick_open_file("Import Ditto Database", "Ditto DB", &["*.db"]) {
+                        FileDialogOutcome::Selected(path) => {
+                            let (tx, rx) = mpsc::channel();
+                            self.ditto_rx = Some(rx);
+                            self.state.ditto_import_busy = true;
+                            self.state.set_toast(tr(&lang, "ToastDittoImporting"));
+                            let db_c = self.state.db.clone();
+                            std::thread::spawn(move || {
+                                let outcome = import_ditto_db(&path, &db_c, |_dib| None)
+                                    .map_err(|e| format!("{e:?}"));
+                                let _ = tx.send(outcome);
+                            });
+                        }
+                        FileDialogOutcome::NoToolAvailable => {
+                            self.state.set_toast(tr(&lang, "ToastNeedFileDialogTool"));
+                        }
+                        FileDialogOutcome::Cancelled => {}
+                    }
+                }
+            }
+            UiAction::StartBackfillOcr => {
+                if self.state.ocr_backfill_progress.is_some() {
+                    self.state.ocr_backfill_cancel.store(true, Ordering::SeqCst);
+                } else if !is_tesseract_available() {
+                    self.state.set_toast(tr(&lang, "ToastNeedOcrTool"));
+                } else {
+                    let missing = self.state.db.get_images_missing_ocr(200).unwrap_or_default();
+                    if missing.is_empty() {
+                        self.state.set_toast(tr(&lang, "BackfillOcrNone"));
+                    } else {
+                        let total = missing.len();
+                        self.state.ocr_backfill_cancel.store(false, Ordering::SeqCst);
+                        self.state.ocr_backfill_progress = Some((0, total));
+                        self.state
+                            .set_toast(tr_fmt1(&lang, "ToastOcrBackfillStartedFmt", total));
+                        let (tx, rx) = mpsc::channel();
+                        self.ocr_rx = Some(rx);
+                        let db_c = self.state.db.clone();
+                        let cancel = self.state.ocr_backfill_cancel.clone();
+                        let img_dir = self.state.settings_mgr.storage_dir().join("images");
+                        std::thread::spawn(move || {
+                            let mut updated = 0usize;
+                            for (i, item) in missing.into_iter().enumerate() {
+                                if cancel.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                                let p = if PathBuf::from(&item.content).is_absolute() {
+                                    PathBuf::from(&item.content)
+                                } else {
+                                    img_dir.join(&item.content)
+                                };
+                                if let OcrOutcome::Text(txt) = extract_image_text(&p) {
+                                    if db_c.update_item_ocr_text(item.id, &txt).is_ok() {
+                                        updated += 1;
+                                    }
+                                }
+                                let _ = tx.send(OcrJobResult::BackfillProgress {
+                                    done: i + 1,
+                                    total,
+                                });
+                            }
+                            let _ = tx.send(OcrJobResult::BackfillDone { updated });
+                        });
+                    }
+                }
+            }
+
+            // Maintenance & Updates
+            UiAction::CleanOldImages => {
+                if let Ok((cnt, bytes)) = self.state.db.clean_old_unpinned_images(30) {
+                    self.state.refresh_storage_usage();
+                    self.state.reload_all();
+                    self.state.set_toast(tr_fmt2(
+                        &lang,
+                        "ToastCleanedImagesFmt",
+                        cnt,
+                        format_file_size(bytes),
+                    ));
+                }
             }
             UiAction::ClearHistoryConfirm => {
                 let _ = self.state.db.clear_all();
                 self.state.reload_all();
             }
             UiAction::VacuumDatabaseNow => {
-                let _ = self.state.db.vacuum_database();
-                self.state.refresh_storage_usage();
+                if let Ok((before, after)) = self.state.db.vacuum_database() {
+                    self.state.refresh_storage_usage();
+                    play_pop_cue(&self.state.settings_mgr.settings);
+                    self.state.set_toast(tr_fmt2(
+                        &lang,
+                        "ToastVacuumDone",
+                        format_file_size(before),
+                        format_file_size(after),
+                    ));
+                }
+            }
+            UiAction::TrimMemoryNow => {
+                self.thumbs.clear();
+                self.state.reclaim_light_idle_caches();
+                self.state.db.shrink_memory();
+                trim_working_set();
+                self.state.memory_text = get_formatted_memory_usage();
+                self.state.set_toast(self.state.memory_text.clone());
+            }
+            UiAction::ScrollToTop(target) => {
+                self.set_scroll_for_target(target, 0.0);
+                if target == ScrollbarTarget::CardList {
+                    self.state.selected_index = 0;
+                } else if target == ScrollbarTarget::SnippetList {
+                    self.state.snippet_selected_idx = 0;
+                }
             }
             UiAction::OpenGithubReleases => {
                 let _ = open_url_or_path(copybox_core::GITHUB_RELEASES_URL);
@@ -1458,7 +3643,7 @@ impl LinuxAppDriver {
                 let _ = open_url_or_path(copybox_core::GITHUB_REPO_URL);
             }
             UiAction::OpenHotkeysView => {
-                if self.state.settings_mgr.settings.uses_wide_layout() {
+                if self.uses_wide_layout() {
                     self.state.overlay = ActiveOverlay::CenteredHotkeys;
                 } else {
                     self.state.sidebar_view = SidebarView::Hotkeys;
@@ -1483,6 +3668,18 @@ impl LinuxAppDriver {
                 copybox_core::hotkeys::reset_all_bindings(&mut self.state.settings_mgr.settings);
                 self.save_settings();
                 dir.rebind_hotkeys = true;
+            }
+            UiAction::ToggleAutoCheckUpdates => {
+                self.state.settings_mgr.settings.auto_check_updates =
+                    !self.state.settings_mgr.settings.auto_check_updates;
+                self.save_settings();
+            }
+            UiAction::SkipAvailableUpdate => {
+                if let Some(info) = self.state.available_update.take() {
+                    self.state.settings_mgr.settings.ignored_update_version = info.version;
+                    self.save_settings();
+                }
+                self.state.overlay = ActiveOverlay::None;
             }
             UiAction::CheckForUpdatesManual => {
                 if !self.state.update_checking {

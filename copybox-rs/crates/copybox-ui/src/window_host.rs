@@ -15268,6 +15268,7 @@ impl WindowHost {
                 self.undo_last_delete();
                 return;
             }
+            UiAction::RefreshLinuxOptionalTools | UiAction::CopyLinuxToolInstallCmd(_) => {}
             UiAction::ExitApp => {
                 self.request_exit();
                 return;

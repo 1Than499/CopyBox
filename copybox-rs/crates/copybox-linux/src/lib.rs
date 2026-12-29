@@ -1,4 +1,9 @@
+pub mod file_dialog;
 pub mod keymap;
+pub mod ocr;
+pub mod optional_tools;
+pub mod paste_wayland;
+pub mod sound;
 pub mod util;
 
 #[cfg(target_os = "linux")]

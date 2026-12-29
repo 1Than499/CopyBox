@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use copybox_platform::capabilities::PlatformCapabilities;
+use copybox_platform::optional_tools::LinuxEnvDiagnostics;
 use copybox_platform::startup::StartupDiagnostics;
 
 #[inline]
@@ -94,5 +95,17 @@ pub fn diagnose_startup_status(enabled: bool) -> StartupDiagnostics {
     {
         let _ = enabled;
         StartupDiagnostics::default()
+    }
+}
+
+#[inline]
+pub fn probe_linux_env_diagnostics() -> LinuxEnvDiagnostics {
+    #[cfg(target_os = "linux")]
+    {
+        copybox_linux::optional_tools::probe_linux_env_diagnostics()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        LinuxEnvDiagnostics::default()
     }
 }

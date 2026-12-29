@@ -23,6 +23,7 @@ use copybox_core::updater::UpdateReleaseInfo;
 use copybox_platform::capabilities::PlatformCapabilities;
 use copybox_platform::clipboard::ClipboardGuard;
 use copybox_platform::media::MediaInfo;
+use copybox_platform::optional_tools::LinuxEnvDiagnostics;
 use copybox_platform::startup::StartupDiagnostics;
 use copybox_platform::types::NativeWindowHandle;
 
@@ -402,6 +403,8 @@ pub enum UiAction {
     DismissUpdateBanner,
     SkipAvailableUpdate,
     OpenUpdateDownloadUrl,
+    RefreshLinuxOptionalTools,
+    CopyLinuxToolInstallCmd(&'static str),
     ExitApp,
 
     // Undo Toast
@@ -676,6 +679,7 @@ pub struct AppState {
     pub stats: DbStats,
     pub storage_usage: StorageUsageStats,
     pub startup_diag: StartupDiagnostics,
+    pub linux_env_diag: LinuxEnvDiagnostics,
     pub system_is_light_theme: bool,
     pub undo_delete: Option<(Vec<DeletedCardBackup>, Instant)>,
 
@@ -951,6 +955,7 @@ impl AppState {
             stats: DbStats::default(),
             storage_usage: StorageUsageStats::default(),
             startup_diag: StartupDiagnostics::default(),
+            linux_env_diag: platform_bridge::probe_linux_env_diagnostics(),
             system_is_light_theme: platform_bridge::is_system_light_theme(),
             undo_delete: None,
             active_category: "all".to_string(),
@@ -1159,6 +1164,10 @@ impl AppState {
     pub fn refresh_startup_diagnostics(&mut self) {
         self.startup_diag =
             platform_bridge::diagnose_startup_status(self.settings_mgr.settings.start_with_windows);
+    }
+
+    pub fn refresh_linux_env_diagnostics(&mut self) {
+        self.linux_env_diag = platform_bridge::probe_linux_env_diagnostics();
     }
 
     pub fn refresh_snippet_alias_index(&mut self) {

@@ -446,6 +446,18 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandState {
                             .on_mouse_down(state.pointer_x / sc, state.pointer_y / sc, b);
                         state.pending_dir.merge(d);
                     }
+                } else if btn_state == wl_pointer::ButtonState::Released {
+                    let b = match button {
+                        0x110 => 1,
+                        0x111 => 3,
+                        _ => 0,
+                    };
+                    if b != 0 {
+                        let d = state
+                            .driver
+                            .on_mouse_up(state.pointer_x / sc, state.pointer_y / sc, b);
+                        state.pending_dir.merge(d);
+                    }
                 }
             }
             wl_pointer::Event::Axis {

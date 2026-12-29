@@ -564,6 +564,15 @@ pub fn run_x11_host(
                             _ => {}
                         }
                     }
+                    Event::ButtonRelease(b) => {
+                        let sc = driver.effective_scale();
+                        let dx = b.event_x as f32 / sc;
+                        let dy = b.event_y as f32 / sc;
+                        if b.detail == 1 || b.detail == 3 {
+                            let d = driver.on_mouse_up(dx, dy, b.detail);
+                            pending_dir.merge(d);
+                        }
+                    }
                     Event::KeyPress(k) => {
                         if let Some(id) = hk_mgr.match_key_press(k.detail, k.state.into()) {
                             if let Some((_, act)) = hk_table.iter().find(|(hid, _)| *hid == id) {

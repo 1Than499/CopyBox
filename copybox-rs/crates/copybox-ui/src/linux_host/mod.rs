@@ -166,12 +166,22 @@ fn run_linux_self_test(settings_mgr: SettingsManager, db: Arc<DatabaseService>) 
     st.settings_mgr.settings.minimal_ui_mode = false;
     st.settings_mgr.settings.window_mode = "Sidebar".to_string();
     st.sidebar_view = SidebarView::Settings;
+    st.settings_scroll_y = 0.0;
     let set_dark = out_dir.join("settings_dark.png");
     gfx.render_offscreen_png(360, 680, 1.0, &set_dark, |c| {
         render_sidebar(c, &mut st, 360.0, 680.0, None);
     })?;
 
-    for p in [&sb_dark, &sb_light, &ct_dark, &ct_light, &min_dark, &set_dark] {
+    // Render Settings scrolled to Linux Optional Components card (search filter makes it top-most)
+    st.settings_search_input.set_text("linux");
+    st.settings_scroll_y = 0.0;
+    let set_linux_tools = out_dir.join("settings_linux_tools_dark.png");
+    gfx.render_offscreen_png(360, 680, 1.0, &set_linux_tools, |c| {
+        render_sidebar(c, &mut st, 360.0, 680.0, None);
+    })?;
+    st.settings_search_input.clear();
+
+    for p in [&sb_dark, &sb_light, &ct_dark, &ct_light, &min_dark, &set_dark, &set_linux_tools] {
         let len = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
         if len <= 2000 {
             return Err(format!("Rendered PNG {} is unexpectedly small ({len} bytes)", p.display()));

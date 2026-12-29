@@ -3450,6 +3450,15 @@ pub fn draw_settings_content(
             "顺序 队列 粘贴 复制 连贴 填表 正序 倒序 循环 换行 速度 极速 稳健 兼容 自动 纯文本 常驻 持久化 回退 excel hud tab enter queue batch sequential speed plain persist",
         ],
     );
+    let m_linux_tools = st.capabilities.display_server
+        != copybox_platform::capabilities::DisplayServerKind::Windows
+        && settings_match(
+            &q,
+            &[
+                tr(&lang, "LinuxToolsSectionTitle"),
+                "linux 可选 组件 依赖 环境 增强 提示音 音频 弹窗 文件选择 zenity kdialog ocr tesseract wtype ydotool curl xdg open wayland optional tools",
+            ],
+        );
     let m_about = settings_match(
         &q,
         &[
@@ -6216,6 +6225,196 @@ pub fn draw_settings_content(
         y += 24.0;
     }
 
+    if m_linux_tools && !st.linux_env_diag.tools.is_empty() {
+        section_title(c, &mut y, tr(&lang, "LinuxToolsSectionTitle"));
+        let is_zh = lang.eq_ignore_ascii_case("zh") || lang.starts_with("zh-");
+        let summary_txt = tr_fmt2(
+            &lang,
+            "LinuxToolsSummaryFmt",
+            &st.linux_env_diag.display_label,
+            &st.linux_env_diag.distro_name,
+        );
+        let refresh_lbl = tr(&lang, "BtnRefreshLinuxTools");
+        let ref_w = (c.gfx.measure_text_width(refresh_lbl, FontRole::Ui10) + 16.0).clamp(62.0, 90.0);
+        let sum_max_w = (w - 20.0 - ref_w - 8.0).max(80.0);
+        let sum_h = (c
+            .gfx
+            .measure_text_height(&summary_txt, FontRole::Ui10, sum_max_w)
+            + 2.0)
+            .max(18.0);
+
+        let tools_snapshot: Vec<_> = st.linux_env_diag.tools.clone();
+        let mut row_heights = Vec::with_capacity(tools_snapshot.len());
+        let mut rows_total_h = 0.0f32;
+        for tool in &tools_snapshot {
+            let purpose = if is_zh {
+                tool.purpose_zh
+            } else {
+                tool.purpose_en
+            };
+            let note = if is_zh {
+                tool.partial_note_zh.as_str()
+            } else {
+                tool.partial_note_en.as_str()
+            };
+            let desc = if note.is_empty() {
+                purpose.to_string()
+            } else {
+                format!("{purpose}（{note}）")
+            };
+            let desc_h = (c
+                .gfx
+                .measure_text_height(&desc, FontRole::Ui10, (w - 32.0).max(80.0))
+                + 6.0)
+                .max(17.0);
+            let show_cmd = !tool.installed || !note.is_empty();
+            let rh = 22.0 + desc_h + if show_cmd { 30.0 } else { 6.0 };
+            row_heights.push((desc, show_cmd, rh));
+            rows_total_h += rh + 6.0;
+        }
+
+        let card_h = 12.0 + sum_h.max(22.0) + 8.0 + rows_total_h + 4.0;
+        let card_r = RectF::new(scroll_area.x + pad, y, w, card_h);
+        c.fill_rounded(card_r, 8.0, th.card_bg);
+        c.stroke_rounded(card_r.inset(0.5), 8.0, 1.0, th.border);
+
+        c.draw_text_wrapped(
+            &summary_txt,
+            RectF::new(card_r.x + 10.0, card_r.y + 8.0, sum_max_w, sum_h),
+            FontRole::Ui10,
+            th.text_secondary,
+            TextAlign::Left,
+            false,
+        );
+        let ref_r = RectF::new(card_r.x + card_r.w - 10.0 - ref_w, card_r.y + 8.0, ref_w, 22.0);
+        draw_pill_btn(
+            c,
+            st,
+            th,
+            ref_r,
+            refresh_lbl,
+            false,
+            false,
+            false,
+            hover_in.map(|(x, y)| ref_r.contains(x, y)).unwrap_or(false),
+            UiAction::RefreshLinuxOptionalTools,
+        );
+
+        let mut ry = card_r.y + 12.0 + sum_h.max(22.0) + 6.0;
+        let ok_col = Rgba::new(0x10, 0xB9, 0x81, 255);
+        let warn_col = Rgba::new(0xF5, 0x9E, 0x0B, 255);
+        let copy_cmd_lbl = tr(&lang, "BtnCopyInstallCmd");
+        let copy_btn_w =
+            (c.gfx.measure_text_width(copy_cmd_lbl, FontRole::Ui10) + 20.0).clamp(64.0, 96.0);
+
+        for (tool, (desc, show_cmd, rh)) in tools_snapshot.iter().zip(row_heights.into_iter()) {
+            let row_r = RectF::new(card_r.x + 8.0, ry, card_r.w - 16.0, rh);
+            c.fill_rounded(row_r, 6.0, th.card_hover.with_alpha_override(85));
+            c.stroke_rounded(row_r.inset(0.5), 6.0, 1.0, th.border.with_alpha_override(110));
+
+            let badge_txt = if tool.installed {
+                if tool.detected_bin.is_empty() {
+                    tr(&lang, "BadgeToolReady").to_string()
+                } else {
+                    format!("{} · {}", tr(&lang, "BadgeToolReady"), tool.detected_bin)
+                }
+            } else {
+                tr(&lang, "BadgeToolOptional").to_string()
+            };
+            let badge_col = if tool.installed { ok_col } else { warn_col };
+            let badge_w =
+                (c.gfx.measure_text_width(&badge_txt, FontRole::Ui10) + 14.0).clamp(58.0, 148.0);
+            let badge_r = RectF::new(
+                row_r.x + row_r.w - 6.0 - badge_w,
+                row_r.y + 4.0,
+                badge_w,
+                16.0,
+            );
+            c.fill_rounded(badge_r, 8.0, badge_col.with_alpha_override(32));
+            c.stroke_rounded(
+                badge_r.inset(0.5),
+                8.0,
+                1.0,
+                badge_col.with_alpha_override(110),
+            );
+            c.draw_text(
+                &badge_txt,
+                badge_r,
+                FontRole::Ui10,
+                badge_col,
+                TextAlign::Center,
+                true,
+            );
+
+            let title = if is_zh { tool.title_zh } else { tool.title_en };
+            c.draw_text(
+                title,
+                RectF::new(
+                    row_r.x + 8.0,
+                    row_r.y + 3.0,
+                    (badge_r.x - row_r.x - 12.0).max(60.0),
+                    18.0,
+                ),
+                FontRole::Ui105,
+                th.text_primary,
+                TextAlign::Left,
+                true,
+            );
+
+            let desc_h = (rh - 22.0 - if show_cmd { 30.0 } else { 6.0 }).max(16.0);
+            c.draw_text_wrapped(
+                &desc,
+                RectF::new(row_r.x + 8.0, row_r.y + 22.0, row_r.w - 16.0, desc_h),
+                FontRole::Ui10,
+                th.text_secondary,
+                TextAlign::Left,
+                false,
+            );
+
+            if show_cmd {
+                let cmd_y = row_r.y + rh - 25.0;
+                let cmd_txt = st.linux_env_diag.recommended_install_cmd(tool);
+                let btn_r = RectF::new(
+                    row_r.x + row_r.w - 6.0 - copy_btn_w,
+                    cmd_y,
+                    copy_btn_w,
+                    20.0,
+                );
+                let cmd_r = RectF::new(
+                    row_r.x + 8.0,
+                    cmd_y,
+                    (btn_r.x - row_r.x - 14.0).max(60.0),
+                    20.0,
+                );
+                c.fill_rounded(cmd_r, 4.0, th.input_bg.with_alpha_override(210));
+                c.stroke_rounded(cmd_r.inset(0.5), 4.0, 1.0, th.border.with_alpha_override(120));
+                c.draw_text(
+                    cmd_txt,
+                    RectF::new(cmd_r.x + 6.0, cmd_r.y, cmd_r.w - 12.0, cmd_r.h),
+                    FontRole::Mono10,
+                    th.text_secondary,
+                    TextAlign::Left,
+                    true,
+                );
+                draw_pill_btn(
+                    c,
+                    st,
+                    th,
+                    btn_r,
+                    copy_cmd_lbl,
+                    false,
+                    false,
+                    false,
+                    hover_in.map(|(x, y)| btn_r.contains(x, y)).unwrap_or(false),
+                    UiAction::CopyLinuxToolInstallCmd(tool.id),
+                );
+            }
+
+            ry += rh + 6.0;
+        }
+        y += card_h + 10.0;
+    }
+
     if m_about {
         if !searching {
             st.settings_section_offsets[5] = (y - start_y).max(0.0);
@@ -6418,6 +6617,7 @@ pub fn draw_settings_content(
         && !any_privacy
         && !any_auto_rules
         && !any_storage
+        && !m_linux_tools
         && !m_about
     {
         c.draw_text(
