@@ -155,6 +155,29 @@ cargo build -p copybox-app --release
 
 CopyBox Linux 适配已在 [`feat/linux-support`](https://github.com/1Than499/CopyBox/tree/feat/linux-support) 分支完成 Stage 0 ~ Stage 7（纯 Rust 六包架构：新增 `copybox-platform` 与 `copybox-linux`，基于 `tiny-skia` + `cosmic-text` + `x11rb` + `wayland-client` + `wlr-layer-shell` + `wlr-data-control` + `ksni`，零外部桌面 `.so` 依赖，`glibc >= 2.31`）。
 
+#### 📸 Linux 原生实机渲染效果
+
+以下截图均由真实编译的 Linux x86_64 原生程序（`tiny-skia + cosmic-text` 自绘引擎）在 Wayland（Ubuntu）环境下直接渲染输出：
+
+<p align="center">
+  <img src="assets/linux_centered_dark.png" alt="CopyBox Linux 居中宽屏深色双列界面（代码高亮、#3B82F6 色块、链接、文件四态与 # 标签筛选）" width="66%" />
+  <img src="assets/linux_minimal_dark.png" alt="CopyBox Linux 极简流式模式深色视图（左轨图标、清晰卡片分隔与文件四态 pill）" width="27%" />
+</p>
+<p align="center">
+  <em>上左：Linux 居中宽屏深色双列界面（代码高亮 + 色值色块 + 链接 + 文件四态 + <code>#</code> 标签） &nbsp;|&nbsp; 上右：Linux 极简流式模式深色视图（清爽左轨 + 无框流式卡片）</em><br/>
+  <em>Top Left: Linux Centered Wide Dark UI (syntax highlight, color swatch, link, file modes &amp; <code>#</code> tags) &nbsp;|&nbsp; Top Right: Linux Minimal Stream Mode (Dark)</em>
+</p>
+
+<p align="center">
+  <img src="assets/linux_sidebar_light.png" alt="CopyBox Linux 侧边栏浅色视图（自定义标签、代码高亮与色值卡片）" width="31%" />
+  <img src="assets/linux_settings_tools_dark.png" alt="CopyBox Linux 设置页：Linux 环境检测（Wayland / Ubuntu）与可选增强组件一键复制安装命令" width="31%" />
+  <img src="assets/linux_menu_context_dark.png" alt="CopyBox Linux 纯 Rust 自绘主题右键菜单叠加在深色侧边栏上" width="31%" />
+</p>
+<p align="center">
+  <em>下左：侧边栏浅色主题视图 &nbsp;|&nbsp; 下中：Linux 环境与可选增强组件管理页（自动识别 Wayland / Ubuntu，附一键复制安装命令） &nbsp;|&nbsp; 下右：纯 Rust 自绘主题右键菜单</em><br/>
+  <em>Bottom Left: Sidebar Light theme &nbsp;|&nbsp; Bottom Center: Linux Environment &amp; Optional Components panel &nbsp;|&nbsp; Bottom Right: Pure-Rust themed context menu</em>
+</p>
+
 #### 📊 Linux 版与 Windows 版功能对比
 
 | 功能域 | Windows 版（`v5.2.3` · x64 / x86） | Linux · X11（`feat/linux-support`） | Linux · Wayland（`feat/linux-support`） |
@@ -230,7 +253,7 @@ The zero-dependency executable is built to `copybox-rs/target/release/CopyBox.ex
 
 ### 🐧 Linux Support (X11 & Wayland) & Feature Parity vs Windows
 
-Available on [`feat/linux-support`](https://github.com/1Than499/CopyBox/tree/feat/linux-support) (`tiny-skia` + `cosmic-text` + `x11rb` + `wayland-client` + `ksni`, zero external desktop `.so` deps, `glibc >= 2.31`). Builds `.tar.gz`, `.deb`, `AppImage`, and Arch `PKGBUILD` via `copybox-rs/scripts/build-linux.sh`.
+Available on [`feat/linux-support`](https://github.com/1Than499/CopyBox/tree/feat/linux-support) (`tiny-skia` + `cosmic-text` + `x11rb` + `wayland-client` + `ksni`, zero external desktop `.so` deps, `glibc >= 2.31`). Builds `.tar.gz`, `.deb`, `AppImage`, and Arch `PKGBUILD` via `copybox-rs/scripts/build-linux.sh`. See the bilingual native Linux UI screenshot gallery in [Linux 原生实机渲染效果](#-linux-原生实机渲染效果).
 
 | Capability | Windows (`v5.2.3` · x64 / x86) | Linux · X11 (`feat/linux-support`) | Linux · Wayland (`feat/linux-support`) |
 | :--- | :--- | :--- | :--- |
