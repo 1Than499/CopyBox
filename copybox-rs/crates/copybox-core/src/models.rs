@@ -697,6 +697,18 @@ pub struct AppSettings {
     pub category_custom_labels: BTreeMap<String, String>,
     pub custom_categories: Vec<CustomCategoryDef>,
     pub link_clipboard_and_snippets_search: bool,
+    pub webdav_enabled: bool,
+    pub webdav_url: String,
+    pub webdav_username: String,
+    pub webdav_password_protected: String,
+    pub webdav_e2e_password_protected: String,
+    pub webdav_sync_snippets: bool,
+    pub webdav_sync_tags: bool,
+    pub webdav_sync_settings: bool,
+    pub webdav_sync_pinned_items: bool,
+    pub webdav_sync_tag_filter: String,
+    pub webdav_auto_sync_on_startup: bool,
+    pub webdav_last_sync_at: String,
 
     pub custom_actions: Vec<CustomActionItem>,
 }
@@ -811,6 +823,18 @@ impl Default for AppSettings {
             category_custom_labels: BTreeMap::new(),
             custom_categories: Vec::new(),
             link_clipboard_and_snippets_search: true,
+            webdav_enabled: false,
+            webdav_url: String::new(),
+            webdav_username: String::new(),
+            webdav_password_protected: String::new(),
+            webdav_e2e_password_protected: String::new(),
+            webdav_sync_snippets: true,
+            webdav_sync_tags: true,
+            webdav_sync_settings: true,
+            webdav_sync_pinned_items: false,
+            webdav_sync_tag_filter: String::new(),
+            webdav_auto_sync_on_startup: false,
+            webdav_last_sync_at: String::new(),
             custom_actions: vec![
                 CustomActionItem {
                     id: "screenclip".to_string(),
@@ -1373,6 +1397,34 @@ impl AppSettings {
         self.text_expander_prefix = crate::expander::normalize_expander_prefix(&self.text_expander_prefix)
             .unwrap_or_else(|| ";;".to_string());
         self.ignored_update_version = self.ignored_update_version.trim().chars().take(32).collect();
+        self.webdav_url = self
+            .webdav_url
+            .chars()
+            .filter(|c| !matches!(c, '\r' | '\n' | '\0'))
+            .collect::<String>()
+            .trim()
+            .chars()
+            .take(512)
+            .collect();
+        self.webdav_username = self
+            .webdav_username
+            .chars()
+            .filter(|c| !matches!(c, '\r' | '\n' | '\0'))
+            .collect::<String>()
+            .trim()
+            .chars()
+            .take(128)
+            .collect();
+        self.webdav_sync_tag_filter = self
+            .webdav_sync_tag_filter
+            .chars()
+            .filter(|c| !matches!(c, '\r' | '\n' | '\0'))
+            .collect::<String>()
+            .trim()
+            .chars()
+            .take(64)
+            .collect();
+        self.webdav_last_sync_at = self.webdav_last_sync_at.trim().chars().take(48).collect();
         for rule in &mut self.custom_auto_rules {
             rule.action_burn_mins = rule.action_burn_mins.clamp(0, 1440);
             if rule.id.trim().is_empty() {

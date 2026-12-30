@@ -1,6 +1,6 @@
-pub const APP_VERSION: &str = "5.2.3";
+pub const APP_VERSION: &str = "5.2.4";
 /// User-facing display version shown in UI badges, Settings, and Tray header.
-pub const APP_DISPLAY_VERSION: &str = "5.2.3";
+pub const APP_DISPLAY_VERSION: &str = "5.2.4";
 pub const GITHUB_REPO_URL: &str = "https://github.com/1Than499/CopyBox";
 pub const GITHUB_RELEASES_URL: &str = "https://github.com/1Than499/CopyBox/releases";
 
@@ -20,12 +20,15 @@ pub mod pinyin_search;
 pub mod profile_backup;
 pub mod qrcode;
 pub mod queue;
+pub mod quick_share;
 pub mod rich_compress;
 pub mod sensitive;
 pub mod settings;
 pub mod text_transform;
 pub mod theme;
+pub mod update_pkg;
 pub mod updater;
+pub mod webdav;
 
 #[cfg(test)]
 mod tests {

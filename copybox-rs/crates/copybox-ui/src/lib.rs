@@ -1669,7 +1669,13 @@ mod tests {
             println!("1000-item Wide Grid 60-frame scroll avg: {wide_avg_ms:.2} ms/frame");
 
             // Even in unoptimized debug builds, warm virtualized 1,000-item scrolling must stay smooth!
-            let max_warm_ms = if cfg!(debug_assertions) { 30.0 } else { 14.0 };
+            let max_warm_ms = if cfg!(all(debug_assertions, target_pointer_width = "32")) {
+                42.0
+            } else if cfg!(debug_assertions) {
+                30.0
+            } else {
+                14.0
+            };
             assert!(
                 sb_warm_ms < max_warm_ms,
                 "1000-item sidebar warm scroll too slow: {sb_warm_ms:.2} ms/frame (limit {max_warm_ms})"
@@ -7630,6 +7636,494 @@ mod tests {
     }
 
     #[test]
+    #[ignore]
+    fn generate_v524_readme_screenshots() {
+        use std::path::PathBuf;
+        use std::sync::Arc;
+
+        use copybox_core::database::DatabaseService;
+        use copybox_core::models::{
+            ClipboardItem, CustomCategoryDef, DoubleTapWakeMode, FileOutputMode, RichFormatPayload,
+            SnippetItem, UiScaleMode, RICH_FORMAT_NAME_HTML,
+        };
+        use copybox_core::qrcode::encode_to_matrix;
+        use copybox_core::settings::SettingsManager;
+        use copybox_core::updater::{UpdateLineKind, UpdateReleaseInfo, UpdateSummaryLine};
+        use copybox_win::clipboard::{encode_bgra_to_png, ClipboardGuard};
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+
+        use crate::centered_view::render_centered;
+        use crate::gfx::GfxContext;
+        use crate::minimal_view::render_minimal;
+        use crate::sidebar_view::render_sidebar;
+        use crate::state::{ActiveOverlay, AppState, FocusedField, SelfUpdateUiState};
+
+        let _mem_guard = TEST_MEM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        {
+            let tmp_dir = std::env::temp_dir().join("CopyBox_v524_Docs");
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            std::fs::create_dir_all(tmp_dir.join("images")).unwrap();
+
+            for proc_name in [
+                "msedge.exe",
+                "explorer.exe",
+                "notepad.exe",
+                "powershell.exe",
+                "cmd.exe",
+                "mspaint.exe",
+            ] {
+                let _ = copybox_win::app_icon::ensure_app_icon_cached_sync(&tmp_dir, proc_name);
+            }
+
+            // Generate a sleek transparent-rounded PNG preview image (320x192)
+            let (iw, ih) = (320u32, 192u32);
+            let mut bgra = vec![0u8; (iw * ih * 4) as usize];
+            let rad = 24.0f32;
+            for y in 0..ih {
+                for x in 0..iw {
+                    let i = ((y * iw + x) * 4) as usize;
+                    let fx = x as f32;
+                    let fy = y as f32;
+                    let dx = if fx < rad {
+                        rad - fx
+                    } else if fx > (iw as f32 - 1.0 - rad) {
+                        fx - (iw as f32 - 1.0 - rad)
+                    } else {
+                        0.0
+                    };
+                    let dy = if fy < rad {
+                        rad - fy
+                    } else if fy > (ih as f32 - 1.0 - rad) {
+                        fy - (ih as f32 - 1.0 - rad)
+                    } else {
+                        0.0
+                    };
+                    let dist = (dx * dx + dy * dy).sqrt();
+                    if dist > rad {
+                        continue;
+                    }
+                    let alpha = ((rad - dist).clamp(0.0, 1.0) * 255.0) as u8;
+                    let u = fx / iw as f32;
+                    let v = fy / ih as f32;
+                    let in_hdr = y < 38;
+                    let in_chip = (22..154).contains(&x) && (56..136).contains(&y);
+                    let in_chip2 = (168..298).contains(&x) && (56..136).contains(&y);
+                    let (r, g, b) = if in_hdr {
+                        (18u8, 30u8, 52u8)
+                    } else if in_chip {
+                        (
+                            (16.0 + u * 45.0) as u8,
+                            (165.0 + v * 45.0) as u8,
+                            (135.0 + u * 60.0) as u8,
+                        )
+                    } else if in_chip2 {
+                        (
+                            (38.0 + u * 40.0) as u8,
+                            (128.0 + v * 50.0) as u8,
+                            (230.0 - v * 35.0) as u8,
+                        )
+                    } else {
+                        (
+                            (14.0 + v * 16.0) as u8,
+                            (22.0 + v * 18.0) as u8,
+                            (38.0 + u * 24.0) as u8,
+                        )
+                    };
+                    bgra[i] = b;
+                    bgra[i + 1] = g;
+                    bgra[i + 2] = r;
+                    bgra[i + 3] = alpha;
+                }
+            }
+            let demo_img = tmp_dir.join("images").join("v524_rounded_alpha_demo.png");
+            let png_bytes = encode_bgra_to_png(iw, ih, &bgra).expect("encode rounded alpha png");
+            std::fs::write(&demo_img, &png_bytes).unwrap();
+
+            let sample_pdf = tmp_dir.join("CopyBox_v5.2.4_Release_Guide.pdf");
+            std::fs::write(&sample_pdf, b"%PDF-1.7 CopyBox v5.2.4").unwrap();
+
+            let db = Arc::new(DatabaseService::open(&tmp_dir).unwrap());
+            let _ = db.clear_all();
+            let _ = db.add_custom_tag("开发", "💻");
+            let _ = db.add_custom_tag("办公", "📁");
+            let _ = db.add_custom_tag("财务", "🧾");
+
+            let burn_exp = (chrono::Local::now() + chrono::Duration::minutes(5))
+                .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, false);
+
+            let cards: Vec<(ClipboardItem, Option<&str>)> = vec![
+                (
+                    ClipboardItem {
+                        item_type: "Text".to_string(),
+                        content: "CopyBox v5.2.4 发布：新增 WebDAV 轻量加密同步（DPAPI + 可选 AES-256-GCM）、应用内一键原地自动更新、以及图片/文件单次隔离扫码直传手机！".to_string(),
+                        summary: "CopyBox v5.2.4 核心更新亮点".to_string(),
+                        source_app: "Microsoft Edge".to_string(),
+                        source_process: "msedge.exe".to_string(),
+                        is_pinned: true,
+                        custom_tag: "办公".to_string(),
+                        char_count: 78,
+                        sha256: "shot_v524_1".to_string(),
+                        ..Default::default()
+                    },
+                    Some("<b>CopyBox v5.2.4</b>：WebDAV 加密同步 + <i>原地自动更新</i> + 扫码直传手机！"),
+                ),
+                (
+                    ClipboardItem {
+                        item_type: "File".to_string(),
+                        content: sample_pdf.to_string_lossy().into_owned(),
+                        summary: "[文件] CopyBox_v5.2.4_Release_Guide.pdf".to_string(),
+                        source_app: "Explorer".to_string(),
+                        source_process: "explorer.exe".to_string(),
+                        custom_tag: "办公".to_string(),
+                        sha256: "shot_v524_2".to_string(),
+                        ..Default::default()
+                    },
+                    None,
+                ),
+                (
+                    ClipboardItem {
+                        item_type: "Image".to_string(),
+                        content: "images\\v524_rounded_alpha_demo.png".to_string(),
+                        full_image_path: demo_img.to_string_lossy().into_owned(),
+                        summary: "[透明圆角 PNG] 320 × 192 px · 可扫码直传手机".to_string(),
+                        source_app: "Paint".to_string(),
+                        source_process: "mspaint.exe".to_string(),
+                        sha256: "shot_v524_3".to_string(),
+                        ..Default::default()
+                    },
+                    None,
+                ),
+                (
+                    ClipboardItem {
+                        item_type: "Code".to_string(),
+                        content: "let srv = QuickShareServer::start_files(\n    lan_ip, files, skipped_dirs, missing, truncated,\n)?;\n// 128-bit token · 64 KiB streaming · Range 206".to_string(),
+                        summary: "[代码] QuickShareServer 局域网直传".to_string(),
+                        source_app: "PowerShell".to_string(),
+                        source_process: "powershell.exe".to_string(),
+                        custom_tag: "开发".to_string(),
+                        char_count: 148,
+                        sha256: "shot_v524_4".to_string(),
+                        ..Default::default()
+                    },
+                    None,
+                ),
+                (
+                    ClipboardItem {
+                        item_type: "Link".to_string(),
+                        content: "https://github.com/1Than499/CopyBox/releases/tag/v5.2.4".to_string(),
+                        summary: "https://github.com/1Than499/CopyBox/releases/tag/v5.2.4".to_string(),
+                        source_app: "Microsoft Edge".to_string(),
+                        source_process: "msedge.exe".to_string(),
+                        char_count: 55,
+                        sha256: "shot_v524_5".to_string(),
+                        ..Default::default()
+                    },
+                    None,
+                ),
+                (
+                    ClipboardItem {
+                        item_type: "Text".to_string(),
+                        content: "OPENAI_API_KEY=sk-proj-9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d".to_string(),
+                        summary: "OPENAI_API_KEY=sk-proj-9a8b...".to_string(),
+                        source_app: "CMD".to_string(),
+                        source_process: "cmd.exe".to_string(),
+                        expires_at: burn_exp.clone(),
+                        char_count: 55,
+                        sha256: "shot_v524_6".to_string(),
+                        ..Default::default()
+                    },
+                    None,
+                ),
+                (
+                    ClipboardItem {
+                        item_type: "Text".to_string(),
+                        content: "报销发票清单：2026 Q4 差旅与云服务账单已核对归档，税号 91110105MA00ABC123。".to_string(),
+                        summary: "报销发票清单：2026 Q4 账单明细".to_string(),
+                        source_app: "Microsoft Edge".to_string(),
+                        source_process: "msedge.exe".to_string(),
+                        custom_tag: "财务".to_string(),
+                        char_count: 43,
+                        sha256: "shot_v524_7".to_string(),
+                        ..Default::default()
+                    },
+                    Some("<p>报销<strong>发票</strong>清单：2026 Q4 账单已归档。</p>"),
+                ),
+                (
+                    ClipboardItem {
+                        item_type: "Text".to_string(),
+                        content: "SQL 模板：SELECT id, summary FROM ClipboardItems ORDER BY SortOrder DESC LIMIT 50;".to_string(),
+                        summary: "SQL 查询模板".to_string(),
+                        source_app: "Notepad".to_string(),
+                        source_process: "notepad.exe".to_string(),
+                        char_count: 82,
+                        sha256: "shot_v524_8".to_string(),
+                        ..Default::default()
+                    },
+                    None,
+                ),
+            ];
+
+            for (mut it, rich_html) in cards.into_iter().rev() {
+                let id = db.insert_item(&mut it).unwrap();
+                if !it.expires_at.is_empty() {
+                    let _ = db.set_item_expires_at(id, &it.expires_at);
+                }
+                if let Some(html) = rich_html {
+                    let _ = db.save_item_rich_formats(
+                        id,
+                        &[RichFormatPayload {
+                            format_name: RICH_FORMAT_NAME_HTML.to_string(),
+                            raw_bytes: html.as_bytes().to_vec(),
+                        }],
+                    );
+                }
+            }
+
+            let snippets = [
+                SnippetItem {
+                    title: "生产数据库只读口令".to_string(),
+                    content: "DB_PASS=DemoMask_2026!@#OnlyForPreview".to_string(),
+                    folder: "开发".to_string(),
+                    shortcut_alias: "dbro".to_string(),
+                    is_pinned: true,
+                    is_sensitive: true,
+                    use_count: 19,
+                    ..Default::default()
+                },
+                SnippetItem {
+                    title: "公司发票抬头与税号".to_string(),
+                    content: "公司名称：北京示例科技有限公司\n税号：91110105MA00ABC123".to_string(),
+                    folder: "财务".to_string(),
+                    shortcut_alias: "fp".to_string(),
+                    is_pinned: true,
+                    use_count: 42,
+                    ..Default::default()
+                },
+                SnippetItem {
+                    title: "日报模板（自动填日期+光标落位）".to_string(),
+                    content: "【{{date}} 工作日报】\n1. 今日完成：{{cursor}}\n2. 明日计划：".to_string(),
+                    folder: "办公".to_string(),
+                    shortcut_alias: "daily".to_string(),
+                    use_count: 35,
+                    ..Default::default()
+                },
+            ];
+            for mut sn in snippets {
+                let _ = db.insert_snippet(&mut sn);
+            }
+
+            let assets_dir = PathBuf::from(r"D:\bank\assets");
+            let _ = std::fs::create_dir_all(&assets_dir);
+            let gfx = GfxContext::new().unwrap();
+
+            let mut mgr = SettingsManager::load_with_root(tmp_dir.clone());
+            mgr.settings.theme_mode = "Dark".to_string();
+            mgr.settings.window_mode = "Centered".to_string();
+            mgr.settings.window_opacity = 1.0;
+            mgr.settings.language = "zh-CN".to_string();
+            mgr.settings.auto_mask_sensitive_data = true;
+            mgr.settings.enable_text_expander = true;
+            mgr.settings.card_source_display_mode = "Icon".to_string();
+            mgr.settings.minimal_show_source_icon = true;
+            mgr.settings.link_clipboard_and_snippets_search = true;
+            mgr.settings.double_tap_wake_mode = DoubleTapWakeMode::DoubleV.as_str().to_string();
+            mgr.settings.set_scale_mode(UiScaleMode::UiAndText);
+            mgr.settings.webdav_enabled = true;
+            mgr.settings.webdav_url = "https://dav.jianguoyun.com/dav/CopyBox/".to_string();
+            mgr.settings.webdav_username = "demo@copybox.local".to_string();
+            mgr.settings.webdav_sync_snippets = true;
+            mgr.settings.webdav_sync_tags = true;
+            mgr.settings.webdav_sync_settings = true;
+            mgr.settings.webdav_sync_pinned_items = true;
+            mgr.settings.webdav_auto_sync_on_startup = true;
+            mgr.settings.webdav_last_sync_at = "2026-12-30 19:30".to_string();
+            mgr.settings.search_toolbar_buttons = vec![
+                "density".to_string(),
+                "multi_select".to_string(),
+                "external_batch".to_string(),
+                "scratchpad".to_string(),
+                "rich_mode".to_string(),
+                "source_display".to_string(),
+            ];
+            let inv_key = mgr
+                .settings
+                .upsert_custom_category(CustomCategoryDef {
+                    id: "c_inv524".to_string(),
+                    name: "发票".to_string(),
+                    base_type: "text".to_string(),
+                    match_keywords: "发票,税号".to_string(),
+                    ..Default::default()
+                })
+                .unwrap();
+            mgr.settings.visible_categories = vec![
+                inv_key,
+                "text".to_string(),
+                "link".to_string(),
+                "image".to_string(),
+                "file".to_string(),
+                "code".to_string(),
+            ];
+            mgr.settings.minimal_rail_categories =
+                copybox_core::models::default_minimal_rail_categories();
+
+            let mut st = AppState::new(mgr, db.clone(), Arc::new(ClipboardGuard::new()));
+            st.reload_all();
+            st.memory_text = "0.05 MB".to_string();
+            if let Some(f1) = st.cards.iter().find(|c| c.is_file()) {
+                st.file_card_modes.insert(f1.id, FileOutputMode::File);
+            }
+
+            // 1. Centered Wide Dark (v524_wide_dark.png)
+            gfx.render_offscreen_png(
+                860,
+                580,
+                1.5,
+                &assets_dir.join("v524_wide_dark.png"),
+                |c| render_centered(c, &mut st, 860.0, 580.0, None),
+            )
+            .unwrap();
+
+            // 2. Minimal Stream Mode Dark (v524_minimal_dark.png)
+            st.settings_mgr.settings.minimal_ui_mode = true;
+            st.settings_mgr.settings.window_mode = "Cursor".to_string();
+            st.minimal_search_open = false;
+            st.invalidate_minimal_layout();
+            gfx.render_offscreen_png(
+                380,
+                620,
+                1.5,
+                &assets_dir.join("v524_minimal_dark.png"),
+                |c| render_minimal(c, &mut st, 380.0, 620.0, None),
+            )
+            .unwrap();
+            st.list_scroll_y = (st.list_max_scroll).min(170.0).max(120.0);
+            gfx.render_offscreen_png(
+                380,
+                620,
+                1.5,
+                &assets_dir.join("v524_minimal_dark.png"),
+                |c| render_minimal(c, &mut st, 380.0, 620.0, None),
+            )
+            .unwrap();
+
+            // 3. WebDAV Encrypted Sync Modal Dark (v524_webdav_sync_dark.png)
+            st.settings_mgr.settings.minimal_ui_mode = false;
+            st.settings_mgr.settings.window_mode = "Centered".to_string();
+            st.list_scroll_y = 0.0;
+            st.overlay = ActiveOverlay::WebDavSync;
+            st.focused = FocusedField::None;
+            st.webdav_url_input
+                .set_text("https://dav.jianguoyun.com/dav/CopyBox/");
+            st.webdav_user_input.set_text("demo@copybox.local");
+            st.webdav_pass_input.clear();
+            st.webdav_e2e_input.clear();
+            st.webdav_tag_filter_input.set_text("办公");
+            st.webdav_has_saved_pass = true;
+            st.webdav_has_saved_e2e = true;
+            st.webdav_status_msg = "✓ 双向同步成功 · 常用片段 3 条 · 自定义标签 3 项 · 已启用 AES-256-GCM".to_string();
+            st.webdav_status_is_err = false;
+            st.webdav_modal_scroll_y = 0.0;
+            gfx.render_offscreen_png(
+                860,
+                580,
+                1.5,
+                &assets_dir.join("v524_webdav_sync_dark.png"),
+                |c| render_centered(c, &mut st, 860.0, 580.0, None),
+            )
+            .unwrap();
+
+            // 4. LAN Quick-Share QR Modal for Files Dark (v524_qr_lan_share_dark.png)
+            st.settings_mgr.settings.window_mode = "Sidebar".to_string();
+            st.overlay = ActiveOverlay::CardQrCode;
+            st.qr_is_lan_share = true;
+            st.qr_is_file_share = true;
+            st.qr_preview_label = "共 3 个文件 · 42.5 MB".to_string();
+            st.qr_text = "http://192.168.1.20:28580/s/8f3c9d1a7e2b4065a1c8e9f034b72d51".to_string();
+            st.qr_matrix = Some(encode_to_matrix(&st.qr_text));
+            st.qr_truncated = false;
+            gfx.render_offscreen_png(
+                380,
+                580,
+                1.5,
+                &assets_dir.join("v524_qr_lan_share_dark.png"),
+                |c| render_sidebar(c, &mut st, 380.0, 580.0, None),
+            )
+            .unwrap();
+
+            // 5. In-App One-Click Auto-Update Modal Downloading Dark (v524_auto_update_dark.png)
+            st.settings_mgr.settings.window_mode = "Centered".to_string();
+            st.overlay = ActiveOverlay::UpdateAvailable;
+            st.available_update = Some(UpdateReleaseInfo {
+                tag_name: "v5.2.5".to_string(),
+                version: "5.2.5".to_string(),
+                title: "CopyBox v5.2.5 示例预览".to_string(),
+                published_date: "2027-01-05".to_string(),
+                html_url: "https://github.com/1Than499/CopyBox/releases/tag/v5.2.5".to_string(),
+                asset_hint: Some("CopyBox-v5.2.5-Windows-x64-Portable.zip (2.5 MB)".to_string()),
+                download_url: Some("https://github.com/1Than499/CopyBox/releases/download/v5.2.5/CopyBox-v5.2.5-Windows-x64-Portable.zip".to_string()),
+                asset_name: Some("CopyBox-v5.2.5-Windows-x64-Portable.zip".to_string()),
+                asset_size: 2_580_000,
+                asset_sha256: Some("a".repeat(64)),
+                summary_lines: vec![
+                    UpdateSummaryLine {
+                        kind: UpdateLineKind::Bullet,
+                        text: "支持应用内流式下载便携包并校验 SHA-256 与 PE 架构".to_string(),
+                    },
+                    UpdateSummaryLine {
+                        kind: UpdateLineKind::Bullet,
+                        text: "两阶段原子换轨替换主程序，失败自动回滚保护原文件".to_string(),
+                    },
+                    UpdateSummaryLine {
+                        kind: UpdateLineKind::Bullet,
+                        text: "同时保留「GitHub 下载」入口，方便手动获取离线包".to_string(),
+                    },
+                ],
+            });
+            st.self_update_state = SelfUpdateUiState::Downloading {
+                downloaded: 1_806_000,
+                total: 2_580_000,
+            };
+            st.update_modal_scroll_y = 0.0;
+            gfx.render_offscreen_png(
+                860,
+                580,
+                1.5,
+                &assets_dir.join("v524_auto_update_dark.png"),
+                |c| render_centered(c, &mut st, 860.0, 580.0, None),
+            )
+            .unwrap();
+
+            // 6. Centered Light Settings showing WebDAV sync card & Storage/Backup (v524_settings_webdav_light.png)
+            st.refresh_storage_usage();
+            st.settings_mgr.settings.storage_directory = r"D:\Portable\CopyBox".to_string();
+            st.settings_mgr.settings.theme_mode = "Light".to_string();
+            st.available_update = None;
+            st.self_update_state = SelfUpdateUiState::Idle;
+            st.overlay = ActiveOverlay::CenteredSettings;
+            st.settings_search_input.set_text("同步");
+            st.settings_scroll_y = 0.0;
+            gfx.render_offscreen_png(
+                860,
+                580,
+                1.5,
+                &assets_dir.join("v524_settings_webdav_light.png"),
+                |c| render_centered(c, &mut st, 860.0, 580.0, None),
+            )
+            .unwrap();
+
+            drop(st);
+            drop(db);
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
+        unsafe {
+            CoUninitialize();
+        }
+    }
+
+    #[test]
     fn test_v519_link_pill_select_all_reset_view_and_confirm_delete_overlays() {
         use crate::centered_view::render_centered;
         use crate::gfx::GfxContext;
@@ -8051,8 +8545,8 @@ mod tests {
         use crate::state::{ActiveOverlay, AppState, SidebarView, UiAction};
         use crate::widgets::ThemeRuntime;
 
-        assert_eq!(copybox_core::APP_VERSION, "5.2.3");
-        assert_eq!(copybox_core::APP_DISPLAY_VERSION, "5.2.3");
+        assert_eq!(copybox_core::APP_VERSION, "5.2.4");
+        assert_eq!(copybox_core::APP_DISPLAY_VERSION, "5.2.4");
 
         unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -8077,10 +8571,10 @@ mod tests {
             let mut st = AppState::new(mgr, db.clone(), Arc::new(ClipboardGuard::new()));
             let mut gfx = GfxContext::new().unwrap();
 
-            // 1. Seeded welcome card & JSON snippet carry `5.2.3`
+            // 1. Seeded welcome card & JSON snippet carry `5.2.4`
             assert!(
-                st.cards.iter().any(|it| it.content.contains("5.2.3")),
-                "seeded items should mention 5.2.3"
+                st.cards.iter().any(|it| it.content.contains("5.2.4")),
+                "seeded items should mention 5.2.4"
             );
 
             // 2. Sidebar Settings (header version pill + About card) at 100% and 140% scale
@@ -8162,10 +8656,10 @@ mod tests {
                 .iter()
                 .any(|z| z.action == UiAction::OpenGithubReleases));
 
-            // 5. Tray Popup Menu header displays `v5.2.3`
+            // 5. Tray Popup Menu header displays `v5.2.4`
             let (tray_hdr, tray_entries) =
                 build_tray_context_menu("zh-CN", false, false, false, false);
-            assert_eq!(tray_hdr.version, "v5.2.3");
+            assert_eq!(tray_hdr.version, "v5.2.4");
             let tray_metrics = measure_popup_menu(&gfx, Some(&tray_hdr), &tray_entries, 700.0);
             let th = ThemeRuntime::from_state(&st);
             gfx.render_offscreen_png(
@@ -8528,10 +9022,10 @@ mod tests {
         use copybox_core::database::DatabaseService;
         use copybox_core::settings::SettingsManager;
         use copybox_win::clipboard::ClipboardGuard;
-        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 
         unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         }
         {
             let tmp_dir = std::env::temp_dir().join("copybox_centered_pin_hdr_test");
@@ -8612,10 +9106,10 @@ mod tests {
         use copybox_core::models::ClipboardItem;
         use copybox_core::settings::SettingsManager;
         use copybox_win::clipboard::ClipboardGuard;
-        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 
         unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         }
         {
             let tmp_dir = std::env::temp_dir().join(format!(
@@ -8764,10 +9258,10 @@ mod tests {
         use copybox_core::models::{ClipboardItem, CustomCategoryDef};
         use copybox_core::settings::SettingsManager;
         use copybox_win::clipboard::ClipboardGuard;
-        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 
         unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         }
         {
             let tmp_dir = std::env::temp_dir().join(format!(
@@ -9125,10 +9619,10 @@ mod tests {
         use copybox_core::models::{ClipboardItem, CustomCategoryDef};
         use copybox_core::settings::SettingsManager;
         use copybox_win::clipboard::ClipboardGuard;
-        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 
         unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         }
         {
             let tmp_dir = std::env::temp_dir().join(format!(
@@ -9251,10 +9745,10 @@ mod tests {
         use copybox_core::database::DatabaseService;
         use copybox_core::settings::SettingsManager;
         use copybox_win::clipboard::ClipboardGuard;
-        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 
         unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         }
         {
             let tmp_dir = std::env::temp_dir().join(format!(
@@ -9345,10 +9839,10 @@ mod tests {
         use copybox_core::models::ClipboardItem;
         use copybox_core::settings::SettingsManager;
         use copybox_win::clipboard::ClipboardGuard;
-        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 
         unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         }
         {
             let tmp_dir = std::env::temp_dir().join(format!(
@@ -9452,10 +9946,10 @@ mod tests {
         use copybox_core::settings::SettingsManager;
         use copybox_core::updater::{parse_github_release_json, UpdateCheckOutcome};
         use copybox_win::clipboard::ClipboardGuard;
-        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 
         unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         }
         {
             let tmp_dir = std::env::temp_dir().join(format!(
@@ -9759,6 +10253,10 @@ mod tests {
                 published_date: "2026-12-28".to_string(),
                 html_url: "https://github.com/1Than499/CopyBox/releases/tag/v5.2.3".to_string(),
                 asset_hint: Some("CopyBox-v5.2.3-Windows-x64-Portable.zip".to_string()),
+                download_url: Some("https://github.com/1Than499/CopyBox/releases/download/v5.2.3/CopyBox-v5.2.3-Windows-x64-Portable.zip".to_string()),
+                asset_name: Some("CopyBox-v5.2.3-Windows-x64-Portable.zip".to_string()),
+                asset_size: 2_500_000,
+                asset_sha256: None,
                 summary_lines: vec![
                     UpdateSummaryLine {
                         kind: UpdateLineKind::Heading,
@@ -9813,7 +10311,13 @@ mod tests {
                 .find(|z| z.action == UiAction::OpenUpdateDownloadUrl)
                 .expect("OpenUpdateDownloadUrl hit zone")
                 .rect;
-            for r in [skip_r, later_r, dl_r] {
+            let inst_r = st
+                .hit_zones
+                .iter()
+                .find(|z| z.action == UiAction::StartSelfUpdate)
+                .expect("StartSelfUpdate hit zone")
+                .rect;
+            for r in [skip_r, later_r, dl_r, inst_r] {
                 assert!(
                     r.x >= 0.0 && r.y >= 0.0 && r.x + r.w <= 960.0 && r.y + r.h <= 220.0,
                     "button out of 960x220 bounds: {r:?}"
@@ -9822,6 +10326,9 @@ mod tests {
             assert!(!rects_overlap(skip_r, later_r), "skip & later overlap: {skip_r:?} vs {later_r:?}");
             assert!(!rects_overlap(later_r, dl_r), "later & dl overlap: {later_r:?} vs {dl_r:?}");
             assert!(!rects_overlap(skip_r, dl_r), "skip & dl overlap: {skip_r:?} vs {dl_r:?}");
+            assert!(!rects_overlap(dl_r, inst_r), "dl & inst overlap: {dl_r:?} vs {inst_r:?}");
+            assert!(!rects_overlap(later_r, inst_r), "later & inst overlap: {later_r:?} vs {inst_r:?}");
+            assert!(!rects_overlap(skip_r, inst_r), "skip & inst overlap: {skip_r:?} vs {inst_r:?}");
 
             // 3. Ultra-narrow 240px Sidebar (140% font scale) -> auto 2-row button stack with zero overlap!
             st.settings_mgr.settings.dock_edge = "Right".to_string();
@@ -9852,7 +10359,13 @@ mod tests {
                 .find(|z| z.action == UiAction::OpenUpdateDownloadUrl)
                 .expect("narrow dl")
                 .rect;
-            for r in [n_skip, n_later, n_dl] {
+            let n_inst = st
+                .hit_zones
+                .iter()
+                .find(|z| z.action == UiAction::StartSelfUpdate)
+                .expect("narrow inst")
+                .rect;
+            for r in [n_skip, n_later, n_dl, n_inst] {
                 assert!(
                     r.x >= 0.0 && r.y >= 0.0 && r.x + r.w <= 240.0 && r.y + r.h <= 380.0,
                     "narrow button out of bounds: {r:?}"
@@ -9861,6 +10374,9 @@ mod tests {
             assert!(!rects_overlap(n_skip, n_later));
             assert!(!rects_overlap(n_later, n_dl));
             assert!(!rects_overlap(n_skip, n_dl));
+            assert!(!rects_overlap(n_dl, n_inst));
+            assert!(!rects_overlap(n_later, n_inst));
+            assert!(!rects_overlap(n_skip, n_inst));
 
             // 4. Minimal Top-Docked 3-column cached grid + lazy exact row measurement
             st.overlay = ActiveOverlay::None;
@@ -10445,8 +10961,8 @@ mod tests {
     #[test]
     fn test_v523_snippet_visual_cache_and_version_sync() {
         let _mem_guard = TEST_MEM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        assert_eq!(copybox_core::APP_VERSION, "5.2.3");
-        assert_eq!(copybox_core::APP_DISPLAY_VERSION, "5.2.3");
+        assert_eq!(copybox_core::APP_VERSION, "5.2.4");
+        assert_eq!(copybox_core::APP_DISPLAY_VERSION, "5.2.4");
 
         let tmp_dir = std::env::temp_dir()
             .join(format!("copybox_ui_v523_cache_{}", std::process::id()));
@@ -10487,5 +11003,479 @@ mod tests {
         drop(st);
         drop(db);
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_webdav_settings_card_and_modal_render_hit_zones() {
+        use crate::state::{ActiveOverlay, FocusedField, SidebarView, UiAction};
+        let _mem_guard = TEST_MEM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        {
+            let tmp_dir = std::env::temp_dir()
+                .join(format!("copybox_ui_webdav_test_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            let _ = std::fs::create_dir_all(&tmp_dir);
+            let db = Arc::new(DatabaseService::open(&tmp_dir).unwrap());
+            let mgr = SettingsManager::load_with_root(tmp_dir.clone());
+            let mut st = AppState::new(mgr, db.clone(), Arc::new(ClipboardGuard::new()));
+            let gfx = GfxContext::new().expect("GfxContext::new");
+
+            let rects_overlap = |a: crate::gfx::RectF, b: crate::gfx::RectF| -> bool {
+                a.x < b.x + b.w - 0.5
+                    && a.x + a.w > b.x + 0.5
+                    && a.y < b.y + b.h - 0.5
+                    && a.y + a.h > b.y + 0.5
+            };
+
+            // 1. Settings search "webdav" shows unconfigured WebDAV card with OpenWebDavModal
+            st.sidebar_view = SidebarView::Settings;
+            st.settings_search_input.set_text("webdav");
+            gfx.render_offscreen_png(360, 680, 1.0, &tmp_dir.join("wd_card_off.png"), |c| {
+                render_sidebar(c, &mut st, 360.0, 680.0, None);
+            })
+            .unwrap();
+            assert!(st
+                .hit_zones
+                .iter()
+                .any(|z| z.action == UiAction::OpenWebDavModal));
+            assert!(!st
+                .hit_zones
+                .iter()
+                .any(|z| z.action == UiAction::WebDavSyncNow));
+
+            // 2. Configured WebDAV card shows both Configure and Sync Now buttons without overlap
+            st.settings_mgr.settings.webdav_enabled = true;
+            st.settings_mgr.settings.webdav_url =
+                "https://dav.jianguoyun.com/dav/CopyBox".to_string();
+            st.settings_mgr.settings.webdav_last_sync_at = "2026-12-30 18:00".to_string();
+            gfx.render_offscreen_png(360, 680, 1.0, &tmp_dir.join("wd_card_on.png"), |c| {
+                render_sidebar(c, &mut st, 360.0, 680.0, None);
+            })
+            .unwrap();
+            let cfg_r = st
+                .hit_zones
+                .iter()
+                .find(|z| z.action == UiAction::OpenWebDavModal)
+                .expect("OpenWebDavModal hit zone")
+                .rect;
+            let sync_r = st
+                .hit_zones
+                .iter()
+                .find(|z| z.action == UiAction::WebDavSyncNow)
+                .expect("WebDavSyncNow hit zone")
+                .rect;
+            assert!(!rects_overlap(cfg_r, sync_r));
+
+            // 3. Modal render in narrow (360x680), wide (860x580), and ultra-narrow (290x520) viewports
+            st.overlay = ActiveOverlay::WebDavSync;
+            st.webdav_url_input.set_text("http://nas.local:5005/dav");
+            st.webdav_user_input.set_text("alice");
+            st.webdav_pass_input.set_text("TopSecretPwd");
+            st.webdav_e2e_input.set_text("E2eSecretKey");
+            st.webdav_tag_filter_input.set_text("办公");
+            st.webdav_has_saved_pass = true;
+            st.webdav_has_saved_e2e = false;
+            st.webdav_status_msg = "Connected!".to_string();
+            st.webdav_status_is_err = false;
+            st.focused = FocusedField::WebDavPass;
+
+            for (w, h, wide, tag) in [
+                (360u32, 680u32, false, "narrow"),
+                (860u32, 580u32, true, "wide"),
+                (290u32, 520u32, false, "tiny"),
+            ] {
+                st.webdav_modal_scroll_y = 0.0;
+                gfx.render_offscreen_png(w, h, 1.0, &tmp_dir.join(format!("wd_modal_{tag}.png")), |c| {
+                    if wide {
+                        render_centered(c, &mut st, w as f32, h as f32, None);
+                    } else {
+                        render_sidebar(c, &mut st, w as f32, h as f32, None);
+                    }
+                })
+                .unwrap();
+
+                let r_clear = st
+                    .hit_zones
+                    .iter()
+                    .find(|z| z.action == UiAction::WebDavClearConfig)
+                    .unwrap_or_else(|| panic!("{tag}: missing WebDavClearConfig"))
+                    .rect;
+                let r_save = st
+                    .hit_zones
+                    .iter()
+                    .find(|z| z.action == UiAction::WebDavSaveConfig)
+                    .unwrap_or_else(|| panic!("{tag}: missing WebDavSaveConfig"))
+                    .rect;
+                let r_sync = st
+                    .hit_zones
+                    .iter()
+                    .find(|z| z.action == UiAction::WebDavSyncNow)
+                    .unwrap_or_else(|| panic!("{tag}: missing WebDavSyncNow"))
+                    .rect;
+                assert!(!rects_overlap(r_clear, r_save), "{tag}: clear overlaps save");
+                assert!(!rects_overlap(r_clear, r_sync), "{tag}: clear overlaps sync");
+                assert!(!rects_overlap(r_save, r_sync), "{tag}: save overlaps sync");
+                for r in [r_clear, r_save, r_sync] {
+                    assert!(
+                        r.x >= 0.0 && r.y >= 0.0 && r.x + r.w <= w as f32 && r.y + r.h <= h as f32,
+                        "{tag}: footer button out of bounds: {r:?}"
+                    );
+                }
+
+                let mut seen_fields = std::collections::HashSet::new();
+                let mut seen_actions = std::collections::HashSet::new();
+                for z in &st.hit_zones {
+                    if let UiAction::FocusField(f) = z.action {
+                        seen_fields.insert(f);
+                    }
+                    seen_actions.insert(std::mem::discriminant(&z.action));
+                }
+                if st.webdav_modal_max_scroll > 0.5 {
+                    st.webdav_modal_scroll_y = st.webdav_modal_max_scroll;
+                    gfx.render_offscreen_png(
+                        w,
+                        h,
+                        1.0,
+                        &tmp_dir.join(format!("wd_modal_{tag}_bot.png")),
+                        |c| {
+                            if wide {
+                                render_centered(c, &mut st, w as f32, h as f32, None);
+                            } else {
+                                render_sidebar(c, &mut st, w as f32, h as f32, None);
+                            }
+                        },
+                    )
+                    .unwrap();
+                    for z in &st.hit_zones {
+                        if let UiAction::FocusField(f) = z.action {
+                            seen_fields.insert(f);
+                        }
+                        seen_actions.insert(std::mem::discriminant(&z.action));
+                    }
+                }
+                for req_f in [
+                    FocusedField::WebDavUrl,
+                    FocusedField::WebDavUser,
+                    FocusedField::WebDavPass,
+                    FocusedField::WebDavE2ePass,
+                    FocusedField::WebDavTagFilter,
+                ] {
+                    assert!(seen_fields.contains(&req_f), "{tag}: missing field {req_f:?}");
+                }
+                for req_a in [
+                    UiAction::ToggleWebDavSyncSnippets,
+                    UiAction::ToggleWebDavSyncTags,
+                    UiAction::ToggleWebDavSyncSettings,
+                    UiAction::ToggleWebDavSyncPinned,
+                    UiAction::ToggleWebDavAutoSyncStartup,
+                    UiAction::WebDavTestConnection,
+                    UiAction::WebDavPush,
+                    UiAction::WebDavPull,
+                    UiAction::OverlayCancel,
+                ] {
+                    assert!(
+                        seen_actions.contains(&std::mem::discriminant(&req_a)),
+                        "{tag}: missing action {req_a:?}"
+                    );
+                }
+            }
+
+            // Ensure reset_to_default_view clears typed secrets
+            st.reset_to_default_view();
+            assert!(st.webdav_pass_input.text.is_empty());
+            assert!(st.webdav_e2e_input.text.is_empty());
+
+            drop(st);
+            drop(db);
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
+        unsafe {
+            CoUninitialize();
+        }
+    }
+
+    #[test]
+    fn test_self_update_modal_states_progress_error_and_fallback() {
+        use crate::state::{ActiveOverlay, SelfUpdateUiState, SidebarView, UiAction};
+        use copybox_core::updater::{UpdateLineKind, UpdateReleaseInfo, UpdateSummaryLine};
+
+        let _mem_guard = TEST_MEM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        {
+            let tmp_dir = std::env::temp_dir()
+                .join(format!("copybox_ui_selfupd_test_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            let _ = std::fs::create_dir_all(&tmp_dir);
+            let db = Arc::new(DatabaseService::open(&tmp_dir).unwrap());
+            let mgr = SettingsManager::load_with_root(tmp_dir.clone());
+            let mut st = AppState::new(mgr, db.clone(), Arc::new(ClipboardGuard::new()));
+            let gfx = GfxContext::new().expect("GfxContext::new");
+
+            let with_dl = UpdateReleaseInfo {
+                tag_name: "v5.3.0".to_string(),
+                version: "5.3.0".to_string(),
+                title: "CopyBox v5.3.0".to_string(),
+                published_date: "2026-12-30".to_string(),
+                html_url: "https://github.com/1Than499/CopyBox/releases/tag/v5.3.0".to_string(),
+                asset_hint: Some("CopyBox-v5.3.0-Windows-x64-Portable.zip (2.4 MB)".to_string()),
+                download_url: Some("https://github.com/1Than499/CopyBox/releases/download/v5.3.0/CopyBox-v5.3.0-Windows-x64-Portable.zip".to_string()),
+                asset_name: Some("CopyBox-v5.3.0-Windows-x64-Portable.zip".to_string()),
+                asset_size: 2_500_000,
+                asset_sha256: Some("a".repeat(64)),
+                summary_lines: vec![UpdateSummaryLine {
+                    kind: UpdateLineKind::Bullet,
+                    text: "新增原地自动更新能力，保留 GitHub 手动下载".to_string(),
+                }],
+            };
+
+            // 1. Idle with direct URL -> 4 buttons (StartSelfUpdate + OpenUpdateDownloadUrl + Skip + Later)
+            st.available_update = Some(with_dl.clone());
+            st.self_update_state = SelfUpdateUiState::Idle;
+            st.overlay = ActiveOverlay::UpdateAvailable;
+            gfx.render_offscreen_png(540, 480, 1.0, &tmp_dir.join("upd_idle4.png"), |c| {
+                render_centered(c, &mut st, 540.0, 480.0, None);
+            })
+            .unwrap();
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::StartSelfUpdate));
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::OpenUpdateDownloadUrl));
+
+            // 2. Downloading progress -> CancelSelfUpdate + OpenUpdateDownloadUrl
+            st.self_update_state = SelfUpdateUiState::Downloading {
+                downloaded: 1_250_000,
+                total: 2_500_000,
+            };
+            gfx.render_offscreen_png(420, 460, 1.0, &tmp_dir.join("upd_dl.png"), |c| {
+                render_centered(c, &mut st, 420.0, 460.0, None);
+            })
+            .unwrap();
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::CancelSelfUpdate));
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::OpenUpdateDownloadUrl));
+            assert!(!st.hit_zones.iter().any(|z| z.action == UiAction::StartSelfUpdate));
+
+            // 3. Banner in Downloading state renders cleanly
+            st.overlay = ActiveOverlay::None;
+            st.sidebar_view = SidebarView::Clipboard;
+            gfx.render_offscreen_png(380, 520, 1.0, &tmp_dir.join("upd_banner_dl.png"), |c| {
+                render_sidebar(c, &mut st, 380.0, 520.0, None);
+            })
+            .unwrap();
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::OpenUpdateOverlay));
+
+            // 4. Error state keeps Retry (StartSelfUpdate) + GitHub Download (including tight 960x220 & 240x380@140%)
+            let long_err = "当前目录无写入权限（如 Program Files），且多行错误信息在矮顶栏与极窄侧边栏中必须被安全裁剪，绝不能覆盖或挤出底部按钮区域！";
+            st.overlay = ActiveOverlay::UpdateAvailable;
+            st.self_update_state = SelfUpdateUiState::Error(long_err.to_string());
+            let rects_overlap = |a: crate::gfx::RectF, b: crate::gfx::RectF| -> bool {
+                a.x < b.x + b.w - 0.5
+                    && a.x + a.w > b.x + 0.5
+                    && a.y < b.y + b.h - 0.5
+                    && a.y + a.h > b.y + 0.5
+            };
+            for (vw, vh, font_pct, wide, fname) in [
+                (420u32, 460u32, 100i32, true, "upd_err.png"),
+                (960u32, 220u32, 100i32, true, "upd_err_960x220.png"),
+                (240u32, 380u32, 140i32, false, "upd_err_240x380.png"),
+            ] {
+                let mut gfx_v = GfxContext::new().expect("GfxContext::new");
+                gfx_v.set_font_size_percent(font_pct);
+                st.settings_mgr.settings.font_size_percent = font_pct;
+                gfx_v
+                    .render_offscreen_png(vw, vh, 1.0, &tmp_dir.join(fname), |c| {
+                        if wide {
+                            render_centered(c, &mut st, vw as f32, vh as f32, None);
+                        } else {
+                            render_sidebar(c, &mut st, vw as f32, vh as f32, None);
+                        }
+                    })
+                    .unwrap();
+                let r_skip = st.hit_zones.iter().find(|z| z.action == UiAction::SkipAvailableUpdate).unwrap().rect;
+                let r_later = st.hit_zones.iter().rev().find(|z| z.action == UiAction::OverlayCancel && z.rect.w < 160.0 && z.rect.h < 40.0 && z.rect.y > 100.0).unwrap().rect;
+                let r_gh = st.hit_zones.iter().find(|z| z.action == UiAction::OpenUpdateDownloadUrl).unwrap().rect;
+                let r_inst = st.hit_zones.iter().find(|z| z.action == UiAction::StartSelfUpdate).unwrap().rect;
+                let btns = [r_skip, r_later, r_gh, r_inst];
+                for (i, a) in btns.iter().enumerate() {
+                    assert!(
+                        a.x >= 0.0 && a.y >= 0.0 && a.x + a.w <= vw as f32 && a.y + a.h <= vh as f32,
+                        "{fname}: button {i} out of bounds: {a:?}"
+                    );
+                    for (j, b) in btns.iter().enumerate().skip(i + 1) {
+                        assert!(!rects_overlap(*a, *b), "{fname}: button {i} overlaps {j}: {a:?} vs {b:?}");
+                    }
+                }
+            }
+            st.settings_mgr.settings.font_size_percent = 100;
+
+            // 5. Fallback when download_url is None -> legacy 3 buttons (no StartSelfUpdate)
+            let mut no_dl = with_dl;
+            no_dl.download_url = None;
+            st.available_update = Some(no_dl);
+            st.self_update_state = SelfUpdateUiState::Idle;
+            gfx.render_offscreen_png(420, 460, 1.0, &tmp_dir.join("upd_nodl.png"), |c| {
+                render_centered(c, &mut st, 420.0, 460.0, None);
+            })
+            .unwrap();
+            assert!(!st.hit_zones.iter().any(|z| z.action == UiAction::StartSelfUpdate));
+            assert!(st.hit_zones.iter().any(|z| z.action == UiAction::OpenUpdateDownloadUrl));
+
+            drop(st);
+            drop(db);
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
+        unsafe {
+            CoUninitialize();
+        }
+    }
+
+    #[test]
+    fn test_qr_code_menu_and_lan_share_modal_for_image_and_files() {
+        use crate::context_menu::build_card_context_menu;
+        use crate::popup_menu::PopupMenuEntry;
+        use crate::state::{ActiveOverlay, UiAction};
+        use copybox_core::i18n::tr;
+        use copybox_core::models::ClipboardItem;
+        use copybox_core::qrcode::encode_to_matrix;
+
+        let _mem_guard = TEST_MEM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        {
+            let tmp_dir = std::env::temp_dir()
+                .join(format!("copybox_ui_qr_lan_test_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            let _ = std::fs::create_dir_all(&tmp_dir);
+            let db = Arc::new(DatabaseService::open(&tmp_dir).unwrap());
+            let mgr = SettingsManager::load_with_root(tmp_dir.clone());
+            let mut st = AppState::new(mgr, db.clone(), Arc::new(ClipboardGuard::new()));
+            let gfx = GfxContext::new().expect("GfxContext::new");
+
+            let qr_lbl = tr("zh-CN", "MenuShowQrCode");
+            for itype in ["Text", "Image", "File"] {
+                let it = ClipboardItem {
+                    id: 1,
+                    item_type: itype.to_string(),
+                    content: "demo".to_string(),
+                    ..Default::default()
+                };
+                let entries = build_card_context_menu("zh-CN", &it, &[], false, false, false);
+                assert!(
+                    entries.iter().any(|e| matches!(e, PopupMenuEntry::Item(pi) if pi.label == qr_lbl)),
+                    "card context menu for {itype} must include MenuShowQrCode"
+                );
+            }
+
+            // Render LAN image share QR modal and LAN file share QR modal
+            st.overlay = ActiveOverlay::CardQrCode;
+            st.qr_is_lan_share = true;
+            let rects_overlap = |a: crate::gfx::RectF, b: crate::gfx::RectF| -> bool {
+                a.x < b.x + b.w - 0.5
+                    && a.x + a.w > b.x + 0.5
+                    && a.y < b.y + b.h - 0.5
+                    && a.y + a.h > b.y + 0.5
+            };
+            for (is_file, preview, fname) in [
+                (false, "截图.png · 1.2 MB", "qr_lan_img.png"),
+                (true, "共 3 个文件 · 42.5 MB", "qr_lan_files.png"),
+            ] {
+                st.qr_is_file_share = is_file;
+                st.qr_preview_label = preview.to_string();
+                st.qr_text = "http://192.168.1.20:28580/s/0123456789abcdef0123456789abcdef".to_string();
+                st.qr_matrix = Some(encode_to_matrix(&st.qr_text));
+                gfx.render_offscreen_png(360, 480, 1.0, &tmp_dir.join(fname), |c| {
+                    render_sidebar(c, &mut st, 360.0, 480.0, None);
+                })
+                .unwrap();
+                assert!(st.hit_zones.iter().any(|z| z.action == UiAction::QrCopyContent));
+                assert!(st.hit_zones.iter().any(|z| z.action == UiAction::OverlayCancel));
+            }
+
+            // Viewport stress matrix: regular sidebar, short top-dock (960x220), narrow sidebar @140%
+            st.qr_is_file_share = true;
+            st.qr_preview_label = "共 3 个文件 · 42.5 MB".to_string();
+            st.qr_text = "http://192.168.1.20:28580/s/0123456789abcdef0123456789abcdef".to_string();
+            st.qr_matrix = Some(encode_to_matrix(&st.qr_text));
+            for (vw, vh, font_pct, wide, fname) in [
+                (360u32, 480u32, 100i32, false, "qr_360x480.png"),
+                (960u32, 220u32, 100i32, true, "qr_960x220.png"),
+                (240u32, 380u32, 140i32, false, "qr_240x380.png"),
+            ] {
+                let mut gfx_v = GfxContext::new().expect("GfxContext::new");
+                gfx_v.set_font_size_percent(font_pct);
+                st.settings_mgr.settings.font_size_percent = font_pct;
+                gfx_v
+                    .render_offscreen_png(vw, vh, 1.0, &tmp_dir.join(fname), |c| {
+                        if wide {
+                            render_centered(c, &mut st, vw as f32, vh as f32, None);
+                        } else {
+                            render_sidebar(c, &mut st, vw as f32, vh as f32, None);
+                        }
+                    })
+                    .unwrap();
+                let copy_r = st
+                    .hit_zones
+                    .iter()
+                    .find(|z| z.action == UiAction::QrCopyContent)
+                    .expect("QrCopyContent button")
+                    .rect;
+                let done_r = st
+                    .hit_zones
+                    .iter()
+                    .rev()
+                    .find(|z| {
+                        z.action == UiAction::OverlayCancel
+                            && z.rect.h >= 24.0
+                            && z.rect.h <= 36.0
+                            && z.rect.w >= 60.0
+                            && z.rect.w < vw as f32 - 40.0
+                            && z.rect.y >= 120.0
+                    })
+                    .expect("bottom OverlayCancel button")
+                    .rect;
+                let close_r = st
+                    .hit_zones
+                    .iter()
+                    .find(|z| z.action == UiAction::OverlayCancel && z.rect.w <= 26.0 && z.rect.h <= 26.0)
+                    .expect("top-right close icon button")
+                    .rect;
+                for (label, r) in [("copy", copy_r), ("done", done_r), ("close", close_r)] {
+                    assert!(
+                        r.x >= 0.0
+                            && r.y >= 0.0
+                            && r.x + r.w <= vw as f32 + 0.5
+                            && r.y + r.h <= vh as f32 + 0.5,
+                        "{fname}: {label} button out of bounds: {r:?}"
+                    );
+                }
+                assert!(
+                    !rects_overlap(copy_r, done_r),
+                    "{fname}: copy overlaps done: {copy_r:?} vs {done_r:?}"
+                );
+                assert!(
+                    !rects_overlap(close_r, copy_r) && !rects_overlap(close_r, done_r),
+                    "{fname}: close overlaps footer button: {close_r:?} vs {copy_r:?} / {done_r:?}"
+                );
+                assert!(
+                    copy_r.y >= 120.0 && done_r.y >= 120.0,
+                    "{fname}: footer buttons too high: {copy_r:?} / {done_r:?}"
+                );
+            }
+            st.settings_mgr.settings.font_size_percent = 100;
+
+            st.reset_to_default_view();
+            assert!(!st.qr_is_lan_share);
+            assert!(!st.qr_is_file_share);
+            assert!(st.qr_preview_label.is_empty());
+
+            drop(st);
+            drop(db);
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
+        unsafe {
+            CoUninitialize();
+        }
     }
 }

@@ -2950,15 +2950,15 @@ fn seed_if_empty(conn: &Connection) -> rusqlite::Result<()> {
     let seeds = [
         (
             "Code",
-            "{\n  \"app\": \"CopyBox\",\n  \"version\": \"5.2.3\",\n  \"engine\": \"Rust + Direct2D\"\n}",
+            "{\n  \"app\": \"CopyBox\",\n  \"version\": \"5.2.4\",\n  \"engine\": \"Rust + Direct2D\"\n}",
             "[代码] JSON Config",
             "VS Code",
             "Code.exe",
         ),
         (
             "Text",
-            "欢迎使用 CopyBox v5.2.3：纯 Rust 原生极速离线剪贴板，支持常用片段敏感遮罩、中键自动滚动、顶部屏幕停靠、32/64 位双架构与本地隐私守护。",
-            "欢迎使用 CopyBox v5.2.3",
+            "欢迎使用 CopyBox v5.2.4：纯 Rust 原生极速离线剪贴板，新增 WebDAV 轻量加密同步（DPAPI 凭据加密、可选端到端 AES-256-GCM），支持常用片段敏感遮罩、中键自动滚动与 32/64 位双架构。",
+            "欢迎使用 CopyBox v5.2.4",
             "CopyBox",
             "CopyBox.exe",
         ),

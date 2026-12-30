@@ -27,6 +27,19 @@ pub struct UpdateReleaseInfo {
     pub html_url: String,
     pub summary_lines: Vec<UpdateSummaryLine>,
     pub asset_hint: Option<String>,
+    pub download_url: Option<String>,
+    pub asset_name: Option<String>,
+    pub asset_size: u64,
+    pub asset_sha256: Option<String>,
+}
+
+impl UpdateReleaseInfo {
+    pub fn is_zip_asset(&self) -> bool {
+        self.asset_name
+            .as_deref()
+            .or(self.download_url.as_deref())
+            .is_some_and(|n| n.to_ascii_lowercase().ends_with(".zip"))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -406,12 +419,74 @@ fn format_asset_size(bytes: u64) -> String {
     }
 }
 
+/// Validates that a release asset download URL strictly matches our official GitHub Releases
+/// download path (`https://github.com/1Than499/CopyBox/releases/download/<tag>/<file>`).
+pub fn sanitize_asset_download_url(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    let prefix = format!("{GITHUB_RELEASES_URL}/download/");
+    let rest = t.strip_prefix(&prefix)?;
+    if rest.is_empty()
+        || t.bytes().any(|b| {
+            b <= 0x20 || b >= 0x7F || matches!(b, b'\\' | b'"' | b'\'' | b'<' | b'>' | b'`' | b'?' | b'#')
+        })
+    {
+        return None;
+    }
+    let mut segs = rest.split('/');
+    let tag = segs.next()?;
+    let file = segs.next()?;
+    if segs.next().is_some() || tag.is_empty() || file.is_empty() {
+        return None;
+    }
+    for seg in [tag, file] {
+        if seg == "." || seg == ".." {
+            return None;
+        }
+        let low = seg.to_ascii_lowercase();
+        if low.contains("%2e") || low.contains("%2f") || low.contains("%5c") {
+            return None;
+        }
+    }
+    Some(t.to_string())
+}
+
+/// Checks whether a redirect target host is permitted during self-update download.
+pub fn is_allowed_update_redirect_host(host: &str, allow_loopback: bool) -> bool {
+    let clean = host.trim().trim_matches(['[', ']']).to_ascii_lowercase();
+    if clean.is_empty() {
+        return false;
+    }
+    if allow_loopback && (clean == "127.0.0.1" || clean == "localhost" || clean == "::1") {
+        return true;
+    }
+    clean == "github.com"
+        || clean.ends_with(".github.com")
+        || clean.ends_with(".githubusercontent.com")
+}
+
+/// Parses GitHub Release API asset `digest` (`"sha256:<64-hex>"`) into lowercase 64-hex.
+pub fn parse_asset_sha256_digest(digest: Option<&str>) -> Option<String> {
+    let raw = digest?.trim();
+    let hex_part = raw
+        .strip_prefix("sha256:")
+        .or_else(|| raw.strip_prefix("SHA256:"))?;
+    if hex_part.len() == 64 && hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(hex_part.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
 #[derive(Deserialize)]
 struct GhAsset {
     #[serde(default)]
     name: String,
     #[serde(default)]
     size: u64,
+    #[serde(default)]
+    browser_download_url: String,
+    #[serde(default)]
+    digest: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -522,7 +597,8 @@ pub fn parse_github_release_json(
             let arch = classify_asset_arch(&low);
             let arch_score: i32 = if arch == want_arch {
                 100
-            } else if arch == AssetArch::Neutral {
+            } else if !is_32bit && arch == AssetArch::Neutral {
+                // 32-bit builds must NEVER fall back to an arch-neutral bare `CopyBox.exe` (which is x64).
                 50
             } else {
                 return None;
@@ -539,6 +615,10 @@ pub fn parse_github_release_json(
             a.name.clone()
         }
     });
+    let download_url = picked_asset.and_then(|a| sanitize_asset_download_url(&a.browser_download_url));
+    let asset_name = picked_asset.map(|a| a.name.clone());
+    let asset_size = picked_asset.map(|a| a.size).unwrap_or(0);
+    let asset_sha256 = picked_asset.and_then(|a| parse_asset_sha256_digest(a.digest.as_deref()));
 
     Ok(UpdateCheckOutcome::UpdateAvailable(UpdateReleaseInfo {
         tag_name: rel.tag_name.trim().to_string(),
@@ -548,6 +628,10 @@ pub fn parse_github_release_json(
         html_url,
         summary_lines,
         asset_hint,
+        download_url,
+        asset_name,
+        asset_size,
+        asset_sha256,
     }))
 }
 
@@ -691,5 +775,41 @@ mod tests {
             panic!("expected x86 update");
         };
         assert!(r32.asset_hint.unwrap().contains("win32"));
+
+        // Self-update download_url whitelist, digest parser, redirect host guard, and x86 bare exe guard
+        let good_dl = "https://github.com/1Than499/CopyBox/releases/download/v5.3.0/CopyBox-v5.3.0-Windows-x64-Portable.zip";
+        let good_sha = "A".repeat(64);
+        let sample_dl = format!(
+            r#"{{"tag_name":"v5.3.0","html_url":"https://github.com/1Than499/CopyBox/releases/tag/v5.3.0","assets":[{{"name":"CopyBox.exe","size":4900000,"browser_download_url":"https://github.com/1Than499/CopyBox/releases/download/v5.3.0/CopyBox.exe"}},{{"name":"CopyBox-v5.3.0-Windows-x64-Portable.zip","size":2500000,"browser_download_url":"{good_dl}","digest":"sha256:{good_sha}"}}]}}"#
+        );
+        let UpdateCheckOutcome::UpdateAvailable(rd64) =
+            parse_github_release_json(&sample_dl, "5.2.4", false).unwrap()
+        else {
+            panic!("expected x64 download release");
+        };
+        assert_eq!(rd64.download_url.as_deref(), Some(good_dl));
+        assert_eq!(rd64.asset_size, 2_500_000);
+        assert_eq!(rd64.asset_sha256.as_deref(), Some(good_sha.to_ascii_lowercase().as_str()));
+        assert!(rd64.is_zip_asset());
+
+        // 32-bit MUST NOT pick arch-neutral bare CopyBox.exe
+        let UpdateCheckOutcome::UpdateAvailable(rd32) =
+            parse_github_release_json(&sample_dl, "5.2.4", true).unwrap()
+        else {
+            panic!("expected x86 release outcome");
+        };
+        assert_eq!(rd32.download_url, None);
+        assert_eq!(rd32.asset_name, None);
+
+        assert_eq!(sanitize_asset_download_url("https://evil.example/CopyBox.exe"), None);
+        assert_eq!(sanitize_asset_download_url("https://github.com/1Than499/CopyBox/releases/download/v5.3.0/../evil.exe"), None);
+        assert_eq!(sanitize_asset_download_url("https://github.com/1Than499/CopyBox/releases/download/v5.3.0/a.exe?x=1"), None);
+        assert_eq!(parse_asset_sha256_digest(Some("sha256:short")), None);
+        assert_eq!(parse_asset_sha256_digest(Some("md5:abc")), None);
+        assert!(is_allowed_update_redirect_host("objects.githubusercontent.com", false));
+        assert!(is_allowed_update_redirect_host("github.com", false));
+        assert!(!is_allowed_update_redirect_host("127.0.0.1", false));
+        assert!(is_allowed_update_redirect_host("127.0.0.1", true));
+        assert!(!is_allowed_update_redirect_host("evil-github.com", false));
     }
 }

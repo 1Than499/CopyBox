@@ -4686,6 +4686,10 @@ pub fn tooltip_for_action(st: &AppState, action: &UiAction, zone_rect: RectF) ->
         UiAction::OpenGithubRepo => "TipOpenGithubRepo",
         UiAction::CheckForUpdatesManual => "TipCheckUpdates",
         UiAction::OpenUpdateOverlay => "TipOpenUpdateSummary",
+        UiAction::StartSelfUpdate => "TipStartSelfUpdate",
+        UiAction::OpenUpdateDownloadUrl => "TipOpenUpdateGithub",
+        UiAction::OpenWebDavModal => "TipOpenWebDav",
+        UiAction::WebDavSyncNow => "TipWebDavSyncNow",
         UiAction::OverlayCancel if zone_rect.w <= 60.0 && zone_rect.h <= 60.0 => "TipCloseOverlay",
         _ => return None,
     };
@@ -4751,7 +4755,23 @@ pub fn draw_update_available_banner(
     let dot_cy = rect.y + rect.h * 0.5;
     c.fill_circle(dot_cx, dot_cy, 3.2, th.accent);
 
-    let label = tr_fmt1(&lang, "UpdateBannerFmt", &version);
+    let label = match &st.self_update_state {
+        crate::state::SelfUpdateUiState::Downloading { downloaded, total } => {
+            let pct = if *total > 0 {
+                ((*downloaded as f64 / *total as f64) * 100.0).clamp(0.0, 100.0) as u32
+            } else {
+                0
+            };
+            tr_fmt2(&lang, "UpdateBannerDownloadingFmt", &version, pct)
+        }
+        crate::state::SelfUpdateUiState::Verifying => {
+            tr(&lang, "UpdateStatusVerifying").to_string()
+        }
+        crate::state::SelfUpdateUiState::Installing => {
+            tr(&lang, "UpdateStatusInstalling").to_string()
+        }
+        _ => tr_fmt1(&lang, "UpdateBannerFmt", &version),
+    };
     let text_right = if show_btn { btn_r.x - 6.0 } else { close_r.x - 4.0 };
     c.draw_text(
         &label,

@@ -7,7 +7,6 @@ use copybox_core::database::DatabaseService;
 use copybox_core::hotkeys::format_already_running_msg;
 use copybox_core::i18n::tr;
 use copybox_core::settings::{get_app_root_directory, SettingsManager};
-use copybox_ui::window_host::run_app;
 use copybox_win::tray::SingleInstanceGuard;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::HWND;
@@ -99,6 +98,12 @@ fn main() {
     let self_test = args.iter().any(|a| a == "--self-test");
     let start_silent = args.iter().any(|a| a == "--silent");
     let wait_mutex = args.iter().any(|a| a == "--wait-mutex");
+    let cleanup_old_exe = args.iter().any(|a| a == "--cleanup-old-exe");
+    let updated_from: Option<String> = args
+        .windows(2)
+        .find(|w| w[0] == "--updated-from")
+        .map(|w| w[1].trim().to_string())
+        .filter(|s| !s.is_empty());
     let custom_dir: Option<PathBuf> = args
         .windows(2)
         .find(|w| w[0] == "--data-dir")
@@ -120,7 +125,8 @@ fn main() {
     } else {
         let mut acquired = SingleInstanceGuard::try_acquire();
         if acquired.is_none() && wait_mutex {
-            for _ in 0..70 {
+            // Up to 8.0s wait covers Defender scanning of freshly swapped executables during self-update relaunch.
+            for _ in 0..160 {
                 std::thread::sleep(std::time::Duration::from_millis(50));
                 acquired = SingleInstanceGuard::try_acquire();
                 if acquired.is_some() {
@@ -143,7 +149,11 @@ fn main() {
     };
 
     // Auto-heal Windows autostart path when portable folder/exe was moved from Folder A -> Folder B
+    // and clean up any leftover `.old`/`.new` binary artifacts after an in-place self-update.
     if !self_test {
+        if let Ok(cur_exe) = std::env::current_exe() {
+            copybox_win::updater::cleanup_old_update_artifacts(&cur_exe, cleanup_old_exe);
+        }
         let prev = settings_mgr.settings.start_with_windows;
         let reconciled = copybox_win::sys_ctrl::reconcile_start_with_windows_on_startup(prev);
         if reconciled != prev {
@@ -193,7 +203,13 @@ fn main() {
     };
 
     let ole_ok = unsafe { OleInitialize(None).is_ok() };
-    let res = run_app(settings_mgr, db, self_test, start_silent);
+    let res = copybox_ui::window_host::run_app_with_updated_from(
+        settings_mgr,
+        db,
+        self_test,
+        start_silent,
+        updated_from,
+    );
     if ole_ok {
         unsafe {
             OleUninitialize();

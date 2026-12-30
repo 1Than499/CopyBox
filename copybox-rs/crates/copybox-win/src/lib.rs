@@ -10,6 +10,7 @@ pub mod sound;
 pub mod sys_ctrl;
 pub mod tray;
 pub mod updater;
+pub mod webdav;
 pub mod window_fx;
 
 #[cfg(test)]

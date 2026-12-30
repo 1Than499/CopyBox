@@ -515,11 +515,9 @@ pub fn build_card_context_menu(
         PopupMenuItem::new(CMD_SAVE_TO_SNIPPETS, tr(lang, "MenuSaveToSnippets"))
             .icon(IconKind::Star),
     ));
-    if !item.is_image() && !item.is_file() {
-        entries.push(PopupMenuEntry::Item(
-            PopupMenuItem::new(CMD_SHOW_QR, tr(lang, "MenuShowQrCode")).icon(IconKind::QrCode),
-        ));
-    }
+    entries.push(PopupMenuEntry::Item(
+        PopupMenuItem::new(CMD_SHOW_QR, tr(lang, "MenuShowQrCode")).icon(IconKind::QrCode),
+    ));
 
     // Tag assignment submenu
     let tag_sub = build_tag_assign_entries(lang, item, tags);
@@ -956,11 +954,9 @@ pub fn show_snippet_context_menu(
                 .icon(IconKind::PinScreen),
         ));
     }
-    if !snippet.is_image() && !snippet.is_file() {
-        entries.push(PopupMenuEntry::Item(
-            PopupMenuItem::new(S_QR, tr(lang, "MenuShowQrCode")).icon(IconKind::QrCode),
-        ));
-    }
+    entries.push(PopupMenuEntry::Item(
+        PopupMenuItem::new(S_QR, tr(lang, "MenuShowQrCode")).icon(IconKind::QrCode),
+    ));
     entries.push(PopupMenuEntry::Separator);
     entries.push(PopupMenuEntry::Item(
         PopupMenuItem::new(S_DEL, tr(lang, "MenuSnippetDelete"))

@@ -11,13 +11,14 @@ use copybox_core::qrcode::truncate_utf8_bytes;
 use copybox_core::sensitive::inspect_if_sensitive;
 use copybox_core::theme::Rgba;
 use copybox_core::updater::UpdateLineKind;
+use copybox_core::webdav::parse_webdav_url;
 use copybox_win::sys_ctrl::StartupHealth;
 
 use crate::gfx::{Canvas, FontRole, RectF, TextAlign};
 use crate::icons::{draw_icon, IconKind};
 use crate::state::{
-    ActiveOverlay, AppState, FocusedField, PendingDeleteConfirm, ScrollbarTarget, SidebarView,
-    UiAction,
+    ActiveOverlay, AppState, FocusedField, PendingDeleteConfirm, ScrollbarTarget,
+    SelfUpdateUiState, SidebarView, UiAction,
 };
 use crate::widgets::{
     card_height_for_density, compact_row_height, custom_card_title, draw_card,
@@ -3460,6 +3461,16 @@ pub fn draw_settings_content(
             "导出 导入 备份 迁移 恢复 加密 密码 数据 文件 zip csv json 图片 ditto sqlite backup export import migrate full data file encrypt password",
         ],
     );
+    let m_webdav = settings_match(
+        &q,
+        &[
+            tr(&lang, "WebDavCardTitle"),
+            tr(&lang, "WebDavModalSubtitle"),
+            tr(&lang, "WebDavBtnConfigure"),
+            tr(&lang, "WebDavBtnSyncNow"),
+            "webdav 同步 云 坚果云 nextcloud nas 群晖 alist 加密 sync cloud nutstore synology",
+        ],
+    );
     let m_toolbar_custom = settings_match(
         &q,
         &[
@@ -3575,6 +3586,7 @@ pub fn draw_settings_content(
         || m_storage
         || m_ocr
         || m_backup
+        || m_webdav
         || m_admin
         || m_clear_exit;
 
@@ -6237,6 +6249,119 @@ pub fn draw_settings_content(
         y += 22.0;
     }
 
+    if m_webdav {
+        let wd_ready = s.webdav_enabled && !s.webdav_url.trim().is_empty();
+        let status_line = if wd_ready {
+            tr_fmt1(&lang, "WebDavStatusReady", s.webdav_url.trim())
+        } else {
+            tr(&lang, "WebDavStatusUnconfigured").to_string()
+        };
+        let last_sync_line = if wd_ready && !s.webdav_last_sync_at.trim().is_empty() {
+            Some(tr_fmt1(
+                &lang,
+                "WebDavStatusLastSync",
+                s.webdav_last_sync_at.trim(),
+            ))
+        } else {
+            None
+        };
+        let inner_w = (w - 20.0).max(80.0);
+        let st_h = c
+            .gfx
+            .measure_text_height(&status_line, FontRole::Ui10, inner_w)
+            .ceil()
+            .max(15.0);
+        let last_h = last_sync_line
+            .as_deref()
+            .map(|t| c.gfx.measure_text_height(t, FontRole::Ui10, inner_w).ceil().max(14.0) + 2.0)
+            .unwrap_or(0.0);
+        let card_h = 8.0 + 18.0 + 4.0 + st_h + last_h + 8.0 + 28.0 + 10.0;
+        let card_r = RectF::new(scroll_area.x + pad, y, w, card_h);
+        c.fill_rounded(card_r, 8.0, th.card_bg);
+        c.stroke_rounded(card_r.inset(0.5), 8.0, 1.0, th.border);
+
+        c.draw_text(
+            tr(&lang, "WebDavCardTitle"),
+            RectF::new(card_r.x + 10.0, card_r.y + 8.0, inner_w, 18.0),
+            FontRole::Ui115Med,
+            th.text_primary,
+            TextAlign::Left,
+            true,
+        );
+        let mut cy = card_r.y + 30.0;
+        c.draw_text_wrapped(
+            &status_line,
+            RectF::new(card_r.x + 10.0, cy, inner_w, st_h + 2.0),
+            FontRole::Ui10,
+            if wd_ready { th.accent } else { th.text_secondary },
+            TextAlign::Left,
+            false,
+        );
+        cy += st_h + 2.0;
+        if let Some(ref ls) = last_sync_line {
+            c.draw_text_wrapped(
+                ls,
+                RectF::new(card_r.x + 10.0, cy, inner_w, last_h),
+                FontRole::Ui10,
+                th.text_secondary,
+                TextAlign::Left,
+                false,
+            );
+            cy += last_h;
+        }
+        cy += 6.0;
+        if wd_ready {
+            let btn_gap = 8.0;
+            let half_b = ((inner_w - btn_gap) * 0.5).max(40.0);
+            let cfg_r = RectF::new(card_r.x + 10.0, cy, half_b, 28.0);
+            let sync_r = RectF::new(cfg_r.x + half_b + btn_gap, cy, half_b, 28.0);
+            let sync_lbl = if st.webdav_busy {
+                tr(&lang, "WebDavBtnSyncing")
+            } else {
+                tr(&lang, "WebDavBtnSyncNow")
+            };
+            draw_pill_btn(
+                c,
+                st,
+                th,
+                cfg_r,
+                tr(&lang, "WebDavBtnConfigure"),
+                false,
+                false,
+                false,
+                hover_in.map(|(x, y)| cfg_r.contains(x, y)).unwrap_or(false),
+                UiAction::OpenWebDavModal,
+            );
+            draw_pill_btn(
+                c,
+                st,
+                th,
+                sync_r,
+                sync_lbl,
+                st.webdav_busy,
+                !st.webdav_busy,
+                false,
+                hover_in.map(|(x, y)| sync_r.contains(x, y)).unwrap_or(false),
+                UiAction::WebDavSyncNow,
+            );
+        } else {
+            let cfg_r = RectF::new(card_r.x + 10.0, cy, inner_w, 28.0);
+            draw_pill_btn(
+                c,
+                st,
+                th,
+                cfg_r,
+                tr(&lang, "WebDavBtnConfigure"),
+                false,
+                false,
+                false,
+                hover_in.map(|(x, y)| cfg_r.contains(x, y)).unwrap_or(false),
+                UiAction::OpenWebDavModal,
+            );
+        }
+        y += card_h + 10.0;
+    }
+
     if !searching {
         let stats_str = tr_fmt3(
             &lang,
@@ -7373,6 +7498,38 @@ pub fn draw_hotkeys_content(
     );
 }
 
+fn draw_qr_matrix(c: &Canvas<'_>, qr: &copybox_core::qrcode::QrMatrix, qr_box: RectF) {
+    let quiet = 4;
+    let total = (qr.size + quiet * 2) as f32;
+    let cell = (qr_box.w.min(qr_box.h) - 8.0).max(1.0) / total;
+    let ox = qr_box.x + (qr_box.w - total * cell) * 0.5;
+    let oy = qr_box.y + (qr_box.h - total * cell) * 0.5;
+    let dark = Rgba::new(0x11, 0x11, 0x14, 255);
+    for row in 0..qr.size {
+        let mut col = 0;
+        while col < qr.size {
+            if !qr.get(row, col) {
+                col += 1;
+                continue;
+            }
+            let run_start = col;
+            while col < qr.size && qr.get(row, col) {
+                col += 1;
+            }
+            let run_len = (col - run_start) as f32;
+            c.fill_rect(
+                RectF::new(
+                    ox + (run_start + quiet) as f32 * cell,
+                    oy + (row + quiet) as f32 * cell,
+                    run_len * cell + 0.35,
+                    cell + 0.35,
+                ),
+                dark,
+            );
+        }
+    }
+}
+
 pub fn draw_active_overlay(
     c: &Canvas<'_>,
     st: &mut AppState,
@@ -7455,27 +7612,7 @@ pub fn draw_active_overlay(
             let qr_box = RectF::new(mr.x + (mw - qr_box_s) * 0.5, qr_y, qr_box_s, qr_box_s);
             c.fill_rounded(qr_box, 10.0, Rgba::new(255, 255, 255, 255));
             if let Some(ref qr) = st.lan_qr {
-                let quiet = 4;
-                let total = (qr.size + quiet * 2) as f32;
-                let cell = (qr_box_s - 8.0) / total;
-                let ox = qr_box.x + 4.0;
-                let oy = qr_box.y + 4.0;
-                let dark = Rgba::new(0x11, 0x11, 0x14, 255);
-                for row in 0..qr.size {
-                    for col in 0..qr.size {
-                        if qr.get(row, col) {
-                            c.fill_rect(
-                                RectF::new(
-                                    ox + (col + quiet) as f32 * cell,
-                                    oy + (row + quiet) as f32 * cell,
-                                    cell + 0.35,
-                                    cell + 0.35,
-                                ),
-                                dark,
-                            );
-                        }
-                    }
-                }
+                draw_qr_matrix(c, qr, qr_box);
             }
 
             let url_y = qr_y + qr_box_s + 8.0;
@@ -8690,7 +8827,7 @@ pub fn draw_active_overlay(
         }
         ActiveOverlay::CardQrCode => {
             let mw = clamp_modal(bounds.w, 36.0, 248.0, 326.0);
-            let mh = 356.0_f32.min((bounds.h - 8.0).max(180.0));
+            let mh = 356.0_f32.min((bounds.h - 8.0).max(168.0));
             let mr = RectF::new(
                 bounds.x + (bounds.w - mw) * 0.5,
                 bounds.y + (bounds.h - mh) * 0.5,
@@ -8713,83 +8850,117 @@ pub fn draw_active_overlay(
                 hover_pt.map(|(x, y)| close_r.contains(x, y)).unwrap_or(false),
                 UiAction::OverlayCancel,
             );
+            let title_key = if st.qr_is_lan_share {
+                if st.qr_is_file_share {
+                    "QrLanModalTitleFiles"
+                } else {
+                    "QrLanModalTitleImage"
+                }
+            } else {
+                "QrModalTitle"
+            };
+            let hint_key = if st.qr_is_lan_share {
+                if st.qr_is_file_share {
+                    "QrLanModalHintFiles"
+                } else {
+                    "QrLanModalHintImage"
+                }
+            } else if st.qr_truncated {
+                "QrModalTooLong"
+            } else {
+                "QrModalHint"
+            };
             c.draw_text(
-                tr(&lang, "QrModalTitle"),
+                tr(&lang, title_key),
                 RectF::new(mr.x + 16.0, mr.y + 12.0, mw - 56.0, 22.0),
                 FontRole::Title13Semi,
                 th.text_primary,
                 TextAlign::Left,
                 true,
             );
-            c.draw_text_wrapped(
-                if st.qr_truncated {
-                    tr(&lang, "QrModalTooLong")
-                } else {
-                    tr(&lang, "QrModalHint")
-                },
-                RectF::new(mr.x + 16.0, mr.y + 38.0, mw - 32.0, 30.0),
-                FontRole::Ui10,
-                th.text_secondary,
-                TextAlign::Left,
-                false,
-            );
 
-            let qr_box_s = 188.0;
-            let qr_box = RectF::new(mr.x + (mw - qr_box_s) * 0.5, mr.y + 74.0, qr_box_s, qr_box_s);
-            c.fill_rounded(qr_box, 10.0, Rgba::new(255, 255, 255, 255));
-            if let Some(ref qr) = st.qr_matrix {
-                let quiet = 4;
-                let total = (qr.size + quiet * 2) as f32;
-                let cell = (qr_box_s - 8.0) / total;
-                let ox = qr_box.x + 4.0;
-                let oy = qr_box.y + 4.0;
-                let dark = Rgba::new(0x11, 0x11, 0x14, 255);
-                for row in 0..qr.size {
-                    for col in 0..qr.size {
-                        if qr.get(row, col) {
-                            c.fill_rect(
-                                RectF::new(
-                                    ox + (col + quiet) as f32 * cell,
-                                    oy + (row + quiet) as f32 * cell,
-                                    cell + 0.35,
-                                    cell + 0.35,
-                                ),
-                                dark,
-                            );
-                        }
-                    }
-                }
+            let by = mr.y + mh - 38.0;
+            let bh = 28.0;
+            let compact_h = mh < 280.0;
+            let show_preview = mh >= 276.0;
+            let hint_y = mr.y + 34.0;
+            let hint_h = if compact_h { 16.0 } else { 28.0 };
+            let hint_rect = RectF::new(mr.x + 16.0, hint_y, mw - 32.0, hint_h);
+            if compact_h {
+                c.draw_text(
+                    tr(&lang, hint_key),
+                    hint_rect,
+                    FontRole::Ui10,
+                    th.text_secondary,
+                    TextAlign::Left,
+                    true,
+                );
+            } else {
+                c.draw_text_wrapped(
+                    tr(&lang, hint_key),
+                    hint_rect,
+                    FontRole::Ui10,
+                    th.text_secondary,
+                    TextAlign::Left,
+                    false,
+                );
             }
 
-            let prev_one: String = st
-                .qr_text
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ");
-            let prev_short: String = if prev_one.chars().count() > 44 {
-                format!("{}...", prev_one.chars().take(44).collect::<String>())
-            } else {
-                prev_one
-            };
-            c.draw_text(
-                &prev_short,
-                RectF::new(mr.x + 16.0, mr.y + 272.0, mw - 32.0, 20.0),
-                FontRole::Mono10,
-                th.text_secondary,
-                TextAlign::Center,
-                true,
-            );
+            let qr_top = hint_y + hint_h + if compact_h { 4.0 } else { 8.0 };
+            let prev_reserve = if show_preview { 24.0 } else { 6.0 };
+            let qr_zone_h = (by - prev_reserve - qr_top).max(60.0);
+            let qr_box_s = qr_zone_h.min(mw - 32.0).min(188.0);
+            let qr_y = qr_top + (qr_zone_h - qr_box_s).max(0.0) * 0.5;
+            let qr_box = RectF::new(mr.x + (mw - qr_box_s) * 0.5, qr_y, qr_box_s, qr_box_s);
+            c.fill_rounded(qr_box, 10.0, Rgba::new(255, 255, 255, 255));
+            if let Some(ref qr) = st.qr_matrix {
+                draw_qr_matrix(c, qr, qr_box);
+            }
 
-            let by = mr.y + mh - 42.0;
-            let bw = (mw - 38.0) * 0.5;
-            let copy_r = RectF::new(mr.x + 16.0, by, bw, 28.0);
-            let done_r = RectF::new(copy_r.x + bw + 6.0, by, bw, 28.0);
+            if show_preview {
+                let prev_short: String = if !st.qr_preview_label.is_empty() {
+                    st.qr_preview_label.clone()
+                } else {
+                    let prev_one: String = st
+                        .qr_text
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    if prev_one.chars().count() > 44 {
+                        format!("{}...", prev_one.chars().take(44).collect::<String>())
+                    } else {
+                        prev_one
+                    }
+                };
+                c.draw_text(
+                    &prev_short,
+                    RectF::new(mr.x + 16.0, qr_y + qr_box_s + 4.0, mw - 32.0, 18.0),
+                    FontRole::Mono10,
+                    th.text_secondary,
+                    TextAlign::Center,
+                    true,
+                );
+            }
+
+            let side_pad = 16.0_f32.min((mw - 170.0).max(10.0) * 0.5);
+            let gap = 6.0;
+            let max_bw = ((mw - side_pad * 2.0 - gap) * 0.5).max(60.0);
+            let bw = ((mw - 38.0) * 0.5).max(80.0).min(max_bw);
+            let copy_r = RectF::new(mr.x + side_pad, by, bw, bh);
+            let done_r = RectF::new(copy_r.x + bw + gap, by, bw, bh);
             draw_pill_btn(
                 c,
                 st,
                 th,
                 copy_r,
-                tr(&lang, "QrCopyContentBtn"),
+                tr(
+                    &lang,
+                    if st.qr_is_lan_share {
+                        "QrCopyLinkBtn"
+                    } else {
+                        "QrCopyContentBtn"
+                    },
+                ),
                 false,
                 true,
                 false,
@@ -8801,7 +8972,14 @@ pub fn draw_active_overlay(
                 st,
                 th,
                 done_r,
-                tr(&lang, "BtnDone"),
+                tr(
+                    &lang,
+                    if st.qr_is_lan_share {
+                        "QrStopShareBtn"
+                    } else {
+                        "BtnDone"
+                    },
+                ),
                 false,
                 false,
                 false,
@@ -9851,33 +10029,74 @@ pub fn draw_active_overlay(
                 sub_y += 19.0;
             }
 
-            // Pre-compute bottom button layout (1-row proportional or 2-row stacked on ultra-narrow windows)
-            // so `body_r` ALWAYS stops cleanly above buttons and buttons NEVER overlap each other.
+            // Pre-compute bottom status/progress bar & button layout so `body_r` ALWAYS stops cleanly
+            // above them and buttons NEVER overlap on 960x220 top-dock or 240x380 narrow windows.
+            let has_direct_dl = info.download_url.is_some();
+            let upd_state = st.self_update_state.clone();
+            let is_busy_dl = matches!(upd_state, SelfUpdateUiState::Downloading { .. });
+            let is_busy_final = matches!(
+                upd_state,
+                SelfUpdateUiState::Verifying | SelfUpdateUiState::Installing
+            );
+            let is_err_state = matches!(upd_state, SelfUpdateUiState::Error(_));
             let btn_avail = (mw - pad * 2.0).max(120.0);
             let btn_gap = 6.0;
-            let raw_dl_w = (c
+
+            let raw_install_w = (c
                 .gfx
-                .measure_text_width(tr(&lang, "UpdateBtnDownload"), FontRole::Ui115Med)
-                + 22.0)
-                .clamp(68.0, 118.0);
+                .measure_text_width(tr(&lang, "UpdateBtnInstallNow"), FontRole::Ui115Med)
+                + 20.0)
+                .clamp(68.0, 112.0);
+            let raw_gh_lbl = if has_direct_dl {
+                tr(&lang, "UpdateBtnGithubDownload")
+            } else {
+                tr(&lang, "UpdateBtnDownload")
+            };
+            let raw_dl_w = (c.gfx.measure_text_width(raw_gh_lbl, FontRole::Ui115) + 18.0)
+                .clamp(66.0, 118.0);
             let raw_later_w = (c
                 .gfx
                 .measure_text_width(tr(&lang, "UpdateBtnLater"), FontRole::Ui115)
-                + 16.0)
-                .clamp(56.0, 96.0);
+                + 14.0)
+                .clamp(52.0, 92.0);
             let raw_skip_w = (c
                 .gfx
                 .measure_text_width(tr(&lang, "UpdateBtnSkip"), FontRole::Ui115)
-                + 16.0)
-                .clamp(56.0, 98.0);
-            let stack_two_rows = btn_avail < 210.0;
+                + 14.0)
+                .clamp(52.0, 94.0);
+
+            let use_four_btns = has_direct_dl && !is_busy_dl && !is_busy_final;
+            let stack_two_rows = if use_four_btns {
+                btn_avail < 328.0
+            } else if is_busy_dl || is_busy_final {
+                false
+            } else {
+                btn_avail < 210.0
+            };
             let btn_area_h = if stack_two_rows { 68.0 } else { 38.0 };
 
-            let want_asset = info.asset_hint.is_some();
-            let show_asset = want_asset && (mr.y + mh - btn_area_h - 22.0 - sub_y) >= 48.0;
+            let progress_area_h = match &upd_state {
+                SelfUpdateUiState::Downloading { .. }
+                | SelfUpdateUiState::Verifying
+                | SelfUpdateUiState::Installing => 34.0,
+                SelfUpdateUiState::Error(msg) => {
+                    let max_err_h = (mr.y + mh - sub_y - btn_area_h - 42.0).max(24.0);
+                    let eh = c
+                        .gfx
+                        .measure_text_height(msg, FontRole::Ui10, (btn_avail - 14.0).max(80.0))
+                        .ceil()
+                        .max(15.0);
+                    (eh + 14.0).min(max_err_h)
+                }
+                SelfUpdateUiState::Idle => 0.0,
+            };
+
+            let want_asset = info.asset_hint.is_some() && !is_busy_dl && !is_busy_final && !is_err_state;
+            let show_asset =
+                want_asset && (mr.y + mh - btn_area_h - progress_area_h - 22.0 - sub_y) >= 48.0;
             let asset_h = if show_asset { 22.0 } else { 0.0 };
-            let footer_h = btn_area_h + asset_h + 6.0;
-            let body_h = (mr.y + mh - footer_h - sub_y).max(36.0);
+            let footer_h = btn_area_h + progress_area_h + asset_h + 6.0;
+            let body_h = (mr.y + mh - footer_h - sub_y).max(32.0);
             let body_r = RectF::new(mr.x + pad, sub_y, mw - pad * 2.0, body_h);
             st.update_modal_body_h = body_r.h;
             c.fill_rounded(body_r, 8.0, th.input_bg);
@@ -10047,72 +10266,910 @@ pub fn draw_active_overlay(
                 }
             }
 
-            // Bottom action buttons: [Skip version]  [Later]  [Download (primary)]
-            let (skip_r, later_r, dl_r) = if stack_two_rows {
-                let row1_y = mr.y + mh - 64.0;
-                let row2_y = mr.y + mh - 34.0;
-                let half_w = ((btn_avail - btn_gap) * 0.5).max(52.0);
-                (
-                    RectF::new(mr.x + pad, row2_y, half_w, 26.0),
-                    RectF::new(mr.x + pad + half_w + btn_gap, row2_y, half_w, 26.0),
-                    RectF::new(mr.x + pad, row1_y, btn_avail, 26.0),
-                )
-            } else {
+            // Optional progress / verification / error strip directly above buttons
+            if progress_area_h > 0.0 {
+                let py = body_r.y + body_r.h + asset_h + 5.0;
+                match &upd_state {
+                    SelfUpdateUiState::Downloading { downloaded, total } => {
+                        let ratio = if *total > 0 {
+                            (*downloaded as f32 / *total as f32).clamp(0.0, 1.0)
+                        } else {
+                            0.25
+                        };
+                        let txt = if *total > 0 {
+                            let pct = (ratio * 100.0).round() as u32;
+                            tr_fmt3(
+                                &lang,
+                                "UpdateStatusDownloadingPctFmt",
+                                pct,
+                                format_file_size(*downloaded),
+                                format_file_size(*total),
+                            )
+                        } else {
+                            tr_fmt1(
+                                &lang,
+                                "UpdateStatusDownloadingFmt",
+                                format_file_size(*downloaded),
+                            )
+                        };
+                        c.draw_text(
+                            &txt,
+                            RectF::new(mr.x + pad, py, btn_avail, 15.0),
+                            FontRole::Ui10,
+                            th.accent,
+                            TextAlign::Left,
+                            true,
+                        );
+                        let bar_bg = RectF::new(mr.x + pad, py + 17.0, btn_avail, 8.0);
+                        c.fill_rounded(bar_bg, 4.0, th.border.with_alpha_override(95));
+                        let fill_w = (bar_bg.w * ratio).max(if *downloaded > 0 { 8.0 } else { 0.0 });
+                        if fill_w > 0.5 {
+                            c.fill_rounded(
+                                RectF::new(bar_bg.x, bar_bg.y, fill_w.min(bar_bg.w), bar_bg.h),
+                                4.0,
+                                th.accent,
+                            );
+                        }
+                    }
+                    SelfUpdateUiState::Verifying | SelfUpdateUiState::Installing => {
+                        let key = if matches!(upd_state, SelfUpdateUiState::Verifying) {
+                            "UpdateStatusVerifying"
+                        } else {
+                            "UpdateStatusInstalling"
+                        };
+                        c.draw_text(
+                            tr(&lang, key),
+                            RectF::new(mr.x + pad, py, btn_avail, 15.0),
+                            FontRole::Ui10,
+                            th.accent,
+                            TextAlign::Left,
+                            true,
+                        );
+                        let bar_bg = RectF::new(mr.x + pad, py + 17.0, btn_avail, 8.0);
+                        c.fill_rounded(bar_bg, 4.0, th.accent.with_alpha_override(195));
+                    }
+                    SelfUpdateUiState::Error(msg) => {
+                        let eh = (progress_area_h - 4.0).max(20.0);
+                        let er = RectF::new(mr.x + pad, py, btn_avail, eh);
+                        c.fill_rounded(er, 6.0, Rgba::new(239, 68, 68, 28));
+                        c.push_clip(er.inset(1.0));
+                        c.draw_text_wrapped(
+                            msg,
+                            RectF::new(er.x + 7.0, er.y + 4.0, (er.w - 14.0).max(60.0), (eh - 6.0).max(12.0)),
+                            FontRole::Ui10,
+                            if th.spec.is_light {
+                                Rgba::new(185, 28, 28, 255)
+                            } else {
+                                Rgba::new(252, 165, 165, 255)
+                            },
+                            TextAlign::Left,
+                            false,
+                        );
+                        c.pop_clip();
+                    }
+                    SelfUpdateUiState::Idle => {}
+                }
+            }
+
+            // Bottom action buttons:
+            // - Idle/Error with direct asset URL: 4 buttons ([Skip] [Later] [GitHub Download] [Update Now])
+            // - Idle/Error without direct asset URL: legacy 3 buttons ([Skip] [Later] [Download])
+            // - Downloading: [Cancel] + [GitHub Download]
+            // - Verifying / Installing: non-interactive wait hint
+            if is_busy_dl {
                 let by = mr.y + mh - 34.0;
-                let sum_w = raw_skip_w + raw_later_w + raw_dl_w + btn_gap * 2.0;
-                let (skip_w, later_w, dl_w) = if sum_w <= btn_avail {
-                    (raw_skip_w, raw_later_w, raw_dl_w)
+                let half_w = ((btn_avail - btn_gap) * 0.5).max(52.0);
+                let cancel_r = RectF::new(mr.x + pad, by, half_w, 26.0);
+                let gh_r = RectF::new(cancel_r.x + half_w + btn_gap, by, half_w, 26.0);
+                draw_pill_btn(
+                    c,
+                    st,
+                    th,
+                    cancel_r,
+                    tr(&lang, "UpdateBtnCancelDownload"),
+                    false,
+                    false,
+                    true,
+                    hover_pt.map(|(x, y)| cancel_r.contains(x, y)).unwrap_or(false),
+                    UiAction::CancelSelfUpdate,
+                );
+                draw_pill_btn(
+                    c,
+                    st,
+                    th,
+                    gh_r,
+                    tr(&lang, "UpdateBtnGithubDownload"),
+                    false,
+                    false,
+                    false,
+                    hover_pt.map(|(x, y)| gh_r.contains(x, y)).unwrap_or(false),
+                    UiAction::OpenUpdateDownloadUrl,
+                );
+            } else if is_busy_final {
+                let key = if matches!(upd_state, SelfUpdateUiState::Verifying) {
+                    "UpdateStatusVerifying"
                 } else {
-                    let target_sum = (btn_avail - btn_gap * 2.0).max(150.0);
-                    let raw_sum = (raw_skip_w + raw_later_w + raw_dl_w).max(1.0);
-                    let scale = target_sum / raw_sum;
-                    let dl = (raw_dl_w * scale).floor().max(54.0);
-                    let later = (raw_later_w * scale).floor().max(48.0);
-                    let skip = (target_sum - dl - later).floor().max(48.0);
-                    (skip, later, dl)
+                    "UpdateStatusInstalling"
                 };
-                let dl_r = RectF::new(mr.x + mw - pad - dl_w, by, dl_w, 26.0);
-                let later_r = RectF::new(dl_r.x - btn_gap - later_w, by, later_w, 26.0);
-                let skip_r = RectF::new(mr.x + pad, by, skip_w, 26.0);
-                (skip_r, later_r, dl_r)
+                c.draw_text(
+                    tr(&lang, key),
+                    RectF::new(mr.x + pad, mr.y + mh - 34.0, btn_avail, 26.0),
+                    FontRole::Ui105,
+                    th.text_secondary,
+                    TextAlign::Center,
+                    true,
+                );
+            } else if use_four_btns {
+                let (skip_r, later_r, gh_r, inst_r) = if stack_two_rows {
+                    let row1_y = mr.y + mh - 64.0;
+                    let row2_y = mr.y + mh - 34.0;
+                    let half_w = ((btn_avail - btn_gap) * 0.5).max(52.0);
+                    (
+                        RectF::new(mr.x + pad, row2_y, half_w, 26.0),
+                        RectF::new(mr.x + pad + half_w + btn_gap, row2_y, half_w, 26.0),
+                        RectF::new(mr.x + pad, row1_y, half_w, 26.0),
+                        RectF::new(mr.x + pad + half_w + btn_gap, row1_y, half_w, 26.0),
+                    )
+                } else {
+                    let by = mr.y + mh - 34.0;
+                    let sum_w = raw_skip_w + raw_later_w + raw_dl_w + raw_install_w + btn_gap * 3.0;
+                    let (skip_w, later_w, gh_w, inst_w) = if sum_w <= btn_avail {
+                        (raw_skip_w, raw_later_w, raw_dl_w, raw_install_w)
+                    } else {
+                        let target_sum = (btn_avail - btn_gap * 3.0).max(180.0);
+                        let raw_sum = (raw_skip_w + raw_later_w + raw_dl_w + raw_install_w).max(1.0);
+                        let scale = target_sum / raw_sum;
+                        let inst = (raw_install_w * scale).floor().max(48.0);
+                        let gh = (raw_dl_w * scale).floor().max(48.0);
+                        let later = (raw_later_w * scale).floor().max(42.0);
+                        let skip = (target_sum - inst - gh - later).floor().max(42.0);
+                        (skip, later, gh, inst)
+                    };
+                    let inst_r = RectF::new(mr.x + mw - pad - inst_w, by, inst_w, 26.0);
+                    let gh_r = RectF::new(inst_r.x - btn_gap - gh_w, by, gh_w, 26.0);
+                    let skip_r = RectF::new(mr.x + pad, by, skip_w, 26.0);
+                    let later_r = RectF::new(skip_r.x + skip_w + btn_gap, by, later_w, 26.0);
+                    (skip_r, later_r, gh_r, inst_r)
+                };
+                draw_pill_btn(
+                    c,
+                    st,
+                    th,
+                    skip_r,
+                    tr(&lang, "UpdateBtnSkip"),
+                    false,
+                    false,
+                    false,
+                    hover_pt.map(|(x, y)| skip_r.contains(x, y)).unwrap_or(false),
+                    UiAction::SkipAvailableUpdate,
+                );
+                draw_pill_btn(
+                    c,
+                    st,
+                    th,
+                    later_r,
+                    tr(&lang, "UpdateBtnLater"),
+                    false,
+                    false,
+                    false,
+                    hover_pt.map(|(x, y)| later_r.contains(x, y)).unwrap_or(false),
+                    UiAction::OverlayCancel,
+                );
+                draw_pill_btn(
+                    c,
+                    st,
+                    th,
+                    gh_r,
+                    tr(&lang, "UpdateBtnGithubDownload"),
+                    false,
+                    false,
+                    false,
+                    hover_pt.map(|(x, y)| gh_r.contains(x, y)).unwrap_or(false),
+                    UiAction::OpenUpdateDownloadUrl,
+                );
+                draw_pill_btn(
+                    c,
+                    st,
+                    th,
+                    inst_r,
+                    tr(&lang, "UpdateBtnInstallNow"),
+                    false,
+                    true,
+                    false,
+                    hover_pt.map(|(x, y)| inst_r.contains(x, y)).unwrap_or(false),
+                    UiAction::StartSelfUpdate,
+                );
+            } else {
+                let (skip_r, later_r, dl_r) = if stack_two_rows {
+                    let row1_y = mr.y + mh - 64.0;
+                    let row2_y = mr.y + mh - 34.0;
+                    let half_w = ((btn_avail - btn_gap) * 0.5).max(52.0);
+                    (
+                        RectF::new(mr.x + pad, row2_y, half_w, 26.0),
+                        RectF::new(mr.x + pad + half_w + btn_gap, row2_y, half_w, 26.0),
+                        RectF::new(mr.x + pad, row1_y, btn_avail, 26.0),
+                    )
+                } else {
+                    let by = mr.y + mh - 34.0;
+                    let sum_w = raw_skip_w + raw_later_w + raw_dl_w + btn_gap * 2.0;
+                    let (skip_w, later_w, dl_w) = if sum_w <= btn_avail {
+                        (raw_skip_w, raw_later_w, raw_dl_w)
+                    } else {
+                        let target_sum = (btn_avail - btn_gap * 2.0).max(150.0);
+                        let raw_sum = (raw_skip_w + raw_later_w + raw_dl_w).max(1.0);
+                        let scale = target_sum / raw_sum;
+                        let dl = (raw_dl_w * scale).floor().max(54.0);
+                        let later = (raw_later_w * scale).floor().max(48.0);
+                        let skip = (target_sum - dl - later).floor().max(48.0);
+                        (skip, later, dl)
+                    };
+                    let dl_r = RectF::new(mr.x + mw - pad - dl_w, by, dl_w, 26.0);
+                    let later_r = RectF::new(dl_r.x - btn_gap - later_w, by, later_w, 26.0);
+                    let skip_r = RectF::new(mr.x + pad, by, skip_w, 26.0);
+                    (skip_r, later_r, dl_r)
+                };
+
+                draw_pill_btn(
+                    c,
+                    st,
+                    th,
+                    skip_r,
+                    tr(&lang, "UpdateBtnSkip"),
+                    false,
+                    false,
+                    false,
+                    hover_pt.map(|(x, y)| skip_r.contains(x, y)).unwrap_or(false),
+                    UiAction::SkipAvailableUpdate,
+                );
+                draw_pill_btn(
+                    c,
+                    st,
+                    th,
+                    later_r,
+                    tr(&lang, "UpdateBtnLater"),
+                    false,
+                    false,
+                    false,
+                    hover_pt.map(|(x, y)| later_r.contains(x, y)).unwrap_or(false),
+                    UiAction::OverlayCancel,
+                );
+                draw_pill_btn(
+                    c,
+                    st,
+                    th,
+                    dl_r,
+                    tr(&lang, "UpdateBtnDownload"),
+                    false,
+                    true,
+                    false,
+                    hover_pt.map(|(x, y)| dl_r.contains(x, y)).unwrap_or(false),
+                    UiAction::OpenUpdateDownloadUrl,
+                );
+            }
+        }
+        ActiveOverlay::WebDavSync => {
+            let mw = clamp_modal(bounds.w, 24.0, 260.0, 444.0);
+            let mh = 548.0_f32.min((bounds.h - 18.0).max(260.0));
+            let mr = RectF::new(
+                bounds.x + (bounds.w - mw) * 0.5,
+                bounds.y + (bounds.h - mh) * 0.5,
+                mw,
+                mh,
+            );
+            c.fill_rounded(mr, 12.0, th.spec.surface.with_alpha(252));
+            c.stroke_rounded(mr.inset(0.5), 12.0, 1.0, th.border);
+            st.push_hit(mr, UiAction::FocusField(FocusedField::None), false);
+
+            let pad = 16.0;
+            let iw = (mw - pad * 2.0).max(160.0);
+            let close_r = RectF::new(mr.x + mw - pad - 24.0, mr.y + 10.0, 24.0, 24.0);
+            let sub_txt = tr(&lang, "WebDavModalSubtitle");
+            let sub_h = c
+                .gfx
+                .measure_text_height(sub_txt, FontRole::Ui10, iw)
+                .ceil()
+                .max(15.0);
+            let head_h = 12.0 + 22.0 + 4.0 + sub_h + 8.0;
+
+            c.draw_text(
+                tr(&lang, "WebDavModalTitle"),
+                RectF::new(mr.x + pad, mr.y + 12.0, (iw - 30.0).max(80.0), 22.0),
+                FontRole::Title13Semi,
+                th.text_primary,
+                TextAlign::Left,
+                true,
+            );
+            let close_hov = hover_pt.map(|(x, y)| close_r.contains(x, y)).unwrap_or(false);
+            if close_hov {
+                c.fill_rounded(close_r, 6.0, th.card_hover);
+            }
+            draw_icon(
+                c,
+                IconKind::Close,
+                close_r.inset(6.0),
+                if close_hov {
+                    th.text_primary
+                } else {
+                    th.text_secondary
+                },
+            );
+            st.push_hit(close_r, UiAction::OverlayCancel, true);
+            c.draw_text_wrapped(
+                sub_txt,
+                RectF::new(mr.x + pad, mr.y + 38.0, iw, sub_h + 2.0),
+                FontRole::Ui10,
+                th.text_secondary,
+                TextAlign::Left,
+                false,
+            );
+            c.draw_line(
+                mr.x + 1.0,
+                mr.y + head_h,
+                mr.x + mw - 1.0,
+                mr.y + head_h,
+                1.0,
+                th.border.with_alpha_override(140),
+            );
+
+            // Compute footer height dynamically (status banner + responsive action buttons)
+            let status_txt = if st.webdav_busy {
+                tr(&lang, "WebDavStatusBusy").to_string()
+            } else {
+                st.webdav_status_msg.clone()
+            };
+            let status_is_err = !st.webdav_busy && st.webdav_status_is_err;
+            let status_box_h = if status_txt.is_empty() {
+                0.0
+            } else {
+                let th_s = c
+                    .gfx
+                    .measure_text_height(&status_txt, FontRole::Ui10, (iw - 14.0).max(80.0))
+                    .ceil()
+                    .max(15.0);
+                th_s + 12.0 + 6.0
+            };
+            let stack_footer = mw < 332.0;
+            let foot_btn_area_h = if stack_footer { 74.0 } else { 44.0 };
+            let foot_h = foot_btn_area_h + status_box_h;
+
+            let scroll_area = RectF::new(
+                mr.x + 2.0,
+                mr.y + head_h + 1.0,
+                mw - 4.0,
+                (mh - head_h - foot_h - 2.0).max(48.0),
+            );
+            let hover_in = hover_pt.filter(|&(hx, hy)| scroll_area.contains(hx, hy));
+            let content_x = mr.x + pad;
+            let content_w = (iw - 8.0).max(160.0);
+
+            // Snapshot fields before entering clipped render block
+            let url_s = st.webdav_url_input.clone();
+            let user_s = st.webdav_user_input.clone();
+            let mut pass_masked = st.webdav_pass_input.clone();
+            if !pass_masked.text.is_empty() {
+                pass_masked.text = "•".repeat(pass_masked.text.chars().count());
+            }
+            let mut e2e_masked = st.webdav_e2e_input.clone();
+            if !e2e_masked.text.is_empty() {
+                e2e_masked.text = "•".repeat(e2e_masked.text.chars().count());
+            }
+            let tag_filter_s = st.webdav_tag_filter_input.clone();
+            let has_saved_pass = st.webdav_has_saved_pass;
+            let has_saved_e2e = st.webdav_has_saved_e2e;
+            let s_wd_snip = st.settings_mgr.settings.webdav_sync_snippets;
+            let s_wd_tags = st.settings_mgr.settings.webdav_sync_tags;
+            let s_wd_set = st.settings_mgr.settings.webdav_sync_settings;
+            let s_wd_pin = st.settings_mgr.settings.webdav_sync_pinned_items;
+            let s_wd_auto = st.settings_mgr.settings.webdav_auto_sync_on_startup;
+            let show_http_warn = parse_webdav_url(&url_s.text)
+                .map(|p| p.is_insecure_remote_http())
+                .unwrap_or(false);
+
+            let start_y = scroll_area.y + 8.0 - st.webdav_modal_scroll_y;
+            let mut cy = start_y;
+
+            c.push_clip(scroll_area);
+            st.push_hit_clip(scroll_area);
+
+            let draw_lbl = |c: &Canvas<'_>, cy: &mut f32, text: &str| {
+                c.draw_text(
+                    text,
+                    RectF::new(content_x + 1.0, *cy, content_w, 16.0),
+                    FontRole::Ui10,
+                    th.text_secondary,
+                    TextAlign::Left,
+                    true,
+                );
+                *cy += 18.0;
             };
 
-            draw_pill_btn(
+            draw_lbl(c, &mut cy, tr(&lang, "WebDavLblUrl"));
+            draw_text_input(
                 c,
                 st,
                 th,
-                skip_r,
-                tr(&lang, "UpdateBtnSkip"),
+                RectF::new(content_x, cy, content_w, 28.0),
+                FocusedField::WebDavUrl,
+                &url_s,
+                tr(&lang, "WebDavPhUrl"),
+                None,
                 false,
-                false,
-                false,
-                hover_pt.map(|(x, y)| skip_r.contains(x, y)).unwrap_or(false),
-                UiAction::SkipAvailableUpdate,
             );
-            draw_pill_btn(
+            cy += 34.0;
+
+            if show_http_warn {
+                let warn_txt = tr(&lang, "WebDavHttpWarning");
+                let wh = c
+                    .gfx
+                    .measure_text_height(warn_txt, FontRole::Ui10, (content_w - 14.0).max(80.0))
+                    .ceil()
+                    .max(15.0);
+                let wr = RectF::new(content_x, cy, content_w, wh + 10.0);
+                c.fill_rounded(wr, 6.0, Rgba::new(245, 158, 11, 30));
+                c.stroke_rounded(wr.inset(0.5), 6.0, 1.0, Rgba::new(245, 158, 11, 130));
+                c.draw_text_wrapped(
+                    warn_txt,
+                    RectF::new(wr.x + 7.0, wr.y + 5.0, (content_w - 14.0).max(80.0), wh + 2.0),
+                    FontRole::Ui10,
+                    if th.spec.is_light {
+                        Rgba::new(180, 83, 9, 255)
+                    } else {
+                        Rgba::new(252, 211, 77, 255)
+                    },
+                    TextAlign::Left,
+                    false,
+                );
+                cy += wh + 16.0;
+            }
+
+            draw_lbl(c, &mut cy, tr(&lang, "WebDavLblUser"));
+            draw_text_input(
                 c,
                 st,
                 th,
-                later_r,
-                tr(&lang, "UpdateBtnLater"),
+                RectF::new(content_x, cy, content_w, 28.0),
+                FocusedField::WebDavUser,
+                &user_s,
+                tr(&lang, "WebDavPhUser"),
+                None,
                 false,
-                false,
-                false,
-                hover_pt.map(|(x, y)| later_r.contains(x, y)).unwrap_or(false),
-                UiAction::OverlayCancel,
             );
-            draw_pill_btn(
+            cy += 34.0;
+
+            draw_lbl(c, &mut cy, tr(&lang, "WebDavLblPass"));
+            draw_text_input(
                 c,
                 st,
                 th,
-                dl_r,
-                tr(&lang, "UpdateBtnDownload"),
+                RectF::new(content_x, cy, content_w, 28.0),
+                FocusedField::WebDavPass,
+                &pass_masked,
+                tr(
+                    &lang,
+                    if has_saved_pass {
+                        "WebDavPhPassSaved"
+                    } else {
+                        "WebDavPhPassNew"
+                    },
+                ),
+                None,
                 false,
-                true,
-                false,
-                hover_pt.map(|(x, y)| dl_r.contains(x, y)).unwrap_or(false),
-                UiAction::OpenUpdateDownloadUrl,
             );
+            cy += 34.0;
+
+            draw_lbl(c, &mut cy, tr(&lang, "WebDavLblE2e"));
+            draw_text_input(
+                c,
+                st,
+                th,
+                RectF::new(content_x, cy, content_w, 28.0),
+                FocusedField::WebDavE2ePass,
+                &e2e_masked,
+                tr(
+                    &lang,
+                    if has_saved_e2e {
+                        "WebDavPhE2eSaved"
+                    } else {
+                        "WebDavPhE2eNew"
+                    },
+                ),
+                None,
+                false,
+            );
+            cy += 38.0;
+
+            // Sync scope checkboxes (2x2 on standard width, 1-column on very narrow width)
+            let scope_title = tr(&lang, "WebDavScopeTitle");
+            let scope_th = c
+                .gfx
+                .measure_text_height(scope_title, FontRole::Ui10, content_w)
+                .ceil()
+                .max(15.0);
+            c.draw_text_wrapped(
+                scope_title,
+                RectF::new(content_x + 1.0, cy, content_w, scope_th + 2.0),
+                FontRole::Ui10,
+                th.text_secondary,
+                TextAlign::Left,
+                false,
+            );
+            cy += scope_th + 5.0;
+
+            let scope_items = [
+                (
+                    tr(&lang, "WebDavScopeSnippets"),
+                    s_wd_snip,
+                    UiAction::ToggleWebDavSyncSnippets,
+                ),
+                (
+                    tr(&lang, "WebDavScopeTags"),
+                    s_wd_tags,
+                    UiAction::ToggleWebDavSyncTags,
+                ),
+                (
+                    tr(&lang, "WebDavScopeSettings"),
+                    s_wd_set,
+                    UiAction::ToggleWebDavSyncSettings,
+                ),
+                (
+                    tr(&lang, "WebDavScopePinned"),
+                    s_wd_pin,
+                    UiAction::ToggleWebDavSyncPinned,
+                ),
+            ];
+            let draw_check_item =
+                |st: &mut AppState, r: RectF, label: &str, checked: bool, action: UiAction| {
+                    let hov = hover_in.map(|(x, y)| r.contains(x, y)).unwrap_or(false);
+                    if hov {
+                        c.fill_rounded(r, 6.0, th.card_hover);
+                    }
+                    let box_r = RectF::new(r.x + 6.0, r.y + (r.h - 14.0) * 0.5, 14.0, 14.0);
+                    if checked {
+                        c.fill_rounded(box_r, 4.0, th.accent);
+                        c.draw_line(
+                            box_r.x + 3.2,
+                            box_r.y + 7.2,
+                            box_r.x + 5.8,
+                            box_r.y + 9.8,
+                            1.6,
+                            Rgba::new(255, 255, 255, 255),
+                        );
+                        c.draw_line(
+                            box_r.x + 5.8,
+                            box_r.y + 9.8,
+                            box_r.x + 10.6,
+                            box_r.y + 4.4,
+                            1.6,
+                            Rgba::new(255, 255, 255, 255),
+                        );
+                    } else {
+                        c.stroke_rounded(box_r.inset(0.5), 4.0, 1.2, th.border);
+                    }
+                    c.draw_text(
+                        label,
+                        RectF::new(box_r.x + 20.0, r.y, (r.w - 28.0).max(24.0), r.h),
+                        FontRole::Ui105,
+                        th.text_primary,
+                        TextAlign::Left,
+                        true,
+                    );
+                    st.push_hit(r, action, true);
+                };
+
+            if content_w < 268.0 {
+                for (lbl, chk, act) in scope_items {
+                    draw_check_item(st, RectF::new(content_x, cy, content_w, 25.0), lbl, chk, act);
+                    cy += 26.0;
+                }
+            } else {
+                let col_gap = 6.0;
+                let col_w = ((content_w - col_gap) * 0.5).max(80.0);
+                for row in 0..2 {
+                    let (l0, c0, a0) = scope_items[row * 2].clone();
+                    let (l1, c1, a1) = scope_items[row * 2 + 1].clone();
+                    draw_check_item(st, RectF::new(content_x, cy, col_w, 25.0), l0, c0, a0);
+                    draw_check_item(
+                        st,
+                        RectF::new(content_x + col_w + col_gap, cy, col_w, 25.0),
+                        l1,
+                        c1,
+                        a1,
+                    );
+                    cy += 27.0;
+                }
+            }
+            cy += 6.0;
+
+            draw_lbl(c, &mut cy, tr(&lang, "WebDavLblTagFilter"));
+            draw_text_input(
+                c,
+                st,
+                th,
+                RectF::new(content_x, cy, content_w, 28.0),
+                FocusedField::WebDavTagFilter,
+                &tag_filter_s,
+                tr(&lang, "WebDavPhTagFilter"),
+                None,
+                false,
+            );
+            cy += 34.0;
+
+            draw_toggle_row(
+                c,
+                st,
+                th,
+                RectF::new(content_x, cy, content_w, 28.0),
+                tr(&lang, "WebDavAutoStartup"),
+                s_wd_auto,
+                hover_in,
+                UiAction::ToggleWebDavAutoSyncStartup,
+            );
+            cy += 36.0;
+
+            // Secondary tool actions: [Test] [Push Only] [Pull Only]
+            let tool_gap = 6.0;
+            if content_w < 252.0 {
+                let test_r = RectF::new(content_x, cy, content_w, 26.0);
+                draw_pill_btn(
+                    c,
+                    st,
+                    th,
+                    test_r,
+                    tr(&lang, "WebDavBtnTest"),
+                    false,
+                    false,
+                    false,
+                    hover_in.map(|(x, y)| test_r.contains(x, y)).unwrap_or(false),
+                    UiAction::WebDavTestConnection,
+                );
+                cy += 32.0;
+                let half_t = ((content_w - tool_gap) * 0.5).max(48.0);
+                let push_r = RectF::new(content_x, cy, half_t, 26.0);
+                let pull_r = RectF::new(push_r.x + half_t + tool_gap, cy, half_t, 26.0);
+                draw_pill_btn(
+                    c,
+                    st,
+                    th,
+                    push_r,
+                    tr(&lang, "WebDavBtnPush"),
+                    false,
+                    false,
+                    false,
+                    hover_in.map(|(x, y)| push_r.contains(x, y)).unwrap_or(false),
+                    UiAction::WebDavPush,
+                );
+                draw_pill_btn(
+                    c,
+                    st,
+                    th,
+                    pull_r,
+                    tr(&lang, "WebDavBtnPull"),
+                    false,
+                    false,
+                    false,
+                    hover_in.map(|(x, y)| pull_r.contains(x, y)).unwrap_or(false),
+                    UiAction::WebDavPull,
+                );
+                cy += 34.0;
+            } else {
+                let third_w = ((content_w - tool_gap * 2.0) / 3.0).max(52.0);
+                let test_r = RectF::new(content_x, cy, third_w, 26.0);
+                let push_r = RectF::new(test_r.x + third_w + tool_gap, cy, third_w, 26.0);
+                let pull_r = RectF::new(push_r.x + third_w + tool_gap, cy, content_w - (third_w + tool_gap) * 2.0, 26.0);
+                draw_pill_btn(
+                    c,
+                    st,
+                    th,
+                    test_r,
+                    tr(&lang, "WebDavBtnTest"),
+                    false,
+                    false,
+                    false,
+                    hover_in.map(|(x, y)| test_r.contains(x, y)).unwrap_or(false),
+                    UiAction::WebDavTestConnection,
+                );
+                draw_pill_btn(
+                    c,
+                    st,
+                    th,
+                    push_r,
+                    tr(&lang, "WebDavBtnPush"),
+                    false,
+                    false,
+                    false,
+                    hover_in.map(|(x, y)| push_r.contains(x, y)).unwrap_or(false),
+                    UiAction::WebDavPush,
+                );
+                draw_pill_btn(
+                    c,
+                    st,
+                    th,
+                    pull_r,
+                    tr(&lang, "WebDavBtnPull"),
+                    false,
+                    false,
+                    false,
+                    hover_in.map(|(x, y)| pull_r.contains(x, y)).unwrap_or(false),
+                    UiAction::WebDavPull,
+                );
+                cy += 34.0;
+            }
+
+            st.pop_hit_clip();
+            c.pop_clip();
+
+            let total_h = (cy - start_y + 8.0).max(0.0);
+            st.webdav_modal_max_scroll = (total_h - scroll_area.h).max(0.0);
+            st.webdav_modal_scroll_y = st
+                .webdav_modal_scroll_y
+                .clamp(0.0, st.webdav_modal_max_scroll);
+            let wd_scroll = st.webdav_modal_scroll_y;
+            let wd_max = st.webdav_modal_max_scroll;
+            draw_scrollbar(
+                c,
+                st,
+                th,
+                ScrollbarTarget::WebDavModal,
+                scroll_area,
+                wd_scroll,
+                wd_max,
+                hover_pt,
+                false,
+            );
+
+            // Fixed footer divider + optional inline status message + primary buttons
+            let foot_top = mr.y + mh - foot_h;
+            c.draw_line(
+                mr.x + 1.0,
+                foot_top,
+                mr.x + mw - 1.0,
+                foot_top,
+                1.0,
+                th.border.with_alpha_override(140),
+            );
+            let mut btn_area_top = foot_top;
+            if !status_txt.is_empty() {
+                let s_h = c
+                    .gfx
+                    .measure_text_height(&status_txt, FontRole::Ui10, (iw - 14.0).max(80.0))
+                    .ceil()
+                    .max(15.0);
+                let sr = RectF::new(mr.x + pad, foot_top + 6.0, iw, s_h + 10.0);
+                let (s_bg, s_fg) = if status_is_err {
+                    (
+                        Rgba::new(239, 68, 68, 28),
+                        if th.spec.is_light {
+                            Rgba::new(185, 28, 28, 255)
+                        } else {
+                            Rgba::new(252, 165, 165, 255)
+                        },
+                    )
+                } else {
+                    (th.accent_soft, th.accent)
+                };
+                c.fill_rounded(sr, 6.0, s_bg);
+                c.draw_text_wrapped(
+                    &status_txt,
+                    RectF::new(sr.x + 7.0, sr.y + 5.0, (iw - 14.0).max(80.0), s_h + 2.0),
+                    FontRole::Ui10,
+                    s_fg,
+                    TextAlign::Left,
+                    false,
+                );
+                btn_area_top = sr.y + sr.h;
+            }
+
+            let gap = 6.0;
+            let bh = 28.0;
+            if stack_footer {
+                let row1_y = btn_area_top + 8.0;
+                let sync_r = RectF::new(mr.x + pad, row1_y, iw, bh);
+                let row2_y = row1_y + bh + 6.0;
+                let half_f = ((iw - gap) * 0.5).max(48.0);
+                let clear_r = RectF::new(mr.x + pad, row2_y, half_f, bh);
+                let save_r = RectF::new(clear_r.x + half_f + gap, row2_y, half_f, bh);
+                draw_pill_btn(
+                    c,
+                    st,
+                    th,
+                    sync_r,
+                    if st.webdav_busy {
+                        tr(&lang, "WebDavBtnSyncing")
+                    } else {
+                        tr(&lang, "WebDavBtnSaveAndSync")
+                    },
+                    st.webdav_busy,
+                    !st.webdav_busy,
+                    false,
+                    hover_pt.map(|(x, y)| sync_r.contains(x, y)).unwrap_or(false),
+                    UiAction::WebDavSyncNow,
+                );
+                draw_pill_btn(
+                    c,
+                    st,
+                    th,
+                    clear_r,
+                    tr(&lang, "WebDavBtnClear"),
+                    false,
+                    false,
+                    true,
+                    hover_pt.map(|(x, y)| clear_r.contains(x, y)).unwrap_or(false),
+                    UiAction::WebDavClearConfig,
+                );
+                draw_pill_btn(
+                    c,
+                    st,
+                    th,
+                    save_r,
+                    tr(&lang, "WebDavBtnSave"),
+                    false,
+                    false,
+                    false,
+                    hover_pt.map(|(x, y)| save_r.contains(x, y)).unwrap_or(false),
+                    UiAction::WebDavSaveConfig,
+                );
+            } else {
+                let by = btn_area_top + 8.0;
+                let clr_lbl = tr(&lang, "WebDavBtnClear");
+                let sav_lbl = tr(&lang, "WebDavBtnSave");
+                let syn_lbl = if st.webdav_busy {
+                    tr(&lang, "WebDavBtnSyncing")
+                } else {
+                    tr(&lang, "WebDavBtnSaveAndSync")
+                };
+                let mut clr_w =
+                    (c.gfx.measure_text_width(clr_lbl, FontRole::Ui115) + 18.0).clamp(56.0, 96.0);
+                let mut sav_w =
+                    (c.gfx.measure_text_width(sav_lbl, FontRole::Ui115) + 18.0).clamp(56.0, 96.0);
+                let mut syn_w =
+                    (c.gfx.measure_text_width(syn_lbl, FontRole::Ui115Med) + 22.0).clamp(76.0, 146.0);
+                let avail = (iw - gap * 2.0).max(160.0);
+                if clr_w + sav_w + syn_w > avail {
+                    let scale = avail / (clr_w + sav_w + syn_w);
+                    clr_w = (clr_w * scale).floor().max(44.0);
+                    sav_w = (sav_w * scale).floor().max(44.0);
+                    syn_w = (avail - clr_w - sav_w).max(52.0);
+                }
+                let clear_r = RectF::new(mr.x + pad, by, clr_w, bh);
+                let sync_r = RectF::new(mr.x + mw - pad - syn_w, by, syn_w, bh);
+                let save_r = RectF::new(sync_r.x - gap - sav_w, by, sav_w, bh);
+                draw_pill_btn(
+                    c,
+                    st,
+                    th,
+                    clear_r,
+                    clr_lbl,
+                    false,
+                    false,
+                    true,
+                    hover_pt.map(|(x, y)| clear_r.contains(x, y)).unwrap_or(false),
+                    UiAction::WebDavClearConfig,
+                );
+                draw_pill_btn(
+                    c,
+                    st,
+                    th,
+                    save_r,
+                    sav_lbl,
+                    false,
+                    false,
+                    false,
+                    hover_pt.map(|(x, y)| save_r.contains(x, y)).unwrap_or(false),
+                    UiAction::WebDavSaveConfig,
+                );
+                draw_pill_btn(
+                    c,
+                    st,
+                    th,
+                    sync_r,
+                    syn_lbl,
+                    st.webdav_busy,
+                    !st.webdav_busy,
+                    false,
+                    hover_pt.map(|(x, y)| sync_r.contains(x, y)).unwrap_or(false),
+                    UiAction::WebDavSyncNow,
+                );
+            }
         }
         ActiveOverlay::None
         | ActiveOverlay::CenteredSettings

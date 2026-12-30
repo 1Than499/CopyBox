@@ -16,6 +16,7 @@ use copybox_core::models::{
     SnippetItem, UiScaleMode,
 };
 use copybox_core::qrcode::QrMatrix;
+use copybox_core::quick_share::QuickShareServer;
 use copybox_core::queue::PasteQueueState;
 use copybox_core::sensitive::{inspect_if_sensitive, mask_snippet_preview, SensitiveInspection};
 use copybox_core::settings::SettingsManager;
@@ -38,6 +39,15 @@ pub enum SidebarView {
     Hotkeys,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SelfUpdateUiState {
+    Idle,
+    Downloading { downloaded: u64, total: u64 },
+    Verifying,
+    Installing,
+    Error(String),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveOverlay {
     None,
@@ -55,6 +65,7 @@ pub enum ActiveOverlay {
     ManageCategories,
     EditCategory,
     UpdateAvailable,
+    WebDavSync,
     CenteredSettings,
     CenteredHotkeys,
 }
@@ -107,6 +118,11 @@ pub enum FocusedField {
     CategoryApps,
     CategoryTag,
     LanToken,
+    WebDavUrl,
+    WebDavUser,
+    WebDavPass,
+    WebDavE2ePass,
+    WebDavTagFilter,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,6 +134,7 @@ pub enum ScrollbarTarget {
     EditCardBody,
     ManageModal,
     UpdateModal,
+    WebDavModal,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -393,6 +410,18 @@ pub enum UiAction {
     ExportFullData,
     ImportFullData,
     ImportDitto,
+    OpenWebDavModal,
+    WebDavTestConnection,
+    WebDavSaveConfig,
+    WebDavSyncNow,
+    WebDavPush,
+    WebDavPull,
+    ToggleWebDavSyncSnippets,
+    ToggleWebDavSyncTags,
+    ToggleWebDavSyncSettings,
+    ToggleWebDavSyncPinned,
+    ToggleWebDavAutoSyncStartup,
+    WebDavClearConfig,
     ToggleSearchToolbarButton(&'static str),
     MoveSearchToolbarButton(&'static str, isize),
     ResetSearchToolbarButtons,
@@ -424,6 +453,8 @@ pub enum UiAction {
     DismissUpdateBanner,
     SkipAvailableUpdate,
     OpenUpdateDownloadUrl,
+    StartSelfUpdate,
+    CancelSelfUpdate,
     ExitApp,
 
     // Undo Toast
@@ -771,11 +802,15 @@ pub struct AppState {
     pub edit_snippet_is_sensitive: bool,
     pub snippet_selected_idx: usize,
 
-    // v5.0.0 Offline Card/Snippet QR modal
+    // v5.0.0 Offline Card/Snippet QR modal + v5.2.4 on-demand LAN direct share for images/files
     pub qr_matrix: Option<QrMatrix>,
     pub qr_text: String,
     pub qr_truncated: bool,
     pub qr_source_card_id: Option<i64>,
+    pub qr_share_server: Option<QuickShareServer>,
+    pub qr_is_lan_share: bool,
+    pub qr_is_file_share: bool,
+    pub qr_preview_label: String,
 
     // v5.0.0 AES-256 Encrypted Backup password modal
     pub backup_pwd_mode_export: bool,
@@ -784,6 +819,21 @@ pub struct AppState {
     pub backup_pwd_busy: bool,
     pub ditto_import_busy: bool,
     pub full_data_busy: bool,
+
+    // Issue #29 Lightweight encrypted WebDAV sync modal state
+    pub webdav_url_input: TextFieldState,
+    pub webdav_user_input: TextFieldState,
+    pub webdav_pass_input: TextFieldState,
+    pub webdav_e2e_input: TextFieldState,
+    pub webdav_tag_filter_input: TextFieldState,
+    pub webdav_has_saved_pass: bool,
+    pub webdav_has_saved_e2e: bool,
+    pub webdav_busy: bool,
+    pub webdav_status_msg: String,
+    pub webdav_status_is_err: bool,
+    pub webdav_modal_scroll_y: f32,
+    pub webdav_modal_max_scroll: f32,
+    pub webdav_return_to_centered_settings: bool,
 
     // v5.1.9 Delete confirmation guard for pinned items & reusable snippets
     pub pending_delete_confirm: Option<PendingDeleteConfirm>,
@@ -863,6 +913,7 @@ pub struct AppState {
 
     // Software update checker
     pub available_update: Option<UpdateReleaseInfo>,
+    pub self_update_state: SelfUpdateUiState,
     pub update_checking: bool,
     pub update_banner_dismissed: bool,
 
@@ -1037,12 +1088,29 @@ impl AppState {
             qr_text: String::new(),
             qr_truncated: false,
             qr_source_card_id: None,
+            qr_share_server: None,
+            qr_is_lan_share: false,
+            qr_is_file_share: false,
+            qr_preview_label: String::new(),
             backup_pwd_mode_export: true,
             backup_pwd_target_path: String::new(),
             backup_pwd_input: TextFieldState::new(""),
             backup_pwd_busy: false,
             ditto_import_busy: false,
             full_data_busy: false,
+            webdav_url_input: TextFieldState::new(""),
+            webdav_user_input: TextFieldState::new(""),
+            webdav_pass_input: TextFieldState::new(""),
+            webdav_e2e_input: TextFieldState::new(""),
+            webdav_tag_filter_input: TextFieldState::new(""),
+            webdav_has_saved_pass: false,
+            webdav_has_saved_e2e: false,
+            webdav_busy: false,
+            webdav_status_msg: String::new(),
+            webdav_status_is_err: false,
+            webdav_modal_scroll_y: 0.0,
+            webdav_modal_max_scroll: 0.0,
+            webdav_return_to_centered_settings: false,
             pending_delete_confirm: None,
             edit_auto_rule_idx: None,
             add_rule_name: TextFieldState::new(""),
@@ -1104,6 +1172,7 @@ impl AppState {
             lan_status: String::new(),
             lan_token_input: TextFieldState::new(""),
             available_update: None,
+            self_update_state: SelfUpdateUiState::Idle,
             update_checking: false,
             update_banner_dismissed: false,
             ocr_backfill_progress: None,
@@ -1931,7 +2000,14 @@ impl AppState {
         self.qr_source_card_id = None;
         self.qr_matrix = None;
         self.qr_text.clear();
+        self.qr_share_server = None;
+        self.qr_is_lan_share = false;
+        self.qr_is_file_share = false;
+        self.qr_preview_label.clear();
         self.backup_pwd_input.clear();
+        self.webdav_pass_input.clear();
+        self.webdav_e2e_input.clear();
+        self.webdav_return_to_centered_settings = false;
         if !self.backup_pwd_busy {
             self.backup_pwd_target_path.clear();
         }
@@ -2030,6 +2106,11 @@ impl AppState {
             FocusedField::CategoryApps => Some(&self.edit_cat_apps),
             FocusedField::CategoryTag => Some(&self.edit_cat_tag),
             FocusedField::LanToken => Some(&self.lan_token_input),
+            FocusedField::WebDavUrl => Some(&self.webdav_url_input),
+            FocusedField::WebDavUser => Some(&self.webdav_user_input),
+            FocusedField::WebDavPass => Some(&self.webdav_pass_input),
+            FocusedField::WebDavE2ePass => Some(&self.webdav_e2e_input),
+            FocusedField::WebDavTagFilter => Some(&self.webdav_tag_filter_input),
             FocusedField::EditCardBody | FocusedField::None => None,
         }
     }
@@ -2063,6 +2144,11 @@ impl AppState {
             FocusedField::CategoryApps => Some(&mut self.edit_cat_apps),
             FocusedField::CategoryTag => Some(&mut self.edit_cat_tag),
             FocusedField::LanToken => Some(&mut self.lan_token_input),
+            FocusedField::WebDavUrl => Some(&mut self.webdav_url_input),
+            FocusedField::WebDavUser => Some(&mut self.webdav_user_input),
+            FocusedField::WebDavPass => Some(&mut self.webdav_pass_input),
+            FocusedField::WebDavE2ePass => Some(&mut self.webdav_e2e_input),
+            FocusedField::WebDavTagFilter => Some(&mut self.webdav_tag_filter_input),
             FocusedField::EditCardBody | FocusedField::None => None,
         }
     }
@@ -2169,6 +2255,7 @@ impl AppState {
             ScrollbarTarget::EditCardBody => self.edit_body_input.scroll_y,
             ScrollbarTarget::ManageModal => self.manage_modal_scroll_y,
             ScrollbarTarget::UpdateModal => self.update_modal_scroll_y,
+            ScrollbarTarget::WebDavModal => self.webdav_modal_scroll_y,
         }
     }
 
@@ -2194,6 +2281,9 @@ impl AppState {
             }
             ScrollbarTarget::UpdateModal => {
                 self.update_modal_scroll_y = val.clamp(0.0, self.update_modal_max_scroll);
+            }
+            ScrollbarTarget::WebDavModal => {
+                self.webdav_modal_scroll_y = val.clamp(0.0, self.webdav_modal_max_scroll);
             }
         }
     }
