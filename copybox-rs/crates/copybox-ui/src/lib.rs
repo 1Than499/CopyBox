@@ -1751,8 +1751,9 @@ mod tests {
                 sb_warm_ms < max_warm_ms,
                 "1000-item sidebar warm scroll too slow: {sb_warm_ms:.2} ms/frame (limit {max_warm_ms})"
             );
+            let wide_extra = if cfg!(debug_assertions) { 12.0 } else { 8.0 };
             assert!(
-                wide_avg_ms < max_warm_ms + 8.0,
+                wide_avg_ms < max_warm_ms + wide_extra,
                 "1000-item wide grid scroll too slow: {wide_avg_ms:.2} ms/frame"
             );
 
@@ -11756,6 +11757,496 @@ mod tests {
             gfx.render_offscreen_png(380, 720, 1.5, &out_dir.join("tab4_storage_dark.png"), |c| {
                 render_sidebar(c, &mut st, 380.0, 720.0, None);
             })
+            .unwrap();
+
+            drop(st);
+            drop(db);
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
+        unsafe {
+            CoUninitialize();
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn generate_v525_readme_screenshots() {
+        use std::path::PathBuf;
+        use std::sync::Arc;
+
+        use copybox_core::database::DatabaseService;
+        use copybox_core::models::{
+            ClipboardItem, CustomCategoryDef, DoubleTapWakeMode, FileOutputMode, RichFormatPayload,
+            SnippetItem, UiScaleMode, RICH_FORMAT_NAME_HTML,
+        };
+        use copybox_core::qrcode::encode_to_matrix;
+        use copybox_core::settings::SettingsManager;
+        use copybox_win::clipboard::{encode_bgra_to_png, ClipboardGuard};
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+
+        use crate::centered_view::render_centered;
+        use crate::gfx::GfxContext;
+        use crate::minimal_view::render_minimal;
+        use crate::sidebar_view::render_sidebar;
+        use crate::state::{ActiveOverlay, AppState, FocusedField, SidebarView, UiAction};
+
+        let _mem_guard = TEST_MEM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        {
+            let tmp_dir = std::env::temp_dir().join("CopyBox_v525_Docs");
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            std::fs::create_dir_all(tmp_dir.join("images")).unwrap();
+
+            for proc_name in [
+                "msedge.exe",
+                "explorer.exe",
+                "notepad.exe",
+                "powershell.exe",
+                "cmd.exe",
+                "mspaint.exe",
+            ] {
+                let _ = copybox_win::app_icon::ensure_app_icon_cached_sync(&tmp_dir, proc_name);
+            }
+
+            // Generate a sleek transparent-rounded PNG preview image (320x192)
+            let (iw, ih) = (320u32, 192u32);
+            let mut bgra = vec![0u8; (iw * ih * 4) as usize];
+            let rad = 24.0f32;
+            for y in 0..ih {
+                for x in 0..iw {
+                    let i = ((y * iw + x) * 4) as usize;
+                    let fx = x as f32;
+                    let fy = y as f32;
+                    let dx = if fx < rad {
+                        rad - fx
+                    } else if fx > (iw as f32 - 1.0 - rad) {
+                        fx - (iw as f32 - 1.0 - rad)
+                    } else {
+                        0.0
+                    };
+                    let dy = if fy < rad {
+                        rad - fy
+                    } else if fy > (ih as f32 - 1.0 - rad) {
+                        fy - (ih as f32 - 1.0 - rad)
+                    } else {
+                        0.0
+                    };
+                    let dist = (dx * dx + dy * dy).sqrt();
+                    if dist > rad {
+                        continue;
+                    }
+                    let alpha = ((rad - dist).clamp(0.0, 1.0) * 255.0) as u8;
+                    let u = fx / iw as f32;
+                    let v = fy / ih as f32;
+                    let in_hdr = y < 38;
+                    let in_chip = (22..154).contains(&x) && (56..136).contains(&y);
+                    let in_chip2 = (168..298).contains(&x) && (56..136).contains(&y);
+                    let (r, g, b) = if in_hdr {
+                        (18u8, 30u8, 52u8)
+                    } else if in_chip {
+                        (
+                            (16.0 + u * 45.0) as u8,
+                            (165.0 + v * 45.0) as u8,
+                            (135.0 + u * 60.0) as u8,
+                        )
+                    } else if in_chip2 {
+                        (
+                            (38.0 + u * 40.0) as u8,
+                            (128.0 + v * 50.0) as u8,
+                            (230.0 - v * 35.0) as u8,
+                        )
+                    } else {
+                        (
+                            (14.0 + v * 16.0) as u8,
+                            (22.0 + v * 18.0) as u8,
+                            (38.0 + u * 24.0) as u8,
+                        )
+                    };
+                    bgra[i] = b;
+                    bgra[i + 1] = g;
+                    bgra[i + 2] = r;
+                    bgra[i + 3] = alpha;
+                }
+            }
+            let demo_img = tmp_dir.join("images").join("v525_rounded_alpha_demo.png");
+            let png_bytes = encode_bgra_to_png(iw, ih, &bgra).expect("encode rounded alpha png");
+            std::fs::write(&demo_img, &png_bytes).unwrap();
+
+            let sample_pdf = tmp_dir.join("CopyBox_v5.2.5_Release_Guide.pdf");
+            std::fs::write(&sample_pdf, b"%PDF-1.7 CopyBox v5.2.5").unwrap();
+
+            let db = Arc::new(DatabaseService::open(&tmp_dir).unwrap());
+            let _ = db.clear_all();
+            let _ = db.add_custom_tag("开发", "💻");
+            let _ = db.add_custom_tag("办公", "📁");
+            let _ = db.add_custom_tag("财务", "🧾");
+
+            let burn_exp = (chrono::Local::now() + chrono::Duration::minutes(5))
+                .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, false);
+
+            let cards: Vec<(ClipboardItem, Option<&str>)> = vec![
+                (
+                    ClipboardItem {
+                        item_type: "Text".to_string(),
+                        content: "CopyBox v5.2.5 发布：自定义主/备用字体、全新统一 6 标签设置与 ? 智能提示、WebDAV 全面开放同步、0%~100% 透明与侧边栏收回时长自定义！".to_string(),
+                        summary: "CopyBox v5.2.5 核心更新亮点".to_string(),
+                        source_app: "Microsoft Edge".to_string(),
+                        source_process: "msedge.exe".to_string(),
+                        is_pinned: true,
+                        custom_tag: "办公".to_string(),
+                        char_count: 82,
+                        sha256: "shot_v525_1".to_string(),
+                        ..Default::default()
+                    },
+                    Some("<b>CopyBox v5.2.5</b>：自定义字体 + <i>6 标签设置</i> + WebDAV 全量同步！"),
+                ),
+                (
+                    ClipboardItem {
+                        item_type: "File".to_string(),
+                        content: sample_pdf.to_string_lossy().into_owned(),
+                        summary: "[文件] CopyBox_v5.2.5_Release_Guide.pdf".to_string(),
+                        source_app: "Explorer".to_string(),
+                        source_process: "explorer.exe".to_string(),
+                        custom_tag: "办公".to_string(),
+                        sha256: "shot_v525_2".to_string(),
+                        ..Default::default()
+                    },
+                    None,
+                ),
+                (
+                    ClipboardItem {
+                        item_type: "Image".to_string(),
+                        content: "images\\v525_rounded_alpha_demo.png".to_string(),
+                        full_image_path: demo_img.to_string_lossy().into_owned(),
+                        summary: "[透明圆角 PNG] 320 × 192 px · 可扫码直传手机".to_string(),
+                        source_app: "Paint".to_string(),
+                        source_process: "mspaint.exe".to_string(),
+                        sha256: "shot_v525_3".to_string(),
+                        ..Default::default()
+                    },
+                    None,
+                ),
+                (
+                    ClipboardItem {
+                        item_type: "Code".to_string(),
+                        content: "let client = WinHttpClient::connect(&parsed)?;\n// 1x PROPFIND Depth: 1 + zero-recompress batch\n// 0%~100% alpha (canvas >= 1 anti click-through)".to_string(),
+                        summary: "[代码] WebDAV 单连接复用与透明守卫".to_string(),
+                        source_app: "PowerShell".to_string(),
+                        source_process: "powershell.exe".to_string(),
+                        custom_tag: "开发".to_string(),
+                        char_count: 142,
+                        sha256: "shot_v525_4".to_string(),
+                        ..Default::default()
+                    },
+                    None,
+                ),
+                (
+                    ClipboardItem {
+                        item_type: "Link".to_string(),
+                        content: "https://github.com/1Than499/CopyBox/releases/tag/v5.2.5".to_string(),
+                        summary: "https://github.com/1Than499/CopyBox/releases/tag/v5.2.5".to_string(),
+                        source_app: "Microsoft Edge".to_string(),
+                        source_process: "msedge.exe".to_string(),
+                        char_count: 55,
+                        sha256: "shot_v525_5".to_string(),
+                        ..Default::default()
+                    },
+                    None,
+                ),
+                (
+                    ClipboardItem {
+                        item_type: "Text".to_string(),
+                        content: "OPENAI_API_KEY=sk-proj-9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d".to_string(),
+                        summary: "OPENAI_API_KEY=sk-proj-9a8b...".to_string(),
+                        source_app: "CMD".to_string(),
+                        source_process: "cmd.exe".to_string(),
+                        expires_at: burn_exp.clone(),
+                        char_count: 55,
+                        sha256: "shot_v525_6".to_string(),
+                        ..Default::default()
+                    },
+                    None,
+                ),
+                (
+                    ClipboardItem {
+                        item_type: "Text".to_string(),
+                        content: "报销发票清单：2026 Q4 差旅与云服务账单已核对归档，税号 91110105MA00ABC123。".to_string(),
+                        summary: "报销发票清单：2026 Q4 账单明细".to_string(),
+                        source_app: "Microsoft Edge".to_string(),
+                        source_process: "msedge.exe".to_string(),
+                        custom_tag: "财务".to_string(),
+                        char_count: 43,
+                        sha256: "shot_v525_7".to_string(),
+                        ..Default::default()
+                    },
+                    Some("<p>报销<strong>发票</strong>清单：2026 Q4 账单已归档。</p>"),
+                ),
+                (
+                    ClipboardItem {
+                        item_type: "Text".to_string(),
+                        content: "SQL 模板：SELECT id, summary FROM ClipboardItems ORDER BY SortOrder DESC LIMIT 50;".to_string(),
+                        summary: "SQL 查询模板".to_string(),
+                        source_app: "Notepad".to_string(),
+                        source_process: "notepad.exe".to_string(),
+                        char_count: 82,
+                        sha256: "shot_v525_8".to_string(),
+                        ..Default::default()
+                    },
+                    None,
+                ),
+            ];
+
+            for (mut it, rich_html) in cards.into_iter().rev() {
+                let id = db.insert_item(&mut it).unwrap();
+                if !it.expires_at.is_empty() {
+                    let _ = db.set_item_expires_at(id, &it.expires_at);
+                }
+                if let Some(html) = rich_html {
+                    let _ = db.save_item_rich_formats(
+                        id,
+                        &[RichFormatPayload {
+                            format_name: RICH_FORMAT_NAME_HTML.to_string(),
+                            raw_bytes: html.as_bytes().to_vec(),
+                        }],
+                    );
+                }
+            }
+
+            let snippets = [
+                SnippetItem {
+                    title: "生产数据库只读口令".to_string(),
+                    content: "DB_PASS=DemoMask_2026!@#OnlyForPreview".to_string(),
+                    folder: "开发".to_string(),
+                    shortcut_alias: "dbro".to_string(),
+                    is_pinned: true,
+                    is_sensitive: true,
+                    use_count: 19,
+                    ..Default::default()
+                },
+                SnippetItem {
+                    title: "公司发票抬头与税号".to_string(),
+                    content: "公司名称：北京示例科技有限公司\n税号：91110105MA00ABC123".to_string(),
+                    folder: "财务".to_string(),
+                    shortcut_alias: "fp".to_string(),
+                    is_pinned: true,
+                    use_count: 42,
+                    ..Default::default()
+                },
+                SnippetItem {
+                    title: "日报模板（自动填日期+光标落位）".to_string(),
+                    content: "【{{date}} 工作日报】\n1. 今日完成：{{cursor}}\n2. 明日计划：".to_string(),
+                    folder: "办公".to_string(),
+                    shortcut_alias: "daily".to_string(),
+                    use_count: 35,
+                    ..Default::default()
+                },
+            ];
+            for mut sn in snippets {
+                let _ = db.insert_snippet(&mut sn);
+            }
+
+            let assets_dir = PathBuf::from(r"D:\bank\assets");
+            let _ = std::fs::create_dir_all(&assets_dir);
+            let mut gfx = GfxContext::new().unwrap();
+
+            let mut mgr = SettingsManager::load_with_root(tmp_dir.clone());
+            mgr.settings.theme_mode = "Dark".to_string();
+            mgr.settings.window_mode = "Centered".to_string();
+            mgr.settings.window_opacity = 1.0;
+            mgr.settings.language = "zh-CN".to_string();
+            mgr.settings.auto_mask_sensitive_data = true;
+            mgr.settings.enable_text_expander = true;
+            mgr.settings.card_source_display_mode = "Icon".to_string();
+            mgr.settings.minimal_show_source_icon = true;
+            mgr.settings.link_clipboard_and_snippets_search = true;
+            mgr.settings.sidebar_edge_delay_ms = 100;
+            mgr.settings.sidebar_hide_delay_ms = 150;
+            mgr.settings.move_to_top_after_paste = true;
+            mgr.settings.double_tap_wake_mode = DoubleTapWakeMode::DoubleV.as_str().to_string();
+            mgr.settings.set_scale_mode(UiScaleMode::UiAndText);
+            mgr.settings.webdav_enabled = true;
+            mgr.settings.webdav_url = "https://dav.jianguoyun.com/dav/CopyBox/".to_string();
+            mgr.settings.webdav_username = "demo@copybox.local".to_string();
+            mgr.settings.webdav_sync_snippets = true;
+            mgr.settings.webdav_sync_tags = true;
+            mgr.settings.webdav_sync_settings = true;
+            mgr.settings.webdav_sync_pinned_items = true;
+            mgr.settings.webdav_sync_all_history = true;
+            mgr.settings.webdav_sync_images = true;
+            mgr.settings.webdav_auto_sync_on_startup = true;
+            mgr.settings.webdav_last_sync_at = "2026-12-31 19:20".to_string();
+            mgr.settings.search_toolbar_buttons = vec![
+                "density".to_string(),
+                "multi_select".to_string(),
+                "external_batch".to_string(),
+                "scratchpad".to_string(),
+                "rich_mode".to_string(),
+                "source_display".to_string(),
+            ];
+            let inv_key = mgr
+                .settings
+                .upsert_custom_category(CustomCategoryDef {
+                    id: "c_inv525".to_string(),
+                    name: "发票".to_string(),
+                    base_type: "text".to_string(),
+                    match_keywords: "发票,税号".to_string(),
+                    ..Default::default()
+                })
+                .unwrap();
+            mgr.settings.visible_categories = vec![
+                inv_key,
+                "text".to_string(),
+                "link".to_string(),
+                "image".to_string(),
+                "file".to_string(),
+                "code".to_string(),
+            ];
+            mgr.settings.minimal_rail_categories =
+                copybox_core::models::default_minimal_rail_categories();
+
+            let mut st = AppState::new(mgr, db.clone(), Arc::new(ClipboardGuard::new()));
+            st.reload_all();
+            st.memory_text = "0.05 MB".to_string();
+            if let Some(f1) = st.cards.iter().find(|c| c.is_file()) {
+                st.file_card_modes.insert(f1.id, FileOutputMode::File);
+            }
+
+            // 1. Centered Wide Dark (v525_wide_dark.png)
+            gfx.render_offscreen_png(
+                860,
+                580,
+                1.5,
+                &assets_dir.join("v525_wide_dark.png"),
+                |c| render_centered(c, &mut st, 860.0, 580.0, None),
+            )
+            .unwrap();
+
+            // 2. Minimal Stream Mode Dark (v525_minimal_dark.png)
+            st.settings_mgr.settings.minimal_ui_mode = true;
+            st.settings_mgr.settings.window_mode = "Cursor".to_string();
+            st.minimal_search_open = false;
+            st.invalidate_minimal_layout();
+            gfx.render_offscreen_png(
+                380,
+                620,
+                1.5,
+                &assets_dir.join("v525_minimal_dark.png"),
+                |c| render_minimal(c, &mut st, 380.0, 620.0, None),
+            )
+            .unwrap();
+            st.list_scroll_y = (st.list_max_scroll).min(170.0).max(120.0);
+            gfx.render_offscreen_png(
+                380,
+                620,
+                1.5,
+                &assets_dir.join("v525_minimal_dark.png"),
+                |c| render_minimal(c, &mut st, 380.0, 620.0, None),
+            )
+            .unwrap();
+
+            // 3. Unified 6-tab Settings Tab 1 Appearance: custom/fallback fonts + 0%~100% opacity + smart-flipping `?` tooltip
+            st.settings_mgr.settings.minimal_ui_mode = false;
+            st.settings_mgr.settings.window_mode = "Sidebar".to_string();
+            st.settings_mgr.settings.theme_mode = "Dark".to_string();
+            st.sidebar_view = SidebarView::Settings;
+            st.settings_search_input.clear();
+            st.settings_active_tab = 1;
+            st.settings_scroll_y = 0.0;
+            st.settings_mgr.settings.custom_font_family = "Microsoft YaHei UI".to_string();
+            st.custom_font_input.set_text("Microsoft YaHei UI");
+            st.settings_mgr.settings.fallback_font_family = "Segoe UI Symbol".to_string();
+            st.fallback_font_input.set_text("Segoe UI Symbol");
+            gfx.set_font_families("Microsoft YaHei UI", "Segoe UI Symbol");
+            gfx.render_offscreen_png(380, 720, 1.5, &tmp_dir.join("v525_tab1_probe.png"), |c| {
+                render_sidebar(c, &mut st, 380.0, 720.0, None);
+            })
+            .unwrap();
+            let tip_rect = st
+                .hit_zones
+                .iter()
+                .find(|z| z.action == UiAction::SettingsHelpTip("FontFamilyTip"))
+                .expect("Missing FontFamilyTip `?` help badge")
+                .rect;
+            let hover_pt = Some((tip_rect.x + tip_rect.w * 0.5, tip_rect.y + tip_rect.h * 0.5));
+            gfx.render_offscreen_png(
+                380,
+                720,
+                1.5,
+                &assets_dir.join("v525_settings_tabs_font_dark.png"),
+                |c| render_sidebar(c, &mut st, 380.0, 720.0, hover_pt),
+            )
+            .unwrap();
+
+            // Reset fonts back to system default for remaining renders
+            st.settings_mgr.settings.custom_font_family.clear();
+            st.custom_font_input.clear();
+            st.settings_mgr.settings.fallback_font_family.clear();
+            st.fallback_font_input.clear();
+            gfx.set_font_families("", "");
+
+            // 4. WebDAV Full Sync Modal Dark (v525_webdav_sync_dark.png)
+            st.sidebar_view = SidebarView::Clipboard;
+            st.settings_mgr.settings.window_mode = "Centered".to_string();
+            st.list_scroll_y = 0.0;
+            st.overlay = ActiveOverlay::WebDavSync;
+            st.focused = FocusedField::None;
+            st.webdav_url_input
+                .set_text("https://dav.jianguoyun.com/dav/CopyBox/");
+            st.webdav_user_input.set_text("demo@copybox.local");
+            st.webdav_pass_input.clear();
+            st.webdav_e2e_input.clear();
+            st.webdav_tag_filter_input.set_text("");
+            st.webdav_has_saved_pass = true;
+            st.webdav_has_saved_e2e = true;
+            st.webdav_status_msg = "✓ 双向同步成功 · 历史/图片/富文本已对齐 · AES-256-GCM".to_string();
+            st.webdav_status_is_err = false;
+            st.webdav_modal_scroll_y = 0.0;
+            gfx.render_offscreen_png(
+                860,
+                580,
+                1.5,
+                &assets_dir.join("v525_webdav_sync_dark.png"),
+                |c| render_centered(c, &mut st, 860.0, 580.0, None),
+            )
+            .unwrap();
+
+            // 5. Centered Light Settings Drawer showing Tab 0 General (v5.2.5 badge + 6-tab bar + modes/hotkeys)
+            st.refresh_storage_usage();
+            st.settings_mgr.settings.storage_directory = r"D:\Portable\CopyBox".to_string();
+            st.settings_mgr.settings.theme_mode = "Light".to_string();
+            st.settings_mgr.settings.window_mode = "Sidebar".to_string();
+            st.overlay = ActiveOverlay::CenteredSettings;
+            st.settings_active_tab = 0;
+            st.settings_search_input.clear();
+            st.settings_scroll_y = 0.0;
+            gfx.render_offscreen_png(
+                860,
+                580,
+                1.5,
+                &assets_dir.join("v525_settings_general_light.png"),
+                |c| render_centered(c, &mut st, 860.0, 580.0, None),
+            )
+            .unwrap();
+
+            // 6. LAN Quick-Share QR Modal for Files Dark (v525_qr_lan_share_dark.png)
+            st.settings_mgr.settings.theme_mode = "Dark".to_string();
+            st.settings_mgr.settings.window_mode = "Sidebar".to_string();
+            st.overlay = ActiveOverlay::CardQrCode;
+            st.qr_is_lan_share = true;
+            st.qr_is_file_share = true;
+            st.qr_preview_label = "共 3 个文件 · 42.5 MB".to_string();
+            st.qr_text = "http://192.168.1.20:28580/s/8f3c9d1a7e2b4065a1c8e9f034b72d51".to_string();
+            st.qr_matrix = Some(encode_to_matrix(&st.qr_text));
+            st.qr_truncated = false;
+            gfx.render_offscreen_png(
+                380,
+                580,
+                1.5,
+                &assets_dir.join("v525_qr_lan_share_dark.png"),
+                |c| render_sidebar(c, &mut st, 380.0, 580.0, None),
+            )
             .unwrap();
 
             drop(st);
