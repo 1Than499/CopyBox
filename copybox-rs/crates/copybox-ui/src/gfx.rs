@@ -158,6 +158,7 @@ pub struct GfxContext {
     pub fmt_mono_11: IDWriteTextFormat,
     pub fmt_mono_10: IDWriteTextFormat,
     text_width_cache: RefCell<HashMap<(u8, u64), f32>>,
+    text_height_cache: RefCell<HashMap<(u8, u64, u32), f32>>,
 }
 
 struct FontFormats {
@@ -325,6 +326,7 @@ impl GfxContext {
                 fmt_mono_11: f.mono_11,
                 fmt_mono_10: f.mono_10,
                 text_width_cache: RefCell::new(HashMap::with_capacity(128)),
+                text_height_cache: RefCell::new(HashMap::with_capacity(64)),
                 d2d,
                 dwrite,
                 wic,
@@ -353,6 +355,7 @@ impl GfxContext {
                 self.fmt_mono_11 = f.mono_11;
                 self.fmt_mono_10 = f.mono_10;
                 self.text_width_cache.borrow_mut().clear();
+                self.text_height_cache.borrow_mut().clear();
             }
         }
     }
@@ -385,6 +388,7 @@ impl GfxContext {
                 self.fmt_mono_11 = f.mono_11;
                 self.fmt_mono_10 = f.mono_10;
                 self.text_width_cache.borrow_mut().clear();
+                self.text_height_cache.borrow_mut().clear();
             }
         }
     }
@@ -602,7 +606,12 @@ impl GfxContext {
         if text.is_empty() {
             return 18.0;
         }
-        with_utf16_stack(text, |wide| unsafe {
+        let w_key = max_width.max(40.0).round() as u32;
+        let cache_key = (role as u8, hash_text_fnv1a64(text), w_key);
+        if let Some(&h) = self.text_height_cache.borrow().get(&cache_key) {
+            return h;
+        }
+        let measured = with_utf16_stack(text, |wide| unsafe {
             if let Ok(layout) = self
                 .dwrite
                 .CreateTextLayout(wide, self.format(role), max_width.max(40.0), 4000.0)
@@ -614,7 +623,13 @@ impl GfxContext {
                 }
             }
             20.0
-        })
+        });
+        let mut cache = self.text_height_cache.borrow_mut();
+        if cache.len() >= 512 {
+            cache.clear();
+        }
+        cache.insert(cache_key, measured);
+        measured
     }
 
     /// Creates a full-height wrapping DirectWrite text layout for the multiline inline editor.
