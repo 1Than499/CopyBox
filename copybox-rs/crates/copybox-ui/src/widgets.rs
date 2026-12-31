@@ -4540,19 +4540,21 @@ pub fn compute_tooltip_rect(anchor: RectF, tip_w: f32, tip_h: f32, bounds: RectF
     let max_x = (bounds.x + bounds.w - tip_w - pad).max(bounds.x + pad);
     let tx = (anchor.x + anchor.w * 0.5 - tip_w * 0.5).clamp(bounds.x + pad, max_x);
 
-    let prefer_below = anchor.y < bounds.y + 58.0;
     let below_y = anchor.y + anchor.h + gap;
     let above_y = anchor.y - tip_h - gap;
-    let raw_y = if prefer_below {
-        if below_y + tip_h <= bounds.y + bounds.h - pad {
-            below_y
-        } else {
-            above_y
-        }
-    } else if above_y >= bounds.y + pad {
+    let fits_above = above_y >= bounds.y + pad;
+    let fits_below = below_y + tip_h <= bounds.y + bounds.h - pad;
+    let space_above = (anchor.y - gap) - (bounds.y + pad);
+    let space_below = (bounds.y + bounds.h - pad) - (anchor.y + anchor.h + gap);
+
+    let raw_y = if fits_above {
         above_y
-    } else {
+    } else if fits_below {
         below_y
+    } else if space_below >= space_above {
+        below_y
+    } else {
+        above_y
     };
     let max_y = (bounds.y + bounds.h - tip_h - pad).max(bounds.y + pad);
     let ty = raw_y.clamp(bounds.y + pad, max_y);
@@ -5601,5 +5603,33 @@ pub trait RgbaAlphaExt {
 impl RgbaAlphaExt for Rgba {
     fn with_alpha_override(self, a: u8) -> Rgba {
         Rgba::new(self.r, self.g, self.b, a)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_tooltip_rect_flips_for_tall_multiline_tips() {
+        let bounds = RectF::new(0.0, 0.0, 420.0, 320.0);
+        // Tall 3-line tooltip anchored near top (y=70 > legacy 58.0) cannot fit above -> must flip below.
+        let top_anchor = RectF::new(160.0, 70.0, 20.0, 20.0);
+        let tip_top = compute_tooltip_rect(top_anchor, 220.0, 68.0, bounds);
+        assert!(tip_top.y >= top_anchor.y + top_anchor.h + 5.9);
+        assert!(tip_top.y + tip_top.h <= bounds.h - 8.0);
+
+        // Near bottom -> fits above.
+        let bottom_anchor = RectF::new(160.0, 270.0, 20.0, 20.0);
+        let tip_bot = compute_tooltip_rect(bottom_anchor, 220.0, 68.0, bounds);
+        assert!(tip_bot.y + tip_bot.h <= bottom_anchor.y - 5.9);
+        assert!(tip_bot.y >= 8.0);
+
+        // Tight container where neither side fits completely -> picks larger side & clamps inside bounds.
+        let tight = RectF::new(0.0, 0.0, 300.0, 100.0);
+        let mid_top_anchor = RectF::new(100.0, 30.0, 18.0, 18.0);
+        let tip_tight = compute_tooltip_rect(mid_top_anchor, 180.0, 70.0, tight);
+        assert!(tip_tight.y >= 8.0);
+        assert!(tip_tight.y + tip_tight.h <= tight.h - 8.0);
     }
 }

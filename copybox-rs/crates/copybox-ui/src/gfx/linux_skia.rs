@@ -128,6 +128,24 @@ fn role_spec(role: FontRole, content_scale: f32, ui_scale: f32) -> RoleSpec {
     }
 }
 
+fn resolve_installed_family(
+    db: &cosmic_text::fontdb::Database,
+    query: &str,
+) -> Option<String> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    for face in db.faces() {
+        for (fam, _) in &face.families {
+            if fam.eq_ignore_ascii_case(trimmed) {
+                return Some(fam.clone());
+            }
+        }
+    }
+    None
+}
+
 fn intern_font_family(name: &str) -> Option<&'static str> {
     let trimmed = name.trim();
     if trimmed.is_empty() {
@@ -323,6 +341,7 @@ pub struct GfxContext {
     pub custom_font_family: String,
     pub fallback_font_family: String,
     primary_family_static: Option<&'static str>,
+    fallback_family_static: Option<&'static str>,
     font_system: RefCell<FontSystem>,
     swash_cache: RefCell<SwashCache>,
     text_width_cache: RefCell<HashMap<(u8, u64), f32>>,
@@ -358,6 +377,7 @@ impl GfxContext {
             custom_font_family: String::new(),
             fallback_font_family: String::new(),
             primary_family_static: None,
+            fallback_family_static: None,
             font_system: RefCell::new(font_system),
             swash_cache: RefCell::new(SwashCache::new()),
             text_width_cache: RefCell::new(HashMap::with_capacity(128)),
@@ -366,29 +386,42 @@ impl GfxContext {
     }
 
     /// Updates custom primary and fallback font families with zero cost when unchanged.
-    /// Reuses the already-loaded `fontdb::Database` in O(1) without rescanning disk fonts.
+    /// Resolves names against the already-loaded `fontdb::Database` first so uninstalled
+    /// prefixes never exhaust the interning table or trigger pointless cache/FontSystem rebuilds.
     pub fn set_font_families(&mut self, primary: &str, fallback: &str) {
         let p = primary.trim();
         let f = fallback.trim();
         if self.custom_font_family == p && self.fallback_font_family == f {
             return;
         }
-        let fallback_changed = self.fallback_font_family != f;
+        let (resolved_p, resolved_f) = {
+            let fs = self.font_system.borrow();
+            let db = fs.db();
+            (
+                resolve_installed_family(db, p),
+                resolve_installed_family(db, f),
+            )
+        };
+        let new_primary_static = resolved_p.as_deref().and_then(intern_font_family);
+        let new_fb_static = resolved_f.as_deref().and_then(intern_font_family);
+
         self.custom_font_family.clear();
         self.custom_font_family.push_str(p);
-        self.primary_family_static = intern_font_family(p);
+        self.fallback_font_family.clear();
+        self.fallback_font_family.push_str(f);
 
-        if fallback_changed {
-            self.fallback_font_family.clear();
-            self.fallback_font_family.push_str(f);
-            let fb_static = intern_font_family(f);
+        let fb_changed = new_fb_static != self.fallback_family_static;
+        let primary_changed = new_primary_static != self.primary_family_static;
+
+        if fb_changed {
+            self.fallback_family_static = new_fb_static;
             let empty = FontSystem::new_with_locale_and_db(
                 "zh-CN".to_string(),
                 cosmic_text::fontdb::Database::new(),
             );
             let old_fs = self.font_system.replace(empty);
             let (locale, db) = old_fs.into_locale_and_db();
-            let new_fs = if let Some(fb_name) = fb_static {
+            let new_fs = if let Some(fb_name) = new_fb_static {
                 let fb = CustomLinuxFallback::new(fb_name, &locale);
                 FontSystem::new_with_locale_and_db_and_fallback(locale, db, fb)
             } else {
@@ -397,9 +430,12 @@ impl GfxContext {
             self.font_system.replace(new_fs);
         }
 
-        self.text_width_cache.borrow_mut().clear();
-        self.text_height_cache.borrow_mut().clear();
-        *self.swash_cache.borrow_mut() = SwashCache::new();
+        if primary_changed || fb_changed {
+            self.primary_family_static = new_primary_static;
+            self.text_width_cache.borrow_mut().clear();
+            self.text_height_cache.borrow_mut().clear();
+            *self.swash_cache.borrow_mut() = SwashCache::new();
+        }
     }
 
     pub fn set_font_scales(&mut self, content_scale: f32, ui_scale: f32) {
@@ -2332,4 +2368,37 @@ impl<'a> Canvas<'a> {
 
     #[allow(dead_code)]
     fn _keep_mask_type(_: MaskType) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uninstalled_font_names_do_not_exhaust_intern_table() {
+        let mut gfx = GfxContext::new().expect("init linux GfxContext");
+        for i in 0..100 {
+            let fake_p = format!("NoSuchCopyBoxFont_{i}");
+            let fake_f = format!("NoSuchCopyBoxFallback_{i}");
+            gfx.set_font_families(&fake_p, &fake_f);
+            assert_eq!(gfx.primary_family_static, None);
+            assert_eq!(gfx.fallback_family_static, None);
+        }
+        let real_family = {
+            let fs = gfx.font_system.borrow();
+            let found = fs
+                .db()
+                .faces()
+                .flat_map(|face| face.families.iter().map(|(name, _)| name.clone()))
+                .find(|name| !name.trim().is_empty());
+            found
+        };
+        if let Some(fam) = real_family {
+            gfx.set_font_families(&fam, "");
+            assert!(gfx.primary_family_static.is_some());
+            gfx.set_font_families("", "");
+            assert_eq!(gfx.primary_family_static, None);
+            assert_eq!(gfx.fallback_family_static, None);
+        }
+    }
 }

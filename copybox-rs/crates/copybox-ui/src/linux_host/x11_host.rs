@@ -612,6 +612,9 @@ pub fn run_x11_host_with_updated_from(
     let mut edge_poll_at = Instant::now();
     let mut edge_dwell_since: Option<Instant> = None;
     let mut edge_armed = true;
+    let mut shown_at = Instant::now();
+    let mut outside_hover_started_at: Option<Instant> = None;
+    let mut pointer_entered_after_show = false;
     let mut cached_monitors = monitors;
     let mut last_mon_refresh = Instant::now();
     let mut slide_anim: Option<SlideAnim> = None;
@@ -630,7 +633,10 @@ pub fn run_x11_host_with_updated_from(
                     cached_monitors: &mut Vec<copybox_platform::types::MonitorBounds>,
                     last_mon_refresh: &mut Instant,
                     slide_anim: &mut Option<SlideAnim>,
-                    focus_out_grace_until: &mut Option<Instant>| {
+                    focus_out_grace_until: &mut Option<Instant>,
+                    shown_at: &mut Instant,
+                    outside_hover_started_at: &mut Option<Instant>,
+                    pointer_entered_after_show: &mut bool| {
         // Capture current foreground window BEFORE stealing focus to CopyBox.
         let fg = get_foreground_window_info(conn, root);
         let fg_win = fg.handle.raw() as Window;
@@ -706,14 +712,21 @@ pub fn run_x11_host_with_updated_from(
             x11rb::CURRENT_TIME,
         );
         *focus_out_grace_until = Some(Instant::now() + Duration::from_millis(220));
+        *shown_at = Instant::now();
+        *outside_hover_started_at = None;
+        *pointer_entered_after_show = false;
         let _ = conn.flush();
     };
 
     let hide_now = |conn: &RustConnection,
                     driver: &mut LinuxAppDriver,
                     mapped: &mut bool,
-                    slide_anim: &mut Option<SlideAnim>| {
+                    slide_anim: &mut Option<SlideAnim>,
+                    outside_hover_started_at: &mut Option<Instant>,
+                    pointer_entered_after_show: &mut bool| {
         *slide_anim = None;
+        *outside_hover_started_at = None;
+        *pointer_entered_after_show = false;
         if *mapped {
             let _ = conn.unmap_window(win);
             let _ = conn.flush();
@@ -737,6 +750,9 @@ pub fn run_x11_host_with_updated_from(
             &mut last_mon_refresh,
             &mut slide_anim,
             &mut focus_out_grace_until,
+            &mut shown_at,
+            &mut outside_hover_started_at,
+            &mut pointer_entered_after_show,
         );
     }
 
@@ -755,7 +771,10 @@ pub fn run_x11_host_with_updated_from(
                            cached_monitors: &mut Vec<copybox_platform::types::MonitorBounds>,
                            last_mon_refresh: &mut Instant,
                            slide_anim: &mut Option<SlideAnim>,
-                           focus_out_grace_until: &mut Option<Instant>| {
+                           focus_out_grace_until: &mut Option<Instant>,
+                           shown_at: &mut Instant,
+                           outside_hover_started_at: &mut Option<Instant>,
+                           pointer_entered_after_show: &mut bool| {
         if dir.rebind_hotkeys {
             let (table, conflict) = rebind_global_hotkeys(hk_mgr, driver);
             *hk_table = table;
@@ -830,9 +849,19 @@ pub fn run_x11_host_with_updated_from(
                 last_mon_refresh,
                 slide_anim,
                 focus_out_grace_until,
+                shown_at,
+                outside_hover_started_at,
+                pointer_entered_after_show,
             );
         } else if dir.hide && *mapped {
-            hide_now(conn, driver, mapped, slide_anim);
+            hide_now(
+                conn,
+                driver,
+                mapped,
+                slide_anim,
+                outside_hover_started_at,
+                pointer_entered_after_show,
+            );
         }
     };
 
@@ -855,6 +884,9 @@ pub fn run_x11_host_with_updated_from(
             &mut last_mon_refresh,
             &mut slide_anim,
             &mut focus_out_grace_until,
+            &mut shown_at,
+            &mut outside_hover_started_at,
+            &mut pointer_entered_after_show,
         );
         if driver.should_quit {
             break;
@@ -1057,6 +1089,9 @@ pub fn run_x11_host_with_updated_from(
             &mut last_mon_refresh,
             &mut slide_anim,
             &mut focus_out_grace_until,
+            &mut shown_at,
+            &mut outside_hover_started_at,
+            &mut pointer_entered_after_show,
         );
 
         // Non-blocking slide-in animation tick
@@ -1172,6 +1207,9 @@ pub fn run_x11_host_with_updated_from(
                                     &mut last_mon_refresh,
                                     &mut slide_anim,
                                     &mut focus_out_grace_until,
+                                    &mut shown_at,
+                                    &mut outside_hover_started_at,
+                                    &mut pointer_entered_after_show,
                                 );
                             }
                             edge_armed = false;
@@ -1186,11 +1224,79 @@ pub fn run_x11_host_with_updated_from(
         } else if mapped {
             edge_dwell_since = None;
             edge_armed = false;
+            if slide_anim.is_none()
+                && driver.can_auto_retract_sidebar()
+                && shown_at.elapsed() >= Duration::from_millis(260)
+            {
+                if edge_poll_at.elapsed() >= Duration::from_millis(45) {
+                    edge_poll_at = Instant::now();
+                    if let Some(ptr) = query_pointer_pos(&conn, root) {
+                        let inside = ptr.x >= cur_rect.left
+                            && ptr.x <= cur_rect.right
+                            && ptr.y >= cur_rect.top
+                            && ptr.y <= cur_rect.bottom;
+                        if inside {
+                            pointer_entered_after_show = true;
+                            outside_hover_started_at = None;
+                        } else if pointer_entered_after_show {
+                            let dock_edge = driver.state.settings_mgr.settings.dock_edge.as_str();
+                            let moved_outside = if dock_edge.eq_ignore_ascii_case("Top") {
+                                let in_top_x =
+                                    ptr.x >= cur_rect.left - 16 && ptr.x <= cur_rect.right + 16;
+                                let on_top_edge = in_top_x && ptr.y <= cur_rect.top + 8;
+                                let y_out = ptr.y > cur_rect.bottom + 28
+                                    || (!on_top_edge && ptr.y < cur_rect.top - 28);
+                                let x_out = !on_top_edge
+                                    && (ptr.x < cur_rect.left - 28
+                                        || ptr.x > cur_rect.right + 28);
+                                x_out || y_out
+                            } else {
+                                let dock_left = dock_edge.eq_ignore_ascii_case("Left");
+                                let on_edge = if dock_left {
+                                    ptr.x <= cur_rect.left + 8 && ptr.x >= cur_rect.left - 4
+                                } else {
+                                    ptr.x >= cur_rect.right - 8 && ptr.x <= cur_rect.right + 4
+                                };
+                                let x_out =
+                                    ptr.x < cur_rect.left - 28 || ptr.x > cur_rect.right + 28;
+                                let y_out = !on_edge
+                                    && (ptr.y < cur_rect.top - 28
+                                        || ptr.y > cur_rect.bottom + 28);
+                                x_out || y_out
+                            };
+                            if moved_outside {
+                                let since =
+                                    *outside_hover_started_at.get_or_insert_with(Instant::now);
+                                let hide_delay = driver
+                                    .state
+                                    .settings_mgr
+                                    .settings
+                                    .effective_sidebar_hide_delay_ms()
+                                    as u64;
+                                if since.elapsed() >= Duration::from_millis(hide_delay) {
+                                    hide_now(
+                                        &conn,
+                                        &mut driver,
+                                        &mut mapped,
+                                        &mut slide_anim,
+                                        &mut outside_hover_started_at,
+                                        &mut pointer_entered_after_show,
+                                    );
+                                }
+                            } else {
+                                outside_hover_started_at = None;
+                            }
+                        }
+                    }
+                }
+            } else {
+                outside_hover_started_at = None;
+            }
         }
 
         let wait_ms = if slide_anim.is_some() {
             6
-        } else if mapped && driver.dirty {
+        } else if mapped && (driver.dirty || driver.has_active_middle_scroll()) {
             8
         } else if mapped {
             20

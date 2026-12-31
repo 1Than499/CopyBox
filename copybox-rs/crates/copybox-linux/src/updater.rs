@@ -56,6 +56,35 @@ impl std::fmt::Display for SelfUpdateError {
 
 impl std::error::Error for SelfUpdateError {}
 
+/// Zero-subprocess check for writable portable Linux installs (safe to call on the UI thread).
+pub fn is_portable_writable_fast(exe_path: &Path) -> bool {
+    if std::env::var_os("APPIMAGE").is_some_and(|v| !v.is_empty()) {
+        return false;
+    }
+    let path_str = exe_path.to_string_lossy();
+    let is_sys_dir = path_str.starts_with("/usr/bin/")
+        || path_str.starts_with("/usr/local/bin/")
+        || path_str.starts_with("/opt/");
+    if is_sys_dir {
+        return false;
+    }
+    let Some(parent) = exe_path.parent() else {
+        return false;
+    };
+    let probe = parent.join(format!(".copybox_wprobe_fast_{}", std::process::id()));
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
 /// Detects how CopyBox was installed on Linux so self-update only runs for writable portable builds.
 pub fn detect_linux_install_kind(exe_path: &Path) -> LinuxInstallKind {
     if std::env::var_os("APPIMAGE").is_some_and(|v| !v.is_empty()) {
@@ -134,12 +163,42 @@ pub fn check_latest_github_release() -> Result<UpdateCheckOutcome, UpdateCheckEr
     parse_github_release_json_for_linux(body, APP_VERSION, is_arm64)
 }
 
-/// Rejects any tarball entry containing absolute paths, leading `/`, or `..` traversal components.
+/// Parses `tar -tvzf` verbose listing and rejects non-regular entries (symlinks, hardlinks,
+/// device nodes, FIFOs), link markers, absolute paths, NUL bytes, or `..` traversal components.
 pub fn validate_tar_entries_safe(listing: &str) -> Result<(), UpdatePackageError> {
     for raw in listing.lines() {
-        let entry = raw.trim();
-        if entry.is_empty() {
+        let line = raw.trim();
+        if line.is_empty() {
             continue;
+        }
+        let Some(kind) = line.chars().next() else {
+            continue;
+        };
+        if !matches!(kind, '-' | 'd') {
+            return Err(UpdatePackageError::CorruptArchive(format!(
+                "unsafe tar entry type '{kind}': {line}"
+            )));
+        }
+        let mut rest = line;
+        for _ in 0..5 {
+            rest = rest.trim_start();
+            let Some(ws_pos) = rest.find(char::is_whitespace) else {
+                return Err(UpdatePackageError::CorruptArchive(format!(
+                    "malformed tar listing line: {line}"
+                )));
+            };
+            rest = &rest[ws_pos..];
+        }
+        let entry = rest.trim_start();
+        if entry.is_empty() {
+            return Err(UpdatePackageError::CorruptArchive(format!(
+                "missing tar entry path: {line}"
+            )));
+        }
+        if entry.contains(" -> ") || entry.contains(" link to ") {
+            return Err(UpdatePackageError::CorruptArchive(format!(
+                "unsafe tar link entry: {entry}"
+            )));
         }
         if entry.starts_with('/') || entry.starts_with('\\') || entry.contains('\0') {
             return Err(UpdatePackageError::CorruptArchive(format!(
@@ -187,19 +246,38 @@ fn extract_host_from_url(url: &str) -> Option<&str> {
 }
 
 fn find_extracted_copybox_binary(root: &Path) -> Option<PathBuf> {
-    let direct = root.join("CopyBox");
-    if direct.is_file() {
-        return Some(direct);
+    let canon_root = root.canonicalize().ok()?;
+    find_extracted_copybox_binary_inner(root, &canon_root)
+}
+
+fn find_extracted_copybox_binary_inner(dir: &Path, canon_root: &Path) -> Option<PathBuf> {
+    let direct = dir.join("CopyBox");
+    if let Ok(meta) = std::fs::symlink_metadata(&direct) {
+        if meta.file_type().is_file() {
+            if let Ok(canon) = direct.canonicalize() {
+                if canon.starts_with(canon_root) {
+                    return Some(canon);
+                }
+            }
+        }
     }
-    let entries = std::fs::read_dir(root).ok()?;
+    let entries = std::fs::read_dir(dir).ok()?;
     for entry in entries.flatten() {
         let p = entry.path();
-        if p.is_dir() {
-            if let Some(found) = find_extracted_copybox_binary(&p) {
+        let Ok(meta) = std::fs::symlink_metadata(&p) else {
+            continue;
+        };
+        let ft = meta.file_type();
+        if ft.is_dir() {
+            if let Some(found) = find_extracted_copybox_binary_inner(&p, canon_root) {
                 return Some(found);
             }
-        } else if p.is_file() && p.file_name().and_then(|n| n.to_str()) == Some("CopyBox") {
-            return Some(p);
+        } else if ft.is_file() && p.file_name().and_then(|n| n.to_str()) == Some("CopyBox") {
+            if let Ok(canon) = p.canonicalize() {
+                if canon.starts_with(canon_root) {
+                    return Some(canon);
+                }
+            }
         }
     }
     None
@@ -347,9 +425,9 @@ where
     verify_optional_sha256(&archive_bytes, info.asset_sha256.as_deref())
         .map_err(SelfUpdateError::Package)?;
 
-    // Pre-validate every tar entry against path traversal before extracting
+    // Pre-validate every tar entry type and path against symlink/hardlink/path traversal before extracting
     let list_out = Command::new("tar")
-        .args(["-tzf", &archive_path.to_string_lossy()])
+        .args(["-tvzf", &archive_path.to_string_lossy()])
         .stdin(Stdio::null())
         .stderr(Stdio::piped())
         .output()
@@ -469,10 +547,65 @@ mod tests {
 
     #[test]
     fn tar_entry_safety_rejects_traversal_and_abs_paths() {
-        assert!(validate_tar_entries_safe("CopyBox/\nCopyBox/CopyBox\nCopyBox/README.txt\n").is_ok());
-        assert!(validate_tar_entries_safe("/etc/passwd\n").is_err());
-        assert!(validate_tar_entries_safe("CopyBox/../../evil\n").is_err());
-        assert!(validate_tar_entries_safe("../CopyBox\n").is_err());
+        let ok_listing = "\
+drwxr-xr-x 0/0         0 2026-12-29 10:00 CopyBox/
+-rwxr-xr-x 0/0  12345678 2026-12-29 10:00 CopyBox/CopyBox
+-rw-r--r-- 0/0       512 2026-12-29 10:00 CopyBox/README.txt
+";
+        assert!(validate_tar_entries_safe(ok_listing).is_ok());
+        assert!(
+            validate_tar_entries_safe("-rw-r--r-- 0/0 10 2026-12-29 10:00 /etc/passwd\n").is_err()
+        );
+        assert!(
+            validate_tar_entries_safe("-rwxr-xr-x 0/0 10 2026-12-29 10:00 CopyBox/../../evil\n")
+                .is_err()
+        );
+        assert!(
+            validate_tar_entries_safe("-rwxr-xr-x 0/0 10 2026-12-29 10:00 ../CopyBox\n").is_err()
+        );
+        assert!(validate_tar_entries_safe(
+            "lrwxrwxrwx 0/0 0 2026-12-29 10:00 CopyBox/CopyBox -> /etc/passwd\n"
+        )
+        .is_err());
+        assert!(validate_tar_entries_safe(
+            "hrwxr-xr-x 0/0 0 2026-12-29 10:00 CopyBox/CopyBox link to /bin/sh\n"
+        )
+        .is_err());
+        assert!(validate_tar_entries_safe(
+            "crw-r--r-- 0/0 1,3 2026-12-29 10:00 CopyBox/null\n"
+        )
+        .is_err());
+        assert!(validate_tar_entries_safe(
+            "-rw-r--r-- 0/0 0 2026-12-29 10:00 CopyBox/fake -> /etc/shadow\n"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn find_extracted_binary_rejects_external_symlink() {
+        let base = std::env::temp_dir().join(format!("copybox_sym_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let extract = base.join("extracted");
+        let outside = base.join("outside_bin");
+        std::fs::create_dir_all(&extract).unwrap();
+        std::fs::write(&outside, b"evil").unwrap();
+        std::os::unix::fs::symlink(&outside, extract.join("CopyBox")).unwrap();
+        assert_eq!(find_extracted_copybox_binary(&extract), None);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn portable_writable_fast_checks_dir_without_dpkg() {
+        let dir = std::env::temp_dir().join(format!("copybox_fast_kind_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake_exe = dir.join("CopyBox");
+        std::fs::write(&fake_exe, b"demo").unwrap();
+        assert!(is_portable_writable_fast(&fake_exe));
+        assert!(!is_portable_writable_fast(Path::new("/usr/bin/CopyBox")));
+        assert!(!is_portable_writable_fast(Path::new("/usr/local/bin/CopyBox")));
+        assert!(!is_portable_writable_fast(Path::new("/opt/copybox/CopyBox")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

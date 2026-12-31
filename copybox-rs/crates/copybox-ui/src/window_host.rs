@@ -3246,6 +3246,7 @@ const TIMER_TRAY_VISIBILITY: usize = 18;
 const TIMER_AUTO_UPDATE_CHECK: usize = 19;
 const TIMER_MOUSE_WAKE_HOLD: usize = 20;
 const TIMER_AUTO_WEBDAV_SYNC: usize = 21;
+const TIMER_FONT_INPUT_DEBOUNCE: usize = 22;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HostWindowMode {
@@ -3805,6 +3806,7 @@ struct WindowHost {
     pending_webdav_rx:
         Option<std::sync::mpsc::Receiver<(WebDavOpKind, Result<WebDavExecOutput, WebDavError>)>>,
     webdav_silent_op: bool,
+    font_input_dirty: bool,
     self_update_cancel: Arc<AtomicBool>,
     self_update_progress: Arc<std::sync::Mutex<Option<SelfUpdateProgress>>>,
     pending_self_update_rx: Option<std::sync::mpsc::Receiver<Result<std::path::PathBuf, SelfUpdateError>>>,
@@ -9249,7 +9251,43 @@ impl WindowHost {
         self.sync_tray_icon_visibility(false);
     }
 
+    fn flush_pending_font_input(&mut self) {
+        if !self.font_input_dirty {
+            return;
+        }
+        self.font_input_dirty = false;
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_FONT_INPUT_DEBOUNCE);
+        }
+        let norm_cf = copybox_core::models::AppSettings::sanitize_font_family(
+            &self.state.custom_font_input.text,
+        );
+        let norm_fb = copybox_core::models::AppSettings::sanitize_font_family(
+            &self.state.fallback_font_input.text,
+        );
+        let changed = self.state.settings_mgr.settings.custom_font_family != norm_cf
+            || self.state.settings_mgr.settings.fallback_font_family != norm_fb;
+        if changed {
+            self.state.settings_mgr.settings.custom_font_family = norm_cf.clone();
+            self.state.settings_mgr.settings.fallback_font_family = norm_fb.clone();
+            let _ = self.state.settings_mgr.save();
+            if let Some(ref mut gfx) = self.gfx {
+                gfx.set_font_families(&norm_cf, &norm_fb);
+            }
+            self.state.invalidate_minimal_layout();
+            self.invalidate();
+        }
+    }
+
     fn focus_field_smart(&mut self, field: FocusedField) {
+        if field != self.state.focused
+            && matches!(
+                self.state.focused,
+                FocusedField::CustomFontFamily | FocusedField::FallbackFontFamily
+            )
+        {
+            self.flush_pending_font_input();
+        }
         if field == FocusedField::None {
             self.clear_noactivate_search_mode();
             self.state.focused = FocusedField::None;
@@ -9682,6 +9720,12 @@ impl WindowHost {
 
         if vk == VK_RETURN.0 {
             let field = self.state.focused;
+            if matches!(
+                field,
+                FocusedField::CustomFontFamily | FocusedField::FallbackFontFamily
+            ) {
+                self.flush_pending_font_input();
+            }
             self.clear_noactivate_search_mode();
             self.state.focused = FocusedField::None;
             match field {
@@ -10419,6 +10463,7 @@ impl WindowHost {
             return;
         }
         // Immediately disarm no-activate keyboard capture the instant hide begins
+        self.flush_pending_font_input();
         HOST_ABOVE_FOREGROUND.store(false, Ordering::Relaxed);
         HOST_VISIBLE_FOR_HOOK.store(false, Ordering::Relaxed);
         self.stop_middle_autoscroll();
@@ -15387,6 +15432,10 @@ impl WindowHost {
                 self.state.settings_scroll_y = 0.0;
             }
             UiAction::SetCustomFontFamily(fam) => {
+                self.font_input_dirty = false;
+                unsafe {
+                    let _ = KillTimer(self.hwnd, TIMER_FONT_INPUT_DEBOUNCE);
+                }
                 let norm = copybox_core::models::AppSettings::sanitize_font_family(fam);
                 self.state.settings_mgr.settings.custom_font_family = norm.clone();
                 self.state.custom_font_input.set_text(&norm);
@@ -15398,6 +15447,10 @@ impl WindowHost {
                 self.state.invalidate_minimal_layout();
             }
             UiAction::SetFallbackFontFamily(fam) => {
+                self.font_input_dirty = false;
+                unsafe {
+                    let _ = KillTimer(self.hwnd, TIMER_FONT_INPUT_DEBOUNCE);
+                }
                 let norm = copybox_core::models::AppSettings::sanitize_font_family(fam);
                 self.state.settings_mgr.settings.fallback_font_family = norm.clone();
                 self.state.fallback_font_input.set_text(&norm);
@@ -17416,32 +17469,10 @@ impl WindowHost {
                     }
                 }
             }
-            FocusedField::CustomFontFamily => {
-                let norm = copybox_core::models::AppSettings::sanitize_font_family(
-                    &self.state.custom_font_input.text,
-                );
-                if self.state.settings_mgr.settings.custom_font_family != norm {
-                    self.state.settings_mgr.settings.custom_font_family = norm.clone();
-                    let _ = self.state.settings_mgr.save();
-                    let fb = self.state.settings_mgr.settings.fallback_font_family.clone();
-                    if let Some(ref mut gfx) = self.gfx {
-                        gfx.set_font_families(&norm, &fb);
-                    }
-                    self.state.invalidate_minimal_layout();
-                }
-            }
-            FocusedField::FallbackFontFamily => {
-                let norm = copybox_core::models::AppSettings::sanitize_font_family(
-                    &self.state.fallback_font_input.text,
-                );
-                if self.state.settings_mgr.settings.fallback_font_family != norm {
-                    self.state.settings_mgr.settings.fallback_font_family = norm.clone();
-                    let _ = self.state.settings_mgr.save();
-                    let cf = self.state.settings_mgr.settings.custom_font_family.clone();
-                    if let Some(ref mut gfx) = self.gfx {
-                        gfx.set_font_families(&cf, &norm);
-                    }
-                    self.state.invalidate_minimal_layout();
+            FocusedField::CustomFontFamily | FocusedField::FallbackFontFamily => {
+                self.font_input_dirty = true;
+                unsafe {
+                    let _ = SetTimer(self.hwnd, TIMER_FONT_INPUT_DEBOUNCE, 400, None);
                 }
             }
             _ => {}
@@ -18469,6 +18500,9 @@ unsafe extern "system" fn main_wnd_proc(
                                 h.fire_mouse_wake_toggle(None);
                             }
                         }
+                    }
+                    TIMER_FONT_INPUT_DEBOUNCE => {
+                        h.flush_pending_font_input();
                     }
                     _ => {}
                 }
@@ -21362,6 +21396,7 @@ pub fn run_app_with_updated_from(
             pending_update_manual: false,
             pending_webdav_rx: None,
             webdav_silent_op: false,
+            font_input_dirty: false,
             self_update_cancel: Arc::new(AtomicBool::new(false)),
             self_update_progress: Arc::new(std::sync::Mutex::new(None)),
             pending_self_update_rx: None,

@@ -65,8 +65,8 @@ use copybox_linux::sys_ctrl::{
 };
 use copybox_linux::tray::{LinuxTray, TrayEvent};
 use copybox_linux::updater::{
-    detect_linux_install_kind, download_and_stage_self_update, launch_updated_copybox,
-    LinuxInstallKind, SelfUpdateError, SelfUpdateProgress,
+    download_and_stage_self_update, is_portable_writable_fast, launch_updated_copybox,
+    SelfUpdateError, SelfUpdateProgress,
 };
 use copybox_linux::util::{
     compute_border_resize_scale_pct, hit_test_window_resize_edge, ExternalDragPayload, ResizeEdge,
@@ -201,6 +201,8 @@ pub struct LinuxAppDriver {
     pub update_rx: Option<mpsc::Receiver<Result<UpdateCheckOutcome, UpdateCheckError>>>,
     webdav_rx: Option<mpsc::Receiver<(WebDavOpKind, Result<WebDavExecOutput, WebDavError>)>>,
     webdav_silent_op: bool,
+    startup_webdav_due: Option<Instant>,
+    font_input_dirty_at: Option<Instant>,
     self_update_rx: Option<mpsc::Receiver<Result<PathBuf, SelfUpdateError>>>,
     self_update_progress: Arc<Mutex<Option<SelfUpdateProgress>>>,
     self_update_cancel: Arc<AtomicBool>,
@@ -338,6 +340,14 @@ impl LinuxAppDriver {
         };
 
         let has_pending_burn_hint = state.db.has_pending_burn_items();
+        let startup_webdav_due = if state.settings_mgr.settings.webdav_enabled
+            && state.settings_mgr.settings.webdav_auto_sync_on_startup
+            && !state.settings_mgr.settings.webdav_url.trim().is_empty()
+        {
+            Some(Instant::now() + Duration::from_millis(2500))
+        } else {
+            None
+        };
         Ok(Self {
             state,
             gfx,
@@ -356,6 +366,8 @@ impl LinuxAppDriver {
             update_rx: None,
             webdav_rx: None,
             webdav_silent_op: false,
+            startup_webdav_due,
+            font_input_dirty_at: None,
             self_update_rx: None,
             self_update_progress: Arc::new(Mutex::new(None)),
             self_update_cancel: Arc::new(AtomicBool::new(false)),
@@ -445,6 +457,50 @@ impl LinuxAppDriver {
             copybox_core::APP_VERSION,
         ));
         self.dirty = true;
+    }
+
+    fn flush_pending_font_input(&mut self) {
+        if self.font_input_dirty_at.take().is_none() {
+            return;
+        }
+        let norm_cf = copybox_core::models::AppSettings::sanitize_font_family(
+            &self.state.custom_font_input.text,
+        );
+        let norm_fb = copybox_core::models::AppSettings::sanitize_font_family(
+            &self.state.fallback_font_input.text,
+        );
+        let changed = self.state.settings_mgr.settings.custom_font_family != norm_cf
+            || self.state.settings_mgr.settings.fallback_font_family != norm_fb;
+        if changed {
+            self.state.settings_mgr.settings.custom_font_family = norm_cf;
+            self.state.settings_mgr.settings.fallback_font_family = norm_fb;
+            self.save_settings();
+            self.sync_font_scales();
+            self.state.invalidate_minimal_layout();
+            self.dirty = true;
+        }
+    }
+
+    pub fn has_active_middle_scroll(&self) -> bool {
+        self.active_middle_scroll.is_some()
+    }
+
+    pub fn can_auto_retract_sidebar(&self) -> bool {
+        self.visible
+            && self.state.settings_mgr.settings.is_sidebar_mode()
+            && self.state.settings_mgr.settings.sidebar_edge_delay_ms > 0
+            && !self.state.is_pinned
+            && self.state.sidebar_view != SidebarView::Settings
+            && self.state.sidebar_view != SidebarView::Hotkeys
+            && self.state.overlay == ActiveOverlay::None
+            && self.popup_menu.is_none()
+            && self.template_modal.is_none()
+            && self.state.focused == FocusedField::None
+            && self.active_slider.is_none()
+            && self.active_scrollbar.is_none()
+            && self.active_middle_scroll.is_none()
+            && self.state.card_reorder.is_none()
+            && self.hover_preview_shown_id.is_none()
     }
 
     pub fn stop_middle_autoscroll(&mut self) {
@@ -1132,6 +1188,28 @@ impl LinuxAppDriver {
 
     pub fn poll_background_events(&mut self) -> HostDirective {
         let mut dir = HostDirective::default();
+
+        if self
+            .font_input_dirty_at
+            .is_some_and(|at| at.elapsed() >= Duration::from_millis(400))
+        {
+            self.flush_pending_font_input();
+        }
+
+        if self
+            .startup_webdav_due
+            .is_some_and(|due| Instant::now() >= due)
+        {
+            self.startup_webdav_due = None;
+            let s = &self.state.settings_mgr.settings;
+            if s.webdav_enabled
+                && s.webdav_auto_sync_on_startup
+                && !s.webdav_url.trim().is_empty()
+                && self.webdav_rx.is_none()
+            {
+                self.start_webdav_op(WebDavOpKind::SyncNow, false, true);
+            }
+        }
 
         if let Some(at) = self.last_resize_save_at {
             if at.elapsed() >= Duration::from_millis(350) {
@@ -2130,6 +2208,12 @@ impl LinuxAppDriver {
             self.state.bump_cards_version();
             self.state.selected_index = drag.orig_index;
         }
+        self.flush_pending_font_input();
+        self.stop_middle_autoscroll();
+        if self.state.overlay == ActiveOverlay::CardQrCode {
+            self.state.overlay = ActiveOverlay::None;
+            self.clear_qr_share_state();
+        }
         self.popup_menu = None;
         self.template_modal = None;
         self.hide_hover_preview();
@@ -2995,6 +3079,15 @@ impl LinuxAppDriver {
                             return self.dispatch_action(UiAction::BackupPasswordSubmitEncrypted);
                         }
                         _ => {
+                            if matches!(
+                                focused_kind,
+                                FocusedField::CustomFontFamily | FocusedField::FallbackFontFamily
+                            ) {
+                                self.flush_pending_font_input();
+                                self.state.focused = FocusedField::None;
+                                self.dirty = true;
+                                return HostDirective::default();
+                            }
                             if focused_kind == FocusedField::Search && !self.state.cards.is_empty()
                             {
                                 let idx =
@@ -3234,23 +3327,8 @@ impl LinuxAppDriver {
                 self.save_settings();
                 self.sync_input_hook_config();
             }
-            FocusedField::CustomFontFamily => {
-                let raw = self.state.custom_font_input.text.clone();
-                self.state.settings_mgr.settings.custom_font_family =
-                    copybox_core::models::AppSettings::sanitize_font_family(&raw);
-                self.save_settings();
-                self.sync_font_scales();
-                self.state.invalidate_minimal_layout();
-                self.dirty = true;
-            }
-            FocusedField::FallbackFontFamily => {
-                let raw = self.state.fallback_font_input.text.clone();
-                self.state.settings_mgr.settings.fallback_font_family =
-                    copybox_core::models::AppSettings::sanitize_font_family(&raw);
-                self.save_settings();
-                self.sync_font_scales();
-                self.state.invalidate_minimal_layout();
-                self.dirty = true;
+            FocusedField::CustomFontFamily | FocusedField::FallbackFontFamily => {
+                self.font_input_dirty_at = Some(Instant::now());
             }
             _ => {}
         }
@@ -4421,6 +4499,7 @@ impl LinuxAppDriver {
             }
             UiAction::SettingsHelpTip(_) => {}
             UiAction::SetCustomFontFamily(fam) => {
+                self.font_input_dirty_at = None;
                 let clean = copybox_core::models::AppSettings::sanitize_font_family(fam);
                 self.state.settings_mgr.settings.custom_font_family = clean.clone();
                 self.state.custom_font_input.set_text(clean);
@@ -4429,6 +4508,7 @@ impl LinuxAppDriver {
                 self.state.invalidate_minimal_layout();
             }
             UiAction::SetFallbackFontFamily(fam) => {
+                self.font_input_dirty_at = None;
                 let clean = copybox_core::models::AppSettings::sanitize_font_family(fam);
                 self.state.settings_mgr.settings.fallback_font_family = clean.clone();
                 self.state.fallback_font_input.set_text(clean);
@@ -4542,6 +4622,14 @@ impl LinuxAppDriver {
                 dir.start_move_drag = true;
             }
             UiAction::FocusField(f) => {
+                if f != self.state.focused
+                    && matches!(
+                        self.state.focused,
+                        FocusedField::CustomFontFamily | FocusedField::FallbackFontFamily
+                    )
+                {
+                    self.flush_pending_font_input();
+                }
                 self.state.focused = f;
             }
             UiAction::SelectCategory(cat) => {
@@ -5046,7 +5134,15 @@ impl LinuxAppDriver {
 
             // Overlays, Tags, Actions, Rules, Categories, Toolbar
             UiAction::OverlayCancel => {
-                self.state.overlay = ActiveOverlay::None;
+                let was_webdav = self.state.overlay == ActiveOverlay::WebDavSync;
+                self.state.webdav_pass_input.clear();
+                self.state.webdav_e2e_input.clear();
+                if was_webdav && std::mem::take(&mut self.state.webdav_return_to_centered_settings) {
+                    self.state.overlay = ActiveOverlay::CenteredSettings;
+                } else {
+                    self.state.webdav_return_to_centered_settings = false;
+                    self.state.overlay = ActiveOverlay::None;
+                }
                 self.state.focused = FocusedField::None;
                 self.state.pending_delete_confirm = None;
                 self.state.edit_card_id = None;
@@ -6512,7 +6608,7 @@ impl LinuxAppDriver {
                 let cur_exe = std::env::current_exe().ok();
                 let is_portable = cur_exe
                     .as_ref()
-                    .is_some_and(|p| detect_linux_install_kind(p) == LinuxInstallKind::PortableWritable);
+                    .is_some_and(|p| is_portable_writable_fast(p));
                 if !is_portable || !info.is_linux_tarball_asset() || info.download_url.is_none() {
                     let _ = open_url_or_path(&info.html_url);
                     self.state.set_toast(tr(&lang, "ToastLinuxUpdateDebHint"));

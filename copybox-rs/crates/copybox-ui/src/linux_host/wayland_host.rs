@@ -1459,8 +1459,10 @@ pub fn run_wayland_host_with_updated_from(
             }
         }
 
-        let wait_ms = if wl_state.driver.visible && wl_state.driver.dirty {
-            12
+        let wait_ms = if wl_state.driver.visible
+            && (wl_state.driver.dirty || wl_state.driver.has_active_middle_scroll())
+        {
+            10
         } else if wl_state.driver.visible {
             24
         } else {

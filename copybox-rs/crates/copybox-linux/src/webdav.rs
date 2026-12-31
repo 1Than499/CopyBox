@@ -125,8 +125,9 @@ struct PrivateTempFile {
 impl PrivateTempFile {
     fn create(prefix: &str, bytes: Option<&[u8]>) -> Result<Self, WebDavError> {
         let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nonce = rand::thread_rng().next_u64();
         let path = std::env::temp_dir().join(format!(
-            "copybox_dav_{prefix}_{}_{}.tmp",
+            "copybox_dav_{prefix}_{}_{}_{nonce:016x}.tmp",
             std::process::id(),
             seq
         ));
@@ -134,6 +135,7 @@ impl PrivateTempFile {
             .write(true)
             .create_new(true)
             .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(&path)
             .map_err(|e| WebDavError::Network(format!("temp file error: {e}")))?;
         if let Some(data) = bytes {
@@ -183,8 +185,9 @@ fn build_curl_stdin_config(
     extra_headers: &[String],
     out_file: &Path,
     upload_file: Option<&Path>,
+    max_response_bytes: Option<usize>,
 ) -> String {
-    let mut cfg = String::with_capacity(256);
+    let mut cfg = String::with_capacity(288);
     cfg.push_str(&format!("url = \"{}\"\n", escape_curl_config_value(full_url)));
     cfg.push_str(&format!(
         "request = \"{}\"\n",
@@ -198,11 +201,15 @@ fn build_curl_stdin_config(
         "header = \"{}\"\n",
         escape_curl_config_value(&format!("Authorization: {auth}"))
     ));
+    cfg.push_str("header = \"Expect:\"\n");
     for hdr in extra_headers {
         let clean = hdr.trim();
         if !clean.is_empty() {
             cfg.push_str(&format!("header = \"{}\"\n", escape_curl_config_value(clean)));
         }
+    }
+    if let Some(limit) = max_response_bytes.filter(|&n| n > 0) {
+        cfg.push_str(&format!("max-filesize = {limit}\n"));
     }
     cfg.push_str(&format!(
         "output = \"{}\"\n",
@@ -251,6 +258,7 @@ fn curl_send(
         extra_headers,
         &out_tmp.path,
         req_tmp.as_ref().map(|t| t.path.as_path()),
+        want_body.then_some(max_response_bytes).filter(|&n| n > 0),
     );
 
     let mut child = Command::new("curl")
@@ -287,7 +295,10 @@ fn curl_send(
 
     let code_str = String::from_utf8_lossy(&output.stdout);
     let status_code = code_str.trim().parse::<u32>().unwrap_or(0);
-    if !output.status.success() && status_code == 0 {
+    if !output.status.success() {
+        if output.status.code() == Some(63) {
+            return Err(WebDavError::PayloadTooLarge);
+        }
         let stderr = String::from_utf8_lossy(&output.stderr);
         let msg = stderr.trim();
         return Err(WebDavError::Network(if msg.is_empty() {
@@ -479,30 +490,37 @@ fn get_file_inner(parsed: &ParsedWebDavUrl, auth: &str) -> Result<Option<String>
     }
 }
 
+const WEBDAV_MINIMAL_PROPFIND_XML: &[u8] =
+    b"<?xml version=\"1.0\" encoding=\"utf-8\"?><d:propfind xmlns:d=\"DAV:\"><d:prop><d:resourcetype/></d:prop></d:propfind>";
+
 fn fetch_remote_image_index(
     parsed: &ParsedWebDavUrl,
     auth: &str,
 ) -> Result<Option<HashSet<String>>, WebDavError> {
     let img_dir = remote_images_dir_path(parsed);
-    let headers = vec!["Depth: 1".to_string()];
+    let headers = vec![
+        "Depth: 1".to_string(),
+        "Content-Type: application/xml; charset=utf-8".to_string(),
+    ];
     let (code, xml_bytes) = curl_send(
         parsed,
         "PROPFIND",
         &img_dir,
         auth,
         &headers,
-        None,
+        Some(WEBDAV_MINIMAL_PROPFIND_XML),
         true,
         4 * 1024 * 1024,
     )?;
-    if matches!(code, 401 | 403) {
-        return Err(WebDavError::AuthFailed);
+    match code {
+        200 | 207 => {
+            let names = parse_propfind_image_filenames(&xml_bytes);
+            Ok(Some(names.into_iter().collect()))
+        }
+        404 => Ok(Some(HashSet::new())),
+        401 | 403 => Err(WebDavError::AuthFailed),
+        _ => Ok(None),
     }
-    if code == 207 {
-        let names = parse_propfind_image_filenames(&xml_bytes);
-        return Ok(Some(names.into_iter().collect()));
-    }
-    Ok(None)
 }
 
 fn upload_missing_images(
@@ -858,11 +876,30 @@ mod tests {
             &["Content-Type: application/json".to_string()],
             Path::new("/tmp/out.bin"),
             Some(Path::new("/tmp/in.bin")),
+            Some(1_048_576),
         );
         assert!(cfg.contains("Authorization: Basic abc\\\"def\\\\ghiEvil: 1"));
         assert!(!cfg.contains("\r\nEvil"));
+        assert!(cfg.contains("header = \"Expect:\"\n"));
+        assert!(cfg.contains("max-filesize = 1048576\n"));
         assert!(cfg.contains("upload-file = \"/tmp/in.bin\""));
         assert!(cfg.contains("output = \"/tmp/out.bin\""));
+    }
+
+    #[test]
+    fn private_temp_file_has_0600_mode_and_unpredictable_name() {
+        use std::os::unix::fs::PermissionsExt;
+        let a = PrivateTempFile::create("unit", Some(b"secret")).unwrap();
+        let b = PrivateTempFile::create("unit", Some(b"other")).unwrap();
+        let path_a = a.path.clone();
+        let path_b = b.path.clone();
+        assert_ne!(path_a, path_b);
+        let mode_a = std::fs::metadata(&path_a).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode_a, 0o600);
+        drop(a);
+        drop(b);
+        assert!(!path_a.exists());
+        assert!(!path_b.exists());
     }
 
     #[test]
