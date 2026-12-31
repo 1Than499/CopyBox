@@ -652,15 +652,15 @@ pub fn build_card_context_menu(
             false,
             false,
         );
-        push_item(
-            &mut e,
-            if is_en { "Show QR Code" } else { "生成二维码" },
-            IconKind::QrCode,
-            LinuxMenuAction::CardShowQrCode(id),
-            false,
-            false,
-        );
     }
+    push_item(
+        &mut e,
+        if is_en { "Show QR Code" } else { "生成二维码" },
+        IconKind::QrCode,
+        LinuxMenuAction::CardShowQrCode(id),
+        false,
+        false,
+    );
     push_item(
         &mut e,
         if is_en { "Assign Tag…" } else { "指派标签…" },

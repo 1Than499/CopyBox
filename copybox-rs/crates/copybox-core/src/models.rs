@@ -37,7 +37,7 @@ impl RichOutputMode {
 
 /// Raw clipboard bytes for a single captured rich format (`HTML Format` or `Rich Text Format`).
 /// Only kept transiently during capture or on-demand paste — NEVER stored in UI list memory.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RichFormatPayload {
     pub format_name: String,
     pub raw_bytes: Vec<u8>,
@@ -628,6 +628,8 @@ pub struct AppSettings {
     pub ui_scale_with_font: bool,
     pub ui_scale_mode: String,
     pub resize_scales_ui: bool,
+    pub custom_font_family: String,
+    pub fallback_font_family: String,
 
     pub language: String,
 
@@ -643,6 +645,7 @@ pub struct AppSettings {
     pub is_manual_dnd_mode: bool,
     pub dock_edge: String,
     pub sidebar_edge_delay_ms: i32,
+    pub sidebar_hide_delay_ms: i32,
     pub sidebar_height_percent: i32,
     pub sidebar_vertical_align: String,
     pub monitor_strategy: String,
@@ -697,6 +700,21 @@ pub struct AppSettings {
     pub category_custom_labels: BTreeMap<String, String>,
     pub custom_categories: Vec<CustomCategoryDef>,
     pub link_clipboard_and_snippets_search: bool,
+    pub move_to_top_after_paste: bool,
+    pub webdav_enabled: bool,
+    pub webdav_url: String,
+    pub webdav_username: String,
+    pub webdav_password_protected: String,
+    pub webdav_e2e_password_protected: String,
+    pub webdav_sync_snippets: bool,
+    pub webdav_sync_tags: bool,
+    pub webdav_sync_settings: bool,
+    pub webdav_sync_pinned_items: bool,
+    pub webdav_sync_all_history: bool,
+    pub webdav_sync_images: bool,
+    pub webdav_sync_tag_filter: String,
+    pub webdav_auto_sync_on_startup: bool,
+    pub webdav_last_sync_at: String,
 
     pub custom_actions: Vec<CustomActionItem>,
 }
@@ -747,6 +765,8 @@ impl Default for AppSettings {
             ui_scale_with_font: true,
             ui_scale_mode: String::new(),
             resize_scales_ui: false,
+            custom_font_family: String::new(),
+            fallback_font_family: String::new(),
             language: "zh-CN".to_string(),
             ignore_password_managers: true,
             custom_privacy_blacklist: String::new(),
@@ -759,6 +779,7 @@ impl Default for AppSettings {
             is_manual_dnd_mode: false,
             dock_edge: "Right".to_string(),
             sidebar_edge_delay_ms: 100,
+            sidebar_hide_delay_ms: 150,
             sidebar_height_percent: 100,
             sidebar_vertical_align: "Center".to_string(),
             monitor_strategy: "FollowCursor".to_string(),
@@ -811,6 +832,21 @@ impl Default for AppSettings {
             category_custom_labels: BTreeMap::new(),
             custom_categories: Vec::new(),
             link_clipboard_and_snippets_search: true,
+            move_to_top_after_paste: false,
+            webdav_enabled: false,
+            webdav_url: String::new(),
+            webdav_username: String::new(),
+            webdav_password_protected: String::new(),
+            webdav_e2e_password_protected: String::new(),
+            webdav_sync_snippets: true,
+            webdav_sync_tags: true,
+            webdav_sync_settings: true,
+            webdav_sync_pinned_items: true,
+            webdav_sync_all_history: true,
+            webdav_sync_images: true,
+            webdav_sync_tag_filter: String::new(),
+            webdav_auto_sync_on_startup: false,
+            webdav_last_sync_at: String::new(),
             custom_actions: vec![
                 CustomActionItem {
                     id: "screenclip".to_string(),
@@ -970,6 +1006,28 @@ impl AppSettings {
         }
     }
 
+    /// Returns the trimmed custom primary UI font family when explicitly configured.
+    pub fn effective_custom_font_family(&self) -> Option<&str> {
+        let trimmed = self.custom_font_family.trim();
+        (!trimmed.is_empty()).then_some(trimmed)
+    }
+
+    /// Returns the trimmed custom fallback UI font family when explicitly configured.
+    pub fn effective_fallback_font_family(&self) -> Option<&str> {
+        let trimmed = self.fallback_font_family.trim();
+        (!trimmed.is_empty()).then_some(trimmed)
+    }
+
+    pub fn sanitize_font_family(raw: &str) -> String {
+        let cleaned: String = raw.chars().filter(|c| !c.is_control()).collect();
+        let trimmed = cleaned.trim();
+        if trimmed.chars().count() <= 120 {
+            trimmed.to_string()
+        } else {
+            trimmed.chars().take(120).collect::<String>().trim().to_string()
+        }
+    }
+
     pub fn uses_minimal_layout(&self) -> bool {
         self.minimal_ui_mode
     }
@@ -986,6 +1044,10 @@ impl AppSettings {
 
     pub fn effective_sidebar_edge_delay_ms(&self) -> u32 {
         self.sidebar_edge_delay_ms.clamp(0, 2000) as u32
+    }
+
+    pub fn effective_sidebar_hide_delay_ms(&self) -> u32 {
+        self.sidebar_hide_delay_ms.clamp(0, 2000) as u32
     }
 
     /// Returns the normalized 3-tier card display density: `"Comfortable"`, `"Compact"`, or `"SingleLine"`.
@@ -1322,6 +1384,8 @@ impl AppSettings {
         self.mouse_wake_mode = self.effective_mouse_wake_mode().as_str().to_string();
         self.mouse_wake_hold_ms = self.mouse_wake_hold_ms.clamp(200, 700);
         self.font_size_percent = self.font_size_percent.clamp(85, 140);
+        self.custom_font_family = Self::sanitize_font_family(&self.custom_font_family);
+        self.fallback_font_family = Self::sanitize_font_family(&self.fallback_font_family);
         if !self.ui_scale_mode.trim().is_empty() {
             if let Some(m) = UiScaleMode::from_str_lossy(&self.ui_scale_mode) {
                 self.ui_scale_mode = m.as_str().to_string();
@@ -1337,6 +1401,7 @@ impl AppSettings {
         }
         self.sidebar_height_percent = self.sidebar_height_percent.clamp(45, 100);
         self.sidebar_edge_delay_ms = self.sidebar_edge_delay_ms.clamp(0, 2000);
+        self.sidebar_hide_delay_ms = self.sidebar_hide_delay_ms.clamp(0, 2000);
         self.sidebar_width_dip = self.sidebar_width_dip.clamp(300, 560);
         self.sidebar_top_height_dip = self.sidebar_top_height_dip.clamp(220, 640);
         self.centered_width_dip = self.centered_width_dip.clamp(420, 1400);
@@ -1373,6 +1438,34 @@ impl AppSettings {
         self.text_expander_prefix = crate::expander::normalize_expander_prefix(&self.text_expander_prefix)
             .unwrap_or_else(|| ";;".to_string());
         self.ignored_update_version = self.ignored_update_version.trim().chars().take(32).collect();
+        self.webdav_url = self
+            .webdav_url
+            .chars()
+            .filter(|c| !matches!(c, '\r' | '\n' | '\0'))
+            .collect::<String>()
+            .trim()
+            .chars()
+            .take(512)
+            .collect();
+        self.webdav_username = self
+            .webdav_username
+            .chars()
+            .filter(|c| !matches!(c, '\r' | '\n' | '\0'))
+            .collect::<String>()
+            .trim()
+            .chars()
+            .take(128)
+            .collect();
+        self.webdav_sync_tag_filter = self
+            .webdav_sync_tag_filter
+            .chars()
+            .filter(|c| !matches!(c, '\r' | '\n' | '\0'))
+            .collect::<String>()
+            .trim()
+            .chars()
+            .take(64)
+            .collect();
+        self.webdav_last_sync_at = self.webdav_last_sync_at.trim().chars().take(48).collect();
         for rule in &mut self.custom_auto_rules {
             rule.action_burn_mins = rule.action_burn_mins.clamp(0, 1440);
             if rule.id.trim().is_empty() {
@@ -1795,6 +1888,8 @@ pub struct SnippetItem {
     pub folder: String,
     pub shortcut_alias: String,
     pub is_pinned: bool,
+    #[serde(default)]
+    pub is_sensitive: bool,
     pub use_count: i64,
     pub sort_order: i64,
     pub created_at: String,
@@ -1814,6 +1909,7 @@ impl Default for SnippetItem {
             folder: String::new(),
             shortcut_alias: String::new(),
             is_pinned: false,
+            is_sensitive: false,
             use_count: 0,
             sort_order: 0,
             created_at: now.clone(),
@@ -2342,6 +2438,75 @@ mod tests {
         import_package_with_password(&bak_path, &mut mgr_in, &db, None).unwrap();
         assert!(!mgr_in.settings.centered_show_in_taskbar);
 
+        drop(db);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_custom_and_fallback_font_family_sanitize_compat_and_backup_roundtrip() {
+        use crate::database::DatabaseService;
+        use crate::full_data_backup::{
+            export_full_data_archive, import_full_data_archive, merge_imported_full_data_settings,
+        };
+        use crate::profile_backup::{
+            build_backup_package, import_package_with_password, write_backup_package_to_file,
+        };
+        use crate::settings::SettingsManager;
+
+        // Legacy settings.json without font family fields defaults to empty strings
+        let legacy: AppSettings = serde_json::from_str(r#"{"WindowMode":"Sidebar"}"#).unwrap();
+        assert_eq!(legacy.custom_font_family, "");
+        assert_eq!(legacy.fallback_font_family, "");
+        assert_eq!(legacy.effective_custom_font_family(), None);
+        assert_eq!(legacy.effective_fallback_font_family(), None);
+
+        // Sanitize strips control chars, trims whitespace, and caps length at 120 chars
+        let mut s = AppSettings {
+            custom_font_family: "  Microsoft\tYaHei\nUI\x00  ".to_string(),
+            fallback_font_family: format!("  {}  ", "A".repeat(150)),
+            ..Default::default()
+        };
+        s.sanitize();
+        assert_eq!(s.custom_font_family, "MicrosoftYaHeiUI");
+        assert_eq!(s.fallback_font_family.chars().count(), 120);
+        assert_eq!(s.effective_custom_font_family(), Some("MicrosoftYaHeiUI"));
+        assert!(s.effective_fallback_font_family().is_some());
+
+        // Profile backup + full data backup round-trip preserve both font fields
+        let tmp = std::env::temp_dir().join(format!(
+            "copybox_custom_font_bak_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let db = DatabaseService::open(&tmp).unwrap();
+        let mut mgr_out = SettingsManager::load_with_root(tmp.clone());
+        mgr_out.settings.custom_font_family = "DengXian".to_string();
+        mgr_out.settings.fallback_font_family = "Segoe UI Symbol".to_string();
+
+        let pkg = build_backup_package(&mgr_out, &db).unwrap();
+        assert_eq!(pkg.custom_font_family.as_deref(), Some("DengXian"));
+        assert_eq!(pkg.fallback_font_family.as_deref(), Some("Segoe UI Symbol"));
+        let bak_path = tmp.join("fonts.json");
+        write_backup_package_to_file(&bak_path, &pkg, None).unwrap();
+
+        let mut mgr_in = SettingsManager::load_with_root(tmp.clone());
+        import_package_with_password(&bak_path, &mut mgr_in, &db, None).unwrap();
+        assert_eq!(mgr_in.settings.custom_font_family, "DengXian");
+        assert_eq!(mgr_in.settings.fallback_font_family, "Segoe UI Symbol");
+
+        let full_path = tmp.join("fonts_full.cbx");
+        let settings_json = serde_json::to_string(&mgr_out.settings).unwrap();
+        export_full_data_archive(&full_path, &db, &settings_json).unwrap();
+        let mut mgr_full = SettingsManager::load_with_root(tmp.clone());
+        let db_full = DatabaseService::open(&tmp.join("dst")).unwrap();
+        let report = import_full_data_archive(&full_path, &db_full).unwrap();
+        let imported = report.imported_settings.expect("imported settings present");
+        merge_imported_full_data_settings(&mut mgr_full.settings, &imported);
+        assert_eq!(mgr_full.settings.custom_font_family, "DengXian");
+        assert_eq!(mgr_full.settings.fallback_font_family, "Segoe UI Symbol");
+
+        drop(db_full);
         drop(db);
         let _ = std::fs::remove_dir_all(&tmp);
     }

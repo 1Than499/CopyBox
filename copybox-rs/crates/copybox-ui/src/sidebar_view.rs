@@ -11,22 +11,25 @@ use copybox_core::qrcode::truncate_utf8_bytes;
 use copybox_core::sensitive::inspect_if_sensitive;
 use copybox_core::theme::Rgba;
 use copybox_core::updater::UpdateLineKind;
+use copybox_core::webdav::parse_webdav_url;
 use copybox_platform::startup::StartupHealth;
 
 use crate::gfx::{Canvas, FontRole, RectF, TextAlign};
 use crate::icons::{draw_icon, IconKind};
 use crate::state::{
-    ActiveOverlay, AppState, FocusedField, PendingDeleteConfirm, ScrollbarTarget, SidebarView,
-    UiAction,
+    ActiveOverlay, AppState, FocusedField, PendingDeleteConfirm, ScrollbarTarget,
+    SelfUpdateUiState, SidebarView, UiAction,
 };
 use crate::widgets::{
     card_height_for_density, compact_row_height, custom_card_title, draw_card,
     draw_card_drag_ghost, draw_clipboard_empty_state, draw_compact_row,
     draw_cursor_custom_pos_picker_overlay, draw_drop_hover_overlay, draw_external_batch_bar,
-    draw_hover_tooltip, draw_icon_btn, draw_linked_snippets_strip, draw_multi_select_bar,
-    draw_multiline_editor, draw_paste_queue_bar, draw_pill_btn, draw_resize_badge,
-    draw_scroll_to_top_btn, draw_scrollbar, draw_segmented, draw_slider_row, draw_text_input,
-    draw_toast, draw_toggle_row, draw_toolbar_icon_btn, draw_update_available_banner,
+    draw_field_label_with_tip, draw_help_badge, draw_hover_tooltip, draw_icon_btn,
+    draw_linked_snippets_strip, draw_multi_select_bar, draw_multiline_editor,
+    draw_paste_queue_bar, draw_pill_btn, draw_resize_badge, draw_scroll_to_top_btn,
+    draw_scrollbar, draw_segmented, draw_settings_group_header, draw_slider_row,
+    draw_slider_row_with_tip, draw_text_input, draw_toast, draw_toggle_row,
+    draw_toggle_row_with_tip, draw_toolbar_icon_btn, draw_update_available_banner,
     draw_window_chrome, external_batch_bar_height, linked_snippets_strip_height,
     multi_select_bar_height, paste_queue_bar_height, tag_chip_colors, RgbaAlphaExt, ThemeRuntime,
 };
@@ -1964,17 +1967,62 @@ fn draw_snippet_card(
     let pad_r = 10.0;
     let inner_w = (rect.w - pad_l - pad_r).max(60.0);
 
-    // Header row: Title + optional Macro / Folder / Alias pills (when not hovering over buttons)
-    let title = snip.display_title();
+    let is_text_like = !snip.is_image() && !snip.is_file() && !snip.is_queue_group();
+    let (sens, snip_char_count) =
+        st.get_or_build_snippet_visual(snip.id, &snip.content, snip.is_sensitive, is_text_like);
+    let has_sensitive = sens.is_some();
+    let is_masked = has_sensitive && !st.revealed_snippet_masks.contains(&snip.id);
+
+    // Header row: Title + optional Sensitive / Macro / Folder / Alias pills (when not hovering over buttons)
+    let title = if is_masked && snip.title.trim().is_empty() {
+        format!("{} · ••••••", tr(lang, "MaskTagHidden"))
+    } else {
+        snip.display_title()
+    };
     let can_pin_screen = !snip.is_file();
     let reserve_right = if hov {
-        if can_pin_screen { 120.0 } else { 96.0 }
+        let mut cnt = 4.0f32;
+        if can_pin_screen {
+            cnt += 1.0;
+        }
+        if has_sensitive {
+            cnt += 1.0;
+        }
+        cnt * 23.0 + 4.0
     } else {
         0.0
     };
     let mut right_edge = rect.x + rect.w - pad_r - reserve_right;
 
     if !hov {
+        if let Some(ref s_info) = sens {
+            let slbl = tr(lang, s_info.badge_key);
+            let sw = (c.gfx.measure_text_width(slbl, FontRole::Ui10) + 12.0).clamp(32.0, 68.0);
+            if right_edge - sw > rect.x + pad_l + 52.0 {
+                let sr = RectF::new(right_edge - sw, rect.y + 8.0, sw, 17.0);
+                let amber = Rgba::new(0xF5, 0x9E, 0x0B, 255);
+                let amber_bg = if th.spec.is_light {
+                    Rgba::new(0xFE, 0xF3, 0xC7, 235)
+                } else {
+                    Rgba::new(0x78, 0x35, 0x0F, 130)
+                };
+                c.fill_rounded(sr, 4.0, amber_bg);
+                c.stroke_rounded(sr.inset(0.5), 3.5, 0.8, amber.with_alpha_override(125));
+                c.draw_text(
+                    slbl,
+                    sr,
+                    FontRole::Ui10,
+                    if th.spec.is_light {
+                        Rgba::new(0xB4, 0x53, 0x09, 255)
+                    } else {
+                        Rgba::new(0xFC, 0xD3, 0x4D, 255)
+                    },
+                    TextAlign::Center,
+                    true,
+                );
+                right_edge -= sw + 4.0;
+            }
+        }
         let type_badge_owned: Option<String> = if snip.is_queue_group() {
             Some(tr_fmt1(lang, "SnippetQueueGroupBadge", snip.queue_steps().len()))
         } else if snip.is_image() {
@@ -2037,8 +2085,12 @@ fn draw_snippet_card(
         true,
     );
 
-    // Body 2-line preview (handles QueueGroup / Image / File / Text cleanly!)
-    let preview: String = if snip.is_queue_group() {
+    // Body 2-line preview (handles Sensitive Mask / QueueGroup / Image / File / Text cleanly!)
+    let preview: String = if is_masked {
+        sens.as_ref()
+            .map(|s| s.masked_text.clone())
+            .unwrap_or_else(|| "••••••••".to_string())
+    } else if snip.is_queue_group() {
         let steps = snip.queue_steps();
         steps
             .iter()
@@ -2083,7 +2135,7 @@ fn draw_snippet_card(
     if snip.use_count > 0 {
         meta_parts.push(tr_fmt1(lang, "SnippetsUsedFmt", snip.use_count));
     }
-    meta_parts.push(format!("{} {}", snip.content.chars().count(), if lang == "en-US" { "chars" } else { "字" }));
+    meta_parts.push(format!("{} {}", snip_char_count, if lang == "en-US" { "chars" } else { "字" }));
     if snip.has_macros() && hov {
         meta_parts.push(tr(lang, "SnippetsMacroBadge").to_string());
     }
@@ -2100,7 +2152,7 @@ fn draw_snippet_card(
     if hov {
         let bs = 21.0;
         let bgap = 2.0;
-        let btn_cnt = if can_pin_screen { 5.0 } else { 4.0 };
+        let btn_cnt = 4.0 + if can_pin_screen { 1.0 } else { 0.0 } + if has_sensitive { 1.0 } else { 0.0 };
         let bar_w = bs * btn_cnt + bgap * (btn_cnt - 1.0) + 6.0;
         let bar_r = RectF::new(rect.x + rect.w - pad_r - bar_w + 4.0, rect.y + 5.0, bar_w, bs + 4.0);
         c.fill_rounded(bar_r, 6.0, bg);
@@ -2128,6 +2180,21 @@ fn draw_snippet_card(
             );
         }
         let copy_r = RectF::new(bx - bs, bar_r.y + 2.0, bs, bs);
+        bx -= bs + bgap;
+        if has_sensitive {
+            let eye_r = RectF::new(bx - bs, bar_r.y + 2.0, bs, bs);
+            draw_icon_btn(
+                c,
+                st,
+                th,
+                eye_r,
+                IconKind::Eye,
+                !is_masked,
+                false,
+                hover_pt.map(|(x, y)| eye_r.contains(x, y)).unwrap_or(false),
+                UiAction::SnippetToggleMask(snip.id),
+            );
+        }
 
         draw_icon_btn(
             c,
@@ -2716,7 +2783,8 @@ pub fn settings_match(query: &str, terms: &[&str]) -> bool {
         .all(|tok| terms.iter().any(|t| str_contains_case_insensitive(t, tok)))
 }
 
-/// Shared Settings scroll view used by both SidebarWindow and CenteredWindow overlay.
+/// Shared Settings view with prominent 6-tab navigation, unified rounded-card grouping,
+/// consistent typography hierarchy, and hover `?` help tooltips (search spans all tabs).
 pub fn draw_settings_content(
     c: &Canvas<'_>,
     st: &mut AppState,
@@ -2727,11 +2795,11 @@ pub fn draw_settings_content(
     let lang = st.lang();
     let s = st.settings_mgr.settings.clone();
     let pad: f32 = if area.w < 240.0 { 8.0 } else { 14.0 };
-    // Always reserve >= 13 DIP on the right edge so the 12px scrollbar never overlaps trailing action icons
+    // Always reserve >= 13 DIP on the right edge so the 12px scrollbar never overlaps controls.
     let pad_r = pad.max(13.0);
     let w = (area.w - pad - pad_r).max(80.0);
 
-    // Pinned top Settings Search Bar (always accessible without scrolling!)
+    // Pinned top Settings Search Bar
     let search_bar_h = 44.0;
     let search_r = RectF::new(area.x + pad, area.y + 8.0, w, 28.0);
     let sq_state = st.settings_search_input.clone();
@@ -2764,18 +2832,17 @@ pub fn draw_settings_content(
     let q = sq_state.text.trim().to_string();
     let searching = !q.is_empty();
 
-    // Pinned 6-section quick-jump anchor strip (hidden automatically while searching;
-    // cleanly wraps into 2x3 rows on narrow panes such as 300px Minimal @ 140% scale!)
-    let two_row_anchors = w < 220.0;
-    let anchor_bar_h = if searching {
+    // High-weight 6-tab navigation tray (hidden while searching across all tabs)
+    let two_row_tabs = w < 260.0;
+    let tab_bar_h = if searching {
         0.0
-    } else if two_row_anchors {
-        50.0
+    } else if two_row_tabs {
+        66.0
     } else {
-        30.0
+        42.0
     };
     if !searching {
-        let anchors: [(usize, &str); 6] = [
+        let tabs: [(usize, &str); 6] = [
             (0, tr(&lang, "SectionAnchorGeneral")),
             (1, tr(&lang, "SectionAnchorAppearance")),
             (2, tr(&lang, "SectionAnchorPrivacy")),
@@ -2783,49 +2850,79 @@ pub fn draw_settings_content(
             (4, tr(&lang, "SectionAnchorStorage")),
             (5, tr(&lang, "SectionAnchorAbout")),
         ];
-        let mut active_sec = 0usize;
-        if st.settings_max_scroll > 1.0 && st.settings_scroll_y >= st.settings_max_scroll - 8.0 {
-            active_sec = 5;
-        } else {
-            for i in 1..6 {
-                let off = st.settings_section_offsets[i];
-                if off > 0.0 && off <= st.settings_scroll_y + 24.0 {
-                    active_sec = i;
-                }
-            }
-        }
-        let ay = area.y + search_bar_h + 2.0;
-        let gap = 4.0;
-        let cols_a = if two_row_anchors { 3usize } else { 6usize };
-        let pill_w = ((w - gap * (cols_a - 1) as f32) / cols_a as f32).max(18.0);
-        let pill_h = if two_row_anchors { 20.0 } else { 22.0 };
-        for (idx, lbl) in anchors {
-            let row = idx / cols_a;
-            let col = idx % cols_a;
+        let active_tab = st.settings_active_tab.min(5);
+        let tray_h = if two_row_tabs { 58.0 } else { 34.0 };
+        let tray_r = RectF::new(area.x + pad, area.y + search_bar_h, w, tray_h);
+        c.fill_rounded(tray_r, 8.0, th.input_bg);
+        c.stroke_rounded(tray_r.inset(0.5), 7.5, 1.0, th.border);
+
+        let pad_in = 3.0;
+        let gap = 2.0;
+        let cols_t = if two_row_tabs { 3usize } else { 6usize };
+        let rows_t = if two_row_tabs { 2usize } else { 1usize };
+        let cell_w = ((tray_r.w - pad_in * 2.0 - gap * (cols_t - 1) as f32) / cols_t as f32)
+            .max(18.0);
+        let cell_h = ((tray_r.h - pad_in * 2.0 - gap * (rows_t - 1) as f32) / rows_t as f32)
+            .max(20.0);
+
+        for (idx, lbl) in tabs {
+            let row = idx / cols_t;
+            let col = idx % cols_t;
             let pr = RectF::new(
-                area.x + pad + col as f32 * (pill_w + gap),
-                ay + row as f32 * (pill_h + 4.0),
-                pill_w,
-                pill_h,
+                tray_r.x + pad_in + col as f32 * (cell_w + gap),
+                tray_r.y + pad_in + row as f32 * (cell_h + gap),
+                cell_w,
+                cell_h,
             );
-            let is_act = idx == active_sec;
+            let is_act = idx == active_tab;
             let is_hov = hover_pt.map(|(x, y)| pr.contains(x, y)).unwrap_or(false);
-            let bg = if is_act {
-                th.accent_soft
-            } else if is_hov {
-                th.card_hover
-            } else {
-                th.card_bg.with_alpha_override(120)
-            };
-            let fg = if is_act { th.accent } else { th.text_secondary };
-            c.fill_rounded(pr, 6.0, bg);
+            let ultra_transp = th.card_bg.a < 42;
             if is_act {
-                c.stroke_rounded(pr.inset(0.5), 6.0, 1.0, th.accent.with_alpha_override(115));
+                let (fill, border) = if ultra_transp {
+                    (th.accent_soft, th.accent.with_alpha_override(175))
+                } else {
+                    (th.card_bg, th.border)
+                };
+                c.fill_rounded(pr, 6.0, fill);
+                c.stroke_rounded(pr.inset(0.5), 5.5, 1.0, border);
+                let bar_w = (pr.w * 0.56).clamp(12.0, 28.0);
+                let bar_r = RectF::new(
+                    pr.x + (pr.w - bar_w) * 0.5,
+                    pr.y + pr.h - 2.5,
+                    bar_w,
+                    2.5,
+                );
+                c.fill_rounded(bar_r, 1.25, th.accent);
+            } else if is_hov {
+                c.fill_rounded(pr, 6.0, th.card_hover);
             }
+            let base_role = if two_row_tabs {
+                FontRole::Ui105
+            } else if is_act {
+                FontRole::Ui115Med
+            } else {
+                FontRole::Ui115
+            };
+            let role = if c.gfx.measure_text_width(lbl, base_role) > (cell_w - 6.0).max(12.0) {
+                FontRole::Ui10
+            } else {
+                base_role
+            };
+            let fg = if is_act {
+                if ultra_transp {
+                    th.accent
+                } else {
+                    th.text_primary
+                }
+            } else if is_hov {
+                th.text_primary
+            } else {
+                th.text_secondary
+            };
             c.draw_text(
                 lbl,
-                pr,
-                if two_row_anchors { FontRole::Ui10 } else { FontRole::Ui105 },
+                RectF::new(pr.x, pr.y - if is_act { 0.5 } else { 0.0 }, pr.w, pr.h),
+                role,
                 fg,
                 TextAlign::Center,
                 true,
@@ -2834,14 +2931,14 @@ pub fn draw_settings_content(
         }
     }
 
-    let top_chrome_h = search_bar_h + anchor_bar_h;
+    let top_chrome_h = search_bar_h + tab_bar_h;
     c.draw_line(
         area.x,
         area.y + top_chrome_h - 0.5,
         area.x + area.w,
         area.y + top_chrome_h - 0.5,
         1.0,
-        th.border.with_alpha_override(120),
+        th.border,
     );
 
     let scroll_area = RectF::new(
@@ -2854,43 +2951,92 @@ pub fn draw_settings_content(
     c.push_clip(scroll_area);
     st.push_hit_clip(scroll_area);
     let hover_in = hover_pt.filter(|&(hx, hy)| scroll_area.contains(hx, hy));
-    let start_y = scroll_area.y + 10.0 - st.settings_scroll_y;
+    let start_y = scroll_area.y + 12.0 - st.settings_scroll_y;
     let mut y = start_y;
-    let half = (w - 8.0) * 0.5;
 
-    let section_title = |c: &Canvas<'_>, y: &mut f32, title: &str| {
-        c.draw_text(
-            title,
-            RectF::new(scroll_area.x + pad + 2.0, *y, w, 18.0),
-            FontRole::Ui105,
-            th.text_secondary,
-            TextAlign::Left,
-            true,
+    let gx = scroll_area.x + pad;
+    let gw = w;
+    let inner_pad = 10.0;
+    let ix = gx + inner_pad;
+    let iw = (gw - inner_pad * 2.0).max(60.0);
+    let ihalf = (iw - 8.0) * 0.5;
+
+    // Unified inset-grouped card drawing helpers: consistent fill/border/radius, zero height mismatch.
+    let draw_band = |c: &Canvas<'_>, by: f32, bh: f32| {
+        if bh <= 0.0 {
+            return;
+        }
+        c.fill_rect(RectF::new(gx + 1.0, by, (gw - 2.0).max(1.0), bh), th.card_bg);
+        c.fill_rect(RectF::new(gx, by, 1.0, bh), th.border);
+        c.fill_rect(RectF::new(gx + gw - 1.0, by, 1.0, bh), th.border);
+    };
+    let group_open = |c: &Canvas<'_>, y: &mut f32, title: &str| {
+        *y = draw_settings_group_header(c, th, gx, *y, gw, title);
+        let cap_h = 7.0;
+        let cap_r = RectF::new(gx, *y, gw, cap_h);
+        c.fill_top_rounded(cap_r, 8.0, th.card_bg);
+        c.push_clip(cap_r);
+        c.stroke_rounded(
+            RectF::new(gx + 0.5, *y + 0.5, gw - 1.0, 24.0),
+            8.0,
+            1.0,
+            th.border,
         );
-        *y += 22.0;
+        c.pop_clip();
+        *y += cap_h;
+    };
+    let group_sep = |c: &Canvas<'_>, y: &mut f32| {
+        draw_band(c, *y, 9.0);
+        c.fill_rect(
+            RectF::new(gx + inner_pad, *y + 4.0, (gw - inner_pad * 2.0).max(20.0), 1.0),
+            th.border,
+        );
+        *y += 9.0;
+    };
+    let group_close = |c: &Canvas<'_>, y: &mut f32| {
+        let cap_h = 7.0;
+        let cap_r = RectF::new(gx, *y, gw, cap_h);
+        c.fill_bottom_rounded(cap_r, 8.0, th.card_bg);
+        c.push_clip(cap_r);
+        c.stroke_rounded(
+            RectF::new(gx + 0.5, *y - 17.5, gw - 1.0, 24.0),
+            8.0,
+            1.0,
+            th.border,
+        );
+        c.pop_clip();
+        *y += cap_h + 14.0;
     };
 
-    // Pre-compute match flags per setting control so section headers appear cleanly only when needed
-    let m_mode = settings_match(
-        &q,
-        &[
-            tr(&lang, "WindowModeTitle"),
-            tr(&lang, "WindowModeSidebar"),
-            tr(&lang, "WindowModeCentered"),
-            tr(&lang, "WindowModeCursor"),
-            "窗口模式 侧边栏 居中 跟随鼠标 beta window mode sidebar centered cursor",
-        ],
-    );
-    let m_minimal = settings_match(
-        &q,
-        &[
-            tr(&lang, "MinimalModeCheck"),
-            tr(&lang, "MinimalModeHint"),
-            tr(&lang, "MinimalShowSourceIconCheck"),
-            "极简 精简 流式 无框 左侧 图标轨 简洁 来源 图标 右边 右侧 应用 minimal stream rail compact flat clean source icon right",
-        ],
-    );
-    let m_centered_taskbar = (s.is_centered_mode() || searching)
+    let active_tab = st.settings_active_tab.min(5);
+    let show_tab = |idx: usize| searching || active_tab == idx;
+
+    // -------------------------------------------------------------------------
+    // Pre-compute search match flags across all 6 tabs
+    // -------------------------------------------------------------------------
+    let m_mode = show_tab(0)
+        && settings_match(
+            &q,
+            &[
+                tr(&lang, "WindowModeTitle"),
+                tr(&lang, "WindowModeSidebar"),
+                tr(&lang, "WindowModeCentered"),
+                tr(&lang, "WindowModeCursor"),
+                "窗口模式 侧边栏 居中 跟随鼠标 beta window mode sidebar centered cursor",
+            ],
+        );
+    let m_minimal = show_tab(0)
+        && settings_match(
+            &q,
+            &[
+                tr(&lang, "MinimalModeCheck"),
+                tr(&lang, "MinimalModeHint"),
+                tr(&lang, "MinimalShowSourceIconCheck"),
+                "极简 精简 流式 无框 左侧 图标轨 简洁 来源 图标 右边 右侧 应用 minimal stream rail compact flat clean source icon right",
+            ],
+        );
+    let m_centered_taskbar = show_tab(0)
+        && (s.is_centered_mode() || searching)
         && settings_match(
             &q,
             &[
@@ -2899,7 +3045,8 @@ pub fn draw_settings_content(
                 "居中 任务栏 图标 隐藏 显示 最小化 alt+tab taskbar centered icon hide show",
             ],
         );
-    let m_cursor_style = (s.is_cursor_mode() || searching)
+    let m_cursor_style = show_tab(0)
+        && (s.is_cursor_mode() || searching)
         && settings_match(
             &q,
             &[
@@ -2909,7 +3056,8 @@ pub fn draw_settings_content(
                 "随鼠 样式 精简 列表 宽屏 网格 cursor style compact wide",
             ],
         );
-    let m_cursor_anchor = (s.is_cursor_mode() || searching)
+    let m_cursor_anchor = show_tab(0)
+        && (s.is_cursor_mode() || searching)
         && settings_match(
             &q,
             &[
@@ -2921,7 +3069,8 @@ pub fn draw_settings_content(
                 "唤出 位置 对齐 光标旁 居中靠右 右侧居中 居中对准 自定义 固定 坐标 cursor anchor near right center custom position fixed",
             ],
         );
-    let m_caret = (s.is_cursor_mode() || searching)
+    let m_caret = show_tab(0)
+        && (s.is_cursor_mode() || searching)
         && settings_match(
             &q,
             &[
@@ -2929,55 +3078,8 @@ pub fn draw_settings_content(
                 "输入光标 文字 光标 caret cursor follow",
             ],
         );
-    let m_hotkeys = settings_match(
-        &q,
-        &[
-            tr(&lang, "HotkeysSectionTitle"),
-            tr(&lang, "HotkeysManageBtn"),
-            tr(&lang, "TakeoverWinVCheck"),
-            "快捷键 热键 win+v win v 接管 系统 剪贴板 alt+v ctrl+shift+v alt+q hotkey shortcut takeover",
-        ],
-    );
-    let m_double_tap = settings_match(
-        &q,
-        &[
-            tr(&lang, "DoubleTapWakeTitle"),
-            tr(&lang, "DoubleTapV"),
-            tr(&lang, "DoubleTapCtrl"),
-            tr(&lang, "DoubleTapAlt"),
-            if s.effective_double_tap_wake_mode() == DoubleTapWakeMode::DoubleV {
-                tr(&lang, "VvAutoEraseCheck")
-            } else {
-                ""
-            },
-            "快捷键 热键 双击 快唤 vv v+v ctrl alt 连按 前导 清理 仿 zsclip double tap wake hotkey",
-        ],
-    );
-    let m_mouse_wake = st.capabilities.supports_mouse_wake_hook
-        && settings_match(
-        &q,
-        &[
-            tr(&lang, "MouseWakeTitle"),
-            tr(&lang, "MouseWakeMiddleHold"),
-            tr(&lang, "MouseWakeMiddleDouble"),
-            tr(&lang, "MouseWakeX1Hold"),
-            tr(&lang, "MouseWakeX2Hold"),
-            tr(&lang, "MouseWakeHoldFast"),
-            tr(&lang, "MouseWakeHoldNormal"),
-            tr(&lang, "MouseWakeHoldSteady"),
-            "鼠标 快捷键 快唤 长按 中键 滚轮 双击 侧键 后退 前进 单手 呼出 250ms 350ms 500ms 触发时长 灵敏度 mouse wake middle hold xbutton side duration sensitivity",
-        ],
-    );
-    let m_lang = settings_match(
-        &q,
-        &[
-            tr(&lang, "LangSectionTitle"),
-            tr(&lang, "LangZh"),
-            tr(&lang, "LangEn"),
-            "语言 中文 英文 language english chinese",
-        ],
-    );
-    let m_dock = (s.is_sidebar_mode() || searching)
+    let m_dock = show_tab(0)
+        && (s.is_sidebar_mode() || searching)
         && settings_match(
             &q,
             &[
@@ -2989,7 +3091,8 @@ pub fn draw_settings_content(
                 "贴边 方向 左侧 右侧 顶部 边缘 dock edge left right top auto",
             ],
         );
-    let m_sb_edge_delay = (s.is_sidebar_mode() || searching)
+    let m_sb_edge_delay = show_tab(0)
+        && (s.is_sidebar_mode() || searching)
         && settings_match(
             &q,
             &[
@@ -2997,7 +3100,17 @@ pub fn draw_settings_content(
                 "贴边 悬停 时长 延迟 停留 防误触 边缘 唤出 触发 毫秒 edge hover delay dwell duration ms sidebar",
             ],
         );
-    let m_monitor = (!s.is_cursor_mode() || searching)
+    let m_sb_hide_delay = show_tab(0)
+        && (s.is_sidebar_mode() || searching)
+        && settings_match(
+            &q,
+            &[
+                tr(&lang, "SidebarHideDelayLabel"),
+                "侧边栏 移出 自动 收回 隐藏 速度 时长 延迟 离开 毫秒 sidebar hide retract leave delay speed ms",
+            ],
+        );
+    let m_monitor = show_tab(0)
+        && (!s.is_cursor_mode() || searching)
         && settings_match(
             &q,
             &[
@@ -3007,7 +3120,8 @@ pub fn draw_settings_content(
                 "显示器 屏幕 多屏 主屏 monitor display screen",
             ],
         );
-    let m_sb_height = (s.is_sidebar_mode() || searching)
+    let m_sb_height = show_tab(0)
+        && (s.is_sidebar_mode() || searching)
         && settings_match(
             &q,
             &[
@@ -3021,437 +3135,537 @@ pub fn draw_settings_content(
                 "侧边栏 顶部栏 高度 宽度 长度 对齐 顶部 底部 靠左 靠右 sidebar height width align",
             ],
         );
-    let m_hover_preview = settings_match(
-        &q,
-        &[
-            tr(&lang, "ChkHoverPreview"),
-            "悬停 预览 浮窗 卡片 hover preview popup",
-        ],
-    );
-    let m_compact_list = settings_match(
-        &q,
-        &[
-            tr(&lang, "CardDensityTitle"),
-            tr(&lang, "CardDensityHint"),
-            tr(&lang, "CompactListModeCheck"),
-            "舒适 紧凑 单行 密度 列表 横条 高密度 视图 卡片 ditto comfortable compact single list row strip density view",
-        ],
-    );
-    let m_card_source = settings_match(
-        &q,
-        &[
-            tr(&lang, "CardSourceDisplayTitle"),
-            tr(&lang, "CardSourceDisplayText"),
-            tr(&lang, "CardSourceDisplayIcon"),
-            tr(&lang, "CardSourceDisplayHint"),
-            "来源 应用 图标 文字 下方 右侧 右边 卡片 常规 模式 source app icon text bottom right card display",
-        ],
-    );
-    let m_show_actions = settings_match(
-        &q,
-        &[
-            tr(&lang, "ShowActionsModuleCheck"),
-            tr(&lang, "ShowActionsModuleHint"),
-            tr(&lang, "SidebarActions"),
-            tr(&lang, "SidebarSnippets"),
-            "兼容 旧版 快捷 看板 系统 控制 模块 页签 隐藏 显示 亮度 音量 媒体 wi-fi 蓝牙 常用 片段 legacy quick actions module tab hide show snippets",
-        ],
-    );
-    let m_hide_pinned = settings_match(
-        &q,
-        &[
-            tr(&lang, "HidePinnedInListCheck"),
-            tr(&lang, "HidePinnedInListHint"),
-            "置顶 隐藏 重复 霸屏 常用 剪贴板 时间流 pin hide pinned timeline snippets",
-        ],
-    );
-    let m_text_expander = st.capabilities.supports_text_expander_hook
+    let m_reset_size = show_tab(0)
         && settings_match(
-        &q,
-        &[
-            tr(&lang, "AutoRulesSectionTitle"),
-            tr(&lang, "TextExpanderCheck"),
-            tr(&lang, "TextExpanderHint"),
-            tr(&lang, "TextExpanderPrefixTitle"),
-            "分号 短语 常用 触发词 别名 替换 自动展开 快捷键 快输 缩写 展开 片段 前缀 ;; // :: ,, semicolon snippet phrase trigger alias prefix text expander",
-        ],
-    );
-    let m_auto_clean_url = settings_match(
-        &q,
-        &[
-            tr(&lang, "AutoRulesSectionTitle"),
-            tr(&lang, "AutoCleanUrlCheck"),
-            "自动 追踪 链接 清理 净化 utm spm fbclid gclid auto clean url tracking",
-        ],
-    );
-    let m_auto_merge_pdf = settings_match(
-        &q,
-        &[
-            tr(&lang, "AutoRulesSectionTitle"),
-            tr(&lang, "AutoMergePdfCheck"),
-            "自动 pdf 断行 合并 换行 排版 auto merge pdf lines",
-        ],
-    );
-    let m_auto_tag_app = settings_match(
-        &q,
-        &[
-            tr(&lang, "AutoRulesSectionTitle"),
-            tr(&lang, "AutoTagAppCheck"),
-            "自动 归类 来源 应用 标签 打标 ide 浏览器 终端 auto tag source app",
-        ],
-    );
-    let m_sensitive_burn = settings_match(
-        &q,
-        &[
-            tr(&lang, "AutoRulesSectionTitle"),
-            tr(&lang, "SensitiveBurnTitle"),
-            tr(&lang, "BurnOff"),
-            tr(&lang, "Burn2m"),
-            tr(&lang, "Burn5m"),
-            tr(&lang, "Burn15m"),
-            "阅后即焚 销毁 敏感 密码 验证码 自动删除 burn sensitive expire otp",
-        ],
-    );
-    let m_custom_rules = settings_match(
-        &q,
-        &[
-            tr(&lang, "AutoRulesSectionTitle"),
-            tr(&lang, "CustomRulesTitle"),
-            tr(&lang, "BtnAddRule"),
-            "自定义 规则 正则 进程 关键词 自动规则 custom rule regex process keyword",
-        ],
-    ) || (!q.is_empty()
-        && s.custom_auto_rules.iter().any(|r| {
-            settings_match(
-                &q,
-                &[
-                    r.name.as_str(),
-                    r.match_process.as_str(),
-                    r.match_keyword.as_str(),
-                    r.action_tag.as_str(),
-                ],
-            )
-        }));
-    let any_auto_rules = m_text_expander
-        || m_auto_clean_url
-        || m_auto_merge_pdf
-        || m_auto_tag_app
-        || m_sensitive_burn
-        || m_custom_rules;
-    let m_auto_focus = settings_match(
-        &q,
-        &[
-            tr(&lang, "AutoFocusSearchCheck"),
-            "焦点 聚焦 搜索框 抢焦点 自动聚焦 盲打 focus search open noactivate",
-        ],
-    );
-    let m_reset_view = settings_match(
-        &q,
-        &[
-            tr(&lang, "ResetViewOnShowCheck"),
-            tr(&lang, "ResetViewOnShowHint"),
-            "唤出 恢复 默认 列表 重置 清空 搜索 筛选 顶部 reset default list open show clear",
-        ],
-    );
-    let m_startup = settings_match(
-        &q,
-        &[
-            tr(&lang, "StartWithWindows"),
-            tr(&lang, "BtnStartupUseTaskScheduler"),
-            "开机 自启 启动 任务计划 管理员 修复 失效 startup boot launch windows task scheduler admin repair",
-        ],
-    );
-    let m_reset_size = settings_match(
-        &q,
-        &[
-            tr(&lang, "BtnResetWindowSizes"),
-            "重置 窗口 尺寸 大小 宽度 高度 缩放 reset window size resize",
-        ],
-    );
+            &q,
+            &[
+                tr(&lang, "BtnResetWindowSizes"),
+                "重置 窗口 尺寸 大小 宽度 高度 缩放 reset window size resize",
+            ],
+        );
 
-    let m_theme = settings_match(
-        &q,
-        &[
-            tr(&lang, "AppearanceTitle"),
-            tr(&lang, "ThemeSystemShort"),
-            tr(&lang, "ThemeDarkShort"),
-            tr(&lang, "ThemeLightShort"),
-            tr(&lang, "ThemeAuroraShort"),
-            tr(&lang, "ThemeSunsetShort"),
-            tr(&lang, "ThemeOceanShort"),
-            tr(&lang, "ThemeCustomShort"),
-            "外观 主题 跟随系统 自动 深色 浅色 极光 暮色 深海 壁纸 背景图 theme system auto dark light wallpaper",
-        ],
-    );
-    let m_font = settings_match(
-        &q,
-        &[
-            tr(&lang, "FontSizeLabel"),
-            tr(&lang, "UiFontScaleLabel"),
-            tr(&lang, "UiOnlyScaleLabel"),
-            tr(&lang, "FontSizeTextOnlyLabel"),
-            tr(&lang, "ScaleModeUiAndText"),
-            tr(&lang, "ScaleModeUiOnly"),
-            tr(&lang, "ScaleModeTextOnly"),
-            tr(&lang, "ResizeUiBehaviorLabel"),
-            tr(&lang, "ResizeKeepUiFixed"),
-            tr(&lang, "ResizeScaleUi"),
-            tr(&lang, "FontSizeSmall"),
-            tr(&lang, "FontSizeNormal"),
-            tr(&lang, "FontSizeLarge"),
-            tr(&lang, "FontSizeXLarge"),
-            "字体 字号 大小 界面 布局 整体 缩放 比例 仅文字 仅UI 仅布局 边框 拖动 调整大小 变动 font size ui layout scale zoom border drag resize",
-        ],
-    );
-    let m_opacity = settings_match(
-        &q,
-        &[
-            tr(&lang, "OpacityLabel"),
-            "透明 透明度 不透明度 opacity transparent alpha",
-        ],
-    );
-    let m_backdrop = st.capabilities.supports_system_backdrop
+    let m_hotkeys = show_tab(0)
         && settings_match(
-        &q,
-        &[
-            tr(&lang, "BackdropLabel"),
-            tr(&lang, "BackdropDefault"),
-            tr(&lang, "BackdropMica"),
-            tr(&lang, "BackdropAcrylic"),
-            "材质 云母 亚克力 毛玻璃 backdrop mica acrylic",
-        ],
-    );
-    let m_sound = settings_match(
-        &q,
-        &[
-            tr(&lang, "ChkSoundEffects"),
-            "音效 声音 提示音 sound audio cue",
-        ],
-    );
-    let m_copy_sound = settings_match(
-        &q,
-        &[
-            tr(&lang, "ChkCopyCaptureSound"),
-            "复制 成功 提示音 捕获 音效 声音 copy capture sound audio chime",
-        ],
-    );
-    let m_anim = settings_match(
-        &q,
-        &[
-            tr(&lang, "WindowAnimationsCheck"),
-            "动画 微动效 弹出 收起 过渡 animation fade slide",
-        ],
-    );
+            &q,
+            &[
+                tr(&lang, "HotkeysSectionTitle"),
+                tr(&lang, "HotkeysManageBtn"),
+                tr(&lang, "TakeoverWinVCheck"),
+                "快捷键 热键 win+v win v 接管 系统 剪贴板 alt+v ctrl+shift+v alt+q hotkey shortcut takeover",
+            ],
+        );
+    let m_double_tap = show_tab(0)
+        && settings_match(
+            &q,
+            &[
+                tr(&lang, "DoubleTapWakeTitle"),
+                tr(&lang, "DoubleTapV"),
+                tr(&lang, "DoubleTapCtrl"),
+                tr(&lang, "DoubleTapAlt"),
+                if s.effective_double_tap_wake_mode() == DoubleTapWakeMode::DoubleV {
+                    tr(&lang, "VvAutoEraseCheck")
+                } else {
+                    ""
+                },
+                "快捷键 热键 双击 快唤 vv v+v ctrl alt 连按 前导 清理 仿 zsclip double tap wake hotkey",
+            ],
+        );
+    let m_mouse_wake = show_tab(0)
+        && st.capabilities.supports_mouse_wake_hook
+        && settings_match(
+            &q,
+            &[
+                tr(&lang, "MouseWakeTitle"),
+                tr(&lang, "MouseWakeMiddleHold"),
+                tr(&lang, "MouseWakeMiddleDouble"),
+                tr(&lang, "MouseWakeX1Hold"),
+                tr(&lang, "MouseWakeX2Hold"),
+                tr(&lang, "MouseWakeHoldFast"),
+                tr(&lang, "MouseWakeHoldNormal"),
+                tr(&lang, "MouseWakeHoldSteady"),
+                "鼠标 快捷键 快唤 长按 中键 滚轮 双击 侧键 后退 前进 单手 呼出 250ms 350ms 500ms 触发时长 灵敏度 mouse wake middle hold xbutton side duration sensitivity",
+            ],
+        );
 
-    let m_fs_dnd = settings_match(
-        &q,
-        &[
-            tr(&lang, "ChkFullscreenDnd"),
-            "全屏 游戏 免打扰 fullscreen game dnd",
-        ],
-    );
-    let m_manual_dnd = settings_match(
-        &q,
-        &[
-            tr(&lang, "ChkManualDnd"),
-            "禁用 边缘 滑出 误触 免打扰 manual dnd edge wake",
-        ],
-    );
-    let m_auto_mask = settings_match(
-        &q,
-        &[
-            tr(&lang, "ChkAutoMaskSensitive"),
-            "隐私 敏感 信息 打码 遮罩 脱敏 密钥 密码 mask sensitive privacy",
-        ],
-    );
-    let m_ignore_pwd = settings_match(
-        &q,
-        &[
-            tr(&lang, "ChkIgnorePasswordManagers"),
-            "密码管理器 忽略 屏蔽 隐私 password manager ignore",
-        ],
-    );
-    let m_blacklist = settings_match(
-        &q,
-        &[
-            tr(&lang, "PrivacyBlacklistLabel"),
-            "黑名单 排除 应用 进程 blacklist exclude app keepass 1password",
-        ],
-    );
+    let m_hover_preview = show_tab(0)
+        && settings_match(
+            &q,
+            &[
+                tr(&lang, "ChkHoverPreview"),
+                "悬停 预览 浮窗 卡片 hover preview popup",
+            ],
+        );
+    let m_compact_list = show_tab(0)
+        && settings_match(
+            &q,
+            &[
+                tr(&lang, "CardDensityTitle"),
+                tr(&lang, "CompactListModeCheck"),
+                "舒适 紧凑 单行 密度 列表 横条 高密度 视图 卡片 ditto comfortable compact single list row strip density view",
+            ],
+        );
+    let m_card_source = show_tab(0)
+        && settings_match(
+            &q,
+            &[
+                tr(&lang, "CardSourceDisplayTitle"),
+                tr(&lang, "CardSourceDisplayText"),
+                tr(&lang, "CardSourceDisplayIcon"),
+                "来源 应用 图标 文字 下方 右侧 右边 卡片 常规 模式 source app icon text bottom right card display",
+            ],
+        );
+    let m_hide_pinned = show_tab(0)
+        && settings_match(
+            &q,
+            &[
+                tr(&lang, "HidePinnedInListCheck"),
+                "置顶 隐藏 重复 霸屏 常用 剪贴板 时间流 pin hide pinned timeline snippets",
+            ],
+        );
+    let m_show_actions = show_tab(0)
+        && settings_match(
+            &q,
+            &[
+                tr(&lang, "ShowActionsModuleCheck"),
+                tr(&lang, "SidebarActions"),
+                tr(&lang, "SidebarSnippets"),
+                "兼容 旧版 快捷 看板 系统 控制 模块 页签 隐藏 显示 亮度 音量 媒体 wi-fi 蓝牙 常用 片段 legacy quick actions module tab hide show snippets",
+            ],
+        );
+    let m_auto_focus = show_tab(0)
+        && settings_match(
+            &q,
+            &[
+                tr(&lang, "AutoFocusSearchCheck"),
+                "焦点 聚焦 搜索框 抢焦点 自动聚焦 盲打 focus search open noactivate",
+            ],
+        );
+    let m_reset_view = show_tab(0)
+        && settings_match(
+            &q,
+            &[
+                tr(&lang, "ResetViewOnShowCheck"),
+                "唤出 恢复 默认 列表 重置 清空 搜索 筛选 顶部 reset default list open show clear",
+            ],
+        );
+    let m_link_search = show_tab(0)
+        && settings_match(
+            &q,
+            &[
+                tr(&lang, "LinkSearchTitle"),
+                "打通 搜索栏 常用 剪贴板 联合 搜索 同步 link search snippets clipboard sync cross",
+            ],
+        );
+    let m_toolbar_custom = show_tab(0)
+        && settings_match(
+            &q,
+            &[
+                tr(&lang, "ToolbarCustomizeTitle"),
+                "搜索栏 快捷按钮 功能按钮 工具栏 自定义 显隐 排序 排列 隐藏 toolbar quick button customize order",
+            ],
+        );
+    let m_cat_custom = show_tab(0)
+        && settings_match(
+            &q,
+            &[
+                tr(&lang, "CategoryCustomizeTitle"),
+                tr(&lang, "BtnAddCategory"),
+                "分类 按钮 自定义 改名 编辑 添加 新建 显隐 排序 排列 隐藏 category filter customize rename add edit order",
+            ],
+        );
 
-    let m_dedup = settings_match(
-        &q,
-        &[
-            tr(&lang, "ChkDeduplicateOnCopy"),
-            "去重 重复 合并 deduplicate duplicate",
-        ],
-    );
-    let m_max_hist = settings_match(
-        &q,
-        &[
-            tr(&lang, "MaxHistoryLabel"),
-            tr(&lang, "MaxHistoryItemsTitle"),
-            tr(&lang, "MaxHistoryUnlimited"),
-            "历史 上限 条数 保留 无限 200 500 1000 history limit count max items",
-        ],
-    );
-    let m_single_click = settings_match(
-        &q,
-        &[
-            tr(&lang, "SingleClickPasteCheck"),
-            tr(&lang, "SingleClickPasteHint"),
-            "单击 点击 卡片 直接 贴入 粘贴 焦点 光标 click card paste cursor focus",
-        ],
-    );
-    let m_file_mode = settings_match(
-        &q,
-        &[
-            tr(&lang, "DefaultFileModeTitle"),
-            tr(&lang, "DefaultFileModeHint"),
-            tr(&lang, "DetectTextFilePathsCheck"),
-            tr(&lang, "DetectTextFilePathsHint"),
-            tr(&lang, "FileModeFile"),
-            tr(&lang, "FileModePath"),
-            tr(&lang, "FileModeBoth"),
-            tr(&lang, "FileModeSequential"),
-            "文件 路径 地址 识别 文件地址 文本路径 转文件 两者 共存 连贴 两次 双贴 双格式 输出 粘贴 默认 file path text detect both dual seq sequential output mode",
-        ],
-    );
-    let m_rich_text = settings_match(
-        &q,
-        &[
-            tr(&lang, "RichSettingsTitle"),
-            tr(&lang, "PreserveRichTextCheck"),
-            tr(&lang, "RichDefaultModeLabel"),
-            tr(&lang, "RichMaxSizeLabel"),
-            tr(&lang, "RichMaxItemsLabel"),
-            tr(&lang, "BtnCleanRichCache"),
-            "富文本 原格式 纯文本 html rtf word excel wps 表格 样式 图文 缓存 rich format preserve style table",
-        ],
-    );
-    let m_dblclick = settings_match(
-        &q,
-        &[
-            tr(&lang, "DoubleClickTitle"),
-            tr(&lang, "DoubleClickCopy"),
-            tr(&lang, "DoubleClickPaste"),
-            "双击 卡片 复制 贴入 double click paste copy",
-        ],
-    );
-    let m_close_act = settings_match(
-        &q,
-        &[
-            tr(&lang, "CloseActionTitle"),
-            tr(&lang, "CloseActionTray"),
-            tr(&lang, "CloseActionExit"),
-            "关闭 托盘 退出 close action tray exit",
-        ],
-    );
-    let m_show_tray = settings_match(
-        &q,
-        &[
-            tr(&lang, "ShowTrayIconCheck"),
-            tr(&lang, "TrayIconModeTitle"),
-            tr(&lang, "TrayIconModeAlways"),
-            tr(&lang, "TrayIconModeBgOnly"),
-            tr(&lang, "TrayIconModeHide"),
-            tr(&lang, "TrayIconHintAlways"),
-            tr(&lang, "TrayIconHintBgOnly"),
-            tr(&lang, "ShowTrayIconHint"),
-            "系统托盘 状态栏 托盘图标 隐藏托盘 仅后台 前台 后台 自动隐藏 最小化 通知区 show hide tray icon statusbar taskbar notification background foreground auto",
-        ],
-    );
-    let m_deactivate = settings_match(
-        &q,
-        &[
-            tr(&lang, "DeactivateTitle"),
-            "点击 外部 隐藏 失焦 blur deactivate hide",
-        ],
-    );
-    let m_storage = settings_match(
-        &q,
-        &[
-            tr(&lang, "StoragePathTitle"),
-            tr(&lang, "FollowAppDirCheck"),
-            tr(&lang, "BrowseButton"),
-            tr(&lang, "StorageUsageTitle"),
-            tr(&lang, "BtnCleanOldImages"),
-            tr(&lang, "BtnVacuumDb"),
-            "存储 目录 路径 便携 随程序 空间 占用 磁盘 缓存 清理 大图 压缩 整理 数据库 vacuum storage directory path folder portable disk space usage cache clean compact",
-        ],
-    );
-    let m_ocr = settings_match(
-        &q,
-        &[
-            tr(&lang, "BtnBackfillOcr"),
-            "ocr 识图 图片 文字 索引 image text index",
-        ],
-    );
-    let m_backup = settings_match(
-        &q,
-        &[
-            tr(&lang, "BtnExportBackup"),
-            tr(&lang, "BtnImportBackup"),
-            tr(&lang, "BtnExportFullData"),
-            tr(&lang, "BtnImportFullData"),
-            tr(&lang, "FullDataBackupHint"),
-            tr(&lang, "BtnImportDitto"),
-            "导出 导入 备份 迁移 恢复 加密 密码 数据 文件 zip csv json 图片 ditto sqlite backup export import migrate full data file encrypt password",
-        ],
-    );
-    let m_toolbar_custom = settings_match(
-        &q,
-        &[
-            tr(&lang, "ToolbarCustomizeTitle"),
-            "搜索栏 快捷按钮 功能按钮 工具栏 自定义 显隐 排序 排列 隐藏 toolbar quick button customize order",
-        ],
-    );
-    let m_cat_custom = settings_match(
-        &q,
-        &[
-            tr(&lang, "CategoryCustomizeTitle"),
-            tr(&lang, "BtnAddCategory"),
-            "分类 按钮 自定义 改名 编辑 添加 新建 显隐 排序 排列 隐藏 category filter customize rename add edit order",
-        ],
-    );
-    let m_link_search = settings_match(
-        &q,
-        &[
-            tr(&lang, "LinkSearchTitle"),
-            tr(&lang, "LinkSearchHint"),
-            "打通 搜索栏 常用 剪贴板 联合 搜索 同步 link search snippets clipboard sync cross",
-        ],
-    );
-    let m_admin = settings_match(
-        &q,
-        &[
-            tr(&lang, "BtnRestartAsAdmin"),
-            tr(&lang, "BadgeRunningAsAdmin"),
-            "管理员 权限 提权 重启 拖放 uipi admin elevate restart",
-        ],
-    );
-    let m_queue = settings_match(
-        &q,
-        &[
-            tr(&lang, "QueueSectionTitle"),
-            tr(&lang, "ExtBatchModeLabel"),
-            tr(&lang, "ExtBatchModeQueue"),
-            tr(&lang, "ExtBatchModeMerge"),
-            tr(&lang, "QueueDefaultOrderLabel"),
-            tr(&lang, "QueueBatchSepLabel"),
-            tr(&lang, "QueueSpeedLabel"),
-            tr(&lang, "QueueAutoAdvanceLabel"),
-            tr(&lang, "ChkQueuePlainText"),
-            tr(&lang, "ChkQueueLoopMode"),
-            tr(&lang, "ChkQueuePersistLoop"),
-            tr(&lang, "ChkQueueTrimNewline"),
-            tr(&lang, "ChkQueueHud"),
-            tr(&lang, "ChkQueueHudPersistent"),
-            "顺序 队列 粘贴 复制 连贴 填表 正序 倒序 循环 换行 速度 极速 稳健 兼容 自动 纯文本 常驻 持久化 回退 excel hud tab enter queue batch sequential speed plain persist",
-        ],
-    );
-    let m_linux_tools = st.capabilities.display_server
-        != copybox_platform::capabilities::DisplayServerKind::Windows
+    let m_lang = show_tab(0)
+        && settings_match(
+            &q,
+            &[
+                tr(&lang, "LangSectionTitle"),
+                tr(&lang, "LangZh"),
+                tr(&lang, "LangEn"),
+                "语言 中文 英文 language english chinese",
+            ],
+        );
+    let m_startup = show_tab(0)
+        && settings_match(
+            &q,
+            &[
+                tr(&lang, "StartWithWindows"),
+                tr(&lang, "BtnStartupUseTaskScheduler"),
+                "开机 自启 启动 任务计划 管理员 修复 失效 startup boot launch windows task scheduler admin repair",
+            ],
+        );
+
+    // Tab 1: Appearance & Fonts
+    let m_theme = show_tab(1)
+        && settings_match(
+            &q,
+            &[
+                tr(&lang, "AppearanceTitle"),
+                tr(&lang, "ThemeSystemShort"),
+                tr(&lang, "ThemeDarkShort"),
+                tr(&lang, "ThemeLightShort"),
+                tr(&lang, "ThemeAuroraShort"),
+                tr(&lang, "ThemeSunsetShort"),
+                tr(&lang, "ThemeOceanShort"),
+                tr(&lang, "ThemeCustomShort"),
+                "外观 主题 跟随系统 自动 深色 浅色 极光 暮色 深海 壁纸 背景图 theme system auto dark light wallpaper",
+            ],
+        );
+    let m_opacity = show_tab(1)
+        && settings_match(
+            &q,
+            &[
+                tr(&lang, "OpacityLabel"),
+                "透明 透明度 不透明度 opacity transparent alpha",
+            ],
+        );
+    let m_backdrop = show_tab(1)
+        && st.capabilities.supports_system_backdrop
+        && settings_match(
+            &q,
+            &[
+                tr(&lang, "BackdropLabel"),
+                tr(&lang, "BackdropDefault"),
+                tr(&lang, "BackdropMica"),
+                tr(&lang, "BackdropAcrylic"),
+                "材质 云母 亚克力 毛玻璃 backdrop mica acrylic",
+            ],
+        );
+    let m_font_family = show_tab(1)
+        && settings_match(
+            &q,
+            &[
+                tr(&lang, "FontFamilyLabel"),
+                tr(&lang, "FallbackFontLabel"),
+                tr(&lang, "FontSystemDefault"),
+                "自定义字体 回退字体 字体 微软雅黑 思源 等线 segoe misans harmonyos font family fallback custom",
+            ],
+        );
+    let m_font = show_tab(1)
+        && settings_match(
+            &q,
+            &[
+                tr(&lang, "FontSizeLabel"),
+                tr(&lang, "UiFontScaleLabel"),
+                tr(&lang, "UiOnlyScaleLabel"),
+                tr(&lang, "FontSizeTextOnlyLabel"),
+                tr(&lang, "ScaleModeUiAndText"),
+                tr(&lang, "ScaleModeUiOnly"),
+                tr(&lang, "ScaleModeTextOnly"),
+                tr(&lang, "ResizeUiBehaviorLabel"),
+                tr(&lang, "ResizeKeepUiFixed"),
+                tr(&lang, "ResizeScaleUi"),
+                tr(&lang, "FontSizeSmall"),
+                tr(&lang, "FontSizeNormal"),
+                tr(&lang, "FontSizeLarge"),
+                tr(&lang, "FontSizeXLarge"),
+                "字体 字号 大小 界面 布局 整体 缩放 比例 仅文字 仅UI 仅布局 边框 拖动 调整大小 变动 font size ui layout scale zoom border drag resize",
+            ],
+        );
+    let m_sound = show_tab(1)
+        && settings_match(
+            &q,
+            &[
+                tr(&lang, "ChkSoundEffects"),
+                "音效 声音 提示音 sound audio cue",
+            ],
+        );
+    let m_copy_sound = show_tab(1)
+        && settings_match(
+            &q,
+            &[
+                tr(&lang, "ChkCopyCaptureSound"),
+                "复制 成功 提示音 捕获 音效 声音 copy capture sound audio chime",
+            ],
+        );
+    let m_anim = show_tab(1)
+        && settings_match(
+            &q,
+            &[
+                tr(&lang, "WindowAnimationsCheck"),
+                "动画 微动效 弹出 收起 过渡 animation fade slide",
+            ],
+        );
+
+    // Tab 2: Privacy & DND
+    let m_fs_dnd = show_tab(2)
+        && settings_match(
+            &q,
+            &[
+                tr(&lang, "ChkFullscreenDnd"),
+                "全屏 游戏 免打扰 fullscreen game dnd",
+            ],
+        );
+    let m_manual_dnd = show_tab(2)
+        && settings_match(
+            &q,
+            &[
+                tr(&lang, "ChkManualDnd"),
+                "禁用 边缘 滑出 误触 免打扰 manual dnd edge wake",
+            ],
+        );
+    let m_auto_mask = show_tab(2)
+        && settings_match(
+            &q,
+            &[
+                tr(&lang, "ChkAutoMaskSensitive"),
+                "隐私 敏感 信息 打码 遮罩 脱敏 密钥 密码 mask sensitive privacy",
+            ],
+        );
+    let m_ignore_pwd = show_tab(2)
+        && settings_match(
+            &q,
+            &[
+                tr(&lang, "ChkIgnorePasswordManagers"),
+                "密码管理器 忽略 屏蔽 隐私 password manager ignore",
+            ],
+        );
+    let m_blacklist = show_tab(2)
+        && settings_match(
+            &q,
+            &[
+                tr(&lang, "PrivacyBlacklistLabel"),
+                "黑名单 排除 应用 进程 blacklist exclude app keepass 1password",
+            ],
+        );
+
+    // Tab 3: Rules & Expander
+    let m_text_expander = show_tab(3)
+        && st.capabilities.supports_text_expander_hook
+        && settings_match(
+            &q,
+            &[
+                tr(&lang, "AutoRulesSectionTitle"),
+                tr(&lang, "TextExpanderCheck"),
+                tr(&lang, "TextExpanderPrefixTitle"),
+                "分号 短语 常用 触发词 别名 替换 自动展开 快捷键 快输 缩写 展开 片段 前缀 ;; // :: ,, semicolon snippet phrase trigger alias prefix text expander",
+            ],
+        );
+    let m_auto_clean_url = show_tab(3)
+        && settings_match(
+            &q,
+            &[
+                tr(&lang, "AutoRulesSectionTitle"),
+                tr(&lang, "AutoCleanUrlCheck"),
+                "自动 追踪 链接 清理 净化 utm spm fbclid gclid auto clean url tracking",
+            ],
+        );
+    let m_auto_merge_pdf = show_tab(3)
+        && settings_match(
+            &q,
+            &[
+                tr(&lang, "AutoRulesSectionTitle"),
+                tr(&lang, "AutoMergePdfCheck"),
+                "自动 pdf 断行 合并 换行 排版 auto merge pdf lines",
+            ],
+        );
+    let m_auto_tag_app = show_tab(3)
+        && settings_match(
+            &q,
+            &[
+                tr(&lang, "AutoRulesSectionTitle"),
+                tr(&lang, "AutoTagAppCheck"),
+                "自动 归类 来源 应用 标签 打标 ide 浏览器 终端 auto tag source app",
+            ],
+        );
+    let m_sensitive_burn = show_tab(3)
+        && settings_match(
+            &q,
+            &[
+                tr(&lang, "AutoRulesSectionTitle"),
+                tr(&lang, "SensitiveBurnTitle"),
+                tr(&lang, "BurnOff"),
+                tr(&lang, "Burn2m"),
+                tr(&lang, "Burn5m"),
+                tr(&lang, "Burn15m"),
+                "阅后即焚 销毁 敏感 密码 验证码 自动删除 burn sensitive expire otp",
+            ],
+        );
+    let m_custom_rules = show_tab(3)
+        && (settings_match(
+            &q,
+            &[
+                tr(&lang, "AutoRulesSectionTitle"),
+                tr(&lang, "CustomRulesTitle"),
+                tr(&lang, "BtnAddRule"),
+                "自定义 规则 正则 进程 关键词 自动规则 custom rule regex process keyword",
+            ],
+        ) || (!q.is_empty()
+            && s.custom_auto_rules.iter().any(|r| {
+                settings_match(
+                    &q,
+                    &[
+                        r.name.as_str(),
+                        r.match_process.as_str(),
+                        r.match_keyword.as_str(),
+                        r.action_tag.as_str(),
+                    ],
+                )
+            })));
+
+    // Tab 4: Storage, Behavior, Queue, Sync & Backup
+    let m_dedup = show_tab(4)
+        && settings_match(
+            &q,
+            &[
+                tr(&lang, "ChkDeduplicateOnCopy"),
+                tr(&lang, "ChkMoveToTopAfterPaste"),
+                "去重 重复 合并 置顶 顶部 粘贴后 移至 deduplicate duplicate move top paste",
+            ],
+        );
+    let m_max_hist = show_tab(4)
+        && settings_match(
+            &q,
+            &[
+                tr(&lang, "MaxHistoryLabel"),
+                tr(&lang, "MaxHistoryItemsTitle"),
+                tr(&lang, "MaxHistoryUnlimited"),
+                "历史 上限 条数 保留 无限 200 500 1000 history limit count max items",
+            ],
+        );
+    let m_single_click = show_tab(4)
+        && settings_match(
+            &q,
+            &[
+                tr(&lang, "SingleClickPasteCheck"),
+                "单击 点击 卡片 直接 贴入 粘贴 焦点 光标 click card paste cursor focus",
+            ],
+        );
+    let m_dblclick = show_tab(4)
+        && settings_match(
+            &q,
+            &[
+                tr(&lang, "DoubleClickTitle"),
+                tr(&lang, "DoubleClickCopy"),
+                tr(&lang, "DoubleClickPaste"),
+                "双击 卡片 复制 贴入 double click paste copy",
+            ],
+        );
+    let m_close_act = show_tab(4)
+        && settings_match(
+            &q,
+            &[
+                tr(&lang, "CloseActionTitle"),
+                tr(&lang, "CloseActionTray"),
+                tr(&lang, "CloseActionExit"),
+                "关闭 托盘 退出 close action tray exit",
+            ],
+        );
+    let m_show_tray = show_tab(4)
+        && settings_match(
+            &q,
+            &[
+                tr(&lang, "ShowTrayIconCheck"),
+                tr(&lang, "TrayIconModeTitle"),
+                tr(&lang, "TrayIconModeAlways"),
+                tr(&lang, "TrayIconModeBgOnly"),
+                tr(&lang, "TrayIconModeHide"),
+                "系统托盘 状态栏 托盘图标 隐藏托盘 仅后台 前台 后台 自动隐藏 最小化 通知区 show hide tray icon statusbar taskbar notification background foreground auto",
+            ],
+        );
+    let m_deactivate = show_tab(4)
+        && settings_match(
+            &q,
+            &[
+                tr(&lang, "DeactivateTitle"),
+                "点击 外部 隐藏 失焦 blur deactivate hide",
+            ],
+        );
+    let m_file_mode = show_tab(4)
+        && settings_match(
+            &q,
+            &[
+                tr(&lang, "DefaultFileModeTitle"),
+                tr(&lang, "DetectTextFilePathsCheck"),
+                tr(&lang, "FileModeFile"),
+                tr(&lang, "FileModePath"),
+                tr(&lang, "FileModeBoth"),
+                tr(&lang, "FileModeSequential"),
+                "文件 路径 地址 识别 文件地址 文本路径 转文件 两者 共存 连贴 两次 双贴 双格式 输出 粘贴 默认 file path text detect both dual seq sequential output mode",
+            ],
+        );
+    let m_rich_text = show_tab(4)
+        && settings_match(
+            &q,
+            &[
+                tr(&lang, "RichSettingsTitle"),
+                tr(&lang, "PreserveRichTextCheck"),
+                tr(&lang, "RichDefaultModeLabel"),
+                tr(&lang, "RichMaxSizeLabel"),
+                tr(&lang, "RichMaxItemsLabel"),
+                tr(&lang, "BtnCleanRichCache"),
+                "富文本 原格式 纯文本 html rtf word excel wps 表格 样式 图文 缓存 rich format preserve style table",
+            ],
+        );
+    let m_queue = show_tab(4)
+        && settings_match(
+            &q,
+            &[
+                tr(&lang, "QueueSectionTitle"),
+                tr(&lang, "ExtBatchModeLabel"),
+                tr(&lang, "ExtBatchModeQueue"),
+                tr(&lang, "ExtBatchModeMerge"),
+                tr(&lang, "QueueDefaultOrderLabel"),
+                tr(&lang, "QueueBatchSepLabel"),
+                tr(&lang, "QueueSpeedLabel"),
+                tr(&lang, "QueueAutoAdvanceLabel"),
+                tr(&lang, "ChkQueuePlainText"),
+                tr(&lang, "ChkQueueLoopMode"),
+                tr(&lang, "ChkQueuePersistLoop"),
+                tr(&lang, "ChkQueueTrimNewline"),
+                tr(&lang, "ChkQueueHud"),
+                tr(&lang, "ChkQueueHudPersistent"),
+                "顺序 队列 粘贴 复制 连贴 填表 正序 倒序 循环 换行 速度 极速 稳健 兼容 自动 纯文本 常驻 持久化 回退 excel hud tab enter queue batch sequential speed plain persist",
+            ],
+        );
+    let m_storage = show_tab(4)
+        && settings_match(
+            &q,
+            &[
+                tr(&lang, "StoragePathTitle"),
+                tr(&lang, "FollowAppDirCheck"),
+                tr(&lang, "BrowseButton"),
+                tr(&lang, "StorageUsageTitle"),
+                tr(&lang, "BtnCleanOldImages"),
+                tr(&lang, "BtnVacuumDb"),
+                "存储 目录 路径 便携 随程序 空间 占用 磁盘 缓存 清理 大图 压缩 整理 数据库 vacuum storage directory path folder portable disk space usage cache clean compact",
+            ],
+        );
+    let m_ocr = show_tab(4)
+        && settings_match(
+            &q,
+            &[
+                tr(&lang, "BtnBackfillOcr"),
+                "ocr 识图 图片 文字 索引 image text index",
+            ],
+        );
+    let m_backup = show_tab(4)
+        && settings_match(
+            &q,
+            &[
+                tr(&lang, "BtnExportBackup"),
+                tr(&lang, "BtnImportBackup"),
+                tr(&lang, "BtnExportFullData"),
+                tr(&lang, "BtnImportFullData"),
+                tr(&lang, "BtnImportDitto"),
+                "导出 导入 备份 迁移 恢复 加密 密码 数据 文件 zip csv json 图片 ditto sqlite backup export import migrate full data file encrypt password",
+            ],
+        );
+    let m_webdav = show_tab(4)
+        && settings_match(
+            &q,
+            &[
+                tr(&lang, "WebDavCardTitle"),
+                tr(&lang, "WebDavModalSubtitle"),
+                tr(&lang, "WebDavBtnConfigure"),
+                tr(&lang, "WebDavBtnSyncNow"),
+                "webdav 同步 云 坚果云 nextcloud nas 群晖 alist 加密 sync cloud nutstore synology",
+            ],
+        );
+
+    // Tab 5: About & Maintenance
+    let m_linux_tools = show_tab(5)
+        && st.capabilities.display_server
+            != copybox_platform::capabilities::DisplayServerKind::Windows
         && settings_match(
             &q,
             &[
@@ -3459,975 +3673,708 @@ pub fn draw_settings_content(
                 "linux 可选 组件 依赖 环境 增强 提示音 音频 弹窗 文件选择 zenity kdialog ocr tesseract wtype ydotool curl xdg open wayland optional tools",
             ],
         );
-    let m_about = settings_match(
-        &q,
-        &[
-            tr(&lang, "AboutSectionTitle"),
-            tr(&lang, "OfflineBadge"),
-            tr(&lang, "AboutOfflineHint"),
-            tr(&lang, "BtnGithubReleases"),
-            tr(&lang, "BtnGithubRepo"),
-            tr(&lang, "BtnCheckUpdates"),
-            tr(&lang, "ChkAutoCheckUpdates"),
-            "github 更新 检测 摘要 新版本 下载 版本 发布 反馈 开源 离线 官网 update check summary download release about version issue repo",
-        ],
-    );
-    let m_clear_exit = settings_match(
-        &q,
-        &[
-            tr(&lang, "TrayClear"),
-            tr(&lang, "BtnExitApp"),
-            "清空 历史 退出 程序 clear history exit quit",
-        ],
-    );
+    let m_about = show_tab(5)
+        && settings_match(
+            &q,
+            &[
+                tr(&lang, "AboutSectionTitle"),
+                tr(&lang, "OfflineBadge"),
+                tr(&lang, "AboutOfflineHint"),
+                tr(&lang, "BtnGithubReleases"),
+                tr(&lang, "BtnGithubRepo"),
+                tr(&lang, "BtnCheckUpdates"),
+                tr(&lang, "ChkAutoCheckUpdates"),
+                "github 更新 检测 摘要 新版本 下载 版本 发布 反馈 开源 离线 官网 update check summary download release about version issue repo",
+            ],
+        );
+    let m_admin = show_tab(5)
+        && settings_match(
+            &q,
+            &[
+                tr(&lang, "BtnRestartAsAdmin"),
+                tr(&lang, "BadgeRunningAsAdmin"),
+                "管理员 权限 提权 重启 拖放 uipi admin elevate restart",
+            ],
+        );
+    let m_clear_exit = show_tab(5)
+        && settings_match(
+            &q,
+            &[
+                tr(&lang, "TrayClear"),
+                tr(&lang, "BtnExitApp"),
+                "清空 历史 退出 程序 clear history exit quit",
+            ],
+        );
 
-    let any_general = m_mode
+    let mut matched_any = false;
+    if !searching {
+        st.settings_section_offsets[active_tab] = 0.0;
+    }
+
+    // =========================================================================
+    // TAB 0 — General (Window & Layout / Wake & Shortcuts / Behavior / Startup)
+    // =========================================================================
+    let g_window = m_mode
         || m_minimal
         || m_centered_taskbar
         || m_cursor_style
         || m_cursor_anchor
         || m_caret
-        || m_hotkeys
-        || m_double_tap
-        || m_mouse_wake
-        || m_lang
         || m_dock
         || m_sb_edge_delay
+        || m_sb_hide_delay
         || m_monitor
         || m_sb_height
-        || m_hover_preview
-        || m_compact_list
-        || m_card_source
-        || m_toolbar_custom
-        || m_cat_custom
-        || m_hide_pinned
-        || m_show_actions
-        || m_auto_focus
-        || m_reset_view
-        || m_link_search
-        || m_startup
         || m_reset_size;
-    let any_appearance =
-        m_theme || m_font || m_opacity || m_backdrop || m_sound || m_copy_sound || m_anim;
-    let any_privacy = m_fs_dnd || m_manual_dnd || m_auto_mask || m_ignore_pwd || m_blacklist;
-    let any_storage = m_dedup
-        || m_max_hist
-        || m_single_click
-        || m_file_mode
-        || m_rich_text
-        || m_queue
-        || m_dblclick
-        || m_close_act
-        || m_show_tray
-        || m_deactivate
-        || m_storage
-        || m_ocr
-        || m_backup
-        || m_admin
-        || m_clear_exit;
+    if g_window {
+        matched_any = true;
+        group_open(c, &mut y, tr(&lang, "SettingsGroupWindow"));
+        let mut need_sep = false;
 
-    // 1. General
-    if any_general {
-        if !searching {
-            st.settings_section_offsets[0] = (y - start_y).max(0.0);
-        }
-        section_title(c, &mut y, tr(&lang, "WindowModeTitle"));
-    }
-    if m_mode {
-        let mode_seg_r = RectF::new(scroll_area.x + pad, y, w, 28.0);
-        draw_segmented(
-            c,
-            st,
-            th,
-            mode_seg_r,
-            &[
-                (
-                    tr(&lang, "WindowModeSidebar"),
-                    s.is_sidebar_mode(),
-                    UiAction::SetWindowMode("Sidebar"),
-                ),
-                (
-                    tr(&lang, "WindowModeCentered"),
-                    s.is_centered_mode(),
-                    UiAction::SetWindowMode("Centered"),
-                ),
-                (
-                    tr(&lang, "WindowModeCursor"),
-                    s.is_cursor_mode(),
-                    UiAction::SetWindowMode("Cursor"),
-                ),
-            ],
-            hover_in,
-        );
-        y += 34.0;
-    }
-
-    if m_minimal {
-        draw_toggle_row(
-            c,
-            st,
-            th,
-            RectF::new(scroll_area.x + pad, y, w, 28.0),
-            tr(&lang, "MinimalModeCheck"),
-            s.minimal_ui_mode,
-            hover_in,
-            UiAction::ToggleMinimalUiMode,
-        );
-        y += 28.0;
-        let hint_txt = tr(&lang, "MinimalModeHint");
-        let hint_w = (w - 8.0).max(40.0);
-        let hint_h = c
-            .gfx
-            .measure_text_height(hint_txt, FontRole::Ui10, hint_w)
-            .ceil()
-            .max(16.0);
-        c.draw_text_wrapped(
-            hint_txt,
-            RectF::new(scroll_area.x + pad + 4.0, y, hint_w, hint_h),
-            FontRole::Ui10,
-            th.text_secondary,
-            TextAlign::Left,
-            false,
-        );
-        y += hint_h + 4.0;
-        draw_toggle_row(
-            c,
-            st,
-            th,
-            RectF::new(scroll_area.x + pad + 10.0, y, (w - 10.0).max(80.0), 26.0),
-            tr(&lang, "MinimalShowSourceIconCheck"),
-            s.minimal_show_source_icon,
-            hover_in,
-            UiAction::ToggleMinimalShowSourceIcon,
-        );
-        y += 30.0;
-    }
-
-    if m_centered_taskbar {
-        draw_toggle_row(
-            c,
-            st,
-            th,
-            RectF::new(scroll_area.x + pad, y, w, 28.0),
-            tr(&lang, "CenteredShowInTaskbarCheck"),
-            s.centered_show_in_taskbar,
-            hover_in,
-            UiAction::ToggleCenteredShowInTaskbar,
-        );
-        y += 28.0;
-        let tb_hint = tr(&lang, "CenteredShowInTaskbarHint");
-        let tb_hint_w = (w - 8.0).max(40.0);
-        let tb_hint_h = c
-            .gfx
-            .measure_text_height(tb_hint, FontRole::Ui10, tb_hint_w)
-            .ceil()
-            .max(16.0);
-        c.draw_text_wrapped(
-            tb_hint,
-            RectF::new(scroll_area.x + pad + 4.0, y, tb_hint_w, tb_hint_h),
-            FontRole::Ui10,
-            th.text_secondary,
-            TextAlign::Left,
-            false,
-        );
-        y += tb_hint_h + 6.0;
-    }
-
-    if m_cursor_style {
-        c.draw_text(
-            tr(&lang, "CursorStyleTitle"),
-            RectF::new(scroll_area.x + pad + 2.0, y, w, 16.0),
-            FontRole::Ui10,
-            th.text_secondary,
-            TextAlign::Left,
-            true,
-        );
-        y += 18.0;
-        draw_segmented(
-            c,
-            st,
-            th,
-            RectF::new(scroll_area.x + pad, y, w, 26.0),
-            &[
-                (
-                    tr(&lang, "CursorStyleCompact"),
-                    !s.cursor_uses_wide(),
-                    UiAction::SetCursorPanelStyle("Compact"),
-                ),
-                (
-                    tr(&lang, "CursorStyleWide"),
-                    s.cursor_uses_wide(),
-                    UiAction::SetCursorPanelStyle("Wide"),
-                ),
-            ],
-            hover_in,
-        );
-        y += 32.0;
-    }
-
-    if m_cursor_anchor {
-        c.draw_text(
-            tr(&lang, "CursorAnchorTitle"),
-            RectF::new(scroll_area.x + pad + 2.0, y, w, 16.0),
-            FontRole::Ui10,
-            th.text_secondary,
-            TextAlign::Left,
-            true,
-        );
-        y += 18.0;
-        let is_custom_anchor = s.is_cursor_custom_anchor();
-        let is_center_anchor = s.cursor_anchor.eq_ignore_ascii_case("CenterOnCursor");
-        let is_right_center = s.cursor_anchor.eq_ignore_ascii_case("RightCenterOfCursor")
-            || s.cursor_anchor.eq_ignore_ascii_case("RightCenter");
-        draw_segmented(
-            c,
-            st,
-            th,
-            RectF::new(scroll_area.x + pad, y, w, 26.0),
-            &[
-                (
-                    tr(&lang, "CursorAnchorNear"),
-                    !is_center_anchor && !is_right_center && !is_custom_anchor,
-                    UiAction::SetCursorAnchor("NearCursor"),
-                ),
-                (
-                    tr(&lang, "CursorAnchorRightCenter"),
-                    is_right_center,
-                    UiAction::SetCursorAnchor("RightCenterOfCursor"),
-                ),
-                (
-                    tr(&lang, "CursorAnchorCenter"),
-                    is_center_anchor,
-                    UiAction::SetCursorAnchor("CenterOnCursor"),
-                ),
-                (
-                    tr(&lang, "CursorAnchorCustom"),
-                    is_custom_anchor,
-                    UiAction::SetCursorAnchor("CustomPosition"),
-                ),
-            ],
-            hover_in,
-        );
-        y += 30.0;
-
-        if is_custom_anchor {
-            let box_h = 62.0;
-            let box_r = RectF::new(scroll_area.x + pad, y, w, box_h);
-            c.fill_rounded(box_r, 8.0, th.input_bg);
-            c.stroke_rounded(box_r.inset(0.5), 7.5, 1.0, th.border);
-
-            let saved_pos = s.cursor_custom_pos();
-            let status_txt = match saved_pos {
-                Some((cx, cy)) => tr_fmt2(&lang, "CursorCustomPosSaved", cx, cy),
-                None => tr(&lang, "CursorCustomPosUnset").to_string(),
-            };
-            let dot_col = if saved_pos.is_some() {
-                Rgba::new(0x10, 0xB9, 0x81, 255)
-            } else {
-                Rgba::new(0xF5, 0x9E, 0x0B, 255)
-            };
-            c.fill_circle(box_r.x + 13.0, box_r.y + 15.0, 3.2, dot_col);
-            c.draw_text(
-                &status_txt,
-                RectF::new(box_r.x + 21.0, box_r.y + 6.0, (box_r.w - 30.0).max(40.0), 18.0),
-                FontRole::Ui105,
-                if saved_pos.is_some() {
-                    th.text_primary
-                } else {
-                    th.text_secondary
-                },
-                TextAlign::Left,
-                true,
-            );
-
-            let btn_y = box_r.y + 29.0;
-            let btn_h = 25.0;
-            let gap = 6.0;
-            let inner_w = (box_r.w - 16.0).max(80.0);
-            let half_w = (inner_w - gap) * 0.5;
-            let pick_r = RectF::new(box_r.x + 8.0, btn_y, half_w, btn_h);
-            let now_r = RectF::new(pick_r.x + half_w + gap, btn_y, half_w, btn_h);
-            let pick_lbl = if saved_pos.is_some() {
-                tr(&lang, "CursorCustomPosRepickBtn")
-            } else {
-                tr(&lang, "CursorCustomPosPickBtn")
-            };
-            draw_pill_btn(
-                c,
-                st,
-                th,
-                pick_r,
-                pick_lbl,
-                false,
-                true,
-                false,
-                hover_in.map(|(x, y)| pick_r.contains(x, y)).unwrap_or(false),
-                UiAction::StartPickCursorCustomPos,
-            );
-            draw_pill_btn(
-                c,
-                st,
-                th,
-                now_r,
-                tr(&lang, "CursorCustomPosUseNowBtn"),
-                false,
-                false,
-                false,
-                hover_in.map(|(x, y)| now_r.contains(x, y)).unwrap_or(false),
-                UiAction::SaveCurrentAsCursorCustomPos,
-            );
-            y += box_h + 6.0;
-        }
-    }
-
-    if m_caret {
-        draw_toggle_row(
-            c,
-            st,
-            th,
-            RectF::new(scroll_area.x + pad, y, w, 28.0),
-            tr(&lang, "PreferTextCaretCheck"),
-            s.prefer_text_caret,
-            hover_in,
-            UiAction::TogglePreferTextCaret,
-        );
-        y += 32.0;
-    }
-
-    if m_hotkeys {
-        // Main Hotkey quick presets + All-Features Shortcut Customizer entry button
-        let cur_hk = effective_binding(&s, HotkeyAction::ToggleWindow);
-        draw_segmented(
-            c,
-            st,
-            th,
-            RectF::new(scroll_area.x + pad, y, w, 26.0),
-            &[
-                (
-                    "Alt+V",
-                    cur_hk.eq_ignore_ascii_case("Alt+V"),
-                    UiAction::SetMainHotkey("Alt", "V"),
-                ),
-                (
-                    "Ctrl+Shift+V",
-                    cur_hk.eq_ignore_ascii_case("Ctrl+Shift+V")
-                        || cur_hk.eq_ignore_ascii_case("Control+Shift+V"),
-                    UiAction::SetMainHotkey("Ctrl+Shift", "V"),
-                ),
-                (
-                    "Alt+Q",
-                    cur_hk.eq_ignore_ascii_case("Alt+Q"),
-                    UiAction::SetMainHotkey("Alt", "Q"),
-                ),
-            ],
-            hover_in,
-        );
-        y += 32.0;
-
-        let bound_cnt = count_bound_hotkeys(&s);
-        let hk_btn_lbl = tr_fmt1(&lang, "HotkeysManageBtn", bound_cnt);
-        let hk_btn_r = RectF::new(scroll_area.x + pad, y, w, 28.0);
-        draw_pill_btn(
-            c,
-            st,
-            th,
-            hk_btn_r,
-            &hk_btn_lbl,
-            true,
-            false,
-            false,
-            hover_in.map(|(x, y)| hk_btn_r.contains(x, y)).unwrap_or(false),
-            UiAction::OpenHotkeysView,
-        );
-        y += 34.0;
-
-        if matches!(
-            st.capabilities.display_server,
-            copybox_platform::capabilities::DisplayServerKind::Windows
-                | copybox_platform::capabilities::DisplayServerKind::X11
-        ) {
-            let is_win = st.capabilities.display_server
-                == copybox_platform::capabilities::DisplayServerKind::Windows;
-            draw_toggle_row(
-                c,
-                st,
-                th,
-                RectF::new(scroll_area.x + pad, y, w, 28.0),
-                tr(
-                    &lang,
-                    if is_win {
-                        "TakeoverWinVCheck"
-                    } else {
-                        "TakeoverSuperVCheck"
-                    },
-                ),
-                s.takeover_win_v,
-                hover_in,
-                UiAction::ToggleTakeoverWinV,
-            );
-            y += 28.0;
-            c.draw_text(
-                tr(
-                    &lang,
-                    if is_win {
-                        "TakeoverWinVHint"
-                    } else {
-                        "TakeoverSuperVHint"
-                    },
-                ),
-                RectF::new(scroll_area.x + pad + 4.0, y, (w - 8.0).max(40.0), 16.0),
-                FontRole::Ui10,
-                th.text_secondary,
-                TextAlign::Left,
-                true,
-            );
-            y += 22.0;
-        }
-    }
-
-    if m_double_tap {
-        let dt_mode = s.effective_double_tap_wake_mode();
-        c.draw_text(
-            tr(&lang, "DoubleTapWakeTitle"),
-            RectF::new(scroll_area.x + pad + 2.0, y, w, 16.0),
-            FontRole::Ui10,
-            th.text_secondary,
-            TextAlign::Left,
-            true,
-        );
-        y += 18.0;
-        draw_segmented(
-            c,
-            st,
-            th,
-            RectF::new(scroll_area.x + pad, y, w, 28.0),
-            &[
-                (
-                    tr(&lang, "DoubleTapOff"),
-                    dt_mode == DoubleTapWakeMode::Off,
-                    UiAction::SetDoubleTapWakeMode(DoubleTapWakeMode::Off),
-                ),
-                (
-                    tr(&lang, "DoubleTapV"),
-                    dt_mode == DoubleTapWakeMode::DoubleV,
-                    UiAction::SetDoubleTapWakeMode(DoubleTapWakeMode::DoubleV),
-                ),
-                (
-                    tr(&lang, "DoubleTapCtrl"),
-                    dt_mode == DoubleTapWakeMode::DoubleCtrl,
-                    UiAction::SetDoubleTapWakeMode(DoubleTapWakeMode::DoubleCtrl),
-                ),
-                (
-                    tr(&lang, "DoubleTapAlt"),
-                    dt_mode == DoubleTapWakeMode::DoubleAlt,
-                    UiAction::SetDoubleTapWakeMode(DoubleTapWakeMode::DoubleAlt),
-                ),
-            ],
-            hover_in,
-        );
-        y += 32.0;
-
-        if dt_mode.is_enabled() {
-            let hint_key = match dt_mode {
-                DoubleTapWakeMode::DoubleV => "DoubleTapHintV",
-                DoubleTapWakeMode::DoubleCtrl => "DoubleTapHintCtrl",
-                DoubleTapWakeMode::DoubleAlt => "DoubleTapHintAlt",
-                DoubleTapWakeMode::Off => "DoubleTapHintV",
-            };
-            let hint_txt = tr(&lang, hint_key);
-            let hint_w = (w - 8.0).max(40.0);
-            let hint_h = c
-                .gfx
-                .measure_text_height(hint_txt, FontRole::Ui10, hint_w)
-                .ceil()
-                .max(16.0);
-            c.draw_text_wrapped(
-                hint_txt,
-                RectF::new(scroll_area.x + pad + 4.0, y, hint_w, hint_h),
-                FontRole::Ui10,
-                th.text_secondary,
-                TextAlign::Left,
-                false,
-            );
-            y += hint_h + 6.0;
-
-            let iv = s.effective_double_tap_interval_ms();
-            let is_fast = iv <= 250;
-            let is_relaxed = iv >= 360;
-            let is_normal = !is_fast && !is_relaxed;
+        if m_mode {
+            draw_band(c, y, 36.0);
             draw_segmented(
                 c,
                 st,
                 th,
-                RectF::new(scroll_area.x + pad, y, w, 26.0),
+                RectF::new(ix, y + 4.0, iw, 28.0),
                 &[
                     (
-                        tr(&lang, "DoubleTapSpeedFast"),
-                        is_fast,
-                        UiAction::SetDoubleTapIntervalMs(220),
+                        tr(&lang, "WindowModeSidebar"),
+                        s.is_sidebar_mode(),
+                        UiAction::SetWindowMode("Sidebar"),
                     ),
                     (
-                        tr(&lang, "DoubleTapSpeedNormal"),
-                        is_normal,
-                        UiAction::SetDoubleTapIntervalMs(300),
+                        tr(&lang, "WindowModeCentered"),
+                        s.is_centered_mode(),
+                        UiAction::SetWindowMode("Centered"),
                     ),
                     (
-                        tr(&lang, "DoubleTapSpeedRelaxed"),
-                        is_relaxed,
-                        UiAction::SetDoubleTapIntervalMs(420),
+                        tr(&lang, "WindowModeCursor"),
+                        s.is_cursor_mode(),
+                        UiAction::SetWindowMode("Cursor"),
                     ),
                 ],
                 hover_in,
             );
-            y += 32.0;
-
-            if dt_mode == DoubleTapWakeMode::DoubleV {
-                draw_toggle_row(
-                    c,
-                    st,
-                    th,
-                    RectF::new(scroll_area.x + pad, y, w, 28.0),
-                    tr(&lang, "VvAutoEraseCheck"),
-                    s.vv_auto_erase_char,
-                    hover_in,
-                    UiAction::ToggleVvAutoEraseChar,
-                );
-                y += 32.0;
-            }
+            y += 36.0;
+            need_sep = true;
         }
+        if m_minimal {
+            if need_sep { group_sep(c, &mut y); }
+            draw_band(c, y, 60.0);
+            draw_toggle_row_with_tip(
+                c,
+                st,
+                th,
+                RectF::new(ix, y, iw, 30.0),
+                tr(&lang, "MinimalModeCheck"),
+                s.minimal_ui_mode,
+                Some("MinimalModeHint"),
+                hover_in,
+                UiAction::ToggleMinimalUiMode,
+            );
+            draw_toggle_row_with_tip(
+                c,
+                st,
+                th,
+                RectF::new(ix + 10.0, y + 30.0, (iw - 10.0).max(60.0), 30.0),
+                tr(&lang, "MinimalShowSourceIconCheck"),
+                s.minimal_show_source_icon,
+                None,
+                hover_in,
+                UiAction::ToggleMinimalShowSourceIcon,
+            );
+            y += 60.0;
+            need_sep = true;
+        }
+        if m_centered_taskbar {
+            if need_sep { group_sep(c, &mut y); }
+            draw_band(c, y, 30.0);
+            draw_toggle_row_with_tip(
+                c,
+                st,
+                th,
+                RectF::new(ix, y, iw, 30.0),
+                tr(&lang, "CenteredShowInTaskbarCheck"),
+                s.centered_show_in_taskbar,
+                Some("CenteredShowInTaskbarHint"),
+                hover_in,
+                UiAction::ToggleCenteredShowInTaskbar,
+            );
+            y += 30.0;
+            need_sep = true;
+        }
+        if m_cursor_style {
+            if need_sep { group_sep(c, &mut y); }
+            draw_band(c, y, 52.0);
+            let ly = draw_field_label_with_tip(
+                c, st, th, ix + 4.0, y, iw - 4.0, tr(&lang, "CursorStyleTitle"), None, hover_in,
+            );
+            draw_segmented(
+                c,
+                st,
+                th,
+                RectF::new(ix, ly, iw, 26.0),
+                &[
+                    (
+                        tr(&lang, "CursorStyleCompact"),
+                        !s.cursor_uses_wide(),
+                        UiAction::SetCursorPanelStyle("Compact"),
+                    ),
+                    (
+                        tr(&lang, "CursorStyleWide"),
+                        s.cursor_uses_wide(),
+                        UiAction::SetCursorPanelStyle("Wide"),
+                    ),
+                ],
+                hover_in,
+            );
+            y += 52.0;
+            need_sep = true;
+        }
+        if m_cursor_anchor {
+            if need_sep { group_sep(c, &mut y); }
+            let is_custom_anchor = s.is_cursor_custom_anchor();
+            let is_center_anchor = s.cursor_anchor.eq_ignore_ascii_case("CenterOnCursor");
+            let is_right_center = s.cursor_anchor.eq_ignore_ascii_case("RightCenterOfCursor")
+                || s.cursor_anchor.eq_ignore_ascii_case("RightCenter");
+            let extra_h = if is_custom_anchor { 64.0 } else { 0.0 };
+            draw_band(c, y, 52.0 + extra_h);
+            let ly = draw_field_label_with_tip(
+                c, st, th, ix + 4.0, y, iw - 4.0, tr(&lang, "CursorAnchorTitle"), None, hover_in,
+            );
+            draw_segmented(
+                c,
+                st,
+                th,
+                RectF::new(ix, ly, iw, 26.0),
+                &[
+                    (
+                        tr(&lang, "CursorAnchorNear"),
+                        !is_center_anchor && !is_right_center && !is_custom_anchor,
+                        UiAction::SetCursorAnchor("NearCursor"),
+                    ),
+                    (
+                        tr(&lang, "CursorAnchorRightCenter"),
+                        is_right_center,
+                        UiAction::SetCursorAnchor("RightCenterOfCursor"),
+                    ),
+                    (
+                        tr(&lang, "CursorAnchorCenter"),
+                        is_center_anchor,
+                        UiAction::SetCursorAnchor("CenterOnCursor"),
+                    ),
+                    (
+                        tr(&lang, "CursorAnchorCustom"),
+                        is_custom_anchor,
+                        UiAction::SetCursorAnchor("CustomPosition"),
+                    ),
+                ],
+                hover_in,
+            );
+            if is_custom_anchor {
+                let box_r = RectF::new(ix, ly + 32.0, iw, 58.0);
+                c.fill_rounded(box_r, 6.0, th.input_bg);
+                c.stroke_rounded(box_r.inset(0.5), 5.5, 1.0, th.border);
+                let saved_pos = s.cursor_custom_pos();
+                let status_txt = match saved_pos {
+                    Some((cx, cy)) => tr_fmt2(&lang, "CursorCustomPosSaved", cx, cy),
+                    None => tr(&lang, "CursorCustomPosUnset").to_string(),
+                };
+                let dot_col = if saved_pos.is_some() {
+                    Rgba::new(0x10, 0xB9, 0x81, 255)
+                } else {
+                    Rgba::new(0xF5, 0x9E, 0x0B, 255)
+                };
+                c.fill_circle(box_r.x + 12.0, box_r.y + 14.0, 3.0, dot_col);
+                c.draw_text(
+                    &status_txt,
+                    RectF::new(box_r.x + 20.0, box_r.y + 5.0, (box_r.w - 28.0).max(40.0), 18.0),
+                    FontRole::Ui105,
+                    if saved_pos.is_some() { th.text_primary } else { th.text_secondary },
+                    TextAlign::Left,
+                    true,
+                );
+                let b_w = ((box_r.w - 22.0) * 0.5).max(40.0);
+                let pick_r = RectF::new(box_r.x + 8.0, box_r.y + 27.0, b_w, 24.0);
+                let now_r = RectF::new(pick_r.x + b_w + 6.0, box_r.y + 27.0, b_w, 24.0);
+                let pick_lbl = if saved_pos.is_some() {
+                    tr(&lang, "CursorCustomPosRepickBtn")
+                } else {
+                    tr(&lang, "CursorCustomPosPickBtn")
+                };
+                draw_pill_btn(
+                    c, st, th, pick_r, pick_lbl, false, true, false,
+                    hover_in.map(|(x, y)| pick_r.contains(x, y)).unwrap_or(false),
+                    UiAction::StartPickCursorCustomPos,
+                );
+                draw_pill_btn(
+                    c, st, th, now_r, tr(&lang, "CursorCustomPosUseNowBtn"), false, false, false,
+                    hover_in.map(|(x, y)| now_r.contains(x, y)).unwrap_or(false),
+                    UiAction::SaveCurrentAsCursorCustomPos,
+                );
+            }
+            y += 52.0 + extra_h;
+            need_sep = true;
+        }
+        if m_caret {
+            if need_sep { group_sep(c, &mut y); }
+            draw_band(c, y, 30.0);
+            draw_toggle_row_with_tip(
+                c,
+                st,
+                th,
+                RectF::new(ix, y, iw, 30.0),
+                tr(&lang, "PreferTextCaretCheck"),
+                s.prefer_text_caret,
+                None,
+                hover_in,
+                UiAction::TogglePreferTextCaret,
+            );
+            y += 30.0;
+            need_sep = true;
+        }
+        if m_dock {
+            if need_sep { group_sep(c, &mut y); }
+            draw_band(c, y, 52.0);
+            let ly = draw_field_label_with_tip(
+                c, st, th, ix + 4.0, y, iw - 4.0, tr(&lang, "DockEdgeLabel"), None, hover_in,
+            );
+            let is_left = s.dock_edge.eq_ignore_ascii_case("Left");
+            let is_top = s.dock_edge.eq_ignore_ascii_case("Top");
+            let is_auto = s.dock_edge.eq_ignore_ascii_case("Auto");
+            let is_right = !is_left && !is_top && !is_auto;
+            draw_segmented(
+                c,
+                st,
+                th,
+                RectF::new(ix, ly, iw, 26.0),
+                &[
+                    (tr(&lang, "DockEdgeLeft"), is_left, UiAction::SetDockEdge("Left")),
+                    (tr(&lang, "DockEdgeRight"), is_right, UiAction::SetDockEdge("Right")),
+                    (tr(&lang, "DockEdgeTop"), is_top, UiAction::SetDockEdge("Top")),
+                    (tr(&lang, "DockEdgeAuto"), is_auto, UiAction::SetDockEdge("Auto")),
+                ],
+                hover_in,
+            );
+            y += 52.0;
+            need_sep = true;
+        }
+        if m_sb_edge_delay {
+            if need_sep { group_sep(c, &mut y); }
+            let delay_ms = s.effective_sidebar_edge_delay_ms() as i32;
+            let delay_txt = if delay_ms == 0 {
+                tr(&lang, "SidebarEdgeDelayInstant").to_string()
+            } else {
+                format!("{delay_ms} ms")
+            };
+            draw_band(c, y, 68.0);
+            let _ = draw_slider_row_with_tip(
+                c, st, th, RectF::new(ix, y, iw, 38.0), None,
+                tr(&lang, "SidebarEdgeDelayLabel"), &delay_txt,
+                (delay_ms as f32 / 2000.0).clamp(0.0, 1.0),
+                Some("TipSidebarEdgeDelay"), hover_in, UiAction::SliderSidebarEdgeDelay,
+            );
+            draw_segmented(
+                c, st, th, RectF::new(ix, y + 40.0, iw, 24.0),
+                &[
+                    ("100ms", delay_ms == 100, UiAction::SetSidebarEdgeDelay(100)),
+                    ("300ms", delay_ms == 300, UiAction::SetSidebarEdgeDelay(300)),
+                    ("500ms", delay_ms == 500, UiAction::SetSidebarEdgeDelay(500)),
+                    ("1000ms", delay_ms == 1000, UiAction::SetSidebarEdgeDelay(1000)),
+                ],
+                hover_in,
+            );
+            y += 68.0;
+            need_sep = true;
+        }
+        if m_sb_hide_delay {
+            if need_sep { group_sep(c, &mut y); }
+            let hide_ms = s.effective_sidebar_hide_delay_ms() as i32;
+            let hide_txt = if hide_ms == 0 {
+                tr(&lang, "SidebarEdgeDelayInstant").to_string()
+            } else {
+                format!("{hide_ms} ms")
+            };
+            let instant_lbl = if lang == "en-US" { "0ms" } else { "即时" };
+            draw_band(c, y, 68.0);
+            let _ = draw_slider_row_with_tip(
+                c, st, th, RectF::new(ix, y, iw, 38.0), None,
+                tr(&lang, "SidebarHideDelayLabel"), &hide_txt,
+                (hide_ms as f32 / 2000.0).clamp(0.0, 1.0),
+                Some("TipSidebarHideDelay"), hover_in, UiAction::SliderSidebarHideDelay,
+            );
+            draw_segmented(
+                c, st, th, RectF::new(ix, y + 40.0, iw, 24.0),
+                &[
+                    (instant_lbl, hide_ms == 0, UiAction::SetSidebarHideDelay(0)),
+                    ("150ms", hide_ms == 150, UiAction::SetSidebarHideDelay(150)),
+                    ("350ms", hide_ms == 350, UiAction::SetSidebarHideDelay(350)),
+                    ("800ms", hide_ms == 800, UiAction::SetSidebarHideDelay(800)),
+                ],
+                hover_in,
+            );
+            y += 68.0;
+            need_sep = true;
+        }
+        if m_monitor {
+            if need_sep { group_sep(c, &mut y); }
+            draw_band(c, y, 52.0);
+            let ly = draw_field_label_with_tip(
+                c, st, th, ix + 4.0, y, iw - 4.0, tr(&lang, "MonitorStrategyLabel"), None, hover_in,
+            );
+            draw_segmented(
+                c, st, th, RectF::new(ix, ly, iw, 26.0),
+                &[
+                    (
+                        tr(&lang, "MonitorFollowCursor"),
+                        !s.monitor_strategy.eq_ignore_ascii_case("PrimaryOnly"),
+                        UiAction::SetMonitorStrategy("FollowCursor"),
+                    ),
+                    (
+                        tr(&lang, "MonitorPrimaryOnly"),
+                        s.monitor_strategy.eq_ignore_ascii_case("PrimaryOnly"),
+                        UiAction::SetMonitorStrategy("PrimaryOnly"),
+                    ),
+                ],
+                hover_in,
+            );
+            y += 52.0;
+            need_sep = true;
+        }
+        if m_sb_height {
+            if need_sep { group_sep(c, &mut y); }
+            let is_top_dock = s.is_sidebar_top_dock();
+            let sb_h_pct = s.sidebar_height_percent.clamp(45, 100);
+            let is_align_top = s.sidebar_vertical_align.eq_ignore_ascii_case("Top");
+            let is_align_bottom = s.sidebar_vertical_align.eq_ignore_ascii_case("Bottom");
+            let is_align_center = !is_align_top && !is_align_bottom;
+            draw_band(c, y, 100.0);
+            let _ = draw_slider_row_with_tip(
+                c, st, th, RectF::new(ix, y, iw, 38.0), None,
+                tr(&lang, if is_top_dock { "SidebarTopWidthLabel" } else { "SidebarHeightLabel" }),
+                &format!("{sb_h_pct}%"),
+                ((sb_h_pct - 45) as f32 / 55.0).clamp(0.0, 1.0),
+                None, hover_in, UiAction::SliderSidebarHeight,
+            );
+            draw_segmented(
+                c, st, th, RectF::new(ix, y + 40.0, iw, 24.0),
+                &[
+                    ("60%", sb_h_pct == 60, UiAction::SetSidebarHeight(60)),
+                    ("75%", sb_h_pct == 75, UiAction::SetSidebarHeight(75)),
+                    ("90%", sb_h_pct == 90, UiAction::SetSidebarHeight(90)),
+                    ("100%", sb_h_pct == 100, UiAction::SetSidebarHeight(100)),
+                ],
+                hover_in,
+            );
+            draw_segmented(
+                c, st, th, RectF::new(ix, y + 70.0, iw, 26.0),
+                &[
+                    (
+                        tr(&lang, if is_top_dock { "SidebarAlignLeft" } else { "SidebarAlignTop" }),
+                        is_align_top, UiAction::SetSidebarVerticalAlign("Top"),
+                    ),
+                    (tr(&lang, "SidebarAlignCenter"), is_align_center, UiAction::SetSidebarVerticalAlign("Center")),
+                    (
+                        tr(&lang, if is_top_dock { "SidebarAlignRight" } else { "SidebarAlignBottom" }),
+                        is_align_bottom, UiAction::SetSidebarVerticalAlign("Bottom"),
+                    ),
+                ],
+                hover_in,
+            );
+            y += 100.0;
+            need_sep = true;
+        }
+        if m_reset_size {
+            if need_sep { group_sep(c, &mut y); }
+            draw_band(c, y, 34.0);
+            let r = RectF::new(ix, y + 3.0, iw, 28.0);
+            draw_pill_btn(
+                c, st, th, r, tr(&lang, "BtnResetWindowSizes"), false, false, false,
+                hover_in.map(|(x, y)| r.contains(x, y)).unwrap_or(false),
+                UiAction::ResetWindowSizes,
+            );
+            y += 34.0;
+        }
+        group_close(c, &mut y);
     }
 
-    if m_mouse_wake {
-        let mw_mode = s.effective_mouse_wake_mode();
-        c.draw_text(
-            tr(&lang, "MouseWakeTitle"),
-            RectF::new(scroll_area.x + pad + 2.0, y, w, 16.0),
-            FontRole::Ui10,
-            th.text_secondary,
-            TextAlign::Left,
-            true,
-        );
-        y += 18.0;
-        // Row 1 (3 generous cells): Off | Hold Middle | Double-Click Middle
-        draw_segmented(
-            c,
-            st,
-            th,
-            RectF::new(scroll_area.x + pad, y, w, 28.0),
-            &[
-                (
-                    tr(&lang, "MouseWakeOff"),
-                    mw_mode == MouseWakeMode::Off,
-                    UiAction::SetMouseWakeMode(MouseWakeMode::Off),
-                ),
-                (
-                    tr(&lang, "MouseWakeMiddleHold"),
-                    mw_mode == MouseWakeMode::MiddleHold,
-                    UiAction::SetMouseWakeMode(MouseWakeMode::MiddleHold),
-                ),
-                (
-                    tr(&lang, "MouseWakeMiddleDouble"),
-                    mw_mode == MouseWakeMode::MiddleDouble,
-                    UiAction::SetMouseWakeMode(MouseWakeMode::MiddleDouble),
-                ),
-            ],
-            hover_in,
-        );
-        y += 31.0;
-        // Row 2 (2 generous cells): Hold Side 1 (Back) | Hold Side 2 (Forward)
-        draw_segmented(
-            c,
-            st,
-            th,
-            RectF::new(scroll_area.x + pad, y, w, 28.0),
-            &[
-                (
-                    tr(&lang, "MouseWakeX1Hold"),
-                    mw_mode == MouseWakeMode::XButton1Hold,
-                    UiAction::SetMouseWakeMode(MouseWakeMode::XButton1Hold),
-                ),
-                (
-                    tr(&lang, "MouseWakeX2Hold"),
-                    mw_mode == MouseWakeMode::XButton2Hold,
-                    UiAction::SetMouseWakeMode(MouseWakeMode::XButton2Hold),
-                ),
-            ],
-            hover_in,
-        );
-        y += 32.0;
+    let g_wake = m_hotkeys || m_double_tap || m_mouse_wake;
+    if g_wake {
+        matched_any = true;
+        group_open(c, &mut y, tr(&lang, "SettingsGroupWake"));
+        let mut need_sep = false;
 
-        if mw_mode.is_enabled() {
-            let hint_key = match mw_mode {
-                MouseWakeMode::MiddleHold => "MouseWakeHintMiddleHold",
-                MouseWakeMode::MiddleDouble => "MouseWakeHintMiddleDouble",
-                MouseWakeMode::XButton1Hold => "MouseWakeHintX1Hold",
-                MouseWakeMode::XButton2Hold => "MouseWakeHintX2Hold",
-                MouseWakeMode::Off => "MouseWakeHintMiddleHold",
-            };
-            let hint_txt = tr(&lang, hint_key);
-            let hint_w = (w - 8.0).max(40.0);
-            let hint_h = c
-                .gfx
-                .measure_text_height(hint_txt, FontRole::Ui10, hint_w)
-                .ceil()
-                .max(16.0);
-            c.draw_text_wrapped(
-                hint_txt,
-                RectF::new(scroll_area.x + pad + 4.0, y, hint_w, hint_h),
-                FontRole::Ui10,
-                th.text_secondary,
-                TextAlign::Left,
-                false,
+        if m_hotkeys {
+            let cur_hk = effective_binding(&s, HotkeyAction::ToggleWindow);
+            let bound_cnt = count_bound_hotkeys(&s);
+            let hk_btn_lbl = tr_fmt1(&lang, "HotkeysManageBtn", bound_cnt);
+            draw_band(c, y, 96.0);
+            draw_segmented(
+                c, st, th, RectF::new(ix, y + 2.0, iw, 26.0),
+                &[
+                    ("Alt+V", cur_hk.eq_ignore_ascii_case("Alt+V"), UiAction::SetMainHotkey("Alt", "V")),
+                    (
+                        "Ctrl+Shift+V",
+                        cur_hk.eq_ignore_ascii_case("Ctrl+Shift+V") || cur_hk.eq_ignore_ascii_case("Control+Shift+V"),
+                        UiAction::SetMainHotkey("Ctrl+Shift", "V"),
+                    ),
+                    ("Alt+Q", cur_hk.eq_ignore_ascii_case("Alt+Q"), UiAction::SetMainHotkey("Alt", "Q")),
+                ],
+                hover_in,
             );
-            y += hint_h + 6.0;
-
+            let hk_btn_r = RectF::new(ix, y + 34.0, iw, 28.0);
+            draw_pill_btn(
+                c, st, th, hk_btn_r, &hk_btn_lbl, true, false, false,
+                hover_in.map(|(x, y)| hk_btn_r.contains(x, y)).unwrap_or(false),
+                UiAction::OpenHotkeysView,
+            );
+            let can_takeover = matches!(
+                st.capabilities.display_server,
+                copybox_platform::capabilities::DisplayServerKind::Windows
+                    | copybox_platform::capabilities::DisplayServerKind::X11
+            );
+            if can_takeover {
+                let is_win = st.capabilities.display_server
+                    == copybox_platform::capabilities::DisplayServerKind::Windows;
+                draw_toggle_row_with_tip(
+                    c, st, th, RectF::new(ix, y + 66.0, iw, 30.0),
+                    tr(&lang, if is_win { "TakeoverWinVCheck" } else { "TakeoverSuperVCheck" }),
+                    s.takeover_win_v,
+                    Some(if is_win { "TakeoverWinVHint" } else { "TakeoverSuperVHint" }),
+                    hover_in, UiAction::ToggleTakeoverWinV,
+                );
+                y += 96.0;
+            } else {
+                y += 66.0;
+            }
+            need_sep = true;
+        }
+        if m_double_tap {
+            if need_sep { group_sep(c, &mut y); }
+            let dt_mode = s.effective_double_tap_wake_mode();
+            let extra_h = if dt_mode.is_enabled() {
+                if dt_mode == DoubleTapWakeMode::DoubleV { 62.0 } else { 32.0 }
+            } else {
+                0.0
+            };
+            draw_band(c, y, 52.0 + extra_h);
+            let ly = draw_field_label_with_tip(
+                c, st, th, ix + 4.0, y, iw - 4.0, tr(&lang, "DoubleTapWakeTitle"),
+                Some("TipDoubleTapWake"), hover_in,
+            );
+            draw_segmented(
+                c, st, th, RectF::new(ix, ly, iw, 26.0),
+                &[
+                    (tr(&lang, "DoubleTapOff"), dt_mode == DoubleTapWakeMode::Off, UiAction::SetDoubleTapWakeMode(DoubleTapWakeMode::Off)),
+                    (tr(&lang, "DoubleTapV"), dt_mode == DoubleTapWakeMode::DoubleV, UiAction::SetDoubleTapWakeMode(DoubleTapWakeMode::DoubleV)),
+                    (tr(&lang, "DoubleTapCtrl"), dt_mode == DoubleTapWakeMode::DoubleCtrl, UiAction::SetDoubleTapWakeMode(DoubleTapWakeMode::DoubleCtrl)),
+                    (tr(&lang, "DoubleTapAlt"), dt_mode == DoubleTapWakeMode::DoubleAlt, UiAction::SetDoubleTapWakeMode(DoubleTapWakeMode::DoubleAlt)),
+                ],
+                hover_in,
+            );
+            if dt_mode.is_enabled() {
+                let iv = s.effective_double_tap_interval_ms();
+                let is_fast = iv <= 250;
+                let is_relaxed = iv >= 360;
+                let is_normal = !is_fast && !is_relaxed;
+                draw_segmented(
+                    c, st, th, RectF::new(ix, ly + 32.0, iw, 26.0),
+                    &[
+                        (tr(&lang, "DoubleTapSpeedFast"), is_fast, UiAction::SetDoubleTapIntervalMs(220)),
+                        (tr(&lang, "DoubleTapSpeedNormal"), is_normal, UiAction::SetDoubleTapIntervalMs(300)),
+                        (tr(&lang, "DoubleTapSpeedRelaxed"), is_relaxed, UiAction::SetDoubleTapIntervalMs(420)),
+                    ],
+                    hover_in,
+                );
+                if dt_mode == DoubleTapWakeMode::DoubleV {
+                    draw_toggle_row_with_tip(
+                        c, st, th, RectF::new(ix, ly + 62.0, iw, 30.0),
+                        tr(&lang, "VvAutoEraseCheck"), s.vv_auto_erase_char,
+                        None, hover_in, UiAction::ToggleVvAutoEraseChar,
+                    );
+                }
+            }
+            y += 52.0 + extra_h;
+            need_sep = true;
+        }
+        if m_mouse_wake {
+            if need_sep { group_sep(c, &mut y); }
+            let mw_mode = s.effective_mouse_wake_mode();
+            let extra_h = if mw_mode.is_hold_mode() { 32.0 } else { 0.0 };
+            draw_band(c, y, 82.0 + extra_h);
+            let ly = draw_field_label_with_tip(
+                c, st, th, ix + 4.0, y, iw - 4.0, tr(&lang, "MouseWakeTitle"),
+                Some("TipMouseWake"), hover_in,
+            );
+            draw_segmented(
+                c, st, th, RectF::new(ix, ly, iw, 26.0),
+                &[
+                    (tr(&lang, "MouseWakeOff"), mw_mode == MouseWakeMode::Off, UiAction::SetMouseWakeMode(MouseWakeMode::Off)),
+                    (tr(&lang, "MouseWakeMiddleHold"), mw_mode == MouseWakeMode::MiddleHold, UiAction::SetMouseWakeMode(MouseWakeMode::MiddleHold)),
+                    (tr(&lang, "MouseWakeMiddleDouble"), mw_mode == MouseWakeMode::MiddleDouble, UiAction::SetMouseWakeMode(MouseWakeMode::MiddleDouble)),
+                ],
+                hover_in,
+            );
+            draw_segmented(
+                c, st, th, RectF::new(ix, ly + 30.0, iw, 26.0),
+                &[
+                    (tr(&lang, "MouseWakeX1Hold"), mw_mode == MouseWakeMode::XButton1Hold, UiAction::SetMouseWakeMode(MouseWakeMode::XButton1Hold)),
+                    (tr(&lang, "MouseWakeX2Hold"), mw_mode == MouseWakeMode::XButton2Hold, UiAction::SetMouseWakeMode(MouseWakeMode::XButton2Hold)),
+                ],
+                hover_in,
+            );
             if mw_mode.is_hold_mode() {
                 let hold_ms = s.effective_mouse_wake_hold_ms();
                 let is_fast = hold_ms <= 280;
                 let is_steady = hold_ms >= 440;
                 let is_normal = !is_fast && !is_steady;
                 draw_segmented(
-                    c,
-                    st,
-                    th,
-                    RectF::new(scroll_area.x + pad, y, w, 26.0),
+                    c, st, th, RectF::new(ix, ly + 62.0, iw, 26.0),
                     &[
-                        (
-                            tr(&lang, "MouseWakeHoldFast"),
-                            is_fast,
-                            UiAction::SetMouseWakeHoldMs(250),
-                        ),
-                        (
-                            tr(&lang, "MouseWakeHoldNormal"),
-                            is_normal,
-                            UiAction::SetMouseWakeHoldMs(350),
-                        ),
-                        (
-                            tr(&lang, "MouseWakeHoldSteady"),
-                            is_steady,
-                            UiAction::SetMouseWakeHoldMs(500),
-                        ),
+                        (tr(&lang, "MouseWakeHoldFast"), is_fast, UiAction::SetMouseWakeHoldMs(250)),
+                        (tr(&lang, "MouseWakeHoldNormal"), is_normal, UiAction::SetMouseWakeHoldMs(350)),
+                        (tr(&lang, "MouseWakeHoldSteady"), is_steady, UiAction::SetMouseWakeHoldMs(500)),
                     ],
                     hover_in,
                 );
-                y += 32.0;
             }
+            y += 82.0 + extra_h;
         }
+        group_close(c, &mut y);
     }
 
-    if m_lang {
-        draw_segmented(
-            c,
-            st,
-            th,
-            RectF::new(scroll_area.x + pad, y, w, 28.0),
-            &[
-                (tr(&lang, "LangZh"), s.language != "en-US", UiAction::SetLanguage("zh-CN")),
-                (tr(&lang, "LangEn"), s.language == "en-US", UiAction::SetLanguage("en-US")),
-            ],
-            hover_in,
-        );
-        y += 34.0;
-    }
+    let g_behavior = m_hover_preview
+        || m_compact_list
+        || m_card_source
+        || m_hide_pinned
+        || m_show_actions
+        || m_auto_focus
+        || m_reset_view
+        || m_link_search;
+    if g_behavior {
+        matched_any = true;
+        group_open(c, &mut y, tr(&lang, "SettingsGroupBehavior"));
+        let mut need_sep = false;
 
-    if m_dock {
-        c.draw_text(
-            tr(&lang, "DockEdgeLabel"),
-            RectF::new(scroll_area.x + pad + 2.0, y, w, 16.0),
-            FontRole::Ui10,
-            th.text_secondary,
-            TextAlign::Left,
-            true,
-        );
-        y += 18.0;
-        let is_left = s.dock_edge.eq_ignore_ascii_case("Left");
-        let is_top = s.dock_edge.eq_ignore_ascii_case("Top");
-        let is_auto = s.dock_edge.eq_ignore_ascii_case("Auto");
-        let is_right = !is_left && !is_top && !is_auto;
-        draw_segmented(
-            c,
-            st,
-            th,
-            RectF::new(scroll_area.x + pad, y, w, 26.0),
-            &[
-                (tr(&lang, "DockEdgeLeft"), is_left, UiAction::SetDockEdge("Left")),
-                (tr(&lang, "DockEdgeRight"), is_right, UiAction::SetDockEdge("Right")),
-                (tr(&lang, "DockEdgeTop"), is_top, UiAction::SetDockEdge("Top")),
-                (tr(&lang, "DockEdgeAuto"), is_auto, UiAction::SetDockEdge("Auto")),
-            ],
-            hover_in,
-        );
-        y += 32.0;
-    }
-
-    if m_sb_edge_delay {
-        let delay_ms = s.effective_sidebar_edge_delay_ms() as i32;
-        let delay_txt = if delay_ms == 0 {
-            tr(&lang, "SidebarEdgeDelayInstant").to_string()
-        } else {
-            format!("{delay_ms} ms")
-        };
-        let _ = draw_slider_row(
-            c,
-            st,
-            th,
-            RectF::new(scroll_area.x + pad, y, w, 38.0),
-            None,
-            tr(&lang, "SidebarEdgeDelayLabel"),
-            &delay_txt,
-            (delay_ms as f32 / 2000.0).clamp(0.0, 1.0),
-            UiAction::SliderSidebarEdgeDelay,
-        );
-        y += 40.0;
-        draw_segmented(
-            c,
-            st,
-            th,
-            RectF::new(scroll_area.x + pad, y, w, 24.0),
-            &[
-                ("100ms", delay_ms == 100, UiAction::SetSidebarEdgeDelay(100)),
-                ("300ms", delay_ms == 300, UiAction::SetSidebarEdgeDelay(300)),
-                ("500ms", delay_ms == 500, UiAction::SetSidebarEdgeDelay(500)),
-                ("1000ms", delay_ms == 1000, UiAction::SetSidebarEdgeDelay(1000)),
-            ],
-            hover_in,
-        );
-        y += 30.0;
-    }
-
-    if m_monitor {
-        c.draw_text(
-            tr(&lang, "MonitorStrategyLabel"),
-            RectF::new(scroll_area.x + pad + 2.0, y, w, 16.0),
-            FontRole::Ui10,
-            th.text_secondary,
-            TextAlign::Left,
-            true,
-        );
-        y += 18.0;
-        draw_segmented(
-            c,
-            st,
-            th,
-            RectF::new(scroll_area.x + pad, y, w, 26.0),
-            &[
-                (
-                    tr(&lang, "MonitorFollowCursor"),
-                    !s.monitor_strategy.eq_ignore_ascii_case("PrimaryOnly"),
-                    UiAction::SetMonitorStrategy("FollowCursor"),
-                ),
-                (
-                    tr(&lang, "MonitorPrimaryOnly"),
-                    s.monitor_strategy.eq_ignore_ascii_case("PrimaryOnly"),
-                    UiAction::SetMonitorStrategy("PrimaryOnly"),
-                ),
-            ],
-            hover_in,
-        );
-        y += 32.0;
-    }
-
-    if m_sb_height {
-        let is_top_dock = s.is_sidebar_top_dock();
-        let sb_h_pct = s.sidebar_height_percent.clamp(45, 100);
-        let _ = draw_slider_row(
-            c,
-            st,
-            th,
-            RectF::new(scroll_area.x + pad, y, w, 38.0),
-            None,
-            tr(
-                &lang,
-                if is_top_dock {
-                    "SidebarTopWidthLabel"
-                } else {
-                    "SidebarHeightLabel"
-                },
-            ),
-            &format!("{sb_h_pct}%"),
-            ((sb_h_pct - 45) as f32 / 55.0).clamp(0.0, 1.0),
-            UiAction::SliderSidebarHeight,
-        );
-        y += 40.0;
-        draw_segmented(
-            c,
-            st,
-            th,
-            RectF::new(scroll_area.x + pad, y, w, 24.0),
-            &[
-                ("60%", sb_h_pct == 60, UiAction::SetSidebarHeight(60)),
-                ("75%", sb_h_pct == 75, UiAction::SetSidebarHeight(75)),
-                ("90%", sb_h_pct == 90, UiAction::SetSidebarHeight(90)),
-                ("100%", sb_h_pct == 100, UiAction::SetSidebarHeight(100)),
-            ],
-            hover_in,
-        );
-        y += 30.0;
-
-        let is_align_top = s.sidebar_vertical_align.eq_ignore_ascii_case("Top");
-        let is_align_bottom = s.sidebar_vertical_align.eq_ignore_ascii_case("Bottom");
-        let is_align_center = !is_align_top && !is_align_bottom;
-        draw_segmented(
-            c,
-            st,
-            th,
-            RectF::new(scroll_area.x + pad, y, w, 26.0),
-            &[
-                (
-                    tr(
-                        &lang,
-                        if is_top_dock {
-                            "SidebarAlignLeft"
-                        } else {
-                            "SidebarAlignTop"
-                        },
-                    ),
-                    is_align_top,
-                    UiAction::SetSidebarVerticalAlign("Top"),
-                ),
-                (
-                    tr(&lang, "SidebarAlignCenter"),
-                    is_align_center,
-                    UiAction::SetSidebarVerticalAlign("Center"),
-                ),
-                (
-                    tr(
-                        &lang,
-                        if is_top_dock {
-                            "SidebarAlignRight"
-                        } else {
-                            "SidebarAlignBottom"
-                        },
-                    ),
-                    is_align_bottom,
-                    UiAction::SetSidebarVerticalAlign("Bottom"),
-                ),
-            ],
-            hover_in,
-        );
-        y += 32.0;
-    }
-
-    if m_hover_preview {
-        draw_toggle_row(
-            c,
-            st,
-            th,
-            RectF::new(scroll_area.x + pad, y, w, 28.0),
-            tr(&lang, "ChkHoverPreview"),
-            s.enable_hover_preview,
-            hover_in,
-            UiAction::ToggleHoverPreview,
-        );
-        y += 30.0;
-    }
-
-    if m_compact_list {
-        let cur_density = s.effective_card_density();
-        c.draw_text(
-            tr(&lang, "CardDensityTitle"),
-            RectF::new(scroll_area.x + pad + 2.0, y, w, 16.0),
-            FontRole::Ui105,
-            th.text_secondary,
-            TextAlign::Left,
-            true,
-        );
-        y += 19.0;
-        draw_segmented(
-            c,
-            st,
-            th,
-            RectF::new(scroll_area.x + pad, y, w, 28.0),
-            &[
-                (
-                    tr(&lang, "CardDensityComfortable"),
-                    cur_density == "Comfortable",
-                    UiAction::SetCardDensity("Comfortable"),
-                ),
-                (
-                    tr(&lang, "CardDensityCompact"),
-                    cur_density == "Compact",
-                    UiAction::SetCardDensity("Compact"),
-                ),
-                (
-                    tr(&lang, "CardDensitySingleLine"),
-                    cur_density == "SingleLine",
-                    UiAction::SetCardDensity("SingleLine"),
-                ),
-            ],
-            hover_in,
-        );
-        y += 30.0;
-        c.draw_text_wrapped(
-            tr(&lang, "CardDensityHint"),
-            RectF::new(scroll_area.x + pad, y, w, 28.0),
-            FontRole::Ui10,
-            th.text_secondary,
-            TextAlign::Left,
-            false,
-        );
-        y += 30.0;
-    }
-
-    if m_card_source {
-        let is_icon_src = s.is_card_source_icon_mode();
-        c.draw_text(
-            tr(&lang, "CardSourceDisplayTitle"),
-            RectF::new(scroll_area.x + pad + 2.0, y, w, 16.0),
-            FontRole::Ui105,
-            th.text_secondary,
-            TextAlign::Left,
-            true,
-        );
-        y += 19.0;
-        draw_segmented(
-            c,
-            st,
-            th,
-            RectF::new(scroll_area.x + pad, y, w, 28.0),
-            &[
-                (
-                    tr(&lang, "CardSourceDisplayText"),
-                    !is_icon_src,
-                    UiAction::SetCardSourceDisplayMode("Text"),
-                ),
-                (
-                    tr(&lang, "CardSourceDisplayIcon"),
-                    is_icon_src,
-                    UiAction::SetCardSourceDisplayMode("Icon"),
-                ),
-            ],
-            hover_in,
-        );
-        y += 31.0;
-        let src_hint = tr(&lang, "CardSourceDisplayHint");
-        let src_hint_w = (w - 4.0).max(40.0);
-        let src_hint_h = c
-            .gfx
-            .measure_text_height(src_hint, FontRole::Ui10, src_hint_w)
-            .ceil()
-            .max(16.0);
-        c.draw_text_wrapped(
-            src_hint,
-            RectF::new(scroll_area.x + pad + 2.0, y, src_hint_w, src_hint_h),
-            FontRole::Ui10,
-            th.text_secondary,
-            TextAlign::Left,
-            false,
-        );
-        y += src_hint_h + 8.0;
+        if m_hover_preview {
+            draw_band(c, y, 30.0);
+            draw_toggle_row_with_tip(
+                c, st, th, RectF::new(ix, y, iw, 30.0),
+                tr(&lang, "ChkHoverPreview"), s.enable_hover_preview,
+                None, hover_in, UiAction::ToggleHoverPreview,
+            );
+            y += 30.0;
+            need_sep = true;
+        }
+        if m_compact_list {
+            if need_sep { group_sep(c, &mut y); }
+            let cur_density = s.effective_card_density();
+            draw_band(c, y, 52.0);
+            let ly = draw_field_label_with_tip(
+                c, st, th, ix + 4.0, y, iw - 4.0, tr(&lang, "CardDensityTitle"),
+                Some("TipCardDensity"), hover_in,
+            );
+            draw_segmented(
+                c, st, th, RectF::new(ix, ly, iw, 26.0),
+                &[
+                    (tr(&lang, "CardDensityComfortable"), cur_density == "Comfortable", UiAction::SetCardDensity("Comfortable")),
+                    (tr(&lang, "CardDensityCompact"), cur_density == "Compact", UiAction::SetCardDensity("Compact")),
+                    (tr(&lang, "CardDensitySingleLine"), cur_density == "SingleLine", UiAction::SetCardDensity("SingleLine")),
+                ],
+                hover_in,
+            );
+            y += 52.0;
+            need_sep = true;
+        }
+        if m_card_source {
+            if need_sep { group_sep(c, &mut y); }
+            let is_icon_src = s.is_card_source_icon_mode();
+            draw_band(c, y, 52.0);
+            let ly = draw_field_label_with_tip(
+                c, st, th, ix + 4.0, y, iw - 4.0, tr(&lang, "CardSourceDisplayTitle"),
+                Some("TipCardSourceDisplay"), hover_in,
+            );
+            draw_segmented(
+                c, st, th, RectF::new(ix, ly, iw, 26.0),
+                &[
+                    (tr(&lang, "CardSourceDisplayText"), !is_icon_src, UiAction::SetCardSourceDisplayMode("Text")),
+                    (tr(&lang, "CardSourceDisplayIcon"), is_icon_src, UiAction::SetCardSourceDisplayMode("Icon")),
+                ],
+                hover_in,
+            );
+            y += 52.0;
+            need_sep = true;
+        }
+        if m_hide_pinned {
+            if need_sep { group_sep(c, &mut y); }
+            draw_band(c, y, 30.0);
+            draw_toggle_row_with_tip(
+                c, st, th, RectF::new(ix, y, iw, 30.0),
+                tr(&lang, "HidePinnedInListCheck"), s.hide_pinned_in_clipboard_list,
+                Some("HidePinnedInListHint"), hover_in, UiAction::ToggleHidePinnedInList,
+            );
+            y += 30.0;
+            need_sep = true;
+        }
+        if m_show_actions {
+            if need_sep { group_sep(c, &mut y); }
+            draw_band(c, y, 30.0);
+            draw_toggle_row_with_tip(
+                c, st, th, RectF::new(ix, y, iw, 30.0),
+                tr(&lang, "ShowActionsModuleCheck"), s.enable_legacy_system_actions,
+                Some("ShowActionsModuleHint"), hover_in, UiAction::ToggleShowActionsModule,
+            );
+            y += 30.0;
+            need_sep = true;
+        }
+        if m_auto_focus {
+            if need_sep { group_sep(c, &mut y); }
+            draw_band(c, y, 30.0);
+            draw_toggle_row_with_tip(
+                c, st, th, RectF::new(ix, y, iw, 30.0),
+                tr(&lang, "AutoFocusSearchCheck"), s.auto_focus_search_on_open,
+                None, hover_in, UiAction::ToggleAutoFocusSearch,
+            );
+            y += 30.0;
+            need_sep = true;
+        }
+        if m_reset_view {
+            if need_sep { group_sep(c, &mut y); }
+            draw_band(c, y, 30.0);
+            draw_toggle_row_with_tip(
+                c, st, th, RectF::new(ix, y, iw, 30.0),
+                tr(&lang, "ResetViewOnShowCheck"), s.reset_view_on_show,
+                Some("ResetViewOnShowHint"), hover_in, UiAction::ToggleResetViewOnShow,
+            );
+            y += 30.0;
+            need_sep = true;
+        }
+        if m_link_search {
+            if need_sep { group_sep(c, &mut y); }
+            draw_band(c, y, 30.0);
+            draw_toggle_row_with_tip(
+                c, st, th, RectF::new(ix, y, iw, 30.0),
+                tr(&lang, "LinkSearchTitle"), s.link_clipboard_and_snippets_search,
+                Some("LinkSearchHint"), hover_in, UiAction::ToggleLinkClipboardSnippetsSearch,
+            );
+            y += 30.0;
+        }
+        group_close(c, &mut y);
     }
 
     if m_toolbar_custom {
+        matched_any = true;
         y = draw_customizable_list_section(
             c,
             st,
             th,
-            scroll_area.x + pad,
+            gx,
             y,
-            w,
+            gw,
             tr(&lang, "ToolbarCustomizeTitle"),
-            tr(&lang, "ToolbarCustomizeHint"),
+            Some("ToolbarCustomizeHint"),
             tr(&lang, "BtnResetDefault"),
             &s.search_toolbar_buttons,
             ALL_SEARCH_TOOLBAR_BUTTONS,
@@ -4437,214 +4384,70 @@ pub fn draw_settings_content(
             UiAction::ResetSearchToolbarButtons,
             hover_in,
         );
+        y += 8.0;
     }
 
     if m_cat_custom {
-        y = draw_customizable_categories_section(
-            c,
-            st,
-            th,
-            &lang,
-            scroll_area.x + pad,
-            y,
-            w,
-            hover_in,
-        );
+        matched_any = true;
+        y = draw_customizable_categories_section(c, st, th, &lang, gx, y, gw, hover_in);
+        y += 8.0;
     }
 
-    if m_hide_pinned {
-        draw_toggle_row(
-            c,
-            st,
-            th,
-            RectF::new(scroll_area.x + pad, y, w, 28.0),
-            tr(&lang, "HidePinnedInListCheck"),
-            s.hide_pinned_in_clipboard_list,
-            hover_in,
-            UiAction::ToggleHidePinnedInList,
-        );
-        y += 28.0;
-        c.draw_text_wrapped(
-            tr(&lang, "HidePinnedInListHint"),
-            RectF::new(scroll_area.x + pad, y, w, 30.0),
-            FontRole::Ui10,
-            th.text_secondary,
-            TextAlign::Left,
-            false,
-        );
-        y += 34.0;
-    }
+    let g_startup = m_lang || m_startup;
+    if g_startup {
+        matched_any = true;
+        group_open(c, &mut y, tr(&lang, "SettingsGroupStartup"));
+        let mut need_sep = false;
 
-    if m_show_actions {
-        draw_toggle_row(
-            c,
-            st,
-            th,
-            RectF::new(scroll_area.x + pad, y, w, 28.0),
-            tr(&lang, "ShowActionsModuleCheck"),
-            s.enable_legacy_system_actions,
-            hover_in,
-            UiAction::ToggleShowActionsModule,
-        );
-        y += 28.0;
-        c.draw_text_wrapped(
-            tr(&lang, "ShowActionsModuleHint"),
-            RectF::new(scroll_area.x + pad, y, w, 34.0),
-            FontRole::Ui10,
-            th.text_secondary,
-            TextAlign::Left,
-            false,
-        );
-        y += 38.0;
-    }
-
-    if m_auto_focus {
-        draw_toggle_row(
-            c,
-            st,
-            th,
-            RectF::new(scroll_area.x + pad, y, w, 28.0),
-            tr(&lang, "AutoFocusSearchCheck"),
-            s.auto_focus_search_on_open,
-            hover_in,
-            UiAction::ToggleAutoFocusSearch,
-        );
-        y += 30.0;
-    }
-
-    if m_reset_view {
-        draw_toggle_row(
-            c,
-            st,
-            th,
-            RectF::new(scroll_area.x + pad, y, w, 28.0),
-            tr(&lang, "ResetViewOnShowCheck"),
-            s.reset_view_on_show,
-            hover_in,
-            UiAction::ToggleResetViewOnShow,
-        );
-        y += 28.0;
-        c.draw_text_wrapped(
-            tr(&lang, "ResetViewOnShowHint"),
-            RectF::new(scroll_area.x + pad + 4.0, y, (w - 8.0).max(40.0), 30.0),
-            FontRole::Ui10,
-            th.text_secondary,
-            TextAlign::Left,
-            false,
-        );
-        y += 34.0;
-    }
-
-    if m_link_search {
-        draw_toggle_row(
-            c,
-            st,
-            th,
-            RectF::new(scroll_area.x + pad, y, w, 28.0),
-            tr(&lang, "LinkSearchTitle"),
-            s.link_clipboard_and_snippets_search,
-            hover_in,
-            UiAction::ToggleLinkClipboardSnippetsSearch,
-        );
-        y += 28.0;
-        let ls_hint = tr(&lang, "LinkSearchHint");
-        let ls_w = (w - 8.0).max(40.0);
-        let ls_h = c
-            .gfx
-            .measure_text_height(ls_hint, FontRole::Ui10, ls_w)
-            .ceil()
-            .max(16.0);
-        c.draw_text_wrapped(
-            ls_hint,
-            RectF::new(scroll_area.x + pad + 4.0, y, ls_w, ls_h),
-            FontRole::Ui10,
-            th.text_secondary,
-            TextAlign::Left,
-            false,
-        );
-        y += ls_h + 8.0;
-    }
-
-    if m_startup {
-        draw_toggle_row(
-            c,
-            st,
-            th,
-            RectF::new(scroll_area.x + pad, y, w, 28.0),
-            tr(&lang, "StartWithWindows"),
-            s.start_with_windows,
-            hover_in,
-            UiAction::ToggleStartWithWindows,
-        );
-        y += 28.0;
-
-        let diag_health = st.startup_diag.health;
-        if s.start_with_windows || diag_health != StartupHealth::Disabled {
+        if m_lang {
+            draw_band(c, y, 34.0);
+            draw_segmented(
+                c, st, th, RectF::new(ix, y + 3.0, iw, 28.0),
+                &[
+                    (tr(&lang, "LangZh"), s.language != "en-US", UiAction::SetLanguage("zh-CN")),
+                    (tr(&lang, "LangEn"), s.language == "en-US", UiAction::SetLanguage("en-US")),
+                ],
+                hover_in,
+            );
+            y += 34.0;
+            need_sep = true;
+        }
+        if m_startup {
+            if need_sep { group_sep(c, &mut y); }
+            let is_win_startup = st.capabilities.display_server
+                == copybox_platform::capabilities::DisplayServerKind::Windows;
+            let diag_health = st.startup_diag.health;
+            let show_diag = s.start_with_windows || diag_health != StartupHealth::Disabled;
             let (status_key, is_warn) = match diag_health {
-                StartupHealth::TaskSchedulerOk {
-                    highest_available: true,
-                } => ("StartupStatusTaskAdmin", false),
-                StartupHealth::TaskSchedulerOk {
-                    highest_available: false,
-                } => ("StartupStatusTaskUser", false),
+                StartupHealth::TaskSchedulerOk { highest_available: true } => ("StartupStatusTaskAdmin", false),
+                StartupHealth::TaskSchedulerOk { highest_available: false } => ("StartupStatusTaskUser", false),
                 StartupHealth::RegistryRunOk => ("StartupStatusRegistry", false),
                 StartupHealth::BlockedByStartupApproved => ("StartupStatusBlockedApproved", true),
                 StartupHealth::BlockedByRunAsAdmin => ("StartupStatusBlockedRunAsAdmin", true),
                 StartupHealth::PathMismatchOrTaskDisabled => ("StartupStatusPathMismatch", true),
-                StartupHealth::NotRegistered => ("StartupStatusNotRegistered", true),
-                StartupHealth::Disabled => ("StartupStatusNotRegistered", true),
-            };
-            let status_color = if is_warn {
-                if th.spec.is_light {
-                    Rgba::new(180, 83, 9, 255)
-                } else {
-                    Rgba::new(251, 191, 36, 255)
-                }
-            } else if th.spec.is_light {
-                Rgba::new(22, 163, 74, 255)
-            } else {
-                Rgba::new(74, 222, 128, 255)
+                StartupHealth::NotRegistered | StartupHealth::Disabled => ("StartupStatusNotRegistered", true),
             };
             let status_txt = tr(&lang, status_key);
-            let status_h = (c.gfx.measure_text_height(status_txt, FontRole::Ui10, w.max(80.0)) + 2.0)
-                .clamp(18.0, 56.0);
-            c.draw_text_wrapped(
-                status_txt,
-                RectF::new(scroll_area.x + pad, y, w, status_h),
-                FontRole::Ui10,
-                status_color,
-                TextAlign::Left,
-                false,
-            );
-            y += status_h + 6.0;
-
-            let is_win_startup = st.capabilities.display_server
-                == copybox_platform::capabilities::DisplayServerKind::Windows;
-            let startup_btn: Option<(&str, UiAction, bool)> = if is_win_startup {
+            let status_h = if show_diag {
+                (c.gfx.measure_text_height(status_txt, FontRole::Ui10, iw.max(60.0)) + 2.0)
+                    .clamp(16.0, 52.0)
+            } else {
+                0.0
+            };
+            let startup_btn: Option<(&'static str, UiAction, bool)> = if is_win_startup {
                 Some(match diag_health {
-                    StartupHealth::BlockedByRunAsAdmin
-                    | StartupHealth::NotRegistered
-                    | StartupHealth::Disabled => (
-                        "BtnStartupUseTaskScheduler",
-                        UiAction::SwitchStartupToTaskScheduler,
-                        true,
-                    ),
-                    StartupHealth::BlockedByStartupApproved
-                    | StartupHealth::PathMismatchOrTaskDisabled => (
-                        "BtnStartupRepairNow",
-                        UiAction::RepairStartupNow,
-                        true,
-                    ),
-                    StartupHealth::RegistryRunOk => (
-                        "BtnStartupUseTaskScheduler",
-                        UiAction::SwitchStartupToTaskScheduler,
-                        false,
-                    ),
-                    StartupHealth::TaskSchedulerOk { .. } => (
-                        "BtnStartupUseRegistry",
-                        UiAction::SwitchStartupToRegistry,
-                        false,
-                    ),
+                    StartupHealth::BlockedByRunAsAdmin | StartupHealth::NotRegistered | StartupHealth::Disabled => {
+                        ("BtnStartupUseTaskScheduler", UiAction::SwitchStartupToTaskScheduler, true)
+                    }
+                    StartupHealth::BlockedByStartupApproved | StartupHealth::PathMismatchOrTaskDisabled => {
+                        ("BtnStartupRepairNow", UiAction::RepairStartupNow, true)
+                    }
+                    StartupHealth::RegistryRunOk => {
+                        ("BtnStartupUseTaskScheduler", UiAction::SwitchStartupToTaskScheduler, false)
+                    }
+                    StartupHealth::TaskSchedulerOk { .. } => {
+                        ("BtnStartupUseRegistry", UiAction::SwitchStartupToRegistry, false)
+                    }
                 })
             } else {
                 match diag_health {
@@ -4656,900 +4459,769 @@ pub fn draw_settings_content(
                     _ => None,
                 }
             };
-            if let Some((btn_key, btn_action, btn_primary)) = startup_btn {
-                let btn_r = RectF::new(scroll_area.x + pad, y, w, 26.0);
-                draw_pill_btn(
-                    c,
-                    st,
-                    th,
-                    btn_r,
-                    tr(&lang, btn_key),
+            let extra_btn_h = if startup_btn.is_some() { 36.0 } else { 8.0 };
+            let band_h = if show_diag { 30.0 + status_h + extra_btn_h } else { 30.0 };
+            draw_band(c, y, band_h);
+            draw_toggle_row_with_tip(
+                c, st, th, RectF::new(ix, y, iw, 30.0),
+                tr(&lang, "StartWithWindows"),
+                s.start_with_windows,
+                None, hover_in, UiAction::ToggleStartWithWindows,
+            );
+            if show_diag {
+                let status_color = if is_warn {
+                    if th.spec.is_light { Rgba::new(180, 83, 9, 255) } else { Rgba::new(251, 191, 36, 255) }
+                } else if th.spec.is_light {
+                    Rgba::new(22, 163, 74, 255)
+                } else {
+                    Rgba::new(74, 222, 128, 255)
+                };
+                c.draw_text_wrapped(
+                    status_txt,
+                    RectF::new(ix + 4.0, y + 30.0, (iw - 8.0).max(40.0), status_h),
+                    FontRole::Ui10,
+                    status_color,
+                    TextAlign::Left,
                     false,
-                    btn_primary,
-                    false,
-                    hover_in.map(|(x, y)| btn_r.contains(x, y)).unwrap_or(false),
-                    btn_action,
                 );
-                y += 32.0;
+                if let Some((btn_key, btn_action, btn_primary)) = startup_btn {
+                    let btn_r = RectF::new(ix, y + 30.0 + status_h + 6.0, iw, 26.0);
+                    draw_pill_btn(
+                        c, st, th, btn_r, tr(&lang, btn_key), false, btn_primary, false,
+                        hover_in.map(|(x, y)| btn_r.contains(x, y)).unwrap_or(false),
+                        btn_action,
+                    );
+                }
             }
-        } else {
-            y += 4.0;
+            y += band_h;
         }
+        group_close(c, &mut y);
     }
 
-    if m_reset_size {
-        let reset_sz_r = RectF::new(scroll_area.x + pad, y, w, 26.0);
-        draw_pill_btn(
-            c,
-            st,
-            th,
-            reset_sz_r,
-            tr(&lang, "BtnResetWindowSizes"),
-            false,
-            false,
-            false,
-            hover_in.map(|(x, y)| reset_sz_r.contains(x, y)).unwrap_or(false),
-            UiAction::ResetWindowSizes,
-        );
-        y += 34.0;
-    }
+    // =========================================================================
+    // TAB 1 — Appearance (Theme & Opacity / Font & Scaling / Sound & Motion)
+    // =========================================================================
+    let g_theme = m_theme || m_opacity || m_backdrop;
+    if g_theme {
+        matched_any = true;
+        group_open(c, &mut y, tr(&lang, "SettingsGroupTheme"));
+        let mut need_sep = false;
 
-    // 2. Appearance
-    if any_appearance {
-        if any_general {
-            y += 4.0;
-        }
-        if !searching {
-            st.settings_section_offsets[1] = (y - start_y).max(0.0);
-        }
-        section_title(c, &mut y, tr(&lang, "AppearanceTitle"));
-    }
-    if m_theme {
-        let row1: [(&'static str, &str); 3] = [
-            ("System", tr(&lang, "ThemeSystemShort")),
-            ("Dark", tr(&lang, "ThemeDarkShort")),
-            ("Light", tr(&lang, "ThemeLightShort")),
-        ];
-        let row2: [(&'static str, &str); 4] = [
-            ("Aurora", tr(&lang, "ThemeAuroraShort")),
-            ("Sunset", tr(&lang, "ThemeSunsetShort")),
-            ("Ocean", tr(&lang, "ThemeOceanShort")),
-            ("Custom", tr(&lang, "ThemeCustomShort")),
-        ];
-        let t_gap = 6.0;
-        let w1 = (w - t_gap * 2.0) / 3.0;
-        for (i, (id, lbl)) in row1.into_iter().enumerate() {
-            let r = RectF::new(scroll_area.x + pad + i as f32 * (w1 + t_gap), y, w1, 26.0);
-            let active = s.theme_mode.eq_ignore_ascii_case(id);
-            let hov = hover_in.map(|(x, y)| r.contains(x, y)).unwrap_or(false);
-            draw_pill_btn(c, st, th, r, lbl, active, false, false, hov, UiAction::SetTheme(id));
-        }
-        let w2 = (w - t_gap * 3.0) / 4.0;
-        for (i, (id, lbl)) in row2.into_iter().enumerate() {
-            let r = RectF::new(
-                scroll_area.x + pad + i as f32 * (w2 + t_gap),
-                y + 32.0,
-                w2,
-                26.0,
-            );
-            let active = s.theme_mode.eq_ignore_ascii_case(id);
-            let hov = hover_in.map(|(x, y)| r.contains(x, y)).unwrap_or(false);
-            let act = if id == "Custom" {
-                UiAction::BrowseWallpaper
-            } else {
-                UiAction::SetTheme(id)
-            };
-            draw_pill_btn(c, st, th, r, lbl, active, false, false, hov, act);
-        }
-        y += 68.0;
-    }
-
-    if m_font {
-        use copybox_core::models::UiScaleMode;
-        let font_pct = s.font_size_percent.clamp(85, 140);
-        let scale_mode = s.effective_scale_mode();
-        let scale_lbl = match scale_mode {
-            UiScaleMode::UiAndText => tr(&lang, "UiFontScaleLabel"),
-            UiScaleMode::UiOnly => tr(&lang, "UiOnlyScaleLabel"),
-            UiScaleMode::TextOnly => tr(&lang, "FontSizeTextOnlyLabel"),
-        };
-        let _ = draw_slider_row(
-            c,
-            st,
-            th,
-            RectF::new(scroll_area.x + pad, y, w, 38.0),
-            None,
-            scale_lbl,
-            &format!("{font_pct}%"),
-            ((font_pct - 85) as f32 / 55.0).clamp(0.0, 1.0),
-            UiAction::SliderFontSize,
-        );
-        y += 40.0;
-        draw_segmented(
-            c,
-            st,
-            th,
-            RectF::new(scroll_area.x + pad, y, w, 24.0),
-            &[
-                (
-                    tr(&lang, "FontSizeSmall"),
-                    font_pct == 90,
-                    UiAction::SetFontSizePercent(90),
-                ),
-                (
-                    tr(&lang, "FontSizeNormal"),
-                    font_pct == 100,
-                    UiAction::SetFontSizePercent(100),
-                ),
-                (
-                    tr(&lang, "FontSizeLarge"),
-                    font_pct == 115,
-                    UiAction::SetFontSizePercent(115),
-                ),
-                (
-                    tr(&lang, "FontSizeXLarge"),
-                    font_pct == 130,
-                    UiAction::SetFontSizePercent(130),
-                ),
-            ],
-            hover_in,
-        );
-        y += 28.0;
-        draw_segmented(
-            c,
-            st,
-            th,
-            RectF::new(scroll_area.x + pad, y, w, 24.0),
-            &[
-                (
-                    tr(&lang, "ScaleModeUiAndText"),
-                    scale_mode == UiScaleMode::UiAndText,
-                    UiAction::SetUiScaleMode(UiScaleMode::UiAndText),
-                ),
-                (
-                    tr(&lang, "ScaleModeUiOnly"),
-                    scale_mode == UiScaleMode::UiOnly,
-                    UiAction::SetUiScaleMode(UiScaleMode::UiOnly),
-                ),
-                (
-                    tr(&lang, "ScaleModeTextOnly"),
-                    scale_mode == UiScaleMode::TextOnly,
-                    UiAction::SetUiScaleMode(UiScaleMode::TextOnly),
-                ),
-            ],
-            hover_in,
-        );
-        y += 30.0;
-        c.draw_text(
-            tr(&lang, "ResizeUiBehaviorLabel"),
-            RectF::new(scroll_area.x + pad + 2.0, y, w, 16.0),
-            FontRole::Ui10,
-            th.text_secondary,
-            TextAlign::Left,
-            true,
-        );
-        y += 18.0;
-        draw_segmented(
-            c,
-            st,
-            th,
-            RectF::new(scroll_area.x + pad, y, w, 24.0),
-            &[
-                (
-                    tr(&lang, "ResizeKeepUiFixed"),
-                    !s.resize_scales_ui,
-                    UiAction::SetResizeScalesUi(false),
-                ),
-                (
-                    tr(&lang, "ResizeScaleUi"),
-                    s.resize_scales_ui,
-                    UiAction::SetResizeScalesUi(true),
-                ),
-            ],
-            hover_in,
-        );
-        y += 32.0;
-    }
-
-    if m_opacity {
-        let op_norm = copybox_core::theme::normalize_window_opacity(s.window_opacity);
-        let transp_pct = ((1.0 - op_norm) * 100.0).round().clamp(0.0, 85.0) as i32;
-        let _ = draw_slider_row(
-            c,
-            st,
-            th,
-            RectF::new(scroll_area.x + pad, y, w, 38.0),
-            None,
-            tr(&lang, "OpacityLabel"),
-            &format!("{transp_pct}%"),
-            (transp_pct as f32 / 85.0).clamp(0.0, 1.0),
-            UiAction::SliderOpacity,
-        );
-        y += 44.0;
-    }
-
-    if m_backdrop {
-        draw_segmented(
-            c,
-            st,
-            th,
-            RectF::new(scroll_area.x + pad, y, w, 26.0),
-            &[
-                (
-                    tr(&lang, "BackdropDefault"),
-                    !s.backdrop_material.eq_ignore_ascii_case("Mica")
-                        && !s.backdrop_material.eq_ignore_ascii_case("Acrylic"),
-                    UiAction::SetBackdrop("Default"),
-                ),
-                (
-                    tr(&lang, "BackdropMica"),
-                    s.backdrop_material.eq_ignore_ascii_case("Mica"),
-                    UiAction::SetBackdrop("Mica"),
-                ),
-                (
-                    tr(&lang, "BackdropAcrylic"),
-                    s.backdrop_material.eq_ignore_ascii_case("Acrylic"),
-                    UiAction::SetBackdrop("Acrylic"),
-                ),
-            ],
-            hover_in,
-        );
-        y += 32.0;
-    }
-
-    if m_sound {
-        draw_toggle_row(
-            c,
-            st,
-            th,
-            RectF::new(scroll_area.x + pad, y, w, 28.0),
-            tr(&lang, "ChkSoundEffects"),
-            s.enable_sound_effects,
-            hover_in,
-            UiAction::ToggleSoundEffects,
-        );
-        y += 30.0;
-    }
-
-    if m_copy_sound {
-        draw_toggle_row(
-            c,
-            st,
-            th,
-            RectF::new(scroll_area.x + pad, y, w, 28.0),
-            tr(&lang, "ChkCopyCaptureSound"),
-            s.copy_capture_sound,
-            hover_in,
-            UiAction::ToggleCopyCaptureSound,
-        );
-        y += 30.0;
-    }
-
-    if m_anim {
-        draw_toggle_row(
-            c,
-            st,
-            th,
-            RectF::new(scroll_area.x + pad, y, w, 28.0),
-            tr(&lang, "WindowAnimationsCheck"),
-            s.enable_window_animations,
-            hover_in,
-            UiAction::ToggleWindowAnimations,
-        );
-        y += 36.0;
-    }
-
-    // 3. Privacy & DND
-    if any_privacy {
-        if !searching {
-            st.settings_section_offsets[2] = (y - start_y).max(0.0);
-        }
-        section_title(c, &mut y, tr(&lang, "SmartGuardTitle"));
-    }
-    if m_fs_dnd {
-        draw_toggle_row(
-            c,
-            st,
-            th,
-            RectF::new(scroll_area.x + pad, y, w, 28.0),
-            tr(&lang, "ChkFullscreenDnd"),
-            s.enable_fullscreen_dnd,
-            hover_in,
-            UiAction::ToggleFullscreenDnd,
-        );
-        y += 30.0;
-    }
-    if m_manual_dnd {
-        draw_toggle_row(
-            c,
-            st,
-            th,
-            RectF::new(scroll_area.x + pad, y, w, 28.0),
-            tr(&lang, "ChkManualDnd"),
-            s.is_manual_dnd_mode,
-            hover_in,
-            UiAction::ToggleManualDnd,
-        );
-        y += 30.0;
-    }
-    if m_auto_mask {
-        draw_toggle_row(
-            c,
-            st,
-            th,
-            RectF::new(scroll_area.x + pad, y, w, 28.0),
-            tr(&lang, "ChkAutoMaskSensitive"),
-            s.auto_mask_sensitive_data,
-            hover_in,
-            UiAction::ToggleAutoMask,
-        );
-        y += 30.0;
-    }
-    if m_ignore_pwd {
-        draw_toggle_row(
-            c,
-            st,
-            th,
-            RectF::new(scroll_area.x + pad, y, w, 28.0),
-            tr(&lang, "ChkIgnorePasswordManagers"),
-            s.ignore_password_managers,
-            hover_in,
-            UiAction::ToggleIgnorePwdManagers,
-        );
-        y += 32.0;
-    }
-    if m_blacklist {
-        let bl_state = st.blacklist_input.clone();
-        draw_text_input(
-            c,
-            st,
-            th,
-            RectF::new(scroll_area.x + pad, y, w, 28.0),
-            FocusedField::Blacklist,
-            &bl_state,
-            &format!("{} (e.g. keepass, 1password)", tr(&lang, "PrivacyBlacklistLabel")),
-            None,
-            false,
-        );
-        y += 38.0;
-    }
-
-    // 3b. Smart Auto-Rules, Global Text Expander & Sensitive Burn-After-Reading (v5.0.0)
-    if any_auto_rules {
-        if !searching {
-            st.settings_section_offsets[3] = (y - start_y).max(0.0);
-        }
-        section_title(c, &mut y, tr(&lang, "AutoRulesSectionTitle"));
-        if m_text_expander {
-            draw_toggle_row(
-                c,
-                st,
-                th,
-                RectF::new(scroll_area.x + pad, y, w, 28.0),
-                tr(&lang, "TextExpanderCheck"),
-                s.enable_text_expander,
-                hover_in,
-                UiAction::ToggleTextExpander,
-            );
-            y += 28.0;
-            c.draw_text_wrapped(
-                tr(&lang, "TextExpanderHint"),
-                RectF::new(scroll_area.x + pad, y, w, 30.0),
-                FontRole::Ui10,
-                th.text_secondary,
-                TextAlign::Left,
-                false,
-            );
-            y += 32.0;
-
-            // Always keep prefix selector + custom input visible so users can immediately find & change `;;`!
-            c.draw_text(
-                tr(&lang, "TextExpanderPrefixTitle"),
-                RectF::new(scroll_area.x + pad, y, w, 18.0),
-                FontRole::Ui105,
-                th.text_secondary,
-                TextAlign::Left,
-                true,
-            );
-            y += 20.0;
-            let cur_pref = if s.text_expander_prefix.trim().is_empty() {
-                ";;"
-            } else {
-                s.text_expander_prefix.trim()
-            };
-            let pref_input_state = st.expander_prefix_input.clone();
-            if w >= 250.0 {
-                // Wide/normal pane: place the 4 preset buttons and custom prefix input side-by-side
-                // so the Rules section stays compact while always exposing custom prefix editing!
-                let seg_w = (w * 0.50).clamp(136.0, 168.0);
-                let gap = 6.0;
-                let inp_w = (w - seg_w - gap).max(76.0);
-                draw_segmented(
-                    c,
-                    st,
-                    th,
-                    RectF::new(scroll_area.x + pad, y, seg_w, 26.0),
-                    &[
-                        (";;", cur_pref == ";;", UiAction::SetTextExpanderPrefix(";;")),
-                        ("//", cur_pref == "//", UiAction::SetTextExpanderPrefix("//")),
-                        ("::", cur_pref == "::", UiAction::SetTextExpanderPrefix("::")),
-                        (",,", cur_pref == ",,", UiAction::SetTextExpanderPrefix(",,")),
-                    ],
-                    hover_in,
-                );
-                draw_text_input(
-                    c,
-                    st,
-                    th,
-                    RectF::new(scroll_area.x + pad + seg_w + gap, y, inp_w, 26.0),
-                    FocusedField::ExpanderPrefix,
-                    &pref_input_state,
-                    tr(&lang, "ExpanderPrefixCustomPlaceholder"),
-                    None,
-                    false,
-                );
-                y += 32.0;
-            } else {
-                // Narrow pane (e.g. Minimal Settings): wrap cleanly into two rows
-                draw_segmented(
-                    c,
-                    st,
-                    th,
-                    RectF::new(scroll_area.x + pad, y, w, 26.0),
-                    &[
-                        (";;", cur_pref == ";;", UiAction::SetTextExpanderPrefix(";;")),
-                        ("//", cur_pref == "//", UiAction::SetTextExpanderPrefix("//")),
-                        ("::", cur_pref == "::", UiAction::SetTextExpanderPrefix("::")),
-                        (",,", cur_pref == ",,", UiAction::SetTextExpanderPrefix(",,")),
-                    ],
-                    hover_in,
-                );
-                y += 30.0;
-                draw_text_input(
-                    c,
-                    st,
-                    th,
-                    RectF::new(scroll_area.x + pad, y, w, 26.0),
-                    FocusedField::ExpanderPrefix,
-                    &pref_input_state,
-                    tr(&lang, "ExpanderPrefixCustomPlaceholder"),
-                    None,
-                    false,
-                );
-                y += 32.0;
+        if m_theme {
+            let row1: [(&'static str, &str); 3] = [
+                ("System", tr(&lang, "ThemeSystemShort")),
+                ("Dark", tr(&lang, "ThemeDarkShort")),
+                ("Light", tr(&lang, "ThemeLightShort")),
+            ];
+            let row2: [(&'static str, &str); 4] = [
+                ("Aurora", tr(&lang, "ThemeAuroraShort")),
+                ("Sunset", tr(&lang, "ThemeSunsetShort")),
+                ("Ocean", tr(&lang, "ThemeOceanShort")),
+                ("Custom", tr(&lang, "ThemeCustomShort")),
+            ];
+            draw_band(c, y, 64.0);
+            let t_gap = 6.0;
+            let w1 = (iw - t_gap * 2.0) / 3.0;
+            for (i, (id, lbl)) in row1.into_iter().enumerate() {
+                let r = RectF::new(ix + i as f32 * (w1 + t_gap), y + 2.0, w1, 27.0);
+                let active = s.theme_mode.eq_ignore_ascii_case(id);
+                let hov = hover_in.map(|(x, y)| r.contains(x, y)).unwrap_or(false);
+                draw_pill_btn(c, st, th, r, lbl, active, false, false, hov, UiAction::SetTheme(id));
             }
+            let w2 = (iw - t_gap * 3.0) / 4.0;
+            for (i, (id, lbl)) in row2.into_iter().enumerate() {
+                let r = RectF::new(ix + i as f32 * (w2 + t_gap), y + 34.0, w2, 27.0);
+                let active = s.theme_mode.eq_ignore_ascii_case(id);
+                let hov = hover_in.map(|(x, y)| r.contains(x, y)).unwrap_or(false);
+                let act = if id == "Custom" {
+                    UiAction::BrowseWallpaper
+                } else {
+                    UiAction::SetTheme(id)
+                };
+                draw_pill_btn(c, st, th, r, lbl, active, false, false, hov, act);
+            }
+            y += 64.0;
+            need_sep = true;
         }
-
-        if m_auto_clean_url {
-            draw_toggle_row(
-                c,
-                st,
-                th,
-                RectF::new(scroll_area.x + pad, y, w, 28.0),
-                tr(&lang, "AutoCleanUrlCheck"),
-                s.auto_clean_url_tracking,
-                hover_in,
-                UiAction::ToggleAutoCleanUrl,
+        if m_opacity {
+            if need_sep { group_sep(c, &mut y); }
+            let op_norm = copybox_core::theme::normalize_window_opacity(s.window_opacity);
+            let transp_pct = ((1.0 - op_norm) * 100.0).round().clamp(0.0, 100.0) as i32;
+            let op_txt = if transp_pct == 0 {
+                tr(&lang, "OpacityOpaqueLabel").to_string()
+            } else if transp_pct == 100 {
+                tr(&lang, "OpacityTransparentLabel").to_string()
+            } else {
+                format!("{transp_pct}%")
+            };
+            draw_band(c, y, 40.0);
+            let _ = draw_slider_row_with_tip(
+                c, st, th, RectF::new(ix, y, iw, 38.0), None,
+                tr(&lang, "OpacityLabel"), &op_txt,
+                (transp_pct as f32 / 100.0).clamp(0.0, 1.0),
+                None, hover_in, UiAction::SliderOpacity,
             );
-            y += 28.0;
+            y += 40.0;
+            need_sep = true;
         }
-        if m_auto_merge_pdf {
-            draw_toggle_row(
-                c,
-                st,
-                th,
-                RectF::new(scroll_area.x + pad, y, w, 28.0),
-                tr(&lang, "AutoMergePdfCheck"),
-                s.auto_merge_pdf_lines,
-                hover_in,
-                UiAction::ToggleAutoMergePdf,
-            );
-            y += 28.0;
-        }
-        if m_auto_tag_app {
-            draw_toggle_row(
-                c,
-                st,
-                th,
-                RectF::new(scroll_area.x + pad, y, w, 28.0),
-                tr(&lang, "AutoTagAppCheck"),
-                s.auto_tag_by_source_app,
-                hover_in,
-                UiAction::ToggleAutoTagApp,
-            );
-            y += 32.0;
-        }
-
-        if m_sensitive_burn {
-            c.draw_text(
-                tr(&lang, "SensitiveBurnTitle"),
-                RectF::new(scroll_area.x + pad, y, w, 18.0),
-                FontRole::Ui105,
-                th.text_secondary,
-                TextAlign::Left,
-                true,
-            );
-            y += 20.0;
+        if m_backdrop {
+            if need_sep { group_sep(c, &mut y); }
+            draw_band(c, y, 34.0);
             draw_segmented(
-                c,
-                st,
-                th,
-                RectF::new(scroll_area.x + pad, y, w, 26.0),
+                c, st, th, RectF::new(ix, y + 3.0, iw, 28.0),
                 &[
                     (
-                        tr(&lang, "BurnOff"),
-                        s.sensitive_burn_after_mins <= 0,
-                        UiAction::SetSensitiveBurnMins(0),
+                        tr(&lang, "BackdropDefault"),
+                        !s.backdrop_material.eq_ignore_ascii_case("Mica")
+                            && !s.backdrop_material.eq_ignore_ascii_case("Acrylic"),
+                        UiAction::SetBackdrop("Default"),
                     ),
-                    (
-                        tr(&lang, "Burn2m"),
-                        s.sensitive_burn_after_mins == 2,
-                        UiAction::SetSensitiveBurnMins(2),
-                    ),
-                    (
-                        tr(&lang, "Burn5m"),
-                        s.sensitive_burn_after_mins == 5,
-                        UiAction::SetSensitiveBurnMins(5),
-                    ),
-                    (
-                        tr(&lang, "Burn15m"),
-                        s.sensitive_burn_after_mins == 15,
-                        UiAction::SetSensitiveBurnMins(15),
-                    ),
+                    (tr(&lang, "BackdropMica"), s.backdrop_material.eq_ignore_ascii_case("Mica"), UiAction::SetBackdrop("Mica")),
+                    (tr(&lang, "BackdropAcrylic"), s.backdrop_material.eq_ignore_ascii_case("Acrylic"), UiAction::SetBackdrop("Acrylic")),
                 ],
                 hover_in,
             );
             y += 34.0;
         }
+        group_close(c, &mut y);
+    }
 
-        if m_custom_rules {
-            // Custom Auto-Rules header + [+ Add Rule]
-            let add_lbl = format!("+ {}", tr(&lang, "BtnAddRule"));
-            let add_w = (c.gfx.measure_text_width(&add_lbl, FontRole::Ui105) + 18.0).clamp(68.0, 96.0);
-            let add_r = RectF::new(scroll_area.x + pad + w - add_w, y, add_w, 22.0);
+    let g_typo = m_font_family || m_font;
+    if g_typo {
+        matched_any = true;
+        group_open(c, &mut y, tr(&lang, "SettingsGroupTypography"));
+        let mut need_sep = false;
+
+        if m_font_family {
+            let cur_cf = s.custom_font_family.trim().to_string();
+            let cur_ff = s.fallback_font_family.trim().to_string();
+            let cf_state = st.custom_font_input.clone();
+            let ff_state = st.fallback_font_input.clone();
+            let def_lbl = tr(&lang, "FontSystemDefault");
+            let is_linux_ui = st.capabilities.display_server
+                != copybox_platform::capabilities::DisplayServerKind::Windows;
+
+            draw_band(c, y, 82.0);
+            let ly = draw_field_label_with_tip(
+                c, st, th, ix + 4.0, y, iw - 4.0,
+                tr(&lang, "FontFamilyLabel"), Some("FontFamilyTip"), hover_in,
+            );
+            if is_linux_ui {
+                draw_segmented(
+                    c, st, th, RectF::new(ix, ly, iw, 24.0),
+                    &[
+                        (def_lbl, cur_cf.is_empty(), UiAction::SetCustomFontFamily("")),
+                        ("Noto Sans", cur_cf.eq_ignore_ascii_case("Noto Sans CJK SC"), UiAction::SetCustomFontFamily("Noto Sans CJK SC")),
+                        ("WenQuanYi", cur_cf.eq_ignore_ascii_case("WenQuanYi Micro Hei"), UiAction::SetCustomFontFamily("WenQuanYi Micro Hei")),
+                        ("DejaVu", cur_cf.eq_ignore_ascii_case("DejaVu Sans"), UiAction::SetCustomFontFamily("DejaVu Sans")),
+                    ],
+                    hover_in,
+                );
+            } else {
+                let yahei_lbl = if lang == "en-US" { "YaHei" } else { "微软雅黑" };
+                let deng_lbl = if lang == "en-US" { "DengXian" } else { "等线" };
+                draw_segmented(
+                    c, st, th, RectF::new(ix, ly, iw, 24.0),
+                    &[
+                        (def_lbl, cur_cf.is_empty(), UiAction::SetCustomFontFamily("")),
+                        (yahei_lbl, cur_cf.eq_ignore_ascii_case("Microsoft YaHei UI"), UiAction::SetCustomFontFamily("Microsoft YaHei UI")),
+                        ("Segoe UI", cur_cf.eq_ignore_ascii_case("Segoe UI"), UiAction::SetCustomFontFamily("Segoe UI")),
+                        (deng_lbl, cur_cf.eq_ignore_ascii_case("DengXian"), UiAction::SetCustomFontFamily("DengXian")),
+                    ],
+                    hover_in,
+                );
+            }
+            draw_text_input(
+                c, st, th, RectF::new(ix, ly + 29.0, iw, 28.0),
+                FocusedField::CustomFontFamily, &cf_state,
+                tr(&lang, "FontFamilyPlaceholder"), None, false,
+            );
+            y += 82.0;
+
+            group_sep(c, &mut y);
+
+            draw_band(c, y, 82.0);
+            let ly2 = draw_field_label_with_tip(
+                c, st, th, ix + 4.0, y, iw - 4.0,
+                tr(&lang, "FallbackFontLabel"), Some("FallbackFontTip"), hover_in,
+            );
+            if is_linux_ui {
+                draw_segmented(
+                    c, st, th, RectF::new(ix, ly2, iw, 24.0),
+                    &[
+                        (def_lbl, cur_ff.is_empty(), UiAction::SetFallbackFontFamily("")),
+                        ("Noto CJK", cur_ff.eq_ignore_ascii_case("Noto Sans CJK SC"), UiAction::SetFallbackFontFamily("Noto Sans CJK SC")),
+                        ("Emoji", cur_ff.eq_ignore_ascii_case("Noto Color Emoji"), UiAction::SetFallbackFontFamily("Noto Color Emoji")),
+                        ("DejaVu", cur_ff.eq_ignore_ascii_case("DejaVu Sans"), UiAction::SetFallbackFontFamily("DejaVu Sans")),
+                    ],
+                    hover_in,
+                );
+            } else {
+                let yahei_lbl = if lang == "en-US" { "YaHei" } else { "微软雅黑" };
+                let simhei_lbl = if lang == "en-US" { "SimHei" } else { "黑体" };
+                draw_segmented(
+                    c, st, th, RectF::new(ix, ly2, iw, 24.0),
+                    &[
+                        (def_lbl, cur_ff.is_empty(), UiAction::SetFallbackFontFamily("")),
+                        (yahei_lbl, cur_ff.eq_ignore_ascii_case("Microsoft YaHei UI"), UiAction::SetFallbackFontFamily("Microsoft YaHei UI")),
+                        (simhei_lbl, cur_ff.eq_ignore_ascii_case("SimHei"), UiAction::SetFallbackFontFamily("SimHei")),
+                        ("Symbol", cur_ff.eq_ignore_ascii_case("Segoe UI Symbol"), UiAction::SetFallbackFontFamily("Segoe UI Symbol")),
+                    ],
+                    hover_in,
+                );
+            }
+            draw_text_input(
+                c, st, th, RectF::new(ix, ly2 + 29.0, iw, 28.0),
+                FocusedField::FallbackFontFamily, &ff_state,
+                tr(&lang, "FallbackFontPlaceholder"), None, false,
+            );
+            y += 82.0;
+            need_sep = true;
+        }
+        if m_font {
+            if need_sep { group_sep(c, &mut y); }
+            use copybox_core::models::UiScaleMode;
+            let font_pct = s.font_size_percent.clamp(85, 140);
+            let scale_mode = s.effective_scale_mode();
+            let scale_lbl = match scale_mode {
+                UiScaleMode::UiAndText => tr(&lang, "UiFontScaleLabel"),
+                UiScaleMode::UiOnly => tr(&lang, "UiOnlyScaleLabel"),
+                UiScaleMode::TextOnly => tr(&lang, "FontSizeTextOnlyLabel"),
+            };
+            draw_band(c, y, 150.0);
+            let _ = draw_slider_row_with_tip(
+                c, st, th, RectF::new(ix, y, iw, 38.0), None,
+                scale_lbl, &format!("{font_pct}%"),
+                ((font_pct - 85) as f32 / 55.0).clamp(0.0, 1.0),
+                None, hover_in, UiAction::SliderFontSize,
+            );
+            draw_segmented(
+                c, st, th, RectF::new(ix, y + 40.0, iw, 24.0),
+                &[
+                    (tr(&lang, "FontSizeSmall"), font_pct == 90, UiAction::SetFontSizePercent(90)),
+                    (tr(&lang, "FontSizeNormal"), font_pct == 100, UiAction::SetFontSizePercent(100)),
+                    (tr(&lang, "FontSizeLarge"), font_pct == 115, UiAction::SetFontSizePercent(115)),
+                    (tr(&lang, "FontSizeXLarge"), font_pct == 130, UiAction::SetFontSizePercent(130)),
+                ],
+                hover_in,
+            );
+            draw_segmented(
+                c, st, th, RectF::new(ix, y + 69.0, iw, 24.0),
+                &[
+                    (tr(&lang, "ScaleModeUiAndText"), scale_mode == UiScaleMode::UiAndText, UiAction::SetUiScaleMode(UiScaleMode::UiAndText)),
+                    (tr(&lang, "ScaleModeUiOnly"), scale_mode == UiScaleMode::UiOnly, UiAction::SetUiScaleMode(UiScaleMode::UiOnly)),
+                    (tr(&lang, "ScaleModeTextOnly"), scale_mode == UiScaleMode::TextOnly, UiAction::SetUiScaleMode(UiScaleMode::TextOnly)),
+                ],
+                hover_in,
+            );
+            let rly = draw_field_label_with_tip(
+                c, st, th, ix + 4.0, y + 100.0, iw - 4.0,
+                tr(&lang, "ResizeUiBehaviorLabel"), Some("TipResizeUiBehavior"), hover_in,
+            );
+            draw_segmented(
+                c, st, th, RectF::new(ix, rly, iw, 24.0),
+                &[
+                    (tr(&lang, "ResizeKeepUiFixed"), !s.resize_scales_ui, UiAction::SetResizeScalesUi(false)),
+                    (tr(&lang, "ResizeScaleUi"), s.resize_scales_ui, UiAction::SetResizeScalesUi(true)),
+                ],
+                hover_in,
+            );
+            y += 150.0;
+        }
+        group_close(c, &mut y);
+    }
+
+    let g_effects = m_sound || m_copy_sound || m_anim;
+    if g_effects {
+        matched_any = true;
+        group_open(c, &mut y, tr(&lang, "SettingsGroupEffects"));
+        let mut need_sep = false;
+        if m_sound {
+            draw_band(c, y, 30.0);
+            draw_toggle_row_with_tip(
+                c, st, th, RectF::new(ix, y, iw, 30.0),
+                tr(&lang, "ChkSoundEffects"), s.enable_sound_effects,
+                None, hover_in, UiAction::ToggleSoundEffects,
+            );
+            y += 30.0;
+            need_sep = true;
+        }
+        if m_copy_sound {
+            if need_sep { group_sep(c, &mut y); }
+            draw_band(c, y, 30.0);
+            draw_toggle_row_with_tip(
+                c, st, th, RectF::new(ix, y, iw, 30.0),
+                tr(&lang, "ChkCopyCaptureSound"), s.copy_capture_sound,
+                None, hover_in, UiAction::ToggleCopyCaptureSound,
+            );
+            y += 30.0;
+            need_sep = true;
+        }
+        if m_anim {
+            if need_sep { group_sep(c, &mut y); }
+            draw_band(c, y, 30.0);
+            draw_toggle_row_with_tip(
+                c, st, th, RectF::new(ix, y, iw, 30.0),
+                tr(&lang, "WindowAnimationsCheck"), s.enable_window_animations,
+                None, hover_in, UiAction::ToggleWindowAnimations,
+            );
+            y += 30.0;
+        }
+        group_close(c, &mut y);
+    }
+
+    // =========================================================================
+    // TAB 2 — Privacy & Focus
+    // =========================================================================
+    let g_privacy = m_fs_dnd || m_manual_dnd || m_auto_mask || m_ignore_pwd || m_blacklist;
+    if g_privacy {
+        matched_any = true;
+        group_open(c, &mut y, tr(&lang, "SettingsGroupDnd"));
+        let mut need_sep = false;
+        if m_fs_dnd {
+            draw_band(c, y, 30.0);
+            draw_toggle_row_with_tip(
+                c, st, th, RectF::new(ix, y, iw, 30.0),
+                tr(&lang, "ChkFullscreenDnd"), s.enable_fullscreen_dnd,
+                None, hover_in, UiAction::ToggleFullscreenDnd,
+            );
+            y += 30.0;
+            need_sep = true;
+        }
+        if m_manual_dnd {
+            if need_sep { group_sep(c, &mut y); }
+            draw_band(c, y, 30.0);
+            draw_toggle_row_with_tip(
+                c, st, th, RectF::new(ix, y, iw, 30.0),
+                tr(&lang, "ChkManualDnd"), s.is_manual_dnd_mode,
+                None, hover_in, UiAction::ToggleManualDnd,
+            );
+            y += 30.0;
+            need_sep = true;
+        }
+        if m_auto_mask {
+            if need_sep { group_sep(c, &mut y); }
+            draw_band(c, y, 30.0);
+            draw_toggle_row_with_tip(
+                c, st, th, RectF::new(ix, y, iw, 30.0),
+                tr(&lang, "ChkAutoMaskSensitive"), s.auto_mask_sensitive_data,
+                Some("TipAutoMaskSensitive"), hover_in, UiAction::ToggleAutoMask,
+            );
+            y += 30.0;
+            need_sep = true;
+        }
+        if m_ignore_pwd {
+            if need_sep { group_sep(c, &mut y); }
+            draw_band(c, y, 30.0);
+            draw_toggle_row_with_tip(
+                c, st, th, RectF::new(ix, y, iw, 30.0),
+                tr(&lang, "ChkIgnorePasswordManagers"), s.ignore_password_managers,
+                Some("TipIgnorePasswordManagers"), hover_in, UiAction::ToggleIgnorePwdManagers,
+            );
+            y += 30.0;
+            need_sep = true;
+        }
+        if m_blacklist {
+            if need_sep { group_sep(c, &mut y); }
+            let bl_state = st.blacklist_input.clone();
+            draw_band(c, y, 56.0);
+            let ly = draw_field_label_with_tip(
+                c, st, th, ix + 4.0, y, iw - 4.0,
+                tr(&lang, "PrivacyBlacklistLabel"), Some("TipBlacklist"), hover_in,
+            );
+            draw_text_input(
+                c, st, th, RectF::new(ix, ly, iw, 28.0),
+                FocusedField::Blacklist, &bl_state,
+                "keepass, 1password", None, false,
+            );
+            y += 56.0;
+        }
+        group_close(c, &mut y);
+    }
+
+    // =========================================================================
+    // TAB 3 — Smart Rules & Text Expander
+    // =========================================================================
+    if m_text_expander {
+        matched_any = true;
+        group_open(c, &mut y, tr(&lang, "SettingsGroupExpander"));
+        let cur_pref = if s.text_expander_prefix.trim().is_empty() {
+            ";;"
+        } else {
+            s.text_expander_prefix.trim()
+        };
+        let pref_input_state = st.expander_prefix_input.clone();
+        let stack_pref = iw < 250.0;
+        let band_h = if stack_pref { 114.0 } else { 84.0 };
+        draw_band(c, y, band_h);
+        draw_toggle_row_with_tip(
+            c, st, th, RectF::new(ix, y, iw, 30.0),
+            tr(&lang, "TextExpanderCheck"), s.enable_text_expander,
+            Some("TextExpanderHint"), hover_in, UiAction::ToggleTextExpander,
+        );
+        let ly = draw_field_label_with_tip(
+            c, st, th, ix + 4.0, y + 32.0, iw - 4.0,
+            tr(&lang, "TextExpanderPrefixTitle"), None, hover_in,
+        );
+        if !stack_pref {
+            let seg_w = (iw * 0.50).clamp(132.0, 168.0);
+            let gap = 6.0;
+            let inp_w = (iw - seg_w - gap).max(70.0);
+            draw_segmented(
+                c, st, th, RectF::new(ix, ly, seg_w, 26.0),
+                &[
+                    (";;", cur_pref == ";;", UiAction::SetTextExpanderPrefix(";;")),
+                    ("//", cur_pref == "//", UiAction::SetTextExpanderPrefix("//")),
+                    ("::", cur_pref == "::", UiAction::SetTextExpanderPrefix("::")),
+                    (",,", cur_pref == ",,", UiAction::SetTextExpanderPrefix(",,")),
+                ],
+                hover_in,
+            );
+            draw_text_input(
+                c, st, th, RectF::new(ix + seg_w + gap, ly, inp_w, 26.0),
+                FocusedField::ExpanderPrefix, &pref_input_state,
+                tr(&lang, "ExpanderPrefixCustomPlaceholder"), None, false,
+            );
+        } else {
+            draw_segmented(
+                c, st, th, RectF::new(ix, ly, iw, 26.0),
+                &[
+                    (";;", cur_pref == ";;", UiAction::SetTextExpanderPrefix(";;")),
+                    ("//", cur_pref == "//", UiAction::SetTextExpanderPrefix("//")),
+                    ("::", cur_pref == "::", UiAction::SetTextExpanderPrefix("::")),
+                    (",,", cur_pref == ",,", UiAction::SetTextExpanderPrefix(",,")),
+                ],
+                hover_in,
+            );
+            draw_text_input(
+                c, st, th, RectF::new(ix, ly + 31.0, iw, 26.0),
+                FocusedField::ExpanderPrefix, &pref_input_state,
+                tr(&lang, "ExpanderPrefixCustomPlaceholder"), None, false,
+            );
+        }
+        y += band_h;
+        group_close(c, &mut y);
+    }
+
+    let g_autoclean = m_auto_clean_url || m_auto_merge_pdf || m_auto_tag_app || m_sensitive_burn;
+    if g_autoclean {
+        matched_any = true;
+        group_open(c, &mut y, tr(&lang, "SettingsGroupAutoClean"));
+        let mut need_sep = false;
+        if m_auto_clean_url {
+            draw_band(c, y, 30.0);
+            draw_toggle_row_with_tip(
+                c, st, th, RectF::new(ix, y, iw, 30.0),
+                tr(&lang, "AutoCleanUrlCheck"), s.auto_clean_url_tracking,
+                None, hover_in, UiAction::ToggleAutoCleanUrl,
+            );
+            y += 30.0;
+            need_sep = true;
+        }
+        if m_auto_merge_pdf {
+            if need_sep { group_sep(c, &mut y); }
+            draw_band(c, y, 30.0);
+            draw_toggle_row_with_tip(
+                c, st, th, RectF::new(ix, y, iw, 30.0),
+                tr(&lang, "AutoMergePdfCheck"), s.auto_merge_pdf_lines,
+                None, hover_in, UiAction::ToggleAutoMergePdf,
+            );
+            y += 30.0;
+            need_sep = true;
+        }
+        if m_auto_tag_app {
+            if need_sep { group_sep(c, &mut y); }
+            draw_band(c, y, 30.0);
+            draw_toggle_row_with_tip(
+                c, st, th, RectF::new(ix, y, iw, 30.0),
+                tr(&lang, "AutoTagAppCheck"), s.auto_tag_by_source_app,
+                None, hover_in, UiAction::ToggleAutoTagApp,
+            );
+            y += 30.0;
+            need_sep = true;
+        }
+        if m_sensitive_burn {
+            if need_sep { group_sep(c, &mut y); }
+            draw_band(c, y, 52.0);
+            let ly = draw_field_label_with_tip(
+                c, st, th, ix + 4.0, y, iw - 4.0,
+                tr(&lang, "SensitiveBurnTitle"), Some("TipSensitiveBurn"), hover_in,
+            );
+            draw_segmented(
+                c, st, th, RectF::new(ix, ly, iw, 26.0),
+                &[
+                    (tr(&lang, "BurnOff"), s.sensitive_burn_after_mins <= 0, UiAction::SetSensitiveBurnMins(0)),
+                    (tr(&lang, "Burn2m"), s.sensitive_burn_after_mins == 2, UiAction::SetSensitiveBurnMins(2)),
+                    (tr(&lang, "Burn5m"), s.sensitive_burn_after_mins == 5, UiAction::SetSensitiveBurnMins(5)),
+                    (tr(&lang, "Burn15m"), s.sensitive_burn_after_mins == 15, UiAction::SetSensitiveBurnMins(15)),
+                ],
+                hover_in,
+            );
+            y += 52.0;
+        }
+        group_close(c, &mut y);
+    }
+
+    if m_custom_rules {
+        matched_any = true;
+        let add_lbl = format!("+ {}", tr(&lang, "BtnAddRule"));
+        let add_w = (c.gfx.measure_text_width(&add_lbl, FontRole::Ui105) + 18.0).clamp(68.0, 96.0);
+        c.draw_text(
+            tr(&lang, "SettingsGroupCustomRules"),
+            RectF::new(gx + 2.0, y, (gw - add_w - 8.0).max(60.0), 22.0),
+            FontRole::Ui115Med,
+            th.text_primary,
+            TextAlign::Left,
+            true,
+        );
+        let add_r = RectF::new(gx + gw - add_w, y, add_w, 22.0);
+        draw_pill_btn(
+            c, st, th, add_r, &add_lbl, false, false, false,
+            hover_in.map(|(x, y)| add_r.contains(x, y)).unwrap_or(false),
+            UiAction::OpenAddAutoRuleOverlay,
+        );
+        y += 28.0;
+
+        for (ridx, rule) in s.custom_auto_rules.iter().enumerate() {
+            let rr = RectF::new(gx, y, gw, 32.0);
+            let rh = hover_in.map(|(x, y)| rr.contains(x, y)).unwrap_or(false);
+            c.fill_rounded(rr, 7.0, if rh { th.card_hover } else { th.card_bg });
+            c.stroke_rounded(rr.inset(0.5), 6.5, 1.0, th.border);
+            let dot_r = RectF::new(rr.x + 10.0, rr.y + 11.0, 10.0, 10.0);
+            c.fill_rounded(
+                dot_r, 5.0,
+                if rule.enabled { th.accent } else { th.text_secondary.with_alpha_override(100) },
+            );
+            let del_r = RectF::new(rr.x + rr.w - 28.0, rr.y + 5.0, 22.0, 22.0);
+            let edit_r = RectF::new(del_r.x - 24.0, rr.y + 5.0, 22.0, 22.0);
+            let mut parts: Vec<String> = Vec::new();
+            if !rule.name.trim().is_empty() {
+                parts.push(rule.name.trim().to_string());
+            } else {
+                parts.push(format!("{} {}", rule.match_process.trim(), rule.match_keyword.trim()).trim().to_string());
+            }
+            let mut acts: Vec<String> = Vec::new();
+            if !rule.action_tag.trim().is_empty() {
+                acts.push(format!("#{}", rule.action_tag.trim()));
+            }
+            if rule.action_clean_url {
+                acts.push("URL".to_string());
+            }
+            if rule.action_pin {
+                acts.push(if lang == "en-US" { "Pin" } else { "置顶" }.to_string());
+            }
+            if !acts.is_empty() {
+                parts.push(format!("→ {}", acts.join("·")));
+            }
+            let title = parts.join("  ");
             c.draw_text(
-                tr(&lang, "CustomRulesTitle"),
-                RectF::new(scroll_area.x + pad, y, (w - add_w - 8.0).max(60.0), 22.0),
-                FontRole::Ui105,
-                th.text_secondary,
+                &title,
+                RectF::new(rr.x + 26.0, rr.y, (edit_r.x - rr.x - 30.0).max(40.0), rr.h),
+                FontRole::Ui115,
+                if rule.enabled { th.text_primary } else { th.text_secondary },
                 TextAlign::Left,
                 true,
             );
-            draw_pill_btn(
-                c,
-                st,
-                th,
-                add_r,
-                &add_lbl,
-                false,
-                false,
-                false,
-                hover_in.map(|(x, y)| add_r.contains(x, y)).unwrap_or(false),
-                UiAction::OpenAddAutoRuleOverlay,
+            st.push_hit(rr, UiAction::ToggleAutoRuleEnabled(ridx), true);
+            draw_icon_btn(
+                c, st, th, edit_r, IconKind::Edit, false, false,
+                hover_in.map(|(x, y)| edit_r.contains(x, y)).unwrap_or(false),
+                UiAction::OpenEditAutoRuleOverlay(ridx),
             );
-            y += 28.0;
-
-            for (ridx, rule) in s.custom_auto_rules.iter().enumerate() {
-                let rr = RectF::new(scroll_area.x + pad, y, w, 32.0);
-                let rh = hover_in.map(|(x, y)| rr.contains(x, y)).unwrap_or(false);
-                c.fill_rounded(rr, 7.0, if rh { th.card_hover } else { th.card_bg });
-                c.stroke_rounded(rr.inset(0.5), 7.0, 1.0, th.border);
-                // Clear on/off status pill on the left so users immediately see click toggles enablement
-                let dot_r = RectF::new(rr.x + 8.0, rr.y + 11.0, 10.0, 10.0);
-                c.fill_rounded(
-                    dot_r,
-                    5.0,
-                    if rule.enabled {
-                        th.accent
-                    } else {
-                        th.text_secondary.with_alpha_override(95)
-                    },
-                );
-                let del_r = RectF::new(rr.x + rr.w - 26.0, rr.y + 5.0, 22.0, 22.0);
-                let edit_r = RectF::new(del_r.x - 24.0, rr.y + 5.0, 22.0, 22.0);
-                let mut parts: Vec<String> = Vec::new();
-                if !rule.name.trim().is_empty() {
-                    parts.push(rule.name.trim().to_string());
-                } else {
-                    parts.push(
-                        format!("{} {}", rule.match_process.trim(), rule.match_keyword.trim())
-                            .trim()
-                            .to_string(),
-                    );
-                }
-                let mut acts: Vec<String> = Vec::new();
-                if !rule.action_tag.trim().is_empty() {
-                    acts.push(format!("#{}", rule.action_tag.trim()));
-                }
-                if rule.action_clean_url {
-                    acts.push("URL".to_string());
-                }
-                if rule.action_pin {
-                    acts.push(if lang == "en-US" { "Pin" } else { "置顶" }.to_string());
-                }
-                if !acts.is_empty() {
-                    parts.push(format!("→ {}", acts.join("·")));
-                }
-                let title = parts.join("  ");
-                c.draw_text(
-                    &title,
-                    RectF::new(rr.x + 24.0, rr.y, (edit_r.x - rr.x - 28.0).max(40.0), rr.h),
-                    FontRole::Ui105,
-                    if rule.enabled {
-                        th.text_primary
-                    } else {
-                        th.text_secondary
-                    },
-                    TextAlign::Left,
-                    true,
-                );
-                st.push_hit(rr, UiAction::ToggleAutoRuleEnabled(ridx), true);
-                draw_icon_btn(
-                    c,
-                    st,
-                    th,
-                    edit_r,
-                    IconKind::Edit,
-                    false,
-                    false,
-                    hover_in.map(|(x, y)| edit_r.contains(x, y)).unwrap_or(false),
-                    UiAction::OpenEditAutoRuleOverlay(ridx),
-                );
-                draw_icon_btn(
-                    c,
-                    st,
-                    th,
-                    del_r,
-                    IconKind::Trash,
-                    false,
-                    true,
-                    hover_in.map(|(x, y)| del_r.contains(x, y)).unwrap_or(false),
-                    UiAction::DeleteAutoRule(ridx),
-                );
-                y += 36.0;
-            }
+            draw_icon_btn(
+                c, st, th, del_r, IconKind::Trash, false, true,
+                hover_in.map(|(x, y)| del_r.contains(x, y)).unwrap_or(false),
+                UiAction::DeleteAutoRule(ridx),
+            );
+            y += 38.0;
         }
-        y += 4.0;
+        y += 8.0;
     }
 
-    // 4. Storage & Behavior
-    if any_storage {
-        if !searching {
-            st.settings_section_offsets[4] = (y - start_y).max(0.0);
+    // =========================================================================
+    // TAB 4 — Storage, History, Rich Text, Queue, Backup & WebDAV
+    // =========================================================================
+    let g_hist = m_dedup || m_max_hist || m_single_click || m_dblclick || m_close_act || m_show_tray || m_deactivate || m_file_mode;
+    if g_hist {
+        matched_any = true;
+        group_open(c, &mut y, tr(&lang, "SettingsGroupHistory"));
+        let mut need_sep = false;
+        if m_dedup {
+            draw_band(c, y, 60.0);
+            draw_toggle_row_with_tip(
+                c, st, th, RectF::new(ix, y, iw, 30.0),
+                tr(&lang, "ChkDeduplicateOnCopy"), s.deduplicate_on_copy,
+                None, hover_in, UiAction::ToggleDeduplicate,
+            );
+            draw_toggle_row_with_tip(
+                c, st, th, RectF::new(ix, y + 30.0, iw, 30.0),
+                tr(&lang, "ChkMoveToTopAfterPaste"), s.move_to_top_after_paste,
+                Some("TipMoveToTopAfterPaste"), hover_in, UiAction::ToggleMoveToTopAfterPaste,
+            );
+            y += 60.0;
+            need_sep = true;
         }
-        section_title(c, &mut y, tr(&lang, "StoragePathTitle"));
-    }
-    if m_dedup {
-        draw_toggle_row(
-            c,
-            st,
-            th,
-            RectF::new(scroll_area.x + pad, y, w, 28.0),
-            tr(&lang, "ChkDeduplicateOnCopy"),
-            s.deduplicate_on_copy,
-            hover_in,
-            UiAction::ToggleDeduplicate,
-        );
-        y += 32.0;
-    }
-
-    if m_max_hist {
-        c.draw_text(
-            tr(&lang, "MaxHistoryItemsTitle"),
-            RectF::new(scroll_area.x + pad, y, w, 18.0),
-            FontRole::Ui105,
-            th.text_secondary,
-            TextAlign::Left,
-            true,
-        );
-        y += 20.0;
-        let lbl_200 = tr_fmt1(&lang, "MaxHistoryCountFmt", 200);
-        let lbl_500 = tr_fmt1(&lang, "MaxHistoryCountFmt", 500);
-        let lbl_1000 = tr_fmt1(&lang, "MaxHistoryCountFmt", 1000);
-        draw_segmented(
-            c,
-            st,
-            th,
-            RectF::new(scroll_area.x + pad, y, w, 26.0),
-            &[
-                (&lbl_200, s.max_history_count == 200, UiAction::SetMaxHistory(200)),
-                (&lbl_500, s.max_history_count == 500, UiAction::SetMaxHistory(500)),
-                (&lbl_1000, s.max_history_count == 1000, UiAction::SetMaxHistory(1000)),
-                (
-                    tr(&lang, "MaxHistoryUnlimited"),
-                    s.max_history_count <= 0,
-                    UiAction::SetMaxHistory(0),
-                ),
-            ],
-            hover_in,
-        );
-        y += 29.0;
-        c.draw_text(
-            tr(&lang, "MaxHistoryItemsHint"),
-            RectF::new(scroll_area.x + pad, y, w, 16.0),
-            FontRole::Ui10,
-            th.text_secondary,
-            TextAlign::Left,
-            true,
-        );
-        y += 22.0;
-    }
-
-    if m_single_click {
-        draw_toggle_row(
-            c,
-            st,
-            th,
-            RectF::new(scroll_area.x + pad, y, w, 28.0),
-            tr(&lang, "SingleClickPasteCheck"),
-            s.single_click_paste,
-            hover_in,
-            UiAction::ToggleSingleClickPaste,
-        );
-        y += 28.0;
-        c.draw_text(
-            tr(&lang, "SingleClickPasteHint"),
-            RectF::new(scroll_area.x + pad, y, w, 16.0),
-            FontRole::Ui10,
-            th.text_secondary,
-            TextAlign::Left,
-            true,
-        );
-        y += 22.0;
-    }
-
-    if m_file_mode {
-        c.draw_text(
-            tr(&lang, "DefaultFileModeTitle"),
-            RectF::new(scroll_area.x + pad + 2.0, y, w, 16.0),
-            FontRole::Ui10,
-            th.text_secondary,
-            TextAlign::Left,
-            true,
-        );
-        y += 18.0;
-        let cur_fm = s.effective_default_file_output_mode();
-        draw_segmented(
-            c,
-            st,
-            th,
-            RectF::new(scroll_area.x + pad, y, w, 26.0),
-            &[
-                (
-                    tr(&lang, "FileModeFile"),
-                    cur_fm == FileOutputMode::File,
-                    UiAction::SetDefaultFileOutputMode("File"),
-                ),
-                (
-                    tr(&lang, "FileModePath"),
-                    cur_fm == FileOutputMode::Path,
-                    UiAction::SetDefaultFileOutputMode("Path"),
-                ),
-                (
-                    tr(&lang, "FileModeBoth"),
-                    cur_fm == FileOutputMode::Both,
-                    UiAction::SetDefaultFileOutputMode("Both"),
-                ),
-                (
-                    tr(&lang, "FileModeSequential"),
-                    cur_fm == FileOutputMode::Sequential,
-                    UiAction::SetDefaultFileOutputMode("Sequential"),
-                ),
-            ],
-            hover_in,
-        );
-        y += 29.0;
-        c.draw_text(
-            tr(&lang, "DefaultFileModeHint"),
-            RectF::new(scroll_area.x + pad, y, w, 16.0),
-            FontRole::Ui10,
-            th.text_secondary,
-            TextAlign::Left,
-            true,
-        );
-        y += 22.0;
-
-        draw_toggle_row(
-            c,
-            st,
-            th,
-            RectF::new(scroll_area.x + pad, y, w, 28.0),
-            tr(&lang, "DetectTextFilePathsCheck"),
-            s.detect_text_file_paths,
-            hover_in,
-            UiAction::ToggleDetectTextFilePaths,
-        );
-        y += 28.0;
-        c.draw_text(
-            tr(&lang, "DetectTextFilePathsHint"),
-            RectF::new(scroll_area.x + pad, y, w, 16.0),
-            FontRole::Ui10,
-            th.text_secondary,
-            TextAlign::Left,
-            true,
-        );
-        y += 22.0;
+        if m_max_hist {
+            if need_sep { group_sep(c, &mut y); }
+            let lbl_200 = tr_fmt1(&lang, "MaxHistoryCountFmt", 200);
+            let lbl_500 = tr_fmt1(&lang, "MaxHistoryCountFmt", 500);
+            let lbl_1000 = tr_fmt1(&lang, "MaxHistoryCountFmt", 1000);
+            draw_band(c, y, 52.0);
+            let ly = draw_field_label_with_tip(
+                c, st, th, ix + 4.0, y, iw - 4.0,
+                tr(&lang, "MaxHistoryItemsTitle"), Some("MaxHistoryItemsHint"), hover_in,
+            );
+            draw_segmented(
+                c, st, th, RectF::new(ix, ly, iw, 26.0),
+                &[
+                    (&lbl_200, s.max_history_count == 200, UiAction::SetMaxHistory(200)),
+                    (&lbl_500, s.max_history_count == 500, UiAction::SetMaxHistory(500)),
+                    (&lbl_1000, s.max_history_count == 1000, UiAction::SetMaxHistory(1000)),
+                    (tr(&lang, "MaxHistoryUnlimited"), s.max_history_count <= 0, UiAction::SetMaxHistory(0)),
+                ],
+                hover_in,
+            );
+            y += 52.0;
+            need_sep = true;
+        }
+        if m_single_click {
+            if need_sep { group_sep(c, &mut y); }
+            draw_band(c, y, 30.0);
+            draw_toggle_row_with_tip(
+                c, st, th, RectF::new(ix, y, iw, 30.0),
+                tr(&lang, "SingleClickPasteCheck"), s.single_click_paste,
+                Some("SingleClickPasteHint"), hover_in, UiAction::ToggleSingleClickPaste,
+            );
+            y += 30.0;
+            need_sep = true;
+        }
+        if m_dblclick {
+            if need_sep { group_sep(c, &mut y); }
+            draw_band(c, y, 52.0);
+            let ly = draw_field_label_with_tip(
+                c, st, th, ix + 4.0, y, iw - 4.0,
+                tr(&lang, "DoubleClickTitle"), None, hover_in,
+            );
+            draw_segmented(
+                c, st, th, RectF::new(ix, ly, iw, 26.0),
+                &[
+                    (tr(&lang, "DoubleClickCopy"), !s.double_click_action.eq_ignore_ascii_case("PasteAndHide"), UiAction::SetDoubleClickAction("CopyOnly")),
+                    (tr(&lang, "DoubleClickPaste"), s.double_click_action.eq_ignore_ascii_case("PasteAndHide"), UiAction::SetDoubleClickAction("PasteAndHide")),
+                ],
+                hover_in,
+            );
+            y += 52.0;
+            need_sep = true;
+        }
+        if m_close_act {
+            if need_sep { group_sep(c, &mut y); }
+            let is_exit_close = s.close_action.eq_ignore_ascii_case("Exit")
+                || s.close_action.eq_ignore_ascii_case("ExitApp");
+            draw_band(c, y, 52.0);
+            let ly = draw_field_label_with_tip(
+                c, st, th, ix + 4.0, y, iw - 4.0,
+                tr(&lang, "CloseActionTitle"), None, hover_in,
+            );
+            draw_segmented(
+                c, st, th, RectF::new(ix, ly, iw, 26.0),
+                &[
+                    (tr(&lang, "CloseActionTray"), !is_exit_close, UiAction::SetCloseAction("MinimizeToTray")),
+                    (tr(&lang, "CloseActionExit"), is_exit_close, UiAction::SetCloseAction("ExitApp")),
+                ],
+                hover_in,
+            );
+            y += 52.0;
+            need_sep = true;
+        }
+        if m_show_tray {
+            if need_sep { group_sep(c, &mut y); }
+            let tray_mode = s.effective_tray_icon_mode();
+            draw_band(c, y, 52.0);
+            let ly = draw_field_label_with_tip(
+                c, st, th, ix + 4.0, y, iw - 4.0,
+                tr(&lang, "TrayIconModeTitle"), Some("TipTrayIconMode"), hover_in,
+            );
+            draw_segmented(
+                c, st, th, RectF::new(ix, ly, iw, 26.0),
+                &[
+                    (tr(&lang, "TrayIconModeAlways"), tray_mode == "Always", UiAction::SetTrayIconMode("Always")),
+                    (tr(&lang, "TrayIconModeBgOnly"), tray_mode == "HideWhenForeground", UiAction::SetTrayIconMode("HideWhenForeground")),
+                    (tr(&lang, "TrayIconModeHide"), tray_mode == "Hide", UiAction::SetTrayIconMode("Hide")),
+                ],
+                hover_in,
+            );
+            y += 52.0;
+            need_sep = true;
+        }
+        if m_deactivate {
+            if need_sep { group_sep(c, &mut y); }
+            draw_band(c, y, 30.0);
+            draw_toggle_row_with_tip(
+                c, st, th, RectF::new(ix, y, iw, 30.0),
+                tr(&lang, "DeactivateTitle"), s.hide_on_deactivate,
+                None, hover_in, UiAction::ToggleHideOnDeactivate,
+            );
+            y += 30.0;
+            need_sep = true;
+        }
+        if m_file_mode {
+            if need_sep { group_sep(c, &mut y); }
+            let cur_fm = s.effective_default_file_output_mode();
+            draw_band(c, y, 86.0);
+            let ly = draw_field_label_with_tip(
+                c, st, th, ix + 4.0, y, iw - 4.0,
+                tr(&lang, "DefaultFileModeTitle"), Some("DefaultFileModeHint"), hover_in,
+            );
+            draw_segmented(
+                c, st, th, RectF::new(ix, ly, iw, 26.0),
+                &[
+                    (tr(&lang, "FileModeFile"), cur_fm == FileOutputMode::File, UiAction::SetDefaultFileOutputMode("File")),
+                    (tr(&lang, "FileModePath"), cur_fm == FileOutputMode::Path, UiAction::SetDefaultFileOutputMode("Path")),
+                    (tr(&lang, "FileModeBoth"), cur_fm == FileOutputMode::Both, UiAction::SetDefaultFileOutputMode("Both")),
+                    (tr(&lang, "FileModeSequential"), cur_fm == FileOutputMode::Sequential, UiAction::SetDefaultFileOutputMode("Sequential")),
+                ],
+                hover_in,
+            );
+            draw_toggle_row_with_tip(
+                c, st, th, RectF::new(ix, ly + 32.0, iw, 30.0),
+                tr(&lang, "DetectTextFilePathsCheck"), s.detect_text_file_paths,
+                Some("DetectTextFilePathsHint"), hover_in, UiAction::ToggleDetectTextFilePaths,
+            );
+            y += 86.0;
+        }
+        group_close(c, &mut y);
     }
 
     if m_rich_text {
-        c.fill_rect(RectF::new(scroll_area.x + pad, y, w, 1.0), th.border);
-        y += 10.0;
-        c.draw_text(
-            tr(&lang, "RichSettingsTitle"),
-            RectF::new(scroll_area.x + pad + 2.0, y, w, 18.0),
-            FontRole::Ui115Med,
-            th.accent,
-            TextAlign::Left,
-            true,
-        );
-        y += 22.0;
-        draw_toggle_row(
-            c,
-            st,
-            th,
-            RectF::new(scroll_area.x + pad, y, w, 28.0),
-            tr(&lang, "PreserveRichTextCheck"),
-            s.preserve_rich_text,
-            hover_in,
-            UiAction::TogglePreserveRichText,
-        );
-        y += 28.0;
-        c.draw_text_wrapped(
-            tr(&lang, "PreserveRichTextHint"),
-            RectF::new(scroll_area.x + pad + 4.0, y, (w - 8.0).max(40.0), 30.0),
-            FontRole::Ui10,
-            th.text_secondary,
-            TextAlign::Left,
-            false,
-        );
-        y += 32.0;
-
-        c.draw_text(
-            tr(&lang, "RichDefaultModeLabel"),
-            RectF::new(scroll_area.x + pad + 2.0, y, w, 16.0),
-            FontRole::Ui10,
-            th.text_secondary,
-            TextAlign::Left,
-            true,
-        );
-        y += 18.0;
+        matched_any = true;
+        group_open(c, &mut y, tr(&lang, "SettingsGroupRichText"));
         let cur_rm = s.effective_default_rich_output_mode();
+        let cur_mb = s.rich_text_max_item_mb.clamp(1, 16);
+        let cur_r_items = s.effective_rich_text_max_items();
+        draw_band(c, y, 194.0);
+        draw_toggle_row_with_tip(
+            c, st, th, RectF::new(ix, y, iw, 30.0),
+            tr(&lang, "PreserveRichTextCheck"), s.preserve_rich_text,
+            Some("PreserveRichTextHint"), hover_in, UiAction::TogglePreserveRichText,
+        );
+        let ly1 = draw_field_label_with_tip(
+            c, st, th, ix + 4.0, y + 34.0, iw - 4.0,
+            tr(&lang, "RichDefaultModeLabel"), None, hover_in,
+        );
         draw_segmented(
-            c,
-            st,
-            th,
-            RectF::new(scroll_area.x + pad, y, w, 26.0),
+            c, st, th, RectF::new(ix, ly1, iw, 26.0),
             &[
-                (
-                    tr(&lang, "RichModeRich"),
-                    cur_rm == RichOutputMode::Rich,
-                    UiAction::SetDefaultRichOutputMode("Rich"),
-                ),
-                (
-                    tr(&lang, "RichModePlain"),
-                    cur_rm == RichOutputMode::Plain,
-                    UiAction::SetDefaultRichOutputMode("Plain"),
-                ),
+                (tr(&lang, "RichModeRich"), cur_rm == RichOutputMode::Rich, UiAction::SetDefaultRichOutputMode("Rich")),
+                (tr(&lang, "RichModePlain"), cur_rm == RichOutputMode::Plain, UiAction::SetDefaultRichOutputMode("Plain")),
             ],
             hover_in,
         );
-        y += 32.0;
-
-        c.draw_text(
-            tr(&lang, "RichMaxSizeLabel"),
-            RectF::new(scroll_area.x + pad + 2.0, y, w, 16.0),
-            FontRole::Ui10,
-            th.text_secondary,
-            TextAlign::Left,
-            true,
+        let ly2 = draw_field_label_with_tip(
+            c, st, th, ix + 4.0, ly1 + 32.0, iw - 4.0,
+            tr(&lang, "RichMaxSizeLabel"), None, hover_in,
         );
-        y += 18.0;
-        let cur_mb = s.rich_text_max_item_mb.clamp(1, 16);
         draw_segmented(
-            c,
-            st,
-            th,
-            RectF::new(scroll_area.x + pad, y, w, 26.0),
+            c, st, th, RectF::new(ix, ly2, iw, 26.0),
             &[
                 ("1 MB", cur_mb == 1, UiAction::SetRichMaxItemMb(1)),
                 ("4 MB", cur_mb == 4, UiAction::SetRichMaxItemMb(4)),
@@ -5558,693 +5230,347 @@ pub fn draw_settings_content(
             ],
             hover_in,
         );
-        y += 32.0;
-
-        c.draw_text(
-            tr(&lang, "RichMaxItemsLabel"),
-            RectF::new(scroll_area.x + pad + 2.0, y, w, 16.0),
-            FontRole::Ui10,
-            th.text_secondary,
-            TextAlign::Left,
-            true,
+        let ly3 = draw_field_label_with_tip(
+            c, st, th, ix + 4.0, ly2 + 32.0, iw - 4.0,
+            tr(&lang, "RichMaxItemsLabel"), None, hover_in,
         );
-        y += 18.0;
-        let cur_r_items = s.effective_rich_text_max_items();
         draw_segmented(
-            c,
-            st,
-            th,
-            RectF::new(scroll_area.x + pad, y, w, 26.0),
+            c, st, th, RectF::new(ix, ly3, iw, 26.0),
             &[
                 ("200", cur_r_items == 200, UiAction::SetRichMaxItems(200)),
                 ("500", cur_r_items == 500, UiAction::SetRichMaxItems(500)),
                 ("1000", cur_r_items == 1000, UiAction::SetRichMaxItems(1000)),
-                (
-                    tr(&lang, "RichMaxItemsUnlimited"),
-                    cur_r_items == 0,
-                    UiAction::SetRichMaxItems(0),
-                ),
+                (tr(&lang, "RichMaxItemsUnlimited"), cur_r_items == 0, UiAction::SetRichMaxItems(0)),
             ],
             hover_in,
         );
-        y += 32.0;
+        y += 194.0;
+        group_close(c, &mut y);
     }
 
     if m_queue {
-        c.fill_rect(RectF::new(scroll_area.x + pad, y, w, 1.0), th.border);
-        y += 10.0;
-        c.draw_text(
-            tr(&lang, "QueueSectionTitle"),
-            RectF::new(scroll_area.x + pad + 2.0, y, w, 18.0),
-            FontRole::Ui115Med,
-            th.accent,
-            TextAlign::Left,
-            true,
-        );
-        y += 20.0;
-
-        c.draw_text(
-            tr(&lang, "ExtBatchModeLabel"),
-            RectF::new(scroll_area.x + pad + 2.0, y, w, 16.0),
-            FontRole::Ui10,
-            th.text_secondary,
-            TextAlign::Left,
-            true,
-        );
-        y += 18.0;
+        matched_any = true;
+        group_open(c, &mut y, tr(&lang, "SettingsGroupQueue"));
         let auto_q = s.external_batch_auto_queue();
+        let adv = s.queue_single_auto_advance_mode();
+        draw_band(c, y, 456.0);
+        let ly1 = draw_field_label_with_tip(
+            c, st, th, ix + 4.0, y, iw - 4.0,
+            tr(&lang, "ExtBatchModeLabel"), Some("TipQueueSection"), hover_in,
+        );
         draw_segmented(
-            c,
-            st,
-            th,
-            RectF::new(scroll_area.x + pad, y, w, 26.0),
+            c, st, th, RectF::new(ix, ly1, iw, 26.0),
             &[
-                (
-                    tr(&lang, "ExtBatchModeQueue"),
-                    auto_q,
-                    UiAction::SetExternalBatchMode("Queue"),
-                ),
-                (
-                    tr(&lang, "ExtBatchModeMerge"),
-                    !auto_q,
-                    UiAction::SetExternalBatchMode("Merge"),
-                ),
+                (tr(&lang, "ExtBatchModeQueue"), auto_q, UiAction::SetExternalBatchMode("Queue")),
+                (tr(&lang, "ExtBatchModeMerge"), !auto_q, UiAction::SetExternalBatchMode("Merge")),
             ],
             hover_in,
         );
-        y += 30.0;
-
-        c.draw_text(
-            tr(&lang, "QueueDefaultOrderLabel"),
-            RectF::new(scroll_area.x + pad + 2.0, y, w, 16.0),
-            FontRole::Ui10,
-            th.text_secondary,
-            TextAlign::Left,
-            true,
+        let ly2 = draw_field_label_with_tip(
+            c, st, th, ix + 4.0, ly1 + 32.0, iw - 4.0,
+            tr(&lang, "QueueDefaultOrderLabel"), None, hover_in,
         );
-        y += 18.0;
         draw_segmented(
-            c,
-            st,
-            th,
-            RectF::new(scroll_area.x + pad, y, w, 26.0),
+            c, st, th, RectF::new(ix, ly2, iw, 26.0),
             &[
-                (
-                    tr(&lang, "QueueOrderFifoFull"),
-                    !s.queue_paste_reverse,
-                    UiAction::SetQueueOrder(false),
-                ),
-                (
-                    tr(&lang, "QueueOrderLifoFull"),
-                    s.queue_paste_reverse,
-                    UiAction::SetQueueOrder(true),
-                ),
+                (tr(&lang, "QueueOrderFifoFull"), !s.queue_paste_reverse, UiAction::SetQueueOrder(false)),
+                (tr(&lang, "QueueOrderLifoFull"), s.queue_paste_reverse, UiAction::SetQueueOrder(true)),
             ],
             hover_in,
         );
-        y += 30.0;
-
-        c.draw_text(
-            tr(&lang, "QueueBatchSepLabel"),
-            RectF::new(scroll_area.x + pad + 2.0, y, w, 16.0),
-            FontRole::Ui10,
-            th.text_secondary,
-            TextAlign::Left,
-            true,
+        let ly3 = draw_field_label_with_tip(
+            c, st, th, ix + 4.0, ly2 + 32.0, iw - 4.0,
+            tr(&lang, "QueueBatchSepLabel"), None, hover_in,
         );
-        y += 18.0;
         draw_segmented(
-            c,
-            st,
-            th,
-            RectF::new(scroll_area.x + pad, y, w, 26.0),
+            c, st, th, RectF::new(ix, ly3, iw, 26.0),
             &[
-                (
-                    tr(&lang, "QueueBatchSepTab"),
-                    !s.queue_batch_uses_enter(),
-                    UiAction::SetQueueBatchSep("Tab"),
-                ),
-                (
-                    tr(&lang, "QueueBatchSepEnter"),
-                    s.queue_batch_uses_enter(),
-                    UiAction::SetQueueBatchSep("Enter"),
-                ),
+                (tr(&lang, "QueueBatchSepTab"), !s.queue_batch_uses_enter(), UiAction::SetQueueBatchSep("Tab")),
+                (tr(&lang, "QueueBatchSepEnter"), s.queue_batch_uses_enter(), UiAction::SetQueueBatchSep("Enter")),
             ],
             hover_in,
         );
-        y += 30.0;
-
-        c.draw_text(
-            tr(&lang, "QueueSpeedLabel"),
-            RectF::new(scroll_area.x + pad + 2.0, y, w, 16.0),
-            FontRole::Ui10,
-            th.text_secondary,
-            TextAlign::Left,
-            true,
+        let ly4 = draw_field_label_with_tip(
+            c, st, th, ix + 4.0, ly3 + 32.0, iw - 4.0,
+            tr(&lang, "QueueSpeedLabel"), None, hover_in,
         );
-        y += 18.0;
         draw_segmented(
-            c,
-            st,
-            th,
-            RectF::new(scroll_area.x + pad, y, w, 26.0),
+            c, st, th, RectF::new(ix, ly4, iw, 26.0),
             &[
-                (
-                    tr(&lang, "QueueSpeedFast"),
-                    s.queue_batch_speed.eq_ignore_ascii_case("Fast"),
-                    UiAction::SetQueueBatchSpeed("Fast"),
-                ),
+                (tr(&lang, "QueueSpeedFast"), s.queue_batch_speed.eq_ignore_ascii_case("Fast"), UiAction::SetQueueBatchSpeed("Fast")),
                 (
                     tr(&lang, "QueueSpeedBalanced"),
-                    !s.queue_batch_speed.eq_ignore_ascii_case("Fast")
-                        && !s.queue_batch_speed.eq_ignore_ascii_case("Compat"),
+                    !s.queue_batch_speed.eq_ignore_ascii_case("Fast") && !s.queue_batch_speed.eq_ignore_ascii_case("Compat"),
                     UiAction::SetQueueBatchSpeed("Balanced"),
                 ),
-                (
-                    tr(&lang, "QueueSpeedCompat"),
-                    s.queue_batch_speed.eq_ignore_ascii_case("Compat"),
-                    UiAction::SetQueueBatchSpeed("Compat"),
-                ),
+                (tr(&lang, "QueueSpeedCompat"), s.queue_batch_speed.eq_ignore_ascii_case("Compat"), UiAction::SetQueueBatchSpeed("Compat")),
             ],
             hover_in,
         );
-        y += 30.0;
-
-        c.draw_text(
-            tr(&lang, "QueueAutoAdvanceLabel"),
-            RectF::new(scroll_area.x + pad + 2.0, y, w, 16.0),
-            FontRole::Ui10,
-            th.text_secondary,
-            TextAlign::Left,
-            true,
+        let ly5 = draw_field_label_with_tip(
+            c, st, th, ix + 4.0, ly4 + 32.0, iw - 4.0,
+            tr(&lang, "QueueAutoAdvanceLabel"), None, hover_in,
         );
-        y += 18.0;
-        let adv = s.queue_single_auto_advance_mode();
         draw_segmented(
-            c,
-            st,
-            th,
-            RectF::new(scroll_area.x + pad, y, w, 26.0),
+            c, st, th, RectF::new(ix, ly5, iw, 26.0),
             &[
-                (
-                    tr(&lang, "QueueAutoAdvNone"),
-                    adv == "None",
-                    UiAction::SetQueueAutoAdvance("None"),
-                ),
-                (
-                    tr(&lang, "QueueAutoAdvTab"),
-                    adv == "Tab",
-                    UiAction::SetQueueAutoAdvance("Tab"),
-                ),
-                (
-                    tr(&lang, "QueueAutoAdvEnter"),
-                    adv == "Enter",
-                    UiAction::SetQueueAutoAdvance("Enter"),
-                ),
+                (tr(&lang, "QueueAutoAdvNone"), adv == "None", UiAction::SetQueueAutoAdvance("None")),
+                (tr(&lang, "QueueAutoAdvTab"), adv == "Tab", UiAction::SetQueueAutoAdvance("Tab")),
+                (tr(&lang, "QueueAutoAdvEnter"), adv == "Enter", UiAction::SetQueueAutoAdvance("Enter")),
             ],
             hover_in,
         );
-        y += 30.0;
-
-        draw_toggle_row(
-            c,
-            st,
-            th,
-            RectF::new(scroll_area.x + pad, y, w, 28.0),
-            tr(&lang, "ChkQueuePlainText"),
-            s.queue_plain_text_only,
-            hover_in,
-            UiAction::ToggleQueuePlainText,
-        );
-        y += 28.0;
-
-        draw_toggle_row(
-            c,
-            st,
-            th,
-            RectF::new(scroll_area.x + pad, y, w, 28.0),
-            tr(&lang, "ChkQueueLoopMode"),
-            s.queue_loop_mode,
-            hover_in,
-            UiAction::ToggleQueueLoop,
-        );
-        y += 28.0;
-
-        draw_toggle_row(
-            c,
-            st,
-            th,
-            RectF::new(scroll_area.x + pad, y, w, 28.0),
-            tr(&lang, "ChkQueuePersistLoop"),
-            s.queue_persist_in_loop,
-            hover_in,
-            UiAction::ToggleQueuePersistLoop,
-        );
-        y += 28.0;
-
-        draw_toggle_row(
-            c,
-            st,
-            th,
-            RectF::new(scroll_area.x + pad, y, w, 28.0),
-            tr(&lang, "ChkQueueTrimNewline"),
-            s.queue_trim_trailing_newline,
-            hover_in,
-            UiAction::ToggleQueueTrimNewline,
-        );
-        y += 28.0;
-
-        draw_toggle_row(
-            c,
-            st,
-            th,
-            RectF::new(scroll_area.x + pad, y, w, 28.0),
-            tr(&lang, "ChkQueueHud"),
-            s.enable_queue_hud,
-            hover_in,
-            UiAction::ToggleQueueHud,
-        );
-        y += 28.0;
-
-        draw_toggle_row(
-            c,
-            st,
-            th,
-            RectF::new(scroll_area.x + pad, y, w, 28.0),
-            tr(&lang, "ChkQueueHudPersistent"),
-            s.queue_hud_persistent,
-            hover_in,
-            UiAction::ToggleQueueHudPersistent,
-        );
-        y += 30.0;
+        let mut qy = ly5 + 34.0;
+        draw_toggle_row_with_tip(c, st, th, RectF::new(ix, qy, iw, 30.0), tr(&lang, "ChkQueuePlainText"), s.queue_plain_text_only, None, hover_in, UiAction::ToggleQueuePlainText); qy += 30.0;
+        draw_toggle_row_with_tip(c, st, th, RectF::new(ix, qy, iw, 30.0), tr(&lang, "ChkQueueLoopMode"), s.queue_loop_mode, None, hover_in, UiAction::ToggleQueueLoop); qy += 30.0;
+        draw_toggle_row_with_tip(c, st, th, RectF::new(ix, qy, iw, 30.0), tr(&lang, "ChkQueuePersistLoop"), s.queue_persist_in_loop, None, hover_in, UiAction::ToggleQueuePersistLoop); qy += 30.0;
+        draw_toggle_row_with_tip(c, st, th, RectF::new(ix, qy, iw, 30.0), tr(&lang, "ChkQueueTrimNewline"), s.queue_trim_trailing_newline, None, hover_in, UiAction::ToggleQueueTrimNewline); qy += 30.0;
+        draw_toggle_row_with_tip(c, st, th, RectF::new(ix, qy, iw, 30.0), tr(&lang, "ChkQueueHud"), s.enable_queue_hud, None, hover_in, UiAction::ToggleQueueHud); qy += 30.0;
+        draw_toggle_row_with_tip(c, st, th, RectF::new(ix, qy, iw, 30.0), tr(&lang, "ChkQueueHudPersistent"), s.queue_hud_persistent, None, hover_in, UiAction::ToggleQueueHudPersistent);
+        y += 456.0;
+        group_close(c, &mut y);
     }
 
-    if m_dblclick {
-        draw_segmented(
-            c,
-            st,
-            th,
-            RectF::new(scroll_area.x + pad, y, w, 26.0),
-            &[
+    let g_data = m_storage || m_ocr || m_backup || m_webdav;
+    if g_data {
+        matched_any = true;
+        group_open(c, &mut y, tr(&lang, "SettingsGroupDataSync"));
+        let mut need_sep = false;
+
+        if m_storage {
+            let usage = st.storage_usage;
+            let btn_gap = 5.0;
+            let btn_iw = (iw - 16.0).max(90.0);
+            let lbl_cln = tr(&lang, "BtnCleanOldImages");
+            let lbl_rch = tr(&lang, "BtnCleanRichCache");
+            let lbl_vac = tr(&lang, "BtnVacuumDb");
+            let need_single_w = c.gfx.measure_text_width(lbl_cln, FontRole::Ui115)
+                + c.gfx.measure_text_width(lbl_rch, FontRole::Ui115)
+                + c.gfx.measure_text_width(lbl_vac, FontRole::Ui115)
+                + 14.0 * 3.0
+                + btn_gap * 2.0;
+            let two_row_btns = need_single_w > btn_iw;
+            let sub_h = if two_row_btns { 114.0 } else { 88.0 };
+            let band_h = 72.0 + sub_h;
+            draw_band(c, y, band_h);
+            draw_toggle_row_with_tip(
+                c, st, th, RectF::new(ix, y, iw, 30.0),
+                tr(&lang, "FollowAppDirCheck"), s.follow_app_directory,
+                None, hover_in, UiAction::ToggleFollowAppDir,
+            );
+            let path_r = RectF::new(ix, y + 34.0, (iw - 66.0).max(60.0), 26.0);
+            c.fill_rounded(path_r, 6.0, th.input_bg);
+            c.stroke_rounded(path_r.inset(0.5), 5.5, 1.0, th.border);
+            c.draw_text(
+                &s.storage_directory,
+                RectF::new(path_r.x + 8.0, path_r.y, (path_r.w - 16.0).max(20.0), path_r.h),
+                FontRole::Mono10,
+                th.text_secondary,
+                TextAlign::Left,
+                true,
+            );
+            let br_r = RectF::new(ix + iw - 60.0, y + 34.0, 60.0, 26.0);
+            draw_pill_btn(
+                c, st, th, br_r, tr(&lang, "BrowseButton"), false, false, false,
+                hover_in.map(|(x, y)| br_r.contains(x, y)).unwrap_or(false),
+                UiAction::BrowseStorageDir,
+            );
+            let sub_r = RectF::new(ix, y + 68.0, iw, sub_h);
+            c.fill_rounded(sub_r, 6.0, th.input_bg);
+            c.stroke_rounded(sub_r.inset(0.5), 5.5, 1.0, th.border);
+            let tot_str = format_file_size(usage.total_bytes());
+            let tot_w = (c.gfx.measure_text_width(&tot_str, FontRole::Mono10) + 12.0).clamp(44.0, 82.0);
+            let tot_r = RectF::new(sub_r.x + sub_r.w - 8.0 - tot_w, sub_r.y + 6.0, tot_w, 17.0);
+            c.fill_rounded(tot_r, 4.5, th.accent_soft);
+            c.draw_text(&tot_str, tot_r, FontRole::Mono10, th.accent, TextAlign::Center, true);
+            c.draw_text(
+                tr(&lang, "StorageUsageTitle"),
+                RectF::new(sub_r.x + 8.0, sub_r.y + 6.0, (tot_r.x - sub_r.x - 14.0).max(50.0), 17.0),
+                FontRole::Ui105, th.text_primary, TextAlign::Left, true,
+            );
+            let detail = tr_fmt3(&lang, "StorageUsageFmt", format_file_size(usage.db_bytes), usage.image_file_count, format_file_size(usage.images_bytes));
+            c.draw_text(&detail, RectF::new(sub_r.x + 8.0, sub_r.y + 25.0, sub_r.w - 16.0, 15.0), FontRole::Ui10, th.text_secondary, TextAlign::Left, true);
+            let rich_detail = tr_fmt2(&lang, "StorageRichUsageFmt", usage.rich_item_count, format_file_size(usage.rich_bytes));
+            c.draw_text(&rich_detail, RectF::new(sub_r.x + 8.0, sub_r.y + 41.0, sub_r.w - 16.0, 15.0), FontRole::Ui10, th.text_secondary, TextAlign::Left, true);
+            let (cln_r, rch_r, vac_r) = if two_row_btns {
+                let half_w = ((btn_iw - btn_gap) * 0.5).floor().max(40.0);
                 (
-                    tr(&lang, "DoubleClickCopy"),
-                    !s.double_click_action.eq_ignore_ascii_case("PasteAndHide"),
-                    UiAction::SetDoubleClickAction("CopyOnly"),
-                ),
+                    RectF::new(sub_r.x + 8.0, sub_r.y + 60.0, half_w, 22.0),
+                    RectF::new(sub_r.x + 8.0 + half_w + btn_gap, sub_r.y + 60.0, (btn_iw - half_w - btn_gap).max(40.0), 22.0),
+                    RectF::new(sub_r.x + 8.0, sub_r.y + 86.0, btn_iw, 22.0),
+                )
+            } else {
+                let cln_w = ((btn_iw - btn_gap * 2.0) * 0.36).floor().max(26.0);
+                let rch_w = ((btn_iw - btn_gap * 2.0) * 0.36).floor().max(26.0);
+                let vac_w = (btn_iw - btn_gap * 2.0 - cln_w - rch_w).max(26.0);
                 (
-                    tr(&lang, "DoubleClickPaste"),
-                    s.double_click_action.eq_ignore_ascii_case("PasteAndHide"),
-                    UiAction::SetDoubleClickAction("PasteAndHide"),
-                ),
-            ],
-            hover_in,
-        );
-        y += 32.0;
+                    RectF::new(sub_r.x + 8.0, sub_r.y + 60.0, cln_w, 22.0),
+                    RectF::new(sub_r.x + 8.0 + cln_w + btn_gap, sub_r.y + 60.0, rch_w, 22.0),
+                    RectF::new(sub_r.x + 8.0 + cln_w + btn_gap + rch_w + btn_gap, sub_r.y + 60.0, vac_w, 22.0),
+                )
+            };
+            draw_pill_btn(c, st, th, cln_r, lbl_cln, false, false, false, hover_in.map(|(x, y)| cln_r.contains(x, y)).unwrap_or(false), UiAction::CleanOldImages);
+            draw_pill_btn(c, st, th, rch_r, lbl_rch, false, false, false, hover_in.map(|(x, y)| rch_r.contains(x, y)).unwrap_or(false), UiAction::CleanRichCacheNow);
+            draw_pill_btn(c, st, th, vac_r, lbl_vac, false, false, false, hover_in.map(|(x, y)| vac_r.contains(x, y)).unwrap_or(false), UiAction::VacuumDatabaseNow);
+            y += band_h;
+            need_sep = true;
+        }
+        if m_webdav {
+            if need_sep { group_sep(c, &mut y); }
+            let wd_ready = s.webdav_enabled && !s.webdav_url.trim().is_empty();
+            let status_line = if wd_ready {
+                tr_fmt1(&lang, "WebDavStatusReady", s.webdav_url.trim())
+            } else {
+                tr(&lang, "WebDavStatusUnconfigured").to_string()
+            };
+            let last_sync_line = if wd_ready && !s.webdav_last_sync_at.trim().is_empty() {
+                Some(tr_fmt1(&lang, "WebDavStatusLastSync", s.webdav_last_sync_at.trim()))
+            } else {
+                None
+            };
+            let st_h = c.gfx.measure_text_height(&status_line, FontRole::Ui10, iw.max(60.0)).ceil().max(15.0);
+            let last_h = last_sync_line.as_deref().map(|t| c.gfx.measure_text_height(t, FontRole::Ui10, iw.max(60.0)).ceil().max(14.0) + 2.0).unwrap_or(0.0);
+            let band_h = 24.0 + st_h + last_h + 38.0;
+            draw_band(c, y, band_h);
+            let _ = draw_field_label_with_tip(c, st, th, ix + 4.0, y, iw - 4.0, tr(&lang, "WebDavCardTitle"), None, hover_in);
+            let mut cy = y + 22.0;
+            c.draw_text_wrapped(
+                &status_line, RectF::new(ix + 4.0, cy, (iw - 8.0).max(40.0), st_h + 2.0),
+                FontRole::Ui10, if wd_ready { th.accent } else { th.text_secondary }, TextAlign::Left, false,
+            );
+            cy += st_h + 2.0;
+            if let Some(ref ls) = last_sync_line {
+                c.draw_text_wrapped(ls, RectF::new(ix + 4.0, cy, (iw - 8.0).max(40.0), last_h), FontRole::Ui10, th.text_secondary, TextAlign::Left, false);
+                cy += last_h;
+            }
+            cy += 6.0;
+            if wd_ready {
+                let cfg_r = RectF::new(ix, cy, ihalf, 28.0);
+                let sync_r = RectF::new(ix + ihalf + 8.0, cy, ihalf, 28.0);
+                let sync_lbl = if st.webdav_busy { tr(&lang, "WebDavBtnSyncing") } else { tr(&lang, "WebDavBtnSyncNow") };
+                draw_pill_btn(c, st, th, cfg_r, tr(&lang, "WebDavBtnConfigure"), false, false, false, hover_in.map(|(x, y)| cfg_r.contains(x, y)).unwrap_or(false), UiAction::OpenWebDavModal);
+                draw_pill_btn(c, st, th, sync_r, sync_lbl, st.webdav_busy, !st.webdav_busy, false, hover_in.map(|(x, y)| sync_r.contains(x, y)).unwrap_or(false), UiAction::WebDavSyncNow);
+            } else {
+                let cfg_r = RectF::new(ix, cy, iw, 28.0);
+                draw_pill_btn(c, st, th, cfg_r, tr(&lang, "WebDavBtnConfigure"), false, false, false, hover_in.map(|(x, y)| cfg_r.contains(x, y)).unwrap_or(false), UiAction::OpenWebDavModal);
+            }
+            y += band_h;
+            need_sep = true;
+        }
+        if m_backup {
+            if need_sep { group_sep(c, &mut y); }
+            draw_band(c, y, 102.0);
+            let exp_r = RectF::new(ix, y + 2.0, ihalf, 28.0);
+            let imp_r = RectF::new(ix + ihalf + 8.0, y + 2.0, ihalf, 28.0);
+            draw_pill_btn(c, st, th, exp_r, tr(&lang, "BtnExportBackup"), false, false, false, hover_in.map(|(x, y)| exp_r.contains(x, y)).unwrap_or(false), UiAction::ExportBackup);
+            draw_pill_btn(c, st, th, imp_r, tr(&lang, "BtnImportBackup"), false, false, false, hover_in.map(|(x, y)| imp_r.contains(x, y)).unwrap_or(false), UiAction::ImportBackup);
+
+            let badge_reserve = 22.0;
+            let row_w = (iw - badge_reserve).max(80.0);
+            let fd_half = ((row_w - 8.0) * 0.5).max(36.0);
+            let exp_data_r = RectF::new(ix, y + 36.0, fd_half, 28.0);
+            let imp_data_r = RectF::new(ix + fd_half + 8.0, y + 36.0, fd_half, 28.0);
+            let exp_data_lbl = if st.full_data_busy { tr(&lang, "BtnFullDataWorking") } else { tr(&lang, "BtnExportFullData") };
+            draw_pill_btn(c, st, th, exp_data_r, exp_data_lbl, st.full_data_busy, !st.full_data_busy, false, hover_in.map(|(x, y)| exp_data_r.contains(x, y)).unwrap_or(false), UiAction::ExportFullData);
+            draw_pill_btn(c, st, th, imp_data_r, tr(&lang, "BtnImportFullData"), false, false, false, hover_in.map(|(x, y)| imp_data_r.contains(x, y)).unwrap_or(false), UiAction::ImportFullData);
+            draw_help_badge(c, st, th, ix + row_w + 5.0, y + 50.0, "FullDataBackupHint", hover_in);
+
+            let ditto_r = RectF::new(ix, y + 70.0, row_w, 28.0);
+            let ditto_lbl = if st.ditto_import_busy { tr(&lang, "BtnImportDittoWorking") } else { tr(&lang, "BtnImportDitto") };
+            draw_pill_btn(c, st, th, ditto_r, ditto_lbl, st.ditto_import_busy, false, false, hover_in.map(|(x, y)| ditto_r.contains(x, y)).unwrap_or(false), UiAction::ImportDitto);
+            draw_help_badge(c, st, th, ix + row_w + 5.0, y + 84.0, "ImportDittoHint", hover_in);
+            y += 102.0;
+            need_sep = true;
+        }
+        if m_ocr {
+            if need_sep { group_sep(c, &mut y); }
+            let ocr_lbl = if let Some((done, total)) = st.ocr_backfill_progress {
+                tr_fmt2(&lang, "BtnBackfillOcrWorking", done, total)
+            } else {
+                tr(&lang, "BtnBackfillOcr").to_string()
+            };
+            draw_band(c, y, 34.0);
+            let ocr_r = RectF::new(ix, y + 3.0, iw, 28.0);
+            draw_pill_btn(
+                c, st, th, ocr_r, &ocr_lbl, st.ocr_backfill_progress.is_some(), false, false,
+                hover_in.map(|(x, y)| ocr_r.contains(x, y)).unwrap_or(false),
+                UiAction::StartBackfillOcr,
+            );
+            y += 34.0;
+        }
+        group_close(c, &mut y);
     }
 
-    if m_close_act {
-        let is_exit_close = s.close_action.eq_ignore_ascii_case("Exit")
-            || s.close_action.eq_ignore_ascii_case("ExitApp");
-        draw_segmented(
-            c,
-            st,
-            th,
-            RectF::new(scroll_area.x + pad, y, w, 26.0),
-            &[
-                (
-                    tr(&lang, "CloseActionTray"),
-                    !is_exit_close,
-                    UiAction::SetCloseAction("MinimizeToTray"),
-                ),
-                (
-                    tr(&lang, "CloseActionExit"),
-                    is_exit_close,
-                    UiAction::SetCloseAction("ExitApp"),
-                ),
-            ],
-            hover_in,
-        );
-        y += 32.0;
-    }
+    // =========================================================================
+    // TAB 5 — About & Maintenance
+    // =========================================================================
+    if m_about {
+        matched_any = true;
+        group_open(c, &mut y, tr(&lang, "SettingsGroupAbout"));
+        let has_update_ver = st.available_update.as_ref().map(|u| u.version.clone());
+        let extra_up_h = if has_update_ver.is_some() { 30.0 } else { 0.0 };
+        let offline_hint = tr(&lang, "AboutOfflineHint");
+        let offline_hint_h = (c.gfx.measure_text_height(offline_hint, FontRole::Ui10, iw.max(60.0)) + 2.0).max(16.0);
+        let stats_str = tr_fmt3(&lang, "StatusInfoFormat", st.stats.total_count, st.stats.pinned_count, st.stats.image_count);
+        let band_h = 26.0 + offline_hint_h + 30.0 + extra_up_h + 62.0 + 22.0;
+        draw_band(c, y, band_h);
 
-    if m_show_tray {
-        let tray_mode = s.effective_tray_icon_mode();
+        let offline_lbl = tr(&lang, "OfflineBadge");
+        let badge_w = (c.gfx.measure_text_width(offline_lbl, FontRole::Ui10) + 14.0).clamp(62.0, 96.0);
+        let badge_r = RectF::new(ix + iw - badge_w, y + 3.0, badge_w, 18.0);
+        c.fill_rounded(badge_r, 9.0, th.accent_soft);
+        c.stroke_rounded(badge_r.inset(0.5), 8.5, 1.0, th.accent.with_alpha_override(110));
+        c.draw_text(offline_lbl, badge_r, FontRole::Ui10, th.accent, TextAlign::Center, true);
+
+        let ver_title = format!("CopyBox v{}", copybox_core::APP_DISPLAY_VERSION);
         c.draw_text(
-            tr(&lang, "TrayIconModeTitle"),
-            RectF::new(scroll_area.x + pad, y, w, 18.0),
-            FontRole::Ui105,
-            th.text_secondary,
-            TextAlign::Left,
-            true,
-        );
-        y += 20.0;
-        draw_segmented(
-            c,
-            st,
-            th,
-            RectF::new(scroll_area.x + pad, y, w, 28.0),
-            &[
-                (
-                    tr(&lang, "TrayIconModeAlways"),
-                    tray_mode == "Always",
-                    UiAction::SetTrayIconMode("Always"),
-                ),
-                (
-                    tr(&lang, "TrayIconModeBgOnly"),
-                    tray_mode == "HideWhenForeground",
-                    UiAction::SetTrayIconMode("HideWhenForeground"),
-                ),
-                (
-                    tr(&lang, "TrayIconModeHide"),
-                    tray_mode == "Hide",
-                    UiAction::SetTrayIconMode("Hide"),
-                ),
-            ],
-            hover_in,
-        );
-        y += 31.0;
-        let tray_hint_key = match tray_mode {
-            "HideWhenForeground" => "TrayIconHintBgOnly",
-            "Hide" => "ShowTrayIconHint",
-            _ => "TrayIconHintAlways",
-        };
-        let tray_hint_txt = tr(&lang, tray_hint_key);
-        let hint_h = (c
-            .gfx
-            .measure_text_height(tray_hint_txt, FontRole::Ui10, (w - 4.0).max(60.0))
-            + 4.0)
-            .max(18.0);
-        c.draw_text_wrapped(
-            tray_hint_txt,
-            RectF::new(scroll_area.x + pad + 2.0, y, w - 4.0, hint_h),
-            FontRole::Ui10,
-            th.text_secondary,
-            TextAlign::Left,
-            false,
-        );
-        y += hint_h + 4.0;
-    }
-
-    if m_deactivate {
-        draw_toggle_row(
-            c,
-            st,
-            th,
-            RectF::new(scroll_area.x + pad, y, w, 28.0),
-            tr(&lang, "DeactivateTitle"),
-            s.hide_on_deactivate,
-            hover_in,
-            UiAction::ToggleHideOnDeactivate,
-        );
-        y += 30.0;
-    }
-
-    if m_storage {
-        draw_toggle_row(
-            c,
-            st,
-            th,
-            RectF::new(scroll_area.x + pad, y, w, 28.0),
-            tr(&lang, "FollowAppDirCheck"),
-            s.follow_app_directory,
-            hover_in,
-            UiAction::ToggleFollowAppDir,
-        );
-        y += 30.0;
-
-        let path_r = RectF::new(scroll_area.x + pad, y, w - 66.0, 26.0);
-        c.fill_rounded(path_r, 6.0, th.input_bg);
-        c.draw_text(
-            &s.storage_directory,
-            RectF::new(path_r.x + 8.0, path_r.y, path_r.w - 16.0, path_r.h),
-            FontRole::Mono10,
-            th.text_secondary,
-            TextAlign::Left,
-            true,
-        );
-        let br_r = RectF::new(scroll_area.x + pad + w - 60.0, y, 60.0, 26.0);
-        draw_pill_btn(
-            c,
-            st,
-            th,
-            br_r,
-            tr(&lang, "BrowseButton"),
-            false,
-            false,
-            false,
-            hover_in.map(|(x, y)| br_r.contains(x, y)).unwrap_or(false),
-            UiAction::BrowseStorageDir,
-        );
-        y += 34.0;
-
-        // Local Disk Usage breakdown card + 1-click expired image / rich cache cleaner
-        let usage = st.storage_usage;
-        let card_r = RectF::new(scroll_area.x + pad, y, w, 92.0);
-        c.fill_rounded(card_r, 8.0, th.card_bg);
-        c.stroke_rounded(card_r.inset(0.5), 7.5, 1.0, th.border);
-
-        let tot_str = format_file_size(usage.total_bytes());
-        let tot_w = (c.gfx.measure_text_width(&tot_str, FontRole::Mono10) + 12.0).clamp(44.0, 82.0);
-        let tot_r = RectF::new(card_r.x + card_r.w - 10.0 - tot_w, card_r.y + 7.0, tot_w, 17.0);
-        c.fill_rounded(tot_r, 4.5, th.accent_soft);
-        c.draw_text(&tot_str, tot_r, FontRole::Mono10, th.accent, TextAlign::Center, true);
-
-        c.draw_text(
-            tr(&lang, "StorageUsageTitle"),
-            RectF::new(card_r.x + 10.0, card_r.y + 7.0, (tot_r.x - card_r.x - 16.0).max(60.0), 17.0),
-            FontRole::Ui105,
+            &ver_title,
+            RectF::new(ix + 2.0, y + 2.0, (badge_r.x - ix - 8.0).max(80.0), 20.0),
+            FontRole::Ui115Med,
             th.text_primary,
             TextAlign::Left,
             true,
         );
-        let detail = tr_fmt3(
-            &lang,
-            "StorageUsageFmt",
-            format_file_size(usage.db_bytes),
-            usage.image_file_count,
-            format_file_size(usage.images_bytes),
-        );
-        c.draw_text(
-            &detail,
-            RectF::new(card_r.x + 10.0, card_r.y + 26.0, card_r.w - 20.0, 15.0),
-            FontRole::Ui10,
-            th.text_secondary,
-            TextAlign::Left,
-            true,
-        );
-        let rich_detail = tr_fmt2(
-            &lang,
-            "StorageRichUsageFmt",
-            usage.rich_item_count,
-            format_file_size(usage.rich_bytes),
-        );
-        c.draw_text(
-            &rich_detail,
-            RectF::new(card_r.x + 10.0, card_r.y + 42.0, card_r.w - 20.0, 15.0),
-            FontRole::Ui10,
-            th.text_secondary,
-            TextAlign::Left,
-            true,
-        );
-        let btn_gap = 5.0;
-        let btn_iw = (card_r.w - 20.0).max(90.0);
-        let cln_w = ((btn_iw - btn_gap * 2.0) * 0.36).floor().max(26.0);
-        let rch_w = ((btn_iw - btn_gap * 2.0) * 0.36).floor().max(26.0);
-        let vac_w = (btn_iw - btn_gap * 2.0 - cln_w - rch_w).max(26.0);
-        let cln_r = RectF::new(card_r.x + 10.0, card_r.y + 62.0, cln_w, 22.0);
-        let rch_r = RectF::new(cln_r.x + cln_w + btn_gap, card_r.y + 62.0, rch_w, 22.0);
-        let vac_r = RectF::new(rch_r.x + rch_w + btn_gap, card_r.y + 62.0, vac_w, 22.0);
-        draw_pill_btn(
-            c,
-            st,
-            th,
-            cln_r,
-            tr(&lang, "BtnCleanOldImages"),
-            false,
-            false,
-            false,
-            hover_in.map(|(x, y)| cln_r.contains(x, y)).unwrap_or(false),
-            UiAction::CleanOldImages,
-        );
-        draw_pill_btn(
-            c,
-            st,
-            th,
-            rch_r,
-            tr(&lang, "BtnCleanRichCache"),
-            false,
-            false,
-            false,
-            hover_in.map(|(x, y)| rch_r.contains(x, y)).unwrap_or(false),
-            UiAction::CleanRichCacheNow,
-        );
-        draw_pill_btn(
-            c,
-            st,
-            th,
-            vac_r,
-            tr(&lang, "BtnVacuumDb"),
-            false,
-            false,
-            false,
-            hover_in.map(|(x, y)| vac_r.contains(x, y)).unwrap_or(false),
-            UiAction::VacuumDatabaseNow,
-        );
-        y += 100.0;
-    }
-
-    // 5. Tools: OCR Backfill, Backup Export/Import, Stats, Clear & Exit
-    if m_ocr {
-        let ocr_lbl = if let Some((done, total)) = st.ocr_backfill_progress {
-            tr_fmt2(&lang, "BtnBackfillOcrWorking", done, total)
-        } else {
-            tr(&lang, "BtnBackfillOcr").to_string()
-        };
-        let ocr_r = RectF::new(scroll_area.x + pad, y, w, 28.0);
-        draw_pill_btn(
-            c,
-            st,
-            th,
-            ocr_r,
-            &ocr_lbl,
-            st.ocr_backfill_progress.is_some(),
-            false,
-            false,
-            hover_in.map(|(x, y)| ocr_r.contains(x, y)).unwrap_or(false),
-            UiAction::StartBackfillOcr,
-        );
-        y += 34.0;
-    }
-
-    if m_backup {
-        let exp_r = RectF::new(scroll_area.x + pad, y, half, 28.0);
-        let imp_r = RectF::new(scroll_area.x + pad + half + 8.0, y, half, 28.0);
-        draw_pill_btn(
-            c,
-            st,
-            th,
-            exp_r,
-            tr(&lang, "BtnExportBackup"),
-            false,
-            false,
-            false,
-            hover_in.map(|(x, y)| exp_r.contains(x, y)).unwrap_or(false),
-            UiAction::ExportBackup,
-        );
-        draw_pill_btn(
-            c,
-            st,
-            th,
-            imp_r,
-            tr(&lang, "BtnImportBackup"),
-            false,
-            false,
-            false,
-            hover_in.map(|(x, y)| imp_r.contains(x, y)).unwrap_or(false),
-            UiAction::ImportBackup,
-        );
-        y += 34.0;
-
-        // Full Data Archive (.zip): SQLite snapshot + all images + rich formats + readable CSV/JSON
-        let exp_data_r = RectF::new(scroll_area.x + pad, y, half, 28.0);
-        let imp_data_r = RectF::new(scroll_area.x + pad + half + 8.0, y, half, 28.0);
-        let exp_data_lbl = if st.full_data_busy {
-            tr(&lang, "BtnFullDataWorking")
-        } else {
-            tr(&lang, "BtnExportFullData")
-        };
-        draw_pill_btn(
-            c,
-            st,
-            th,
-            exp_data_r,
-            exp_data_lbl,
-            st.full_data_busy,
-            !st.full_data_busy,
-            false,
-            hover_in.map(|(x, y)| exp_data_r.contains(x, y)).unwrap_or(false),
-            UiAction::ExportFullData,
-        );
-        draw_pill_btn(
-            c,
-            st,
-            th,
-            imp_data_r,
-            tr(&lang, "BtnImportFullData"),
-            false,
-            false,
-            false,
-            hover_in.map(|(x, y)| imp_data_r.contains(x, y)).unwrap_or(false),
-            UiAction::ImportFullData,
-        );
-        y += 31.0;
-        let fd_hint = tr(&lang, "FullDataBackupHint");
-        let fd_h = c
-            .gfx
-            .measure_text_height(fd_hint, FontRole::Ui10, w.max(60.0))
-            .ceil()
-            .max(16.0);
         c.draw_text_wrapped(
-            fd_hint,
-            RectF::new(scroll_area.x + pad, y, w, fd_h),
+            offline_hint,
+            RectF::new(ix + 2.0, y + 24.0, (iw - 4.0).max(40.0), offline_hint_h),
             FontRole::Ui10,
             th.text_secondary,
             TextAlign::Left,
             false,
         );
-        y += fd_h + 8.0;
 
-        let ditto_r = RectF::new(scroll_area.x + pad, y, w, 28.0);
-        let ditto_lbl = if st.ditto_import_busy {
-            tr(&lang, "BtnImportDittoWorking")
-        } else {
-            tr(&lang, "BtnImportDitto")
-        };
-        draw_pill_btn(
-            c,
-            st,
-            th,
-            ditto_r,
-            ditto_lbl,
-            st.ditto_import_busy,
-            false,
-            false,
-            hover_in.map(|(x, y)| ditto_r.contains(x, y)).unwrap_or(false),
-            UiAction::ImportDitto,
+        let mut cy = y + 26.0 + offline_hint_h;
+        draw_toggle_row_with_tip(
+            c, st, th, RectF::new(ix, cy, iw, 28.0),
+            tr(&lang, "ChkAutoCheckUpdates"), s.auto_check_updates,
+            None, hover_in, UiAction::ToggleAutoCheckUpdates,
         );
-        y += 31.0;
-        c.draw_text(
-            tr(&lang, "ImportDittoHint"),
-            RectF::new(scroll_area.x + pad, y, w, 16.0),
-            FontRole::Ui10,
-            th.text_secondary,
-            TextAlign::Center,
-            true,
-        );
-        y += 22.0;
-    }
-
-    if !searching {
-        let stats_str = tr_fmt3(
-            &lang,
-            "StatusInfoFormat",
-            st.stats.total_count,
-            st.stats.pinned_count,
-            st.stats.image_count,
-        );
-        c.draw_text(
-            &stats_str,
-            RectF::new(scroll_area.x + pad, y, w, 18.0),
-            FontRole::Ui105,
-            th.text_secondary,
-            TextAlign::Center,
-            true,
-        );
-        y += 24.0;
+        cy += 30.0;
+        if let Some(ref up_ver) = has_update_ver {
+            let up_row = RectF::new(ix, cy, iw, 24.0);
+            let up_h = hover_in.map(|(x, y)| up_row.contains(x, y)).unwrap_or(false);
+            c.fill_rounded(up_row, 6.0, if up_h { th.card_hover } else { th.accent_soft });
+            c.stroke_rounded(up_row.inset(0.5), 5.5, 1.0, th.accent.with_alpha_override(120));
+            c.draw_text(&tr_fmt1(&lang, "UpdateAboutFoundFmt", up_ver), up_row, FontRole::Ui105, th.accent, TextAlign::Center, true);
+            st.push_hit(up_row, UiAction::OpenUpdateOverlay, true);
+            cy += 30.0;
+        }
+        let chk_r = RectF::new(ix, cy + 2.0, ihalf, 26.0);
+        let dl_r = RectF::new(ix + ihalf + 8.0, cy + 2.0, ihalf, 26.0);
+        let repo_r = RectF::new(ix, cy + 33.0, iw, 25.0);
+        let chk_lbl = if st.update_checking { tr(&lang, "BtnCheckingUpdates") } else { tr(&lang, "BtnCheckUpdates") };
+        draw_pill_btn(c, st, th, chk_r, chk_lbl, st.update_checking, false, false, hover_in.map(|(x, y)| chk_r.contains(x, y)).unwrap_or(false), UiAction::CheckForUpdatesManual);
+        draw_pill_btn(c, st, th, dl_r, tr(&lang, "BtnGithubReleases"), false, true, false, hover_in.map(|(x, y)| dl_r.contains(x, y)).unwrap_or(false), UiAction::OpenGithubReleases);
+        draw_pill_btn(c, st, th, repo_r, tr(&lang, "BtnGithubRepo"), false, false, false, hover_in.map(|(x, y)| repo_r.contains(x, y)).unwrap_or(false), UiAction::OpenGithubRepo);
+        c.draw_text(&stats_str, RectF::new(ix, cy + 63.0, iw, 17.0), FontRole::Ui105, th.text_secondary, TextAlign::Center, true);
+        y += band_h;
+        group_close(c, &mut y);
     }
 
     if m_linux_tools && !st.linux_env_diag.tools.is_empty() {
-        section_title(c, &mut y, tr(&lang, "LinuxToolsSectionTitle"));
+        matched_any = true;
+        group_open(c, &mut y, tr(&lang, "LinuxToolsSectionTitle"));
         let is_zh = lang.eq_ignore_ascii_case("zh") || lang.starts_with("zh-");
         let summary_txt = tr_fmt2(
             &lang,
@@ -6254,81 +5580,40 @@ pub fn draw_settings_content(
         );
         let refresh_lbl = tr(&lang, "BtnRefreshLinuxTools");
         let ref_w = (c.gfx.measure_text_width(refresh_lbl, FontRole::Ui10) + 16.0).clamp(62.0, 90.0);
-        let sum_max_w = (w - 20.0 - ref_w - 8.0).max(80.0);
-        let sum_h = (c
-            .gfx
-            .measure_text_height(&summary_txt, FontRole::Ui10, sum_max_w)
-            + 2.0)
-            .max(18.0);
-
-        let tools_snapshot: Vec<_> = st.linux_env_diag.tools.clone();
-        let mut row_heights = Vec::with_capacity(tools_snapshot.len());
-        let mut rows_total_h = 0.0f32;
-        for tool in &tools_snapshot {
-            let purpose = if is_zh {
-                tool.purpose_zh
-            } else {
-                tool.purpose_en
-            };
-            let note = if is_zh {
-                tool.partial_note_zh.as_str()
-            } else {
-                tool.partial_note_en.as_str()
-            };
-            let desc = if note.is_empty() {
-                purpose.to_string()
-            } else {
-                format!("{purpose}（{note}）")
-            };
-            let desc_h = (c
-                .gfx
-                .measure_text_height(&desc, FontRole::Ui10, (w - 32.0).max(80.0))
-                + 6.0)
-                .max(17.0);
-            let show_cmd = !tool.installed || !note.is_empty();
-            let rh = 22.0 + desc_h + if show_cmd { 30.0 } else { 6.0 };
-            row_heights.push((desc, show_cmd, rh));
-            rows_total_h += rh + 6.0;
-        }
-
-        let card_h = 12.0 + sum_h.max(22.0) + 8.0 + rows_total_h + 4.0;
-        let card_r = RectF::new(scroll_area.x + pad, y, w, card_h);
-        c.fill_rounded(card_r, 8.0, th.card_bg);
-        c.stroke_rounded(card_r.inset(0.5), 8.0, 1.0, th.border);
-
+        let sum_max_w = (iw - ref_w - 8.0).max(80.0);
+        let sum_h = (c.gfx.measure_text_height(&summary_txt, FontRole::Ui10, sum_max_w) + 2.0).max(18.0);
+        let hdr_band_h = sum_h.max(22.0) + 6.0;
+        draw_band(c, y, hdr_band_h);
         c.draw_text_wrapped(
             &summary_txt,
-            RectF::new(card_r.x + 10.0, card_r.y + 8.0, sum_max_w, sum_h),
+            RectF::new(ix + 2.0, y + 3.0, sum_max_w, sum_h),
             FontRole::Ui10,
             th.text_secondary,
             TextAlign::Left,
             false,
         );
-        let ref_r = RectF::new(card_r.x + card_r.w - 10.0 - ref_w, card_r.y + 8.0, ref_w, 22.0);
+        let ref_r = RectF::new(ix + iw - ref_w, y + (hdr_band_h - 22.0) * 0.5, ref_w, 22.0);
         draw_pill_btn(
-            c,
-            st,
-            th,
-            ref_r,
-            refresh_lbl,
-            false,
-            false,
-            false,
+            c, st, th, ref_r, refresh_lbl, false, false, false,
             hover_in.map(|(x, y)| ref_r.contains(x, y)).unwrap_or(false),
             UiAction::RefreshLinuxOptionalTools,
         );
+        y += hdr_band_h;
 
-        let mut ry = card_r.y + 12.0 + sum_h.max(22.0) + 6.0;
         let ok_col = Rgba::new(0x10, 0xB9, 0x81, 255);
         let warn_col = Rgba::new(0xF5, 0x9E, 0x0B, 255);
         let copy_cmd_lbl = tr(&lang, "BtnCopyInstallCmd");
-        let copy_btn_w =
-            (c.gfx.measure_text_width(copy_cmd_lbl, FontRole::Ui10) + 20.0).clamp(64.0, 96.0);
-
-        for (tool, (desc, show_cmd, rh)) in tools_snapshot.iter().zip(row_heights.into_iter()) {
-            let row_r = RectF::new(card_r.x + 8.0, ry, card_r.w - 16.0, rh);
-            c.fill_rounded(row_r, 6.0, th.card_hover.with_alpha_override(85));
-            c.stroke_rounded(row_r.inset(0.5), 6.0, 1.0, th.border.with_alpha_override(110));
+        let copy_btn_w = (c.gfx.measure_text_width(copy_cmd_lbl, FontRole::Ui10) + 20.0).clamp(64.0, 96.0);
+        let tools_snapshot: Vec<_> = st.linux_env_diag.tools.clone();
+        for tool in &tools_snapshot {
+            group_sep(c, &mut y);
+            let purpose = if is_zh { tool.purpose_zh } else { tool.purpose_en };
+            let note = if is_zh { tool.partial_note_zh.as_str() } else { tool.partial_note_en.as_str() };
+            let desc = if note.is_empty() { purpose.to_string() } else { format!("{purpose}（{note}）") };
+            let desc_h = (c.gfx.measure_text_height(&desc, FontRole::Ui10, (iw - 4.0).max(80.0)) + 4.0).max(16.0);
+            let show_cmd = !tool.installed || !note.is_empty();
+            let rh = 24.0 + desc_h + if show_cmd { 28.0 } else { 4.0 };
+            draw_band(c, y, rh);
 
             let badge_txt = if tool.installed {
                 if tool.detected_bin.is_empty() {
@@ -6340,307 +5625,93 @@ pub fn draw_settings_content(
                 tr(&lang, "BadgeToolOptional").to_string()
             };
             let badge_col = if tool.installed { ok_col } else { warn_col };
-            let badge_w =
-                (c.gfx.measure_text_width(&badge_txt, FontRole::Ui10) + 14.0).clamp(58.0, 148.0);
-            let badge_r = RectF::new(
-                row_r.x + row_r.w - 6.0 - badge_w,
-                row_r.y + 4.0,
-                badge_w,
-                16.0,
-            );
+            let badge_w = (c.gfx.measure_text_width(&badge_txt, FontRole::Ui10) + 14.0).clamp(58.0, 148.0);
+            let badge_r = RectF::new(ix + iw - badge_w, y + 3.0, badge_w, 16.0);
             c.fill_rounded(badge_r, 8.0, badge_col.with_alpha_override(32));
-            c.stroke_rounded(
-                badge_r.inset(0.5),
-                8.0,
-                1.0,
-                badge_col.with_alpha_override(110),
-            );
-            c.draw_text(
-                &badge_txt,
-                badge_r,
-                FontRole::Ui10,
-                badge_col,
-                TextAlign::Center,
-                true,
-            );
+            c.stroke_rounded(badge_r.inset(0.5), 7.5, 1.0, badge_col.with_alpha_override(120));
+            c.draw_text(&badge_txt, badge_r, FontRole::Ui10, badge_col, TextAlign::Center, true);
 
             let title = if is_zh { tool.title_zh } else { tool.title_en };
             c.draw_text(
                 title,
-                RectF::new(
-                    row_r.x + 8.0,
-                    row_r.y + 3.0,
-                    (badge_r.x - row_r.x - 12.0).max(60.0),
-                    18.0,
-                ),
-                FontRole::Ui105,
+                RectF::new(ix + 2.0, y + 2.0, (badge_r.x - ix - 8.0).max(60.0), 18.0),
+                FontRole::Ui115,
                 th.text_primary,
                 TextAlign::Left,
                 true,
             );
-
-            let desc_h = (rh - 22.0 - if show_cmd { 30.0 } else { 6.0 }).max(16.0);
             c.draw_text_wrapped(
                 &desc,
-                RectF::new(row_r.x + 8.0, row_r.y + 22.0, row_r.w - 16.0, desc_h),
+                RectF::new(ix + 2.0, y + 22.0, (iw - 4.0).max(60.0), desc_h),
                 FontRole::Ui10,
                 th.text_secondary,
                 TextAlign::Left,
                 false,
             );
-
             if show_cmd {
-                let cmd_y = row_r.y + rh - 25.0;
-                let cmd_txt = st.linux_env_diag.recommended_install_cmd(tool);
-                let btn_r = RectF::new(
-                    row_r.x + row_r.w - 6.0 - copy_btn_w,
-                    cmd_y,
-                    copy_btn_w,
-                    20.0,
-                );
-                let cmd_r = RectF::new(
-                    row_r.x + 8.0,
-                    cmd_y,
-                    (btn_r.x - row_r.x - 14.0).max(60.0),
-                    20.0,
-                );
-                c.fill_rounded(cmd_r, 4.0, th.input_bg.with_alpha_override(210));
-                c.stroke_rounded(cmd_r.inset(0.5), 4.0, 1.0, th.border.with_alpha_override(120));
+                let cmd_y = y + rh - 24.0;
+                let cmd_txt: &'static str = match st.linux_env_diag.distro_family.as_str() {
+                    "arch" => tool.install_cmd_arch,
+                    "fedora" => tool.install_cmd_fedora,
+                    _ => tool.install_cmd_debian,
+                };
+                let btn_r = RectF::new(ix + iw - copy_btn_w, cmd_y, copy_btn_w, 20.0);
+                let cmd_r = RectF::new(ix, cmd_y, (btn_r.x - ix - 6.0).max(60.0), 20.0);
+                c.fill_rounded(cmd_r, 5.0, th.input_bg);
+                c.stroke_rounded(cmd_r.inset(0.5), 4.5, 1.0, th.border);
                 c.draw_text(
                     cmd_txt,
-                    RectF::new(cmd_r.x + 6.0, cmd_r.y, cmd_r.w - 12.0, cmd_r.h),
+                    RectF::new(cmd_r.x + 6.0, cmd_r.y, (cmd_r.w - 12.0).max(16.0), cmd_r.h),
                     FontRole::Mono10,
                     th.text_secondary,
                     TextAlign::Left,
                     true,
                 );
                 draw_pill_btn(
-                    c,
-                    st,
-                    th,
-                    btn_r,
-                    copy_cmd_lbl,
-                    false,
-                    false,
-                    false,
+                    c, st, th, btn_r, copy_cmd_lbl, false, false, false,
                     hover_in.map(|(x, y)| btn_r.contains(x, y)).unwrap_or(false),
-                    UiAction::CopyLinuxToolInstallCmd(tool.id),
+                    UiAction::CopyLinuxToolInstallCmd(cmd_txt),
                 );
             }
-
-            ry += rh + 6.0;
+            y += rh;
         }
-        y += card_h + 10.0;
+        group_close(c, &mut y);
     }
 
-    if m_about {
-        if !searching {
-            st.settings_section_offsets[5] = (y - start_y).max(0.0);
-        }
-        section_title(c, &mut y, tr(&lang, "AboutSectionTitle"));
-        let has_update_ver = st.available_update.as_ref().map(|u| u.version.clone());
-        let extra_up_h = if has_update_ver.is_some() { 30.0 } else { 0.0 };
-        let offline_hint = tr(&lang, "AboutOfflineHint");
-        let offline_hint_h = (c
-            .gfx
-            .measure_text_height(offline_hint, FontRole::Ui10, (w - 20.0).max(80.0))
-            + 2.0)
-            .max(16.0);
-        let card_h = 128.0 + offline_hint_h + extra_up_h;
-        let card_r = RectF::new(scroll_area.x + pad, y, w, card_h);
-        c.fill_rounded(card_r, 8.0, th.card_bg);
-        c.stroke_rounded(card_r.inset(0.5), 8.0, 1.0, th.border);
-
-        let offline_lbl = tr(&lang, "OfflineBadge");
-        let badge_w = (c.gfx.measure_text_width(offline_lbl, FontRole::Ui10) + 14.0).clamp(62.0, 96.0);
-        let badge_r = RectF::new(card_r.x + card_r.w - 10.0 - badge_w, card_r.y + 8.0, badge_w, 18.0);
-        c.fill_rounded(badge_r, 9.0, th.accent_soft);
-        c.stroke_rounded(badge_r.inset(0.5), 9.0, 1.0, th.accent.with_alpha_override(110));
-        c.draw_text(
-            offline_lbl,
-            badge_r,
-            FontRole::Ui10,
-            th.accent,
-            TextAlign::Center,
-            true,
-        );
-
-        let ver_title = format!("CopyBox v{}", copybox_core::APP_DISPLAY_VERSION);
-        c.draw_text(
-            &ver_title,
-            RectF::new(card_r.x + 10.0, card_r.y + 7.0, (badge_r.x - card_r.x - 16.0).max(80.0), 20.0),
-            FontRole::Ui115Med,
-            th.text_primary,
-            TextAlign::Left,
-            true,
-        );
-
-        c.draw_text_wrapped(
-            offline_hint,
-            RectF::new(card_r.x + 10.0, card_r.y + 28.0, card_r.w - 20.0, offline_hint_h),
-            FontRole::Ui10,
-            th.text_secondary,
-            TextAlign::Left,
-            false,
-        );
-
-        let mut cy = card_r.y + 31.0 + offline_hint_h;
-        draw_toggle_row(
-            c,
-            st,
-            th,
-            RectF::new(card_r.x + 8.0, cy, card_r.w - 16.0, 26.0),
-            tr(&lang, "ChkAutoCheckUpdates"),
-            s.auto_check_updates,
-            hover_in,
-            UiAction::ToggleAutoCheckUpdates,
-        );
-        cy += 29.0;
-
-        if let Some(ref up_ver) = has_update_ver {
-            let up_row = RectF::new(card_r.x + 10.0, cy, card_r.w - 20.0, 24.0);
-            let up_h = hover_in.map(|(x, y)| up_row.contains(x, y)).unwrap_or(false);
-            let up_alpha = if th.spec.is_light {
-                if up_h { 38 } else { 24 }
-            } else if up_h {
-                56
+    let g_maint = m_admin || m_clear_exit;
+    if g_maint {
+        matched_any = true;
+        group_open(c, &mut y, tr(&lang, "SettingsGroupMaintenance"));
+        let mut need_sep = false;
+        if m_admin {
+            draw_band(c, y, 34.0);
+            let admin_r = RectF::new(ix, y + 3.0, iw, 28.0);
+            if st.is_elevated {
+                c.fill_rounded(admin_r, 6.0, th.accent_soft);
+                c.stroke_rounded(admin_r.inset(0.5), 5.5, 1.0, th.accent.with_alpha_override(120));
+                c.draw_text(tr(&lang, "BadgeRunningAsAdmin"), admin_r, FontRole::Ui115Med, th.accent, TextAlign::Center, true);
             } else {
-                38
-            };
-            c.fill_rounded(up_row, 6.0, th.accent.with_alpha_override(up_alpha));
-            c.stroke_rounded(up_row.inset(0.5), 6.0, 1.0, th.accent.with_alpha_override(115));
-            c.draw_text(
-                &tr_fmt1(&lang, "UpdateAboutFoundFmt", up_ver),
-                RectF::new(up_row.x + 8.0, up_row.y, up_row.w - 16.0, up_row.h),
-                FontRole::Ui105,
-                th.accent,
-                TextAlign::Center,
-                true,
-            );
-            st.push_hit(up_row, UiAction::OpenUpdateOverlay, true);
-            cy += 30.0;
+                draw_pill_btn(c, st, th, admin_r, tr(&lang, "BtnRestartAsAdmin"), false, false, false, hover_in.map(|(x, y)| admin_r.contains(x, y)).unwrap_or(false), UiAction::RestartAsAdmin);
+            }
+            y += 34.0;
+            need_sep = true;
         }
-
-        let btn_inner_w = ((card_r.w - 20.0 - 6.0) * 0.5).max(60.0);
-        let chk_r = RectF::new(card_r.x + 10.0, cy + 2.0, btn_inner_w, 26.0);
-        let dl_r = RectF::new(chk_r.x + btn_inner_w + 6.0, cy + 2.0, btn_inner_w, 26.0);
-        let repo_r = RectF::new(card_r.x + 10.0, cy + 34.0, card_r.w - 20.0, 24.0);
-        let chk_lbl = if st.update_checking {
-            tr(&lang, "BtnCheckingUpdates")
-        } else {
-            tr(&lang, "BtnCheckUpdates")
-        };
-        draw_pill_btn(
-            c,
-            st,
-            th,
-            chk_r,
-            chk_lbl,
-            st.update_checking,
-            false,
-            false,
-            hover_in.map(|(x, y)| chk_r.contains(x, y)).unwrap_or(false),
-            UiAction::CheckForUpdatesManual,
-        );
-        draw_pill_btn(
-            c,
-            st,
-            th,
-            dl_r,
-            tr(&lang, "BtnGithubReleases"),
-            false,
-            true,
-            false,
-            hover_in.map(|(x, y)| dl_r.contains(x, y)).unwrap_or(false),
-            UiAction::OpenGithubReleases,
-        );
-        draw_pill_btn(
-            c,
-            st,
-            th,
-            repo_r,
-            tr(&lang, "BtnGithubRepo"),
-            false,
-            false,
-            false,
-            hover_in.map(|(x, y)| repo_r.contains(x, y)).unwrap_or(false),
-            UiAction::OpenGithubRepo,
-        );
-        y += card_h + 8.0;
-    }
-
-    if m_admin {
-        let admin_r = RectF::new(scroll_area.x + pad, y, w, 28.0);
-        if st.is_elevated {
-            c.fill_rounded(admin_r, 6.0, th.accent_soft);
-            c.stroke_rounded(admin_r.inset(0.5), 6.0, 1.0, th.accent.with_alpha_override(120));
-            c.draw_text(
-                tr(&lang, "BadgeRunningAsAdmin"),
-                admin_r,
-                FontRole::Ui115Med,
-                th.accent,
-                TextAlign::Center,
-                true,
-            );
-        } else {
-            draw_pill_btn(
-                c,
-                st,
-                th,
-                admin_r,
-                tr(&lang, "BtnRestartAsAdmin"),
-                false,
-                false,
-                false,
-                hover_in.map(|(x, y)| admin_r.contains(x, y)).unwrap_or(false),
-                UiAction::RestartAsAdmin,
-            );
+        if m_clear_exit {
+            if need_sep { group_sep(c, &mut y); }
+            draw_band(c, y, 34.0);
+            let clr_r = RectF::new(ix, y + 3.0, ihalf, 28.0);
+            let exit_r = RectF::new(ix + ihalf + 8.0, y + 3.0, ihalf, 28.0);
+            draw_pill_btn(c, st, th, clr_r, tr(&lang, "TrayClear"), false, false, true, hover_in.map(|(x, y)| clr_r.contains(x, y)).unwrap_or(false), UiAction::ClearHistoryConfirm);
+            draw_pill_btn(c, st, th, exit_r, tr(&lang, "BtnExitApp"), false, false, true, hover_in.map(|(x, y)| exit_r.contains(x, y)).unwrap_or(false), UiAction::ExitApp);
+            y += 34.0;
         }
-        y += 34.0;
+        group_close(c, &mut y);
     }
 
-    if m_clear_exit {
-        let clr_r = RectF::new(scroll_area.x + pad, y, half, 28.0);
-        let exit_r = RectF::new(scroll_area.x + pad + half + 8.0, y, half, 28.0);
-        draw_pill_btn(
-            c,
-            st,
-            th,
-            clr_r,
-            tr(&lang, "TrayClear"),
-            false,
-            false,
-            true,
-            hover_in.map(|(x, y)| clr_r.contains(x, y)).unwrap_or(false),
-            UiAction::ClearHistoryConfirm,
-        );
-        draw_pill_btn(
-            c,
-            st,
-            th,
-            exit_r,
-            tr(&lang, "BtnExitApp"),
-            false,
-            false,
-            true,
-            hover_in.map(|(x, y)| exit_r.contains(x, y)).unwrap_or(false),
-            UiAction::ExitApp,
-        );
-        y += 40.0;
-    }
-
-    if searching
-        && !any_general
-        && !any_appearance
-        && !any_privacy
-        && !any_auto_rules
-        && !any_storage
-        && !m_linux_tools
-        && !m_about
-    {
+    if searching && !matched_any {
         c.draw_text(
             tr(&lang, "SettingsSearchEmpty"),
-            RectF::new(scroll_area.x + pad, scroll_area.y + 42.0, w, 26.0),
+            RectF::new(gx, scroll_area.y + 42.0, gw, 26.0),
             FontRole::Ui115,
             th.text_secondary,
             TextAlign::Center,
@@ -6691,7 +5762,7 @@ fn draw_customizable_list_section<FLabel, FToggle, FMove>(
     mut y: f32,
     w: f32,
     title: &str,
-    hint: &str,
+    hint_key: Option<&'static str>,
     reset_lbl: &str,
     enabled_order: &[String],
     all_ids: &[&'static str],
@@ -6708,14 +5779,20 @@ where
 {
     let rst_w = (c.gfx.measure_text_width(reset_lbl, FontRole::Ui115) + 18.0).clamp(58.0, 92.0);
     let rst_r = RectF::new(x + w - rst_w, y, rst_w, 22.0);
+    let tip_reserve = if hint_key.is_some() { 22.0 } else { 0.0 };
+    let max_title_w = (w - rst_w - 6.0 - tip_reserve).max(40.0);
+    let drawn_tw = c.gfx.measure_text_width(title, FontRole::Ui115Med).ceil().min(max_title_w);
     c.draw_text(
         title,
-        RectF::new(x, y, (w - rst_w - 6.0).max(60.0), 22.0),
-        FontRole::Ui105,
-        th.text_secondary,
+        RectF::new(x + 2.0, y, max_title_w, 22.0),
+        FontRole::Ui115Med,
+        th.text_primary,
         TextAlign::Left,
         true,
     );
+    if let Some(tk) = hint_key {
+        draw_help_badge(c, st, th, x + 2.0 + drawn_tw + 5.0, y + 11.0, tk, hover_in);
+    }
     draw_pill_btn(
         c,
         st,
@@ -6728,26 +5805,7 @@ where
         hover_in.map(|(hx, hy)| rst_r.contains(hx, hy)).unwrap_or(false),
         reset_action,
     );
-    y += 24.0;
-    if !hint.is_empty() {
-        let hw = (w - 2.0).max(40.0);
-        let hh = c
-            .gfx
-            .measure_text_height(hint, FontRole::Ui10, hw)
-            .ceil()
-            .max(14.0);
-        c.draw_text_wrapped(
-            hint,
-            RectF::new(x + 1.0, y, hw, hh),
-            FontRole::Ui10,
-            th.text_secondary,
-            TextAlign::Left,
-            false,
-        );
-        y += hh + 5.0;
-    } else {
-        y += 2.0;
-    }
+    y += 26.0;
 
     let mut enabled_items: Vec<(&'static str, usize)> = Vec::with_capacity(enabled_order.len());
     for (pos, eid) in enabled_order.iter().enumerate() {
@@ -6844,7 +5902,6 @@ where
                         th.card_hover
                     } else {
                         th.input_bg
-                            .with_alpha_override(if th.spec.is_light { 165 } else { 150 })
                     },
                 );
                 c.stroke_rounded(
@@ -6852,9 +5909,9 @@ where
                     5.0,
                     1.0,
                     if ch {
-                        th.accent.with_alpha_override(140)
+                        th.accent
                     } else {
-                        th.border.with_alpha_override(115)
+                        th.border
                     },
                 );
                 let cb_r = RectF::new(cell_r.x + 6.0, cell_r.y + 4.5, 13.0, 13.0);
@@ -6897,37 +5954,57 @@ fn draw_customizable_categories_section(
     hover_in: Option<(f32, f32)>,
 ) -> f32 {
     let title = tr(lang, "CategoryCustomizeTitle");
-    let hint = tr(lang, "CategoryCustomizeHint");
     let add_lbl = tr(lang, "BtnAddCategory");
     let reset_lbl = tr(lang, "BtnResetDefault");
 
     let rst_w = (c.gfx.measure_text_width(reset_lbl, FontRole::Ui115) + 16.0).clamp(56.0, 88.0);
     let add_w = (c.gfx.measure_text_width(add_lbl, FontRole::Ui115) + 16.0).clamp(50.0, 76.0);
     let btns_total_w = add_w + 5.0 + rst_w;
-    let title_avail = w - btns_total_w - 6.0;
+    let title_avail = w - btns_total_w - 6.0 - 22.0;
     let (add_r, rst_r) = if title_avail >= 64.0 {
+        let drawn_tw = c.gfx.measure_text_width(title, FontRole::Ui115Med).ceil().min(title_avail);
         c.draw_text(
             title,
-            RectF::new(x, y, title_avail, 22.0),
-            FontRole::Ui105,
-            th.text_secondary,
+            RectF::new(x + 2.0, y, title_avail, 22.0),
+            FontRole::Ui115Med,
+            th.text_primary,
             TextAlign::Left,
             true,
+        );
+        draw_help_badge(
+            c,
+            st,
+            th,
+            x + 2.0 + drawn_tw + 5.0,
+            y + 11.0,
+            "CategoryCustomizeHint",
+            hover_in,
         );
         let rr = RectF::new(x + w - rst_w, y, rst_w, 22.0);
         let ar = RectF::new(rr.x - 5.0 - add_w, y, add_w, 22.0);
         (ar, rr)
     } else {
         // Ultra-narrow panel: stack title above action pills so title never overlaps `+ 添加`
+        let max_tw = (w - 24.0).max(40.0);
+        let drawn_tw = c.gfx.measure_text_width(title, FontRole::Ui115Med).ceil().min(max_tw);
         c.draw_text(
             title,
-            RectF::new(x, y, w, 18.0),
-            FontRole::Ui105,
-            th.text_secondary,
+            RectF::new(x + 2.0, y, max_tw, 20.0),
+            FontRole::Ui115Med,
+            th.text_primary,
             TextAlign::Left,
             true,
         );
-        y += 20.0;
+        draw_help_badge(
+            c,
+            st,
+            th,
+            x + 2.0 + drawn_tw + 5.0,
+            y + 10.0,
+            "CategoryCustomizeHint",
+            hover_in,
+        );
+        y += 22.0;
         let rr = RectF::new(x + w - rst_w, y, rst_w, 22.0);
         let ar = RectF::new((rr.x - 5.0 - add_w).max(x), y, add_w, 22.0);
         (ar, rr)
@@ -6956,23 +6033,7 @@ fn draw_customizable_categories_section(
         hover_in.map(|(hx, hy)| rst_r.contains(hx, hy)).unwrap_or(false),
         UiAction::ResetVisibleCategories,
     );
-    y += 24.0;
-
-    let hw = (w - 2.0).max(40.0);
-    let hh = c
-        .gfx
-        .measure_text_height(hint, FontRole::Ui10, hw)
-        .ceil()
-        .max(14.0);
-    c.draw_text_wrapped(
-        hint,
-        RectF::new(x + 1.0, y, hw, hh),
-        FontRole::Ui10,
-        th.text_secondary,
-        TextAlign::Left,
-        false,
-    );
-    y += hh + 5.0;
+    y += 26.0;
 
     // Row 0: Pinned "All" category (always visible, user can click ✎ to customize its display label!)
     {
@@ -6986,7 +6047,7 @@ fn draw_customizable_categories_section(
         c.stroke_rounded(row_r.inset(0.5), 5.5, 1.0, th.border);
 
         let cb_r = RectF::new(row_r.x + 8.0, row_r.y + 5.0, 14.0, 14.0);
-        c.fill_rounded(cb_r, 3.5, th.accent.with_alpha_override(160));
+        c.fill_rounded(cb_r, 3.5, th.accent);
         draw_icon(c, IconKind::Check, cb_r.inset(2.0), Rgba::new(255, 255, 255, 255));
 
         let edit_r = RectF::new(row_r.x + row_r.w - 22.0, row_r.y + 2.0, 19.0, 20.0);
@@ -7110,18 +6171,13 @@ fn draw_customizable_categories_section(
                 th.card_bg
             } else {
                 th.input_bg
-                    .with_alpha_override(if th.spec.is_light { 165 } else { 150 })
             },
         );
         c.stroke_rounded(
             row_r.inset(0.5),
             5.5,
             1.0,
-            if is_on {
-                th.border
-            } else {
-                th.border.with_alpha_override(115)
-            },
+            th.border,
         );
 
         let top_band_h = 22.0;
@@ -7555,6 +6611,38 @@ pub fn draw_hotkeys_content(
     );
 }
 
+fn draw_qr_matrix(c: &Canvas<'_>, qr: &copybox_core::qrcode::QrMatrix, qr_box: RectF) {
+    let quiet = 4;
+    let total = (qr.size + quiet * 2) as f32;
+    let cell = (qr_box.w.min(qr_box.h) - 8.0).max(1.0) / total;
+    let ox = qr_box.x + (qr_box.w - total * cell) * 0.5;
+    let oy = qr_box.y + (qr_box.h - total * cell) * 0.5;
+    let dark = Rgba::new(0x11, 0x11, 0x14, 255);
+    for row in 0..qr.size {
+        let mut col = 0;
+        while col < qr.size {
+            if !qr.get(row, col) {
+                col += 1;
+                continue;
+            }
+            let run_start = col;
+            while col < qr.size && qr.get(row, col) {
+                col += 1;
+            }
+            let run_len = (col - run_start) as f32;
+            c.fill_rect(
+                RectF::new(
+                    ox + (run_start + quiet) as f32 * cell,
+                    oy + (row + quiet) as f32 * cell,
+                    run_len * cell + 0.35,
+                    cell + 0.35,
+                ),
+                dark,
+            );
+        }
+    }
+}
+
 pub fn draw_active_overlay(
     c: &Canvas<'_>,
     st: &mut AppState,
@@ -7569,6 +6657,14 @@ pub fn draw_active_overlay(
     {
         return;
     }
+
+    let modal_th_owned;
+    let th = if th.canvas_bg.a < 200 {
+        modal_th_owned = ThemeRuntime::from_spec(th.spec, "Default", 0.96);
+        &modal_th_owned
+    } else {
+        th
+    };
 
     // Dim backdrop (catches clicks outside modal; respects 12px rounded corners on Centered/Cursor
     // and bottom-only 12px corners on Top-Docked Sidebar so no dark square corners bleed out).
@@ -7637,27 +6733,7 @@ pub fn draw_active_overlay(
             let qr_box = RectF::new(mr.x + (mw - qr_box_s) * 0.5, qr_y, qr_box_s, qr_box_s);
             c.fill_rounded(qr_box, 10.0, Rgba::new(255, 255, 255, 255));
             if let Some(ref qr) = st.lan_qr {
-                let quiet = 4;
-                let total = (qr.size + quiet * 2) as f32;
-                let cell = (qr_box_s - 8.0) / total;
-                let ox = qr_box.x + 4.0;
-                let oy = qr_box.y + 4.0;
-                let dark = Rgba::new(0x11, 0x11, 0x14, 255);
-                for row in 0..qr.size {
-                    for col in 0..qr.size {
-                        if qr.get(row, col) {
-                            c.fill_rect(
-                                RectF::new(
-                                    ox + (col + quiet) as f32 * cell,
-                                    oy + (row + quiet) as f32 * cell,
-                                    cell + 0.35,
-                                    cell + 0.35,
-                                ),
-                                dark,
-                            );
-                        }
-                    }
-                }
+                draw_qr_matrix(c, qr, qr_box);
             }
 
             let url_y = qr_y + qr_box_s + 8.0;
@@ -8415,7 +7491,7 @@ pub fn draw_active_overlay(
         }
         ActiveOverlay::EditSnippet => {
             let mw = clamp_modal(bounds.w, 24.0, 296.0, 600.0);
-            let mh = clamp_modal(bounds.h, 28.0, 380.0, 512.0);
+            let mh = clamp_modal(bounds.h, 28.0, 396.0, 536.0);
             let mr = RectF::new(
                 bounds.x + (bounds.w - mw) * 0.5,
                 bounds.y + (bounds.h - mh) * 0.5,
@@ -8684,8 +7760,116 @@ pub fn draw_active_overlay(
                 mx += cw + chip_gap;
             }
 
+            // Row 3b: Per-snippet sensitive mask toggle row (Issue #42)
+            let mask_y = chip_y + chip_h + 6.0;
+            let mask_row_h = 24.0;
+            let mask_r = RectF::new(mr.x + pad, mask_y, iw, mask_row_h);
+            let mask_on = st.edit_snippet_is_sensitive;
+            let mask_hov = hover_pt.map(|(x, y)| mask_r.contains(x, y)).unwrap_or(false);
+            c.fill_rounded(
+                mask_r,
+                6.0,
+                if mask_on {
+                    if th.spec.is_light {
+                        Rgba::new(0xFE, 0xF3, 0xC7, 225)
+                    } else {
+                        Rgba::new(0x78, 0x35, 0x0F, 95)
+                    }
+                } else if mask_hov {
+                    th.card_hover
+                } else {
+                    th.card_bg
+                },
+            );
+            c.stroke_rounded(
+                mask_r.inset(0.5),
+                5.5,
+                0.9,
+                if mask_on {
+                    Rgba::new(0xF5, 0x9E, 0x0B, 145)
+                } else {
+                    th.border
+                },
+            );
+            let mask_fg = if mask_on {
+                if th.spec.is_light {
+                    Rgba::new(0xB4, 0x53, 0x09, 255)
+                } else {
+                    Rgba::new(0xFC, 0xD3, 0x4D, 255)
+                }
+            } else {
+                th.text_secondary
+            };
+            draw_icon(
+                c,
+                IconKind::Eye,
+                RectF::new(mask_r.x + 8.0, mask_r.y + 5.5, 13.0, 13.0),
+                mask_fg,
+            );
+            let sw_w = 28.0;
+            let sw_h = 15.0;
+            let sw_r = RectF::new(
+                mask_r.x + mask_r.w - sw_w - 7.0,
+                mask_r.y + (mask_row_h - sw_h) * 0.5,
+                sw_w,
+                sw_h,
+            );
+            c.fill_rounded(
+                sw_r,
+                sw_h * 0.5,
+                if mask_on {
+                    Rgba::new(0xF5, 0x9E, 0x0B, 255)
+                } else if th.spec.is_light {
+                    Rgba::new(0xCB, 0xD5, 0xE1, 255)
+                } else {
+                    Rgba::new(0x47, 0x55, 0x69, 255)
+                },
+            );
+            let knob_d = 11.0;
+            let knob_x = if mask_on {
+                sw_r.x + sw_r.w - knob_d - 2.0
+            } else {
+                sw_r.x + 2.0
+            };
+            c.fill_circle(
+                knob_x + knob_d * 0.5,
+                sw_r.y + sw_r.h * 0.5,
+                knob_d * 0.5,
+                Rgba::new(255, 255, 255, 255),
+            );
+            let mask_lbl = if mw >= 380.0 {
+                tr(&lang, "SnippetSensitiveToggle")
+            } else {
+                tr(&lang, "SnippetSensitiveToggleShort")
+            };
+            let mask_lbl_w = (c.gfx.measure_text_width(mask_lbl, FontRole::Ui105) + 4.0)
+                .min((sw_r.x - (mask_r.x + 28.0)).max(48.0));
+            c.draw_text(
+                mask_lbl,
+                RectF::new(mask_r.x + 26.0, mask_r.y, mask_lbl_w, mask_row_h),
+                FontRole::Ui105,
+                if mask_on { mask_fg } else { th.text_primary },
+                TextAlign::Left,
+                true,
+            );
+            if mw >= 430.0 {
+                let hint_x = mask_r.x + 26.0 + mask_lbl_w + 8.0;
+                let hint_w = sw_r.x - hint_x - 8.0;
+                if hint_w >= 80.0 {
+                    c.draw_text(
+                        tr(&lang, "SnippetSensitiveHint"),
+                        RectF::new(hint_x, mask_r.y, hint_w, mask_row_h),
+                        FontRole::Ui10,
+                        th.text_secondary,
+                        TextAlign::Left,
+                        true,
+                    );
+                }
+            }
+            st.push_hit(mask_r, UiAction::EditSnippetToggleSensitive, true);
+
             // Row 4: Multiline Snippet Body Editor (reuses full IME/drag-select/scroll MultilineTextField!)
-            let ed_y = chip_y + chip_h + 8.0;
+            let ed_y = mask_y + mask_row_h + 7.0;
             let footer_h = 42.0;
             let ed_h = (mr.y + mh - footer_h - ed_y - 6.0).max(96.0);
             let ed_r = RectF::new(mr.x + pad, ed_y, iw, ed_h);
@@ -8764,7 +7948,7 @@ pub fn draw_active_overlay(
         }
         ActiveOverlay::CardQrCode => {
             let mw = clamp_modal(bounds.w, 36.0, 248.0, 326.0);
-            let mh = 356.0_f32.min((bounds.h - 8.0).max(180.0));
+            let mh = 356.0_f32.min((bounds.h - 8.0).max(168.0));
             let mr = RectF::new(
                 bounds.x + (bounds.w - mw) * 0.5,
                 bounds.y + (bounds.h - mh) * 0.5,
@@ -8787,83 +7971,117 @@ pub fn draw_active_overlay(
                 hover_pt.map(|(x, y)| close_r.contains(x, y)).unwrap_or(false),
                 UiAction::OverlayCancel,
             );
+            let title_key = if st.qr_is_lan_share {
+                if st.qr_is_file_share {
+                    "QrLanModalTitleFiles"
+                } else {
+                    "QrLanModalTitleImage"
+                }
+            } else {
+                "QrModalTitle"
+            };
+            let hint_key = if st.qr_is_lan_share {
+                if st.qr_is_file_share {
+                    "QrLanModalHintFiles"
+                } else {
+                    "QrLanModalHintImage"
+                }
+            } else if st.qr_truncated {
+                "QrModalTooLong"
+            } else {
+                "QrModalHint"
+            };
             c.draw_text(
-                tr(&lang, "QrModalTitle"),
+                tr(&lang, title_key),
                 RectF::new(mr.x + 16.0, mr.y + 12.0, mw - 56.0, 22.0),
                 FontRole::Title13Semi,
                 th.text_primary,
                 TextAlign::Left,
                 true,
             );
-            c.draw_text_wrapped(
-                if st.qr_truncated {
-                    tr(&lang, "QrModalTooLong")
-                } else {
-                    tr(&lang, "QrModalHint")
-                },
-                RectF::new(mr.x + 16.0, mr.y + 38.0, mw - 32.0, 30.0),
-                FontRole::Ui10,
-                th.text_secondary,
-                TextAlign::Left,
-                false,
-            );
 
-            let qr_box_s = 188.0;
-            let qr_box = RectF::new(mr.x + (mw - qr_box_s) * 0.5, mr.y + 74.0, qr_box_s, qr_box_s);
-            c.fill_rounded(qr_box, 10.0, Rgba::new(255, 255, 255, 255));
-            if let Some(ref qr) = st.qr_matrix {
-                let quiet = 4;
-                let total = (qr.size + quiet * 2) as f32;
-                let cell = (qr_box_s - 8.0) / total;
-                let ox = qr_box.x + 4.0;
-                let oy = qr_box.y + 4.0;
-                let dark = Rgba::new(0x11, 0x11, 0x14, 255);
-                for row in 0..qr.size {
-                    for col in 0..qr.size {
-                        if qr.get(row, col) {
-                            c.fill_rect(
-                                RectF::new(
-                                    ox + (col + quiet) as f32 * cell,
-                                    oy + (row + quiet) as f32 * cell,
-                                    cell + 0.35,
-                                    cell + 0.35,
-                                ),
-                                dark,
-                            );
-                        }
-                    }
-                }
+            let by = mr.y + mh - 38.0;
+            let bh = 28.0;
+            let compact_h = mh < 280.0;
+            let show_preview = mh >= 276.0;
+            let hint_y = mr.y + 34.0;
+            let hint_h = if compact_h { 16.0 } else { 28.0 };
+            let hint_rect = RectF::new(mr.x + 16.0, hint_y, mw - 32.0, hint_h);
+            if compact_h {
+                c.draw_text(
+                    tr(&lang, hint_key),
+                    hint_rect,
+                    FontRole::Ui10,
+                    th.text_secondary,
+                    TextAlign::Left,
+                    true,
+                );
+            } else {
+                c.draw_text_wrapped(
+                    tr(&lang, hint_key),
+                    hint_rect,
+                    FontRole::Ui10,
+                    th.text_secondary,
+                    TextAlign::Left,
+                    false,
+                );
             }
 
-            let prev_one: String = st
-                .qr_text
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ");
-            let prev_short: String = if prev_one.chars().count() > 44 {
-                format!("{}...", prev_one.chars().take(44).collect::<String>())
-            } else {
-                prev_one
-            };
-            c.draw_text(
-                &prev_short,
-                RectF::new(mr.x + 16.0, mr.y + 272.0, mw - 32.0, 20.0),
-                FontRole::Mono10,
-                th.text_secondary,
-                TextAlign::Center,
-                true,
-            );
+            let qr_top = hint_y + hint_h + if compact_h { 4.0 } else { 8.0 };
+            let prev_reserve = if show_preview { 24.0 } else { 6.0 };
+            let qr_zone_h = (by - prev_reserve - qr_top).max(60.0);
+            let qr_box_s = qr_zone_h.min(mw - 32.0).min(188.0);
+            let qr_y = qr_top + (qr_zone_h - qr_box_s).max(0.0) * 0.5;
+            let qr_box = RectF::new(mr.x + (mw - qr_box_s) * 0.5, qr_y, qr_box_s, qr_box_s);
+            c.fill_rounded(qr_box, 10.0, Rgba::new(255, 255, 255, 255));
+            if let Some(ref qr) = st.qr_matrix {
+                draw_qr_matrix(c, qr, qr_box);
+            }
 
-            let by = mr.y + mh - 42.0;
-            let bw = (mw - 38.0) * 0.5;
-            let copy_r = RectF::new(mr.x + 16.0, by, bw, 28.0);
-            let done_r = RectF::new(copy_r.x + bw + 6.0, by, bw, 28.0);
+            if show_preview {
+                let prev_short: String = if !st.qr_preview_label.is_empty() {
+                    st.qr_preview_label.clone()
+                } else {
+                    let prev_one: String = st
+                        .qr_text
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    if prev_one.chars().count() > 44 {
+                        format!("{}...", prev_one.chars().take(44).collect::<String>())
+                    } else {
+                        prev_one
+                    }
+                };
+                c.draw_text(
+                    &prev_short,
+                    RectF::new(mr.x + 16.0, qr_y + qr_box_s + 4.0, mw - 32.0, 18.0),
+                    FontRole::Mono10,
+                    th.text_secondary,
+                    TextAlign::Center,
+                    true,
+                );
+            }
+
+            let side_pad = 16.0_f32.min((mw - 170.0).max(10.0) * 0.5);
+            let gap = 6.0;
+            let max_bw = ((mw - side_pad * 2.0 - gap) * 0.5).max(60.0);
+            let bw = ((mw - 38.0) * 0.5).max(80.0).min(max_bw);
+            let copy_r = RectF::new(mr.x + side_pad, by, bw, bh);
+            let done_r = RectF::new(copy_r.x + bw + gap, by, bw, bh);
             draw_pill_btn(
                 c,
                 st,
                 th,
                 copy_r,
-                tr(&lang, "QrCopyContentBtn"),
+                tr(
+                    &lang,
+                    if st.qr_is_lan_share {
+                        "QrCopyLinkBtn"
+                    } else {
+                        "QrCopyContentBtn"
+                    },
+                ),
                 false,
                 true,
                 false,
@@ -8875,7 +8093,14 @@ pub fn draw_active_overlay(
                 st,
                 th,
                 done_r,
-                tr(&lang, "BtnDone"),
+                tr(
+                    &lang,
+                    if st.qr_is_lan_share {
+                        "QrStopShareBtn"
+                    } else {
+                        "BtnDone"
+                    },
+                ),
                 false,
                 false,
                 false,
@@ -9539,7 +8764,7 @@ pub fn draw_active_overlay(
                     start_y,
                     content_w,
                     tr(&lang, "ToolbarCustomizeTitle"),
-                    tr(&lang, "ToolbarCustomizeHint"),
+                    Some("ToolbarCustomizeHint"),
                     tr(&lang, "BtnResetDefault"),
                     &btns,
                     ALL_SEARCH_TOOLBAR_BUTTONS,
@@ -9925,33 +9150,74 @@ pub fn draw_active_overlay(
                 sub_y += 19.0;
             }
 
-            // Pre-compute bottom button layout (1-row proportional or 2-row stacked on ultra-narrow windows)
-            // so `body_r` ALWAYS stops cleanly above buttons and buttons NEVER overlap each other.
+            // Pre-compute bottom status/progress bar & button layout so `body_r` ALWAYS stops cleanly
+            // above them and buttons NEVER overlap on 960x220 top-dock or 240x380 narrow windows.
+            let has_direct_dl = info.download_url.is_some();
+            let upd_state = st.self_update_state.clone();
+            let is_busy_dl = matches!(upd_state, SelfUpdateUiState::Downloading { .. });
+            let is_busy_final = matches!(
+                upd_state,
+                SelfUpdateUiState::Verifying | SelfUpdateUiState::Installing
+            );
+            let is_err_state = matches!(upd_state, SelfUpdateUiState::Error(_));
             let btn_avail = (mw - pad * 2.0).max(120.0);
             let btn_gap = 6.0;
-            let raw_dl_w = (c
+
+            let raw_install_w = (c
                 .gfx
-                .measure_text_width(tr(&lang, "UpdateBtnDownload"), FontRole::Ui115Med)
-                + 22.0)
-                .clamp(68.0, 118.0);
+                .measure_text_width(tr(&lang, "UpdateBtnInstallNow"), FontRole::Ui115Med)
+                + 20.0)
+                .clamp(68.0, 112.0);
+            let raw_gh_lbl = if has_direct_dl {
+                tr(&lang, "UpdateBtnGithubDownload")
+            } else {
+                tr(&lang, "UpdateBtnDownload")
+            };
+            let raw_dl_w = (c.gfx.measure_text_width(raw_gh_lbl, FontRole::Ui115) + 18.0)
+                .clamp(66.0, 118.0);
             let raw_later_w = (c
                 .gfx
                 .measure_text_width(tr(&lang, "UpdateBtnLater"), FontRole::Ui115)
-                + 16.0)
-                .clamp(56.0, 96.0);
+                + 14.0)
+                .clamp(52.0, 92.0);
             let raw_skip_w = (c
                 .gfx
                 .measure_text_width(tr(&lang, "UpdateBtnSkip"), FontRole::Ui115)
-                + 16.0)
-                .clamp(56.0, 98.0);
-            let stack_two_rows = btn_avail < 210.0;
+                + 14.0)
+                .clamp(52.0, 94.0);
+
+            let use_four_btns = has_direct_dl && !is_busy_dl && !is_busy_final;
+            let stack_two_rows = if use_four_btns {
+                btn_avail < 328.0
+            } else if is_busy_dl || is_busy_final {
+                false
+            } else {
+                btn_avail < 210.0
+            };
             let btn_area_h = if stack_two_rows { 68.0 } else { 38.0 };
 
-            let want_asset = info.asset_hint.is_some();
-            let show_asset = want_asset && (mr.y + mh - btn_area_h - 22.0 - sub_y) >= 48.0;
+            let progress_area_h = match &upd_state {
+                SelfUpdateUiState::Downloading { .. }
+                | SelfUpdateUiState::Verifying
+                | SelfUpdateUiState::Installing => 34.0,
+                SelfUpdateUiState::Error(msg) => {
+                    let max_err_h = (mr.y + mh - sub_y - btn_area_h - 42.0).max(24.0);
+                    let eh = c
+                        .gfx
+                        .measure_text_height(msg, FontRole::Ui10, (btn_avail - 14.0).max(80.0))
+                        .ceil()
+                        .max(15.0);
+                    (eh + 14.0).min(max_err_h)
+                }
+                SelfUpdateUiState::Idle => 0.0,
+            };
+
+            let want_asset = info.asset_hint.is_some() && !is_busy_dl && !is_busy_final && !is_err_state;
+            let show_asset =
+                want_asset && (mr.y + mh - btn_area_h - progress_area_h - 22.0 - sub_y) >= 48.0;
             let asset_h = if show_asset { 22.0 } else { 0.0 };
-            let footer_h = btn_area_h + asset_h + 6.0;
-            let body_h = (mr.y + mh - footer_h - sub_y).max(36.0);
+            let footer_h = btn_area_h + progress_area_h + asset_h + 6.0;
+            let body_h = (mr.y + mh - footer_h - sub_y).max(32.0);
             let body_r = RectF::new(mr.x + pad, sub_y, mw - pad * 2.0, body_h);
             st.update_modal_body_h = body_r.h;
             c.fill_rounded(body_r, 8.0, th.input_bg);
@@ -10121,72 +9387,956 @@ pub fn draw_active_overlay(
                 }
             }
 
-            // Bottom action buttons: [Skip version]  [Later]  [Download (primary)]
-            let (skip_r, later_r, dl_r) = if stack_two_rows {
-                let row1_y = mr.y + mh - 64.0;
-                let row2_y = mr.y + mh - 34.0;
-                let half_w = ((btn_avail - btn_gap) * 0.5).max(52.0);
-                (
-                    RectF::new(mr.x + pad, row2_y, half_w, 26.0),
-                    RectF::new(mr.x + pad + half_w + btn_gap, row2_y, half_w, 26.0),
-                    RectF::new(mr.x + pad, row1_y, btn_avail, 26.0),
-                )
-            } else {
+            // Optional progress / verification / error strip directly above buttons
+            if progress_area_h > 0.0 {
+                let py = body_r.y + body_r.h + asset_h + 5.0;
+                match &upd_state {
+                    SelfUpdateUiState::Downloading { downloaded, total } => {
+                        let ratio = if *total > 0 {
+                            (*downloaded as f32 / *total as f32).clamp(0.0, 1.0)
+                        } else {
+                            0.25
+                        };
+                        let txt = if *total > 0 {
+                            let pct = (ratio * 100.0).round() as u32;
+                            tr_fmt3(
+                                &lang,
+                                "UpdateStatusDownloadingPctFmt",
+                                pct,
+                                format_file_size(*downloaded),
+                                format_file_size(*total),
+                            )
+                        } else {
+                            tr_fmt1(
+                                &lang,
+                                "UpdateStatusDownloadingFmt",
+                                format_file_size(*downloaded),
+                            )
+                        };
+                        c.draw_text(
+                            &txt,
+                            RectF::new(mr.x + pad, py, btn_avail, 15.0),
+                            FontRole::Ui10,
+                            th.accent,
+                            TextAlign::Left,
+                            true,
+                        );
+                        let bar_bg = RectF::new(mr.x + pad, py + 17.0, btn_avail, 8.0);
+                        c.fill_rounded(bar_bg, 4.0, th.border.with_alpha_override(95));
+                        let fill_w = (bar_bg.w * ratio).max(if *downloaded > 0 { 8.0 } else { 0.0 });
+                        if fill_w > 0.5 {
+                            c.fill_rounded(
+                                RectF::new(bar_bg.x, bar_bg.y, fill_w.min(bar_bg.w), bar_bg.h),
+                                4.0,
+                                th.accent,
+                            );
+                        }
+                    }
+                    SelfUpdateUiState::Verifying | SelfUpdateUiState::Installing => {
+                        let key = if matches!(upd_state, SelfUpdateUiState::Verifying) {
+                            "UpdateStatusVerifying"
+                        } else {
+                            "UpdateStatusInstalling"
+                        };
+                        c.draw_text(
+                            tr(&lang, key),
+                            RectF::new(mr.x + pad, py, btn_avail, 15.0),
+                            FontRole::Ui10,
+                            th.accent,
+                            TextAlign::Left,
+                            true,
+                        );
+                        let bar_bg = RectF::new(mr.x + pad, py + 17.0, btn_avail, 8.0);
+                        c.fill_rounded(bar_bg, 4.0, th.accent.with_alpha_override(195));
+                    }
+                    SelfUpdateUiState::Error(msg) => {
+                        let eh = (progress_area_h - 4.0).max(20.0);
+                        let er = RectF::new(mr.x + pad, py, btn_avail, eh);
+                        c.fill_rounded(er, 6.0, Rgba::new(239, 68, 68, 28));
+                        c.push_clip(er.inset(1.0));
+                        c.draw_text_wrapped(
+                            msg,
+                            RectF::new(er.x + 7.0, er.y + 4.0, (er.w - 14.0).max(60.0), (eh - 6.0).max(12.0)),
+                            FontRole::Ui10,
+                            if th.spec.is_light {
+                                Rgba::new(185, 28, 28, 255)
+                            } else {
+                                Rgba::new(252, 165, 165, 255)
+                            },
+                            TextAlign::Left,
+                            false,
+                        );
+                        c.pop_clip();
+                    }
+                    SelfUpdateUiState::Idle => {}
+                }
+            }
+
+            // Bottom action buttons:
+            // - Idle/Error with direct asset URL: 4 buttons ([Skip] [Later] [GitHub Download] [Update Now])
+            // - Idle/Error without direct asset URL: legacy 3 buttons ([Skip] [Later] [Download])
+            // - Downloading: [Cancel] + [GitHub Download]
+            // - Verifying / Installing: non-interactive wait hint
+            if is_busy_dl {
                 let by = mr.y + mh - 34.0;
-                let sum_w = raw_skip_w + raw_later_w + raw_dl_w + btn_gap * 2.0;
-                let (skip_w, later_w, dl_w) = if sum_w <= btn_avail {
-                    (raw_skip_w, raw_later_w, raw_dl_w)
+                let half_w = ((btn_avail - btn_gap) * 0.5).max(52.0);
+                let cancel_r = RectF::new(mr.x + pad, by, half_w, 26.0);
+                let gh_r = RectF::new(cancel_r.x + half_w + btn_gap, by, half_w, 26.0);
+                draw_pill_btn(
+                    c,
+                    st,
+                    th,
+                    cancel_r,
+                    tr(&lang, "UpdateBtnCancelDownload"),
+                    false,
+                    false,
+                    true,
+                    hover_pt.map(|(x, y)| cancel_r.contains(x, y)).unwrap_or(false),
+                    UiAction::CancelSelfUpdate,
+                );
+                draw_pill_btn(
+                    c,
+                    st,
+                    th,
+                    gh_r,
+                    tr(&lang, "UpdateBtnGithubDownload"),
+                    false,
+                    false,
+                    false,
+                    hover_pt.map(|(x, y)| gh_r.contains(x, y)).unwrap_or(false),
+                    UiAction::OpenUpdateDownloadUrl,
+                );
+            } else if is_busy_final {
+                let key = if matches!(upd_state, SelfUpdateUiState::Verifying) {
+                    "UpdateStatusVerifying"
                 } else {
-                    let target_sum = (btn_avail - btn_gap * 2.0).max(150.0);
-                    let raw_sum = (raw_skip_w + raw_later_w + raw_dl_w).max(1.0);
-                    let scale = target_sum / raw_sum;
-                    let dl = (raw_dl_w * scale).floor().max(54.0);
-                    let later = (raw_later_w * scale).floor().max(48.0);
-                    let skip = (target_sum - dl - later).floor().max(48.0);
-                    (skip, later, dl)
+                    "UpdateStatusInstalling"
                 };
-                let dl_r = RectF::new(mr.x + mw - pad - dl_w, by, dl_w, 26.0);
-                let later_r = RectF::new(dl_r.x - btn_gap - later_w, by, later_w, 26.0);
-                let skip_r = RectF::new(mr.x + pad, by, skip_w, 26.0);
-                (skip_r, later_r, dl_r)
+                c.draw_text(
+                    tr(&lang, key),
+                    RectF::new(mr.x + pad, mr.y + mh - 34.0, btn_avail, 26.0),
+                    FontRole::Ui105,
+                    th.text_secondary,
+                    TextAlign::Center,
+                    true,
+                );
+            } else if use_four_btns {
+                let (skip_r, later_r, gh_r, inst_r) = if stack_two_rows {
+                    let row1_y = mr.y + mh - 64.0;
+                    let row2_y = mr.y + mh - 34.0;
+                    let half_w = ((btn_avail - btn_gap) * 0.5).max(52.0);
+                    (
+                        RectF::new(mr.x + pad, row2_y, half_w, 26.0),
+                        RectF::new(mr.x + pad + half_w + btn_gap, row2_y, half_w, 26.0),
+                        RectF::new(mr.x + pad, row1_y, half_w, 26.0),
+                        RectF::new(mr.x + pad + half_w + btn_gap, row1_y, half_w, 26.0),
+                    )
+                } else {
+                    let by = mr.y + mh - 34.0;
+                    let sum_w = raw_skip_w + raw_later_w + raw_dl_w + raw_install_w + btn_gap * 3.0;
+                    let (skip_w, later_w, gh_w, inst_w) = if sum_w <= btn_avail {
+                        (raw_skip_w, raw_later_w, raw_dl_w, raw_install_w)
+                    } else {
+                        let target_sum = (btn_avail - btn_gap * 3.0).max(180.0);
+                        let raw_sum = (raw_skip_w + raw_later_w + raw_dl_w + raw_install_w).max(1.0);
+                        let scale = target_sum / raw_sum;
+                        let inst = (raw_install_w * scale).floor().max(48.0);
+                        let gh = (raw_dl_w * scale).floor().max(48.0);
+                        let later = (raw_later_w * scale).floor().max(42.0);
+                        let skip = (target_sum - inst - gh - later).floor().max(42.0);
+                        (skip, later, gh, inst)
+                    };
+                    let inst_r = RectF::new(mr.x + mw - pad - inst_w, by, inst_w, 26.0);
+                    let gh_r = RectF::new(inst_r.x - btn_gap - gh_w, by, gh_w, 26.0);
+                    let skip_r = RectF::new(mr.x + pad, by, skip_w, 26.0);
+                    let later_r = RectF::new(skip_r.x + skip_w + btn_gap, by, later_w, 26.0);
+                    (skip_r, later_r, gh_r, inst_r)
+                };
+                draw_pill_btn(
+                    c,
+                    st,
+                    th,
+                    skip_r,
+                    tr(&lang, "UpdateBtnSkip"),
+                    false,
+                    false,
+                    false,
+                    hover_pt.map(|(x, y)| skip_r.contains(x, y)).unwrap_or(false),
+                    UiAction::SkipAvailableUpdate,
+                );
+                draw_pill_btn(
+                    c,
+                    st,
+                    th,
+                    later_r,
+                    tr(&lang, "UpdateBtnLater"),
+                    false,
+                    false,
+                    false,
+                    hover_pt.map(|(x, y)| later_r.contains(x, y)).unwrap_or(false),
+                    UiAction::OverlayCancel,
+                );
+                draw_pill_btn(
+                    c,
+                    st,
+                    th,
+                    gh_r,
+                    tr(&lang, "UpdateBtnGithubDownload"),
+                    false,
+                    false,
+                    false,
+                    hover_pt.map(|(x, y)| gh_r.contains(x, y)).unwrap_or(false),
+                    UiAction::OpenUpdateDownloadUrl,
+                );
+                draw_pill_btn(
+                    c,
+                    st,
+                    th,
+                    inst_r,
+                    tr(&lang, "UpdateBtnInstallNow"),
+                    false,
+                    true,
+                    false,
+                    hover_pt.map(|(x, y)| inst_r.contains(x, y)).unwrap_or(false),
+                    UiAction::StartSelfUpdate,
+                );
+            } else {
+                let (skip_r, later_r, dl_r) = if stack_two_rows {
+                    let row1_y = mr.y + mh - 64.0;
+                    let row2_y = mr.y + mh - 34.0;
+                    let half_w = ((btn_avail - btn_gap) * 0.5).max(52.0);
+                    (
+                        RectF::new(mr.x + pad, row2_y, half_w, 26.0),
+                        RectF::new(mr.x + pad + half_w + btn_gap, row2_y, half_w, 26.0),
+                        RectF::new(mr.x + pad, row1_y, btn_avail, 26.0),
+                    )
+                } else {
+                    let by = mr.y + mh - 34.0;
+                    let sum_w = raw_skip_w + raw_later_w + raw_dl_w + btn_gap * 2.0;
+                    let (skip_w, later_w, dl_w) = if sum_w <= btn_avail {
+                        (raw_skip_w, raw_later_w, raw_dl_w)
+                    } else {
+                        let target_sum = (btn_avail - btn_gap * 2.0).max(150.0);
+                        let raw_sum = (raw_skip_w + raw_later_w + raw_dl_w).max(1.0);
+                        let scale = target_sum / raw_sum;
+                        let dl = (raw_dl_w * scale).floor().max(54.0);
+                        let later = (raw_later_w * scale).floor().max(48.0);
+                        let skip = (target_sum - dl - later).floor().max(48.0);
+                        (skip, later, dl)
+                    };
+                    let dl_r = RectF::new(mr.x + mw - pad - dl_w, by, dl_w, 26.0);
+                    let later_r = RectF::new(dl_r.x - btn_gap - later_w, by, later_w, 26.0);
+                    let skip_r = RectF::new(mr.x + pad, by, skip_w, 26.0);
+                    (skip_r, later_r, dl_r)
+                };
+
+                draw_pill_btn(
+                    c,
+                    st,
+                    th,
+                    skip_r,
+                    tr(&lang, "UpdateBtnSkip"),
+                    false,
+                    false,
+                    false,
+                    hover_pt.map(|(x, y)| skip_r.contains(x, y)).unwrap_or(false),
+                    UiAction::SkipAvailableUpdate,
+                );
+                draw_pill_btn(
+                    c,
+                    st,
+                    th,
+                    later_r,
+                    tr(&lang, "UpdateBtnLater"),
+                    false,
+                    false,
+                    false,
+                    hover_pt.map(|(x, y)| later_r.contains(x, y)).unwrap_or(false),
+                    UiAction::OverlayCancel,
+                );
+                draw_pill_btn(
+                    c,
+                    st,
+                    th,
+                    dl_r,
+                    tr(&lang, "UpdateBtnDownload"),
+                    false,
+                    true,
+                    false,
+                    hover_pt.map(|(x, y)| dl_r.contains(x, y)).unwrap_or(false),
+                    UiAction::OpenUpdateDownloadUrl,
+                );
+            }
+        }
+        ActiveOverlay::WebDavSync => {
+            let mw = clamp_modal(bounds.w, 24.0, 260.0, 444.0);
+            let mh = 588.0_f32.min((bounds.h - 18.0).max(260.0));
+            let mr = RectF::new(
+                bounds.x + (bounds.w - mw) * 0.5,
+                bounds.y + (bounds.h - mh) * 0.5,
+                mw,
+                mh,
+            );
+            c.fill_rounded(mr, 12.0, th.spec.surface.with_alpha(252));
+            c.stroke_rounded(mr.inset(0.5), 12.0, 1.0, th.border);
+            st.push_hit(mr, UiAction::FocusField(FocusedField::None), false);
+
+            let pad = 16.0;
+            let iw = (mw - pad * 2.0).max(160.0);
+            let close_r = RectF::new(mr.x + mw - pad - 24.0, mr.y + 10.0, 24.0, 24.0);
+            let sub_txt = tr(&lang, "WebDavModalSubtitle");
+            let sub_h = c
+                .gfx
+                .measure_text_height(sub_txt, FontRole::Ui10, iw)
+                .ceil()
+                .max(15.0);
+            let head_h = 12.0 + 22.0 + 4.0 + sub_h + 8.0;
+
+            c.draw_text(
+                tr(&lang, "WebDavModalTitle"),
+                RectF::new(mr.x + pad, mr.y + 12.0, (iw - 30.0).max(80.0), 22.0),
+                FontRole::Title13Semi,
+                th.text_primary,
+                TextAlign::Left,
+                true,
+            );
+            let close_hov = hover_pt.map(|(x, y)| close_r.contains(x, y)).unwrap_or(false);
+            if close_hov {
+                c.fill_rounded(close_r, 6.0, th.card_hover);
+            }
+            draw_icon(
+                c,
+                IconKind::Close,
+                close_r.inset(6.0),
+                if close_hov {
+                    th.text_primary
+                } else {
+                    th.text_secondary
+                },
+            );
+            st.push_hit(close_r, UiAction::OverlayCancel, true);
+            c.draw_text_wrapped(
+                sub_txt,
+                RectF::new(mr.x + pad, mr.y + 38.0, iw, sub_h + 2.0),
+                FontRole::Ui10,
+                th.text_secondary,
+                TextAlign::Left,
+                false,
+            );
+            c.draw_line(
+                mr.x + 1.0,
+                mr.y + head_h,
+                mr.x + mw - 1.0,
+                mr.y + head_h,
+                1.0,
+                th.border.with_alpha_override(140),
+            );
+
+            // Compute footer height dynamically (status banner + responsive action buttons)
+            let status_txt = if st.webdav_busy {
+                tr(&lang, "WebDavStatusBusy").to_string()
+            } else {
+                st.webdav_status_msg.clone()
+            };
+            let status_is_err = !st.webdav_busy && st.webdav_status_is_err;
+            let status_box_h = if status_txt.is_empty() {
+                0.0
+            } else {
+                let th_s = c
+                    .gfx
+                    .measure_text_height(&status_txt, FontRole::Ui10, (iw - 14.0).max(80.0))
+                    .ceil()
+                    .max(15.0);
+                th_s + 12.0 + 6.0
+            };
+            let stack_footer = mw < 332.0;
+            let foot_btn_area_h = if stack_footer { 74.0 } else { 44.0 };
+            let foot_h = foot_btn_area_h + status_box_h;
+
+            let scroll_area = RectF::new(
+                mr.x + 2.0,
+                mr.y + head_h + 1.0,
+                mw - 4.0,
+                (mh - head_h - foot_h - 2.0).max(48.0),
+            );
+            let hover_in = hover_pt.filter(|&(hx, hy)| scroll_area.contains(hx, hy));
+            let content_x = mr.x + pad;
+            let content_w = (iw - 8.0).max(160.0);
+
+            // Snapshot fields before entering clipped render block
+            let url_s = st.webdav_url_input.clone();
+            let user_s = st.webdav_user_input.clone();
+            let mut pass_masked = st.webdav_pass_input.clone();
+            if !pass_masked.text.is_empty() {
+                pass_masked.text = "•".repeat(pass_masked.text.chars().count());
+            }
+            let mut e2e_masked = st.webdav_e2e_input.clone();
+            if !e2e_masked.text.is_empty() {
+                e2e_masked.text = "•".repeat(e2e_masked.text.chars().count());
+            }
+            let tag_filter_s = st.webdav_tag_filter_input.clone();
+            let has_saved_pass = st.webdav_has_saved_pass;
+            let has_saved_e2e = st.webdav_has_saved_e2e;
+            let s_wd_snip = st.settings_mgr.settings.webdav_sync_snippets;
+            let s_wd_tags = st.settings_mgr.settings.webdav_sync_tags;
+            let s_wd_set = st.settings_mgr.settings.webdav_sync_settings;
+            let s_wd_pin = st.settings_mgr.settings.webdav_sync_pinned_items;
+            let s_wd_hist = st.settings_mgr.settings.webdav_sync_all_history;
+            let s_wd_img = st.settings_mgr.settings.webdav_sync_images;
+            let s_wd_auto = st.settings_mgr.settings.webdav_auto_sync_on_startup;
+            let show_http_warn = parse_webdav_url(&url_s.text)
+                .map(|p| p.is_insecure_remote_http())
+                .unwrap_or(false);
+
+            let start_y = scroll_area.y + 8.0 - st.webdav_modal_scroll_y;
+            let mut cy = start_y;
+
+            c.push_clip(scroll_area);
+            st.push_hit_clip(scroll_area);
+
+            let draw_lbl = |c: &Canvas<'_>, cy: &mut f32, text: &str| {
+                c.draw_text(
+                    text,
+                    RectF::new(content_x + 1.0, *cy, content_w, 16.0),
+                    FontRole::Ui10,
+                    th.text_secondary,
+                    TextAlign::Left,
+                    true,
+                );
+                *cy += 18.0;
             };
 
-            draw_pill_btn(
+            draw_lbl(c, &mut cy, tr(&lang, "WebDavLblUrl"));
+            draw_text_input(
                 c,
                 st,
                 th,
-                skip_r,
-                tr(&lang, "UpdateBtnSkip"),
+                RectF::new(content_x, cy, content_w, 28.0),
+                FocusedField::WebDavUrl,
+                &url_s,
+                tr(&lang, "WebDavPhUrl"),
+                None,
                 false,
-                false,
-                false,
-                hover_pt.map(|(x, y)| skip_r.contains(x, y)).unwrap_or(false),
-                UiAction::SkipAvailableUpdate,
             );
-            draw_pill_btn(
+            cy += 34.0;
+
+            if show_http_warn {
+                let warn_txt = tr(&lang, "WebDavHttpWarning");
+                let wh = c
+                    .gfx
+                    .measure_text_height(warn_txt, FontRole::Ui10, (content_w - 14.0).max(80.0))
+                    .ceil()
+                    .max(15.0);
+                let wr = RectF::new(content_x, cy, content_w, wh + 10.0);
+                c.fill_rounded(wr, 6.0, Rgba::new(245, 158, 11, 30));
+                c.stroke_rounded(wr.inset(0.5), 6.0, 1.0, Rgba::new(245, 158, 11, 130));
+                c.draw_text_wrapped(
+                    warn_txt,
+                    RectF::new(wr.x + 7.0, wr.y + 5.0, (content_w - 14.0).max(80.0), wh + 2.0),
+                    FontRole::Ui10,
+                    if th.spec.is_light {
+                        Rgba::new(180, 83, 9, 255)
+                    } else {
+                        Rgba::new(252, 211, 77, 255)
+                    },
+                    TextAlign::Left,
+                    false,
+                );
+                cy += wh + 16.0;
+            }
+
+            draw_lbl(c, &mut cy, tr(&lang, "WebDavLblUser"));
+            draw_text_input(
                 c,
                 st,
                 th,
-                later_r,
-                tr(&lang, "UpdateBtnLater"),
+                RectF::new(content_x, cy, content_w, 28.0),
+                FocusedField::WebDavUser,
+                &user_s,
+                tr(&lang, "WebDavPhUser"),
+                None,
                 false,
-                false,
-                false,
-                hover_pt.map(|(x, y)| later_r.contains(x, y)).unwrap_or(false),
-                UiAction::OverlayCancel,
             );
-            draw_pill_btn(
+            cy += 34.0;
+
+            draw_lbl(c, &mut cy, tr(&lang, "WebDavLblPass"));
+            draw_text_input(
                 c,
                 st,
                 th,
-                dl_r,
-                tr(&lang, "UpdateBtnDownload"),
+                RectF::new(content_x, cy, content_w, 28.0),
+                FocusedField::WebDavPass,
+                &pass_masked,
+                tr(
+                    &lang,
+                    if has_saved_pass {
+                        "WebDavPhPassSaved"
+                    } else {
+                        "WebDavPhPassNew"
+                    },
+                ),
+                None,
                 false,
+            );
+            cy += 34.0;
+
+            draw_lbl(c, &mut cy, tr(&lang, "WebDavLblE2e"));
+            draw_text_input(
+                c,
+                st,
+                th,
+                RectF::new(content_x, cy, content_w, 28.0),
+                FocusedField::WebDavE2ePass,
+                &e2e_masked,
+                tr(
+                    &lang,
+                    if has_saved_e2e {
+                        "WebDavPhE2eSaved"
+                    } else {
+                        "WebDavPhE2eNew"
+                    },
+                ),
+                None,
+                false,
+            );
+            cy += 38.0;
+
+            // Sync scope checkboxes (2x3 on standard width, 1-column on very narrow width) + quick Select All / Clear All
+            let all_selected =
+                s_wd_snip && s_wd_tags && s_wd_set && s_wd_pin && s_wd_hist && s_wd_img;
+            let quick_lbl = tr(
+                &lang,
+                if all_selected {
+                    "WebDavScopeClearAll"
+                } else {
+                    "WebDavScopeSelectAll"
+                },
+            );
+            let quick_w = (c.gfx.measure_text_width(quick_lbl, FontRole::Ui10) + 12.0).clamp(44.0, 76.0);
+            let scope_title = tr(&lang, "WebDavScopeTitle");
+            let scope_lbl_w = (content_w - quick_w - 6.0).max(80.0);
+            let scope_th = c
+                .gfx
+                .measure_text_height(scope_title, FontRole::Ui10, scope_lbl_w)
+                .ceil()
+                .max(15.0);
+            c.draw_text_wrapped(
+                scope_title,
+                RectF::new(content_x + 1.0, cy, scope_lbl_w, scope_th + 2.0),
+                FontRole::Ui10,
+                th.text_secondary,
+                TextAlign::Left,
+                false,
+            );
+            let quick_r = RectF::new(content_x + content_w - quick_w, cy - 1.0, quick_w, 18.0);
+            let q_hov = hover_in.map(|(x, y)| quick_r.contains(x, y)).unwrap_or(false);
+            if q_hov {
+                c.fill_rounded(quick_r, 4.0, th.card_hover);
+            }
+            c.draw_text(
+                quick_lbl,
+                quick_r,
+                FontRole::Ui10,
+                th.accent,
+                TextAlign::Center,
                 true,
-                false,
-                hover_pt.map(|(x, y)| dl_r.contains(x, y)).unwrap_or(false),
-                UiAction::OpenUpdateDownloadUrl,
             );
+            st.push_hit(
+                quick_r,
+                if all_selected {
+                    UiAction::WebDavScopeClearAll
+                } else {
+                    UiAction::WebDavScopeSelectAll
+                },
+                true,
+            );
+            cy += scope_th + 5.0;
+
+            let scope_items = [
+                (
+                    tr(&lang, "WebDavScopeSnippets"),
+                    s_wd_snip,
+                    UiAction::ToggleWebDavSyncSnippets,
+                ),
+                (
+                    tr(&lang, "WebDavScopeTags"),
+                    s_wd_tags,
+                    UiAction::ToggleWebDavSyncTags,
+                ),
+                (
+                    tr(&lang, "WebDavScopeSettings"),
+                    s_wd_set,
+                    UiAction::ToggleWebDavSyncSettings,
+                ),
+                (
+                    tr(&lang, "WebDavScopePinned"),
+                    s_wd_pin,
+                    UiAction::ToggleWebDavSyncPinned,
+                ),
+                (
+                    tr(&lang, "WebDavScopeAllHistory"),
+                    s_wd_hist,
+                    UiAction::ToggleWebDavSyncAllHistory,
+                ),
+                (
+                    tr(&lang, "WebDavScopeImages"),
+                    s_wd_img,
+                    UiAction::ToggleWebDavSyncImages,
+                ),
+            ];
+            let draw_check_item =
+                |st: &mut AppState, r: RectF, label: &str, checked: bool, action: UiAction| {
+                    let hov = hover_in.map(|(x, y)| r.contains(x, y)).unwrap_or(false);
+                    if hov {
+                        c.fill_rounded(r, 6.0, th.card_hover);
+                    }
+                    let box_r = RectF::new(r.x + 6.0, r.y + (r.h - 14.0) * 0.5, 14.0, 14.0);
+                    if checked {
+                        c.fill_rounded(box_r, 4.0, th.accent);
+                        c.draw_line(
+                            box_r.x + 3.2,
+                            box_r.y + 7.2,
+                            box_r.x + 5.8,
+                            box_r.y + 9.8,
+                            1.6,
+                            Rgba::new(255, 255, 255, 255),
+                        );
+                        c.draw_line(
+                            box_r.x + 5.8,
+                            box_r.y + 9.8,
+                            box_r.x + 10.6,
+                            box_r.y + 4.4,
+                            1.6,
+                            Rgba::new(255, 255, 255, 255),
+                        );
+                    } else {
+                        c.stroke_rounded(box_r.inset(0.5), 4.0, 1.2, th.border);
+                    }
+                    c.draw_text(
+                        label,
+                        RectF::new(box_r.x + 20.0, r.y, (r.w - 28.0).max(24.0), r.h),
+                        FontRole::Ui105,
+                        th.text_primary,
+                        TextAlign::Left,
+                        true,
+                    );
+                    st.push_hit(r, action, true);
+                };
+
+            if content_w < 328.0 {
+                for (lbl, chk, act) in scope_items {
+                    draw_check_item(st, RectF::new(content_x, cy, content_w, 25.0), lbl, chk, act);
+                    cy += 26.0;
+                }
+            } else {
+                let col_gap = 6.0;
+                let col_w = ((content_w - col_gap) * 0.5).max(80.0);
+                for row in 0..3 {
+                    let (l0, c0, a0) = scope_items[row * 2].clone();
+                    let (l1, c1, a1) = scope_items[row * 2 + 1].clone();
+                    draw_check_item(st, RectF::new(content_x, cy, col_w, 25.0), l0, c0, a0);
+                    draw_check_item(
+                        st,
+                        RectF::new(content_x + col_w + col_gap, cy, col_w, 25.0),
+                        l1,
+                        c1,
+                        a1,
+                    );
+                    cy += 27.0;
+                }
+            }
+            cy += 6.0;
+
+            draw_lbl(c, &mut cy, tr(&lang, "WebDavLblTagFilter"));
+            draw_text_input(
+                c,
+                st,
+                th,
+                RectF::new(content_x, cy, content_w, 28.0),
+                FocusedField::WebDavTagFilter,
+                &tag_filter_s,
+                tr(&lang, "WebDavPhTagFilter"),
+                None,
+                false,
+            );
+            cy += 34.0;
+
+            draw_toggle_row(
+                c,
+                st,
+                th,
+                RectF::new(content_x, cy, content_w, 28.0),
+                tr(&lang, "WebDavAutoStartup"),
+                s_wd_auto,
+                hover_in,
+                UiAction::ToggleWebDavAutoSyncStartup,
+            );
+            cy += 36.0;
+
+            // Secondary tool actions: [Test] [Push Only] [Pull Only]
+            let tool_gap = 6.0;
+            if content_w < 252.0 {
+                let test_r = RectF::new(content_x, cy, content_w, 26.0);
+                draw_pill_btn(
+                    c,
+                    st,
+                    th,
+                    test_r,
+                    tr(&lang, "WebDavBtnTest"),
+                    false,
+                    false,
+                    false,
+                    hover_in.map(|(x, y)| test_r.contains(x, y)).unwrap_or(false),
+                    UiAction::WebDavTestConnection,
+                );
+                cy += 32.0;
+                let half_t = ((content_w - tool_gap) * 0.5).max(48.0);
+                let push_r = RectF::new(content_x, cy, half_t, 26.0);
+                let pull_r = RectF::new(push_r.x + half_t + tool_gap, cy, half_t, 26.0);
+                draw_pill_btn(
+                    c,
+                    st,
+                    th,
+                    push_r,
+                    tr(&lang, "WebDavBtnPush"),
+                    false,
+                    false,
+                    false,
+                    hover_in.map(|(x, y)| push_r.contains(x, y)).unwrap_or(false),
+                    UiAction::WebDavPush,
+                );
+                draw_pill_btn(
+                    c,
+                    st,
+                    th,
+                    pull_r,
+                    tr(&lang, "WebDavBtnPull"),
+                    false,
+                    false,
+                    false,
+                    hover_in.map(|(x, y)| pull_r.contains(x, y)).unwrap_or(false),
+                    UiAction::WebDavPull,
+                );
+                cy += 34.0;
+            } else {
+                let third_w = ((content_w - tool_gap * 2.0) / 3.0).max(52.0);
+                let test_r = RectF::new(content_x, cy, third_w, 26.0);
+                let push_r = RectF::new(test_r.x + third_w + tool_gap, cy, third_w, 26.0);
+                let pull_r = RectF::new(push_r.x + third_w + tool_gap, cy, content_w - (third_w + tool_gap) * 2.0, 26.0);
+                draw_pill_btn(
+                    c,
+                    st,
+                    th,
+                    test_r,
+                    tr(&lang, "WebDavBtnTest"),
+                    false,
+                    false,
+                    false,
+                    hover_in.map(|(x, y)| test_r.contains(x, y)).unwrap_or(false),
+                    UiAction::WebDavTestConnection,
+                );
+                draw_pill_btn(
+                    c,
+                    st,
+                    th,
+                    push_r,
+                    tr(&lang, "WebDavBtnPush"),
+                    false,
+                    false,
+                    false,
+                    hover_in.map(|(x, y)| push_r.contains(x, y)).unwrap_or(false),
+                    UiAction::WebDavPush,
+                );
+                draw_pill_btn(
+                    c,
+                    st,
+                    th,
+                    pull_r,
+                    tr(&lang, "WebDavBtnPull"),
+                    false,
+                    false,
+                    false,
+                    hover_in.map(|(x, y)| pull_r.contains(x, y)).unwrap_or(false),
+                    UiAction::WebDavPull,
+                );
+                cy += 34.0;
+            }
+
+            st.pop_hit_clip();
+            c.pop_clip();
+
+            let total_h = (cy - start_y + 8.0).max(0.0);
+            st.webdav_modal_max_scroll = (total_h - scroll_area.h).max(0.0);
+            st.webdav_modal_scroll_y = st
+                .webdav_modal_scroll_y
+                .clamp(0.0, st.webdav_modal_max_scroll);
+            let wd_scroll = st.webdav_modal_scroll_y;
+            let wd_max = st.webdav_modal_max_scroll;
+            draw_scrollbar(
+                c,
+                st,
+                th,
+                ScrollbarTarget::WebDavModal,
+                scroll_area,
+                wd_scroll,
+                wd_max,
+                hover_pt,
+                false,
+            );
+
+            // Fixed footer divider + optional inline status message + primary buttons
+            let foot_top = mr.y + mh - foot_h;
+            c.draw_line(
+                mr.x + 1.0,
+                foot_top,
+                mr.x + mw - 1.0,
+                foot_top,
+                1.0,
+                th.border.with_alpha_override(140),
+            );
+            let mut btn_area_top = foot_top;
+            if !status_txt.is_empty() {
+                let s_h = c
+                    .gfx
+                    .measure_text_height(&status_txt, FontRole::Ui10, (iw - 14.0).max(80.0))
+                    .ceil()
+                    .max(15.0);
+                let sr = RectF::new(mr.x + pad, foot_top + 6.0, iw, s_h + 10.0);
+                let (s_bg, s_fg) = if status_is_err {
+                    (
+                        Rgba::new(239, 68, 68, 28),
+                        if th.spec.is_light {
+                            Rgba::new(185, 28, 28, 255)
+                        } else {
+                            Rgba::new(252, 165, 165, 255)
+                        },
+                    )
+                } else {
+                    (th.accent_soft, th.accent)
+                };
+                c.fill_rounded(sr, 6.0, s_bg);
+                c.draw_text_wrapped(
+                    &status_txt,
+                    RectF::new(sr.x + 7.0, sr.y + 5.0, (iw - 14.0).max(80.0), s_h + 2.0),
+                    FontRole::Ui10,
+                    s_fg,
+                    TextAlign::Left,
+                    false,
+                );
+                btn_area_top = sr.y + sr.h;
+            }
+
+            let gap = 6.0;
+            let bh = 28.0;
+            if stack_footer {
+                let row1_y = btn_area_top + 8.0;
+                let sync_r = RectF::new(mr.x + pad, row1_y, iw, bh);
+                let row2_y = row1_y + bh + 6.0;
+                let half_f = ((iw - gap) * 0.5).max(48.0);
+                let clear_r = RectF::new(mr.x + pad, row2_y, half_f, bh);
+                let save_r = RectF::new(clear_r.x + half_f + gap, row2_y, half_f, bh);
+                draw_pill_btn(
+                    c,
+                    st,
+                    th,
+                    sync_r,
+                    if st.webdav_busy {
+                        tr(&lang, "WebDavBtnSyncing")
+                    } else {
+                        tr(&lang, "WebDavBtnSaveAndSync")
+                    },
+                    st.webdav_busy,
+                    !st.webdav_busy,
+                    false,
+                    hover_pt.map(|(x, y)| sync_r.contains(x, y)).unwrap_or(false),
+                    UiAction::WebDavSyncNow,
+                );
+                draw_pill_btn(
+                    c,
+                    st,
+                    th,
+                    clear_r,
+                    tr(&lang, "WebDavBtnClear"),
+                    false,
+                    false,
+                    true,
+                    hover_pt.map(|(x, y)| clear_r.contains(x, y)).unwrap_or(false),
+                    UiAction::WebDavClearConfig,
+                );
+                draw_pill_btn(
+                    c,
+                    st,
+                    th,
+                    save_r,
+                    tr(&lang, "WebDavBtnSave"),
+                    false,
+                    false,
+                    false,
+                    hover_pt.map(|(x, y)| save_r.contains(x, y)).unwrap_or(false),
+                    UiAction::WebDavSaveConfig,
+                );
+            } else {
+                let by = btn_area_top + 8.0;
+                let clr_lbl = tr(&lang, "WebDavBtnClear");
+                let sav_lbl = tr(&lang, "WebDavBtnSave");
+                let syn_lbl = if st.webdav_busy {
+                    tr(&lang, "WebDavBtnSyncing")
+                } else {
+                    tr(&lang, "WebDavBtnSaveAndSync")
+                };
+                let mut clr_w =
+                    (c.gfx.measure_text_width(clr_lbl, FontRole::Ui115) + 18.0).clamp(56.0, 96.0);
+                let mut sav_w =
+                    (c.gfx.measure_text_width(sav_lbl, FontRole::Ui115) + 18.0).clamp(56.0, 96.0);
+                let mut syn_w =
+                    (c.gfx.measure_text_width(syn_lbl, FontRole::Ui115Med) + 22.0).clamp(76.0, 146.0);
+                let avail = (iw - gap * 2.0).max(160.0);
+                if clr_w + sav_w + syn_w > avail {
+                    let scale = avail / (clr_w + sav_w + syn_w);
+                    clr_w = (clr_w * scale).floor().max(44.0);
+                    sav_w = (sav_w * scale).floor().max(44.0);
+                    syn_w = (avail - clr_w - sav_w).max(52.0);
+                }
+                let clear_r = RectF::new(mr.x + pad, by, clr_w, bh);
+                let sync_r = RectF::new(mr.x + mw - pad - syn_w, by, syn_w, bh);
+                let save_r = RectF::new(sync_r.x - gap - sav_w, by, sav_w, bh);
+                draw_pill_btn(
+                    c,
+                    st,
+                    th,
+                    clear_r,
+                    clr_lbl,
+                    false,
+                    false,
+                    true,
+                    hover_pt.map(|(x, y)| clear_r.contains(x, y)).unwrap_or(false),
+                    UiAction::WebDavClearConfig,
+                );
+                draw_pill_btn(
+                    c,
+                    st,
+                    th,
+                    save_r,
+                    sav_lbl,
+                    false,
+                    false,
+                    false,
+                    hover_pt.map(|(x, y)| save_r.contains(x, y)).unwrap_or(false),
+                    UiAction::WebDavSaveConfig,
+                );
+                draw_pill_btn(
+                    c,
+                    st,
+                    th,
+                    sync_r,
+                    syn_lbl,
+                    st.webdav_busy,
+                    !st.webdav_busy,
+                    false,
+                    hover_pt.map(|(x, y)| sync_r.contains(x, y)).unwrap_or(false),
+                    UiAction::WebDavSyncNow,
+                );
+            }
         }
         ActiveOverlay::None
         | ActiveOverlay::CenteredSettings

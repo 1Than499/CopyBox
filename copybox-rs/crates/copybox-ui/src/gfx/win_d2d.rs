@@ -6,7 +6,7 @@ use std::ptr;
 use std::time::{Duration, Instant};
 
 use copybox_core::theme::Rgba;
-use windows::core::{w, PCWSTR};
+use windows::core::{w, Interface, PCWSTR};
 use windows::Win32::Foundation::{BOOL, COLORREF, HWND, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
@@ -36,14 +36,16 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{UpdateLayeredWindow, ULW_ALPHA};
 use windows::Win32::Graphics::DirectWrite::{
-    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout,
+    DWriteCreateFactory, IDWriteFactory, IDWriteFactory2, IDWriteFontFallback,
+    IDWriteFontFallbackBuilder, IDWriteTextFormat, IDWriteTextFormat1, IDWriteTextLayout,
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_WEIGHT_SEMI_BOLD,
     DWRITE_HIT_TEST_METRICS, DWRITE_LINE_SPACING_METHOD_UNIFORM, DWRITE_MEASURING_MODE_NATURAL,
     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
     DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_TRIMMING_GRANULARITY_NONE,
-    DWRITE_WORD_WRAPPING_EMERGENCY_BREAK, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
+    DWRITE_UNICODE_RANGE, DWRITE_WORD_WRAPPING_EMERGENCY_BREAK, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_WORD_WRAPPING_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Imaging::{
@@ -150,6 +152,8 @@ pub struct GfxContext {
     pub wic: IWICImagingFactory,
     pub font_scale: f32,
     pub ui_font_scale: f32,
+    pub custom_font_family: String,
+    pub fallback_font_family: String,
     pub fmt_title_13: IDWriteTextFormat,
     pub fmt_ui_12: IDWriteTextFormat,
     pub fmt_ui_115: IDWriteTextFormat,
@@ -179,16 +183,69 @@ fn compute_font_scales(percent: i32) -> (f32, f32) {
     (content_scale, ui_scale)
 }
 
+fn to_wide_z(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+unsafe fn build_custom_fallback(
+    dwrite: &IDWriteFactory,
+    primary_family: &str,
+    fallback_family: &str,
+    always_cjk_backup: bool,
+) -> Option<IDWriteFontFallback> {
+    let primary = primary_family.trim();
+    let fb = fallback_family.trim();
+    if primary.is_empty() && fb.is_empty() {
+        return None;
+    }
+    let factory2: IDWriteFactory2 = dwrite.cast().ok()?;
+    let builder: IDWriteFontFallbackBuilder = factory2.CreateFontFallbackBuilder().ok()?;
+
+    // Keep owned UTF-16 buffers alive for the entire AddMapping call (zero dangling pointers).
+    let mut owned_names: Vec<Vec<u16>> = Vec::with_capacity(2);
+    if !fb.is_empty() {
+        owned_names.push(to_wide_z(fb));
+    }
+    let need_yahei = (always_cjk_backup
+        || (!primary.is_empty() && !primary.eq_ignore_ascii_case("Microsoft YaHei UI")))
+        && !fb.eq_ignore_ascii_case("Microsoft YaHei UI");
+    if need_yahei {
+        owned_names.push(to_wide_z("Microsoft YaHei UI"));
+    }
+    if !owned_names.is_empty() {
+        let ptrs: Vec<*const u16> = owned_names.iter().map(|v| v.as_ptr()).collect();
+        let range = DWRITE_UNICODE_RANGE {
+            first: 0x0000,
+            last: 0x10FFFF,
+        };
+        let _ = builder.AddMapping(&[range], &ptrs, None, w!("zh-CN"), PCWSTR::null(), 1.0);
+    }
+    if let Ok(sys_fb) = factory2.GetSystemFontFallback() {
+        let _ = builder.AddMappings(&sys_fb);
+    }
+    builder.CreateFontFallback().ok()
+}
+
 unsafe fn build_font_formats(
     dwrite: &IDWriteFactory,
     content_scale: f32,
     ui_scale: f32,
+    custom_font: &str,
+    fallback_font: &str,
 ) -> windows::core::Result<FontFormats> {
+    let ui_fb = build_custom_fallback(dwrite, custom_font, fallback_font, false);
+    let mono_fb = if !fallback_font.trim().is_empty() {
+        build_custom_fallback(dwrite, "Cascadia Mono", fallback_font, true)
+    } else {
+        None
+    };
+
     let mk = |family: PCWSTR,
               weight,
               size: f32,
               wrap: bool,
-              line_ratio: Option<f32>|
+              line_ratio: Option<f32>,
+              fallback: Option<&IDWriteFontFallback>|
      -> windows::core::Result<IDWriteTextFormat> {
         let f = dwrite.CreateTextFormat(
             family,
@@ -218,21 +275,34 @@ unsafe fn build_font_formats(
         if let Ok(ellipsis) = dwrite.CreateEllipsisTrimmingSign(&f) {
             let _ = f.SetTrimming(&trim, &ellipsis);
         }
+        if let Some(fb) = fallback {
+            if let Ok(fmt1) = f.cast::<IDWriteTextFormat1>() {
+                let _ = fmt1.SetFontFallback(fb);
+            }
+        }
         Ok(f)
     };
 
-    let ui = w!("Microsoft YaHei UI");
+    let ui_wide = if custom_font.trim().is_empty() {
+        None
+    } else {
+        Some(to_wide_z(custom_font.trim()))
+    };
+    let ui = ui_wide
+        .as_ref()
+        .map(|v| PCWSTR(v.as_ptr()))
+        .unwrap_or_else(|| w!("Microsoft YaHei UI"));
     let mono = w!("Cascadia Mono");
 
     Ok(FontFormats {
-        title_13: mk(ui, DWRITE_FONT_WEIGHT_SEMI_BOLD, 13.0 * ui_scale, false, None)?,
-        ui_12: mk(ui, DWRITE_FONT_WEIGHT_REGULAR, 12.0 * content_scale, true, Some(1.42))?,
-        ui_115: mk(ui, DWRITE_FONT_WEIGHT_REGULAR, 11.5 * ui_scale, false, None)?,
-        ui_115_med: mk(ui, DWRITE_FONT_WEIGHT_MEDIUM, 11.5 * ui_scale, false, None)?,
-        ui_105: mk(ui, DWRITE_FONT_WEIGHT_REGULAR, 10.5 * ui_scale, false, None)?,
-        ui_10: mk(ui, DWRITE_FONT_WEIGHT_REGULAR, 10.0 * ui_scale, false, None)?,
-        mono_11: mk(mono, DWRITE_FONT_WEIGHT_REGULAR, 11.0 * content_scale, true, Some(1.38))?,
-        mono_10: mk(mono, DWRITE_FONT_WEIGHT_REGULAR, 10.0 * ui_scale, false, None)?,
+        title_13: mk(ui, DWRITE_FONT_WEIGHT_SEMI_BOLD, 13.0 * ui_scale, false, None, ui_fb.as_ref())?,
+        ui_12: mk(ui, DWRITE_FONT_WEIGHT_REGULAR, 12.0 * content_scale, true, Some(1.42), ui_fb.as_ref())?,
+        ui_115: mk(ui, DWRITE_FONT_WEIGHT_REGULAR, 11.5 * ui_scale, false, None, ui_fb.as_ref())?,
+        ui_115_med: mk(ui, DWRITE_FONT_WEIGHT_MEDIUM, 11.5 * ui_scale, false, None, ui_fb.as_ref())?,
+        ui_105: mk(ui, DWRITE_FONT_WEIGHT_REGULAR, 10.5 * ui_scale, false, None, ui_fb.as_ref())?,
+        ui_10: mk(ui, DWRITE_FONT_WEIGHT_REGULAR, 10.0 * ui_scale, false, None, ui_fb.as_ref())?,
+        mono_11: mk(mono, DWRITE_FONT_WEIGHT_REGULAR, 11.0 * content_scale, true, Some(1.38), mono_fb.as_ref())?,
+        mono_10: mk(mono, DWRITE_FONT_WEIGHT_REGULAR, 10.0 * ui_scale, false, None, mono_fb.as_ref())?,
     })
 }
 
@@ -244,11 +314,13 @@ impl GfxContext {
             let wic: IWICImagingFactory =
                 CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_ALL)?;
             let (content_scale, ui_scale) = compute_font_scales(100);
-            let f = build_font_formats(&dwrite, content_scale, ui_scale)?;
+            let f = build_font_formats(&dwrite, content_scale, ui_scale, "", "")?;
 
             Ok(Self {
                 font_scale: content_scale,
                 ui_font_scale: ui_scale,
+                custom_font_family: String::new(),
+                fallback_font_family: String::new(),
                 fmt_title_13: f.title_13,
                 fmt_ui_12: f.ui_12,
                 fmt_ui_115: f.ui_115,
@@ -265,6 +337,31 @@ impl GfxContext {
         }
     }
 
+    /// Updates custom primary and fallback font families with zero cost when unchanged.
+    pub fn set_font_families(&mut self, primary: &str, fallback: &str) {
+        let p = primary.trim();
+        let fb = fallback.trim();
+        if self.custom_font_family == p && self.fallback_font_family == fb {
+            return;
+        }
+        unsafe {
+            if let Ok(f) = build_font_formats(&self.dwrite, self.font_scale, self.ui_font_scale, p, fb)
+            {
+                self.custom_font_family = p.to_string();
+                self.fallback_font_family = fb.to_string();
+                self.fmt_title_13 = f.title_13;
+                self.fmt_ui_12 = f.ui_12;
+                self.fmt_ui_115 = f.ui_115;
+                self.fmt_ui_115_med = f.ui_115_med;
+                self.fmt_ui_105 = f.ui_105;
+                self.fmt_ui_10 = f.ui_10;
+                self.fmt_mono_11 = f.mono_11;
+                self.fmt_mono_10 = f.mono_10;
+                self.text_width_cache.borrow_mut().clear();
+            }
+        }
+    }
+
     /// Updates all DirectWrite font formats to explicit `(content_scale, ui_scale)` multipliers.
     /// Used directly by `UiOnly` mode (exact reciprocal `1.0 / ui_zoom` so physical text size stays 100%)
     /// as well as `TextOnly` and `UiAndText`.
@@ -275,7 +372,13 @@ impl GfxContext {
             return;
         }
         unsafe {
-            if let Ok(f) = build_font_formats(&self.dwrite, c_sc, u_sc) {
+            if let Ok(f) = build_font_formats(
+                &self.dwrite,
+                c_sc,
+                u_sc,
+                &self.custom_font_family,
+                &self.fallback_font_family,
+            ) {
                 self.font_scale = c_sc;
                 self.ui_font_scale = u_sc;
                 self.fmt_title_13 = f.title_13;

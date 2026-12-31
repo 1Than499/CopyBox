@@ -497,11 +497,12 @@ fn apply_geometry(conn: &RustConnection, win: Window, rect: ScreenRect) {
     let _ = conn.flush();
 }
 
-pub fn run_x11_host(
+pub fn run_x11_host_with_updated_from(
     settings_mgr: SettingsManager,
     db: Arc<DatabaseService>,
     start_silent: bool,
     ipc_rx: Option<std::sync::mpsc::Receiver<IpcCommand>>,
+    updated_from: Option<String>,
 ) -> Result<(), String> {
     let (conn_raw, screen_num) =
         x11rb::connect(None).map_err(|e| format!("X11 connect failed: {e}"))?;
@@ -514,6 +515,9 @@ pub fn run_x11_host(
     let atoms = HostAtoms::intern_all(&conn);
     let mut keymap = X11KeymapCache::load(&conn);
     let mut driver = LinuxAppDriver::new(settings_mgr, db, ipc_rx, dpi_scale, LinuxClipboardMode::X11)?;
+    if let Some(prev) = updated_from.as_deref() {
+        driver.notify_updated_from(prev);
+    }
     let monitors = query_monitors(&conn, screen_num);
     let mut cur_rect = driver.compute_target_rect(&monitors, query_pointer_pos(&conn, root));
     let mut win_w = cur_rect.width().max(240) as u32;
@@ -906,6 +910,10 @@ pub fn run_x11_host(
                                     let d = driver.on_mouse_down(dx, dy, b.detail);
                                     pending_dir.merge(d);
                                 }
+                                2 => {
+                                    let d = driver.on_middle_click(dx, dy);
+                                    pending_dir.merge(d);
+                                }
                                 4 => driver.on_mouse_wheel(1.2),
                                 5 => driver.on_mouse_wheel(-1.2),
                                 _ => {}
@@ -963,6 +971,7 @@ pub fn run_x11_host(
                                         r.focus == win || subwins.owns_window(r.focus)
                                     });
                                 if !keep_open {
+                                    driver.stop_middle_autoscroll();
                                     pending_dir.hide = true;
                                 }
                             }

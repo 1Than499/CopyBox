@@ -241,14 +241,14 @@ mod linux_probe {
             install_cmd_fedora: "sudo dnf install wtype",
         });
 
-        // 5. GitHub update checker (curl)
+        // 5. curl (WebDAV sync & GitHub online updater)
         let curl = first_available_bin(&["curl"]);
         tools.push(OptionalToolInfo {
             id: "curl_updater",
-            title_zh: "GitHub 软件更新检查",
-            title_en: "Update Checker (curl)",
-            purpose_zh: "仅用于静默检测 GitHub Releases 新版本与更新摘要",
-            purpose_en: "Used only to check GitHub Releases for new version notes",
+            title_zh: "WebDAV 同步与在线更新 (curl)",
+            title_en: "WebDAV Sync & Updater (curl)",
+            purpose_zh: "用于 WebDAV 加密云同步、检查 GitHub 新版本及便携版原地更新（凭据通过 stdin 传递，不出现在命令行）",
+            purpose_en: "Enables encrypted WebDAV sync, GitHub release checks, and portable in-place updates (credentials passed via stdin)",
             installed: curl.is_some(),
             partial_note_zh: String::new(),
             partial_note_en: String::new(),

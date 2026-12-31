@@ -1,6 +1,6 @@
 # Maintainer: 1Than499
 pkgname=copybox
-pkgver=5.2.2
+pkgver=5.2.5
 pkgrel=1
 pkgdesc='Fast, offline-first clipboard manager and snippet workbench built in pure Rust'
 arch=('x86_64')

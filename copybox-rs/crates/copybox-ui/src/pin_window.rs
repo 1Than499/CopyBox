@@ -8,7 +8,7 @@ use copybox_core::card_meta::{
 };
 use copybox_core::i18n::tr;
 use copybox_core::models::{ClipboardItem, SnippetItem, UiScaleMode};
-use copybox_core::sensitive::inspect_if_sensitive;
+use copybox_core::sensitive::{inspect_if_sensitive, mask_entire_text};
 use copybox_core::theme::{get_spec, PaletteSpec, Rgba};
 use copybox_win::clipboard::{set_clipboard_image_file, set_clipboard_text, ClipboardSuppressor};
 use copybox_win::window_fx::{get_window_long_ptr, set_window_long_ptr};
@@ -329,6 +329,7 @@ pub fn build_pin_spec_from_card(
 pub fn build_pin_spec_from_snippet(
     snip: &SnippetItem,
     expanded_text: Option<String>,
+    is_masked: bool,
     spec: PaletteSpec,
     lang: &str,
     font_size_percent: i32,
@@ -375,7 +376,12 @@ pub fn build_pin_spec_from_snippet(
         }
     });
     let meta = analyze_card_meta(&text, false, false);
-    let masked_text = scan_sensitive_prefix(&text);
+    let masked_text = if snip.is_sensitive {
+        Some(mask_entire_text(&text))
+    } else {
+        scan_sensitive_prefix(&text)
+    };
+    let effective_masked = is_masked && masked_text.is_some();
     let content = if let Some(swatch) = meta.color_swatch {
         PinContent::Color {
             raw_text: text.trim().to_string(),
@@ -392,11 +398,15 @@ pub fn build_pin_spec_from_snippet(
 
     Some(PinCardSpec {
         source_card_id: None,
-        title,
+        title: if effective_masked && snip.title.trim().is_empty() {
+            format!("{} · ••••••", tr(lang, "MaskTagHidden"))
+        } else {
+            title
+        },
         badge_label: tr(lang, "SidebarSnippets").to_string(),
         content,
         masked_text,
-        is_masked: false,
+        is_masked: effective_masked,
         spec,
         lang: lang.to_string(),
         font_size_percent,

@@ -25,7 +25,7 @@ use copybox_core::hotkeys::{
     is_valid_for_scope, match_in_app_hotkey, parse_gesture, reset_all_bindings, set_binding,
     HotkeyAction, HotkeyScope,
 };
-use copybox_core::i18n::{tr, tr_fmt1, tr_fmt2, tr_fmt3};
+use copybox_core::i18n::{tr, tr_fmt1, tr_fmt2, tr_fmt3, tr_fmt4};
 use copybox_core::lan_crypto::sha256_hex;
 use copybox_core::lan_sync::{
     generate_random_lan_token, validate_lan_fixed_token, LanEvent, LanSyncServer, LanTokenError,
@@ -45,6 +45,7 @@ use copybox_core::profile_backup::{
     ProfileBackupPackage,
 };
 use copybox_core::qrcode::{encode_to_matrix, encode_to_matrix_checked};
+use copybox_core::quick_share::{QuickShareServer, SharedFileEntry, MAX_QUICK_SHARE_FILES};
 use copybox_core::queue::format_queue_preview;
 use copybox_core::settings::SettingsManager;
 use copybox_core::text_transform::{
@@ -54,6 +55,7 @@ use copybox_core::theme::{
     get_spec_with_system, is_light_theme_with_system, normalize_window_opacity,
 };
 use copybox_core::updater::{UpdateCheckError, UpdateCheckOutcome};
+use copybox_core::webdav::{WebDavError, WebDavOpKind, WebDavSyncScope};
 use copybox_core::{GITHUB_RELEASES_URL, GITHUB_REPO_URL};
 use copybox_win::app_icon::{
     acknowledge_icon_ready_notification, clear_icon_cache, register_icon_ready_notifier,
@@ -98,7 +100,14 @@ use copybox_win::tray::{
     TRAY_CMD_EXIT, TRAY_CMD_EXT_BATCH, TRAY_CMD_GITHUB_RELEASES, TRAY_CMD_MINIMAL_MODE,
     TRAY_CMD_PAUSE, TRAY_CMD_SETTINGS, TRAY_CMD_SHOW, WM_TRAY_ICON,
 };
-use copybox_win::updater::check_latest_github_release;
+use copybox_win::updater::{
+    check_latest_github_release, download_and_stage_self_update, launch_updated_copybox,
+    SelfUpdateError, SelfUpdateProgress,
+};
+use copybox_win::webdav::{
+    execute_webdav_sync, protect_secret, unprotect_secret, WebDavConnectionConfig,
+    WebDavExecOutput,
+};
 use copybox_win::window_fx::{
     apply_window_backdrop, compute_cursor_custom_popup_rect, compute_cursor_popup_rect,
     compute_cursor_popup_rect_for_anchor, compute_wheel_scroll_step_dip,
@@ -186,12 +195,13 @@ use crate::pin_window::{
 use crate::preview_window::PreviewPopup;
 use crate::sidebar_view::render_sidebar;
 use crate::state::{
-    ActiveOverlay, AppState, CardReorderDrag, FocusedField, PendingDeleteConfirm,
-    ScrollbarGeometry, ScrollbarTarget, SidebarView, UiAction,
+    ActiveOverlay, AppState, CardReorderDrag, FocusedField, MiddleAutoScrollDir,
+    MiddleAutoScrollVisual, MiddleScrollAxis, PendingDeleteConfirm, ScrollbarGeometry,
+    ScrollbarTarget, SidebarView, UiAction,
 };
 use crate::template_dialog::show_template_input_dialog;
 use crate::text_input::position_ime_window;
-use crate::widgets::custom_card_title;
+use crate::widgets::{custom_card_title, draw_middle_autoscroll_anchor};
 
 const MAIN_CLASS_NAME: PCWSTR = w!("CopyBoxMainHostWindow");
 
@@ -220,6 +230,10 @@ const WM_APP_UPDATE_CHECK_DONE: u32 = WM_APP + 31;
 const WM_APP_MOUSE_WAKE_ARM: u32 = WM_APP + 32;
 const WM_APP_MOUSE_WAKE_REPLAY: u32 = WM_APP + 33;
 const WM_APP_MOUSE_WAKE_TRIGGER: u32 = WM_APP + 34;
+const WM_APP_CANCEL_MIDDLE_SCROLL: u32 = WM_APP + 35;
+const WM_APP_WEBDAV_DONE: u32 = WM_APP + 36;
+const WM_APP_SELF_UPDATE_PROGRESS: u32 = WM_APP + 37;
+const WM_APP_SELF_UPDATE_DONE: u32 = WM_APP + 38;
 
 /// 32/64-bit safe `dwExtraInfo` signature ("CBMW") stamped onto replayed `SendInput` mouse events.
 const COPYBOX_SYNTH_MOUSE_EXTRA: usize = 0x4342_4D57;
@@ -245,6 +259,9 @@ static MOUSE_WAKE_DEADZONE_PX: AtomicI32 = AtomicI32::new(8);
 static MOUSE_WAKE_DND_MANUAL: AtomicBool = AtomicBool::new(false);
 static MOUSE_WAKE_HWND: AtomicIsize = AtomicIsize::new(0);
 static MOUSE_WAKE_PHASE: AtomicU8 = AtomicU8::new(MOUSE_WAKE_PHASE_IDLE);
+static HOST_VISIBLE_FOR_HOOK: AtomicBool = AtomicBool::new(false);
+static MIDDLE_AUTOSCROLL_LOCKED: AtomicBool = AtomicBool::new(false);
+static SWALLOW_NEXT_MID_UP: AtomicBool = AtomicBool::new(false);
 /// Real-time physical pressed bitmask updated in `low_level_mouse_proc` (bit0=Mid, bit1=X1, bit2=X2)
 /// so deferred `MOUSE_REPLAY_DOWN_ONLY` NEVER injects an orphaned DOWN after physical UP!
 static MOUSE_PHYS_DOWN_MASK: AtomicU8 = AtomicU8::new(0);
@@ -1616,6 +1633,60 @@ fn kick_hw_slider_worker() {
     });
 }
 
+fn resolve_client_click_after_anim_snap(
+    snapped: bool,
+    lparam_x: i32,
+    lparam_y: i32,
+    cursor_screen: Option<POINT>,
+    win_rect: Option<RECT>,
+) -> (i32, i32) {
+    if snapped {
+        if let (Some(pt), Some(wr)) = (cursor_screen, win_rect) {
+            return (pt.x - wr.left, pt.y - wr.top);
+        }
+    }
+    (lparam_x, lparam_y)
+}
+
+fn card_drag_threshold_px(monitor_dpi_scale: f32) -> i32 {
+    (8.0 * monitor_dpi_scale.max(1.0)).round().clamp(8.0, 24.0) as i32
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MiddleHookRoute {
+    NormalWake,
+    BypassInWindow { reset_double_wait: bool },
+    CancelLockedOutside,
+}
+
+fn eval_middle_hook_route(
+    mode: MouseWakeMode,
+    phase: u8,
+    msg: u32,
+    inside_visible_host: bool,
+    locked_middle_scroll: bool,
+) -> MiddleHookRoute {
+    if locked_middle_scroll && msg == WM_MBUTTONDOWN && !inside_visible_host {
+        return MiddleHookRoute::CancelLockedOutside;
+    }
+    if inside_visible_host
+        && matches!(mode, MouseWakeMode::MiddleHold | MouseWakeMode::MiddleDouble)
+        && matches!(msg, WM_MBUTTONDOWN | WM_MBUTTONUP)
+    {
+        if phase == MOUSE_WAKE_PHASE_IDLE {
+            return MiddleHookRoute::BypassInWindow {
+                reset_double_wait: false,
+            };
+        }
+        if phase == MOUSE_WAKE_PHASE_DOUBLE_WAIT && msg == WM_MBUTTONDOWN {
+            return MiddleHookRoute::BypassInWindow {
+                reset_double_wait: true,
+            };
+        }
+    }
+    MiddleHookRoute::NormalWake
+}
+
 unsafe extern "system" fn low_level_mouse_proc(
     code: i32,
     wparam: WPARAM,
@@ -1635,6 +1706,7 @@ unsafe extern "system" fn low_level_mouse_proc(
         // so swallowing a hold-down on an already-open window never double-toggles it).
         let mw_mode_u8 = MOUSE_WAKE_MODE.load(Ordering::Relaxed);
         let cur_phase = MOUSE_WAKE_PHASE.load(Ordering::Relaxed);
+        let mut mid_bypass_wake = false;
         // Track real-time physical Middle/X1/X2 pressed state so deferred DOWN_ONLY replays can
         // never inject an orphaned DOWN after physical UP!
         if lparam.0 != 0
@@ -1657,10 +1729,74 @@ unsafe extern "system" fn low_level_mouse_proc(
                         MOUSE_PHYS_DOWN_MASK.fetch_and(!bit, Ordering::Relaxed);
                     }
                 }
+                if msg == WM_MBUTTONDOWN {
+                    // Defensive reset: if a prior swallowed UP was lost across UAC/elevated apps,
+                    // never let the next physical middle click drop its UP event.
+                    SWALLOW_NEXT_MID_UP.store(false, Ordering::Relaxed);
+                }
+                if msg == WM_MBUTTONUP && SWALLOW_NEXT_MID_UP.swap(false, Ordering::SeqCst) {
+                    return LRESULT(1);
+                }
+                if matches!(msg, WM_MBUTTONDOWN | WM_MBUTTONUP) {
+                    let locked_mid = MIDDLE_AUTOSCROLL_LOCKED.load(Ordering::Relaxed);
+                    let mut host_raw = MOUSE_WAKE_HWND.load(Ordering::Relaxed);
+                    if host_raw == 0 {
+                        host_raw = ACTIVE_HOOK_HWND.load(Ordering::Relaxed);
+                    }
+                    let inside_visible_host = HOST_VISIBLE_FOR_HOOK.load(Ordering::Relaxed)
+                        && !popup_menu::is_active()
+                        && host_raw != 0
+                        && get_window_rect(HWND(host_raw as *mut _))
+                            .map(|wr| {
+                                ms_phys.pt.x >= wr.left
+                                    && ms_phys.pt.x <= wr.right
+                                    && ms_phys.pt.y >= wr.top
+                                    && ms_phys.pt.y <= wr.bottom
+                            })
+                            .unwrap_or(false);
+                    let mw_mode = MouseWakeMode::from_u8(mw_mode_u8);
+                    match eval_middle_hook_route(
+                        mw_mode,
+                        cur_phase,
+                        msg,
+                        inside_visible_host,
+                        locked_mid,
+                    ) {
+                        MiddleHookRoute::CancelLockedOutside => {
+                            if host_raw != 0 {
+                                let _ = PostMessageW(
+                                    HWND(host_raw as *mut _),
+                                    WM_APP_CANCEL_MIDDLE_SCROLL,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
+                            }
+                            if mw_mode_u8 != 0 && cur_phase == MOUSE_WAKE_PHASE_DOUBLE_WAIT {
+                                if let Ok(mut st) = mouse_wake_state().try_lock() {
+                                    st.reset();
+                                    MOUSE_WAKE_PHASE.store(st.phase_code(), Ordering::Relaxed);
+                                }
+                            }
+                            SWALLOW_NEXT_MID_UP.store(true, Ordering::SeqCst);
+                            return LRESULT(1);
+                        }
+                        MiddleHookRoute::BypassInWindow { reset_double_wait } => {
+                            if reset_double_wait {
+                                if let Ok(mut st) = mouse_wake_state().try_lock() {
+                                    st.reset();
+                                    MOUSE_WAKE_PHASE.store(st.phase_code(), Ordering::Relaxed);
+                                }
+                            }
+                            mid_bypass_wake = true;
+                        }
+                        MiddleHookRoute::NormalWake => {}
+                    }
+                }
             }
         }
         let popup_blocks_new_wake = popup_menu::is_active() && cur_phase == MOUSE_WAKE_PHASE_IDLE;
         if mw_mode_u8 != 0
+            && !mid_bypass_wake
             && !MOUSE_WAKE_DND_MANUAL.load(Ordering::Relaxed)
             && !popup_blocks_new_wake
             && lparam.0 != 0
@@ -3048,6 +3184,10 @@ unsafe fn is_any_mouse_button_down() -> bool {
         != 0
 }
 
+unsafe fn is_middle_mouse_down() -> bool {
+    (GetAsyncKeyState(VK_MBUTTON.0 as i32) as u16 & 0x8000) != 0
+}
+
 /// Returns true ONLY when the current foreground window belongs to a strictly higher-integrity
 /// process (e.g. an elevated Administrator app when CopyBox is Medium integrity), so Windows UIPI
 /// masks `GetAsyncKeyState` / cross-window capture.
@@ -3105,6 +3245,7 @@ const TIMER_DEEP_IDLE_RECLAIM: usize = 17;
 const TIMER_TRAY_VISIBILITY: usize = 18;
 const TIMER_AUTO_UPDATE_CHECK: usize = 19;
 const TIMER_MOUSE_WAKE_HOLD: usize = 20;
+const TIMER_AUTO_WEBDAV_SYNC: usize = 21;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HostWindowMode {
@@ -3178,6 +3319,50 @@ struct ActiveScrollbarDrag {
     max_scroll: f32,
     start_scroll_y: f32,
     uipi_no_async_key: bool,
+}
+
+const MIDDLE_AUTOSCROLL_DEADZONE_DIP: f32 = 10.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MiddleScrollTarget {
+    Vertical(ScrollbarTarget),
+    PillsX,
+    TagsX,
+    SnippetPillsX,
+}
+
+#[derive(Clone, Copy)]
+struct ActiveMiddleAutoScroll {
+    target: MiddleScrollTarget,
+    axis: MiddleScrollAxis,
+    anchor_screen: POINT,
+    anchor_dip: (f32, f32),
+    dragged_beyond_deadzone: bool,
+    locked: bool,
+    uipi_no_async_key: bool,
+    last_tick: Instant,
+    last_paint: Instant,
+    accum_dip: f32,
+}
+
+fn compute_middle_autoscroll_velocity_dip_per_sec(
+    offset_dip: f32,
+    axis: MiddleScrollAxis,
+) -> f32 {
+    let abs_off = offset_dip.abs();
+    if abs_off <= MIDDLE_AUTOSCROLL_DEADZONE_DIP {
+        return 0.0;
+    }
+    let dist = abs_off - MIDDLE_AUTOSCROLL_DEADZONE_DIP;
+    let speed = match axis {
+        MiddleScrollAxis::Vertical => (35.0 + dist * 4.2 + dist * dist * 0.028).min(3600.0),
+        MiddleScrollAxis::Horizontal => (30.0 + dist * 3.0 + dist * dist * 0.014).min(1800.0),
+    };
+    if offset_dip < 0.0 {
+        -speed
+    } else {
+        speed
+    }
 }
 
 /// Computes the new clamped vertical scroll offset for an interactive scrollbar drag.
@@ -3591,6 +3776,9 @@ struct WindowHost {
     active_resize: Option<ActiveResize>,
     active_window_move: Option<ActiveWindowMove>,
     active_scrollbar: Option<ActiveScrollbarDrag>,
+    active_middle_scroll: Option<ActiveMiddleAutoScroll>,
+    suppress_esc_until: Option<Instant>,
+    suppress_next_rbutton_up: bool,
     drag_restore_fg: Option<HWND>,
     monitor_dpi_scale: f32,
     dpi_scale: f32,
@@ -3614,6 +3802,12 @@ struct WindowHost {
     pending_update_rx:
         Option<std::sync::mpsc::Receiver<(bool, Result<UpdateCheckOutcome, UpdateCheckError>)>>,
     pending_update_manual: bool,
+    pending_webdav_rx:
+        Option<std::sync::mpsc::Receiver<(WebDavOpKind, Result<WebDavExecOutput, WebDavError>)>>,
+    webdav_silent_op: bool,
+    self_update_cancel: Arc<AtomicBool>,
+    self_update_progress: Arc<std::sync::Mutex<Option<SelfUpdateProgress>>>,
+    pending_self_update_rx: Option<std::sync::mpsc::Receiver<Result<std::path::PathBuf, SelfUpdateError>>>,
     alt_drag_paste: Option<usize>,
     pending_multi_toggle: Option<usize>,
     pending_single_click_paste: Option<usize>,
@@ -3621,7 +3815,7 @@ struct WindowHost {
     pending_vv_erase: Option<(HWND, Instant)>,
     edge_hover_started_at: Option<(bool, Instant)>,
     suppress_edge_wake_until_exit: bool,
-    outside_hover_ticks: u8,
+    outside_hover_started_at: Option<Instant>,
     mouse_entered_after_show: bool,
     last_edge_poll_pt: Option<(i32, i32)>,
     edge_poll_timer_running: bool,
@@ -4012,7 +4206,7 @@ impl WindowHost {
                 }
                 // Reset click/grace timers so the click that switched mode NEVER auto-hides the new window!
                 self.shown_at = Instant::now();
-                self.outside_hover_ticks = 0;
+                self.outside_hover_started_at = None;
                 self.mouse_entered_after_show = false;
                 self.prev_mouse_down = true;
             } else {
@@ -4168,8 +4362,10 @@ impl WindowHost {
             let prior = get_clipboard_text();
             Some(expand_macros(&snip.content, prior.as_deref(), None, &lang))
         };
+        let is_masked = (snip.is_sensitive || s.auto_mask_sensitive_data)
+            && !self.state.revealed_snippet_masks.contains(&snip.id);
         let Some(pin_spec) =
-            build_pin_spec_from_snippet(snip, expanded, spec, &lang, s.font_size_percent)
+            build_pin_spec_from_snippet(snip, expanded, is_masked, spec, &lang, s.font_size_percent)
                 .map(|p| {
                     p.with_scale_mode(s.effective_scale_mode())
                         .with_clip_suppressor(self.state.clip_guard.suppressor())
@@ -4871,13 +5067,110 @@ impl WindowHost {
                     self.invalidate();
                 }
             }
+            HotkeyAction::TogglePasteFormatMode => {
+                self.dispatch_action(UiAction::ToggleRichDefaultOutputMode, 0.0);
+            }
+            HotkeyAction::QuickFavoriteLatest => {
+                if self.db_dirty {
+                    self.state.reload_all();
+                    self.db_dirty = false;
+                }
+                let lang = self.state.lang().to_string();
+                let latest = self
+                    .state
+                    .db
+                    .get_most_recently_copied_item()
+                    .ok()
+                    .flatten()
+                    .or_else(|| self.state.cards.first().cloned());
+                let Some(it) = latest else {
+                    self.state.set_toast(tr(&lang, "ToastQuickFavoriteEmpty"));
+                    if self.is_effectively_visible() {
+                        self.invalidate();
+                    }
+                    return;
+                };
+                let resolved = self.resolve_full_item(&it);
+                let it = resolved.as_ref();
+                if it.content.trim().is_empty() {
+                    self.state.set_toast(tr(&lang, "ToastQuickFavoriteEmpty"));
+                    if self.is_effectively_visible() {
+                        self.invalidate();
+                    }
+                    return;
+                }
+                let stype = if it.is_image() {
+                    "Image"
+                } else if it.is_file() {
+                    "File"
+                } else {
+                    "Text"
+                };
+                if stype == "Text" && it.content.len() > 256 * 1024 {
+                    self.state.set_toast(tr(&lang, "ToastCardTooLargeToEdit"));
+                    if self.is_effectively_visible() {
+                        self.invalidate();
+                    }
+                    return;
+                }
+                if self
+                    .state
+                    .db
+                    .snippet_exists_with_content(stype, &it.content)
+                {
+                    self.state.set_toast(tr(&lang, "ToastQuickFavoriteExists"));
+                    if self.is_effectively_visible() {
+                        self.invalidate();
+                    }
+                    return;
+                }
+                let title = custom_card_title(it)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| it.default_auto_summary());
+                let is_sensitive = stype == "Text" && inspect_if_sensitive(&it.content).is_some();
+                let mut snip = SnippetItem {
+                    snippet_type: stype.to_string(),
+                    title,
+                    content: it.content.clone(),
+                    folder: it.custom_tag.trim().to_string(),
+                    is_pinned: false,
+                    is_sensitive,
+                    ..Default::default()
+                };
+                if self.state.db.insert_snippet(&mut snip).is_ok() {
+                    self.state.refresh_snippets();
+                    self.sync_text_expander_cache();
+                    play_copy_cue(&self.state.settings_mgr.settings);
+                    self.state.set_toast(tr(&lang, "ToastQuickFavoriteSaved"));
+                    if self.is_effectively_visible() {
+                        self.invalidate();
+                    }
+                }
+            }
             HotkeyAction::TogglePause => {
-                let cur = self.state.clip_guard.is_paused.load(Ordering::Relaxed);
-                self.state.clip_guard.is_paused.store(!cur, Ordering::SeqCst);
+                let next_paused = !self.state.clip_guard.is_paused.load(Ordering::Relaxed);
+                self.state
+                    .clip_guard
+                    .is_paused
+                    .store(next_paused, Ordering::SeqCst);
                 play_pop_cue(&self.state.settings_mgr.settings);
                 self.update_tray_tooltip();
+                let msg = tr(
+                    self.state.lang(),
+                    if next_paused {
+                        "ToastMonitorPaused"
+                    } else {
+                        "ToastMonitorResumed"
+                    },
+                )
+                .to_string();
+                self.state.set_toast(msg);
+                if self.is_effectively_visible() {
+                    self.invalidate();
+                }
             }
             HotkeyAction::OpenScratchpad => {
+                self.clear_qr_share_state();
                 self.state.scratchpad_expanded = true;
                 self.state.sidebar_view = SidebarView::Clipboard;
                 self.state.overlay = ActiveOverlay::None;
@@ -5022,6 +5315,7 @@ impl WindowHost {
                 let target_field = if in_settings {
                     FocusedField::SettingsSearch
                 } else if self.state.sidebar_view == SidebarView::Snippets {
+                    self.clear_qr_share_state();
                     self.state.overlay = ActiveOverlay::None;
                     FocusedField::SnippetSearch
                 } else {
@@ -5031,6 +5325,7 @@ impl WindowHost {
                     if self.uses_minimal_layout() {
                         self.state.minimal_search_open = true;
                     }
+                    self.clear_qr_share_state();
                     self.state.overlay = ActiveOverlay::None;
                     FocusedField::Search
                 };
@@ -5133,7 +5428,19 @@ impl WindowHost {
                 true
             }
             HotkeyAction::InAppToggleMask => {
-                if let Some(id) = self.state.cards.get(self.state.selected_index).map(|c| c.id) {
+                if self.state.sidebar_view == SidebarView::Snippets {
+                    if let Some((id, is_fav)) =
+                        self.snippets_nav_target(self.state.snippet_selected_idx)
+                    {
+                        if is_fav {
+                            self.dispatch_action(UiAction::CardToggleMask(id), 0.0);
+                        } else {
+                            self.dispatch_action(UiAction::SnippetToggleMask(id), 0.0);
+                        }
+                    }
+                } else if let Some(id) =
+                    self.state.cards.get(self.state.selected_index).map(|c| c.id)
+                {
                     self.dispatch_action(UiAction::CardToggleMask(id), 0.0);
                 }
                 true
@@ -6012,7 +6319,7 @@ impl WindowHost {
         // NEVER misclassify the toggle click itself as an outside click and hide the window!
         self.prev_mouse_down = unsafe { is_any_mouse_button_down() };
         self.shown_at = Instant::now();
-        self.outside_hover_ticks = 0;
+        self.outside_hover_started_at = None;
         self.mouse_entered_after_show = false;
     }
 
@@ -6161,8 +6468,11 @@ impl WindowHost {
         self.sync_effective_dpi_scale();
         let font_pct = self.state.settings_mgr.settings.font_size_percent;
         let scale_mode = self.state.settings_mgr.settings.effective_scale_mode();
+        let custom_font = self.state.settings_mgr.settings.custom_font_family.clone();
+        let fallback_font = self.state.settings_mgr.settings.fallback_font_family.clone();
         if let Some(ref mut gfx) = self.gfx {
             gfx.apply_scale_mode(font_pct, scale_mode);
+            gfx.set_font_families(&custom_font, &fallback_font);
         }
         if let Some(ref rt) = self.rt {
             let d = 96.0 * self.dpi_scale;
@@ -6540,6 +6850,7 @@ impl WindowHost {
                 | UiAction::SliderVolume
                 | UiAction::SliderOpacity
                 | UiAction::SliderSidebarEdgeDelay
+                | UiAction::SliderSidebarHideDelay
                 | UiAction::SliderSidebarHeight
                 | UiAction::SliderFontSize
                 | UiAction::Scrollbar(_) => true,
@@ -7043,7 +7354,426 @@ impl WindowHost {
                 return;
             }
 
+            if self.active_middle_scroll.is_some() {
+                self.tick_middle_autoscroll();
+                return;
+            }
+
             let _ = KillTimer(self.hwnd, TIMER_DRAG_TRACK);
+        }
+    }
+
+    fn resolve_middle_scroll_target(
+        &self,
+        dip_x: f32,
+        dip_y: f32,
+    ) -> Option<(MiddleScrollTarget, MiddleScrollAxis)> {
+        if self.state.picking_cursor_custom_pos
+            || self.state.recording_hotkey.is_some()
+            || self.active_scrollbar.is_some()
+            || self.active_window_move.is_some()
+            || self.active_resize.is_some()
+            || self.state.dragging_slider.is_some()
+            || self.state.card_reorder.is_some()
+            || self.alt_drag_paste.is_some()
+            || self.state.dragging_text_field.is_some()
+            || self.state.edit_body_input.dragging_selection
+        {
+            return None;
+        }
+        let in_hotkeys = (self.uses_compact_layout()
+            && self.state.sidebar_view == SidebarView::Hotkeys)
+            || self.state.overlay == ActiveOverlay::CenteredHotkeys;
+        let in_settings = (self.uses_compact_layout()
+            && self.state.sidebar_view == SidebarView::Settings)
+            || self.state.overlay == ActiveOverlay::CenteredSettings;
+        let in_snippets = self.state.sidebar_view == SidebarView::Snippets
+            && self.state.overlay == ActiveOverlay::None;
+
+        let target = if self.state.overlay == ActiveOverlay::UpdateAvailable {
+            (
+                MiddleScrollTarget::Vertical(ScrollbarTarget::UpdateModal),
+                MiddleScrollAxis::Vertical,
+            )
+        } else if self.state.overlay == ActiveOverlay::WebDavSync {
+            (
+                MiddleScrollTarget::Vertical(ScrollbarTarget::WebDavModal),
+                MiddleScrollAxis::Vertical,
+            )
+        } else if matches!(
+            self.state.overlay,
+            ActiveOverlay::ManageToolbarButtons | ActiveOverlay::ManageCategories
+        ) {
+            (
+                MiddleScrollTarget::Vertical(ScrollbarTarget::ManageModal),
+                MiddleScrollAxis::Vertical,
+            )
+        } else if matches!(
+            self.state.overlay,
+            ActiveOverlay::EditCard | ActiveOverlay::EditSnippet
+        ) {
+            (
+                MiddleScrollTarget::Vertical(ScrollbarTarget::EditCardBody),
+                MiddleScrollAxis::Vertical,
+            )
+        } else if in_hotkeys {
+            (
+                MiddleScrollTarget::Vertical(ScrollbarTarget::Hotkeys),
+                MiddleScrollAxis::Vertical,
+            )
+        } else if in_settings {
+            (
+                MiddleScrollTarget::Vertical(ScrollbarTarget::Settings),
+                MiddleScrollAxis::Vertical,
+            )
+        } else if self.state.overlay != ActiveOverlay::None {
+            return None;
+        } else if in_snippets {
+            if self.state.snippet_pills_rect.contains(dip_x, dip_y)
+                && self.state.snippet_pills_max_scroll > 0.5
+            {
+                (MiddleScrollTarget::SnippetPillsX, MiddleScrollAxis::Horizontal)
+            } else {
+                (
+                    MiddleScrollTarget::Vertical(ScrollbarTarget::SnippetList),
+                    MiddleScrollAxis::Vertical,
+                )
+            }
+        } else if self.state.pills_rect.contains(dip_x, dip_y)
+            && self.state.pills_max_scroll > 0.5
+        {
+            (MiddleScrollTarget::PillsX, MiddleScrollAxis::Horizontal)
+        } else if self.state.tags_rect.contains(dip_x, dip_y) && self.state.tags_max_scroll > 0.5 {
+            (MiddleScrollTarget::TagsX, MiddleScrollAxis::Horizontal)
+        } else {
+            (
+                MiddleScrollTarget::Vertical(ScrollbarTarget::CardList),
+                MiddleScrollAxis::Vertical,
+            )
+        };
+        let (_, max_v) = self.middle_scroll_get_and_max(target.0);
+        if max_v > 0.5 {
+            Some(target)
+        } else {
+            None
+        }
+    }
+
+    fn middle_scroll_get_and_max(&self, target: MiddleScrollTarget) -> (f32, f32) {
+        match target {
+            MiddleScrollTarget::Vertical(st) => {
+                let max_v = match st {
+                    ScrollbarTarget::CardList => self.state.list_max_scroll,
+                    ScrollbarTarget::SnippetList => self.state.snippet_max_scroll,
+                    ScrollbarTarget::Settings => self.state.settings_max_scroll,
+                    ScrollbarTarget::Hotkeys => self.state.hotkeys_max_scroll,
+                    ScrollbarTarget::EditCardBody => self.state.edit_body_input.max_scroll_y,
+                    ScrollbarTarget::ManageModal => self.state.manage_modal_max_scroll,
+                    ScrollbarTarget::UpdateModal => self.state.update_modal_max_scroll,
+                    ScrollbarTarget::WebDavModal => self.state.webdav_modal_max_scroll,
+                };
+                (self.state.get_scroll_y(st), max_v)
+            }
+            MiddleScrollTarget::PillsX => (self.state.pills_scroll_x, self.state.pills_max_scroll),
+            MiddleScrollTarget::TagsX => (self.state.tags_scroll_x, self.state.tags_max_scroll),
+            MiddleScrollTarget::SnippetPillsX => (
+                self.state.snippet_pills_scroll_x,
+                self.state.snippet_pills_max_scroll,
+            ),
+        }
+    }
+
+    fn middle_scroll_set(&mut self, target: MiddleScrollTarget, val: f32) -> bool {
+        let (prev, max_v) = self.middle_scroll_get_and_max(target);
+        let next = val.clamp(0.0, max_v);
+        if (next - prev).abs() < 0.15 {
+            return false;
+        }
+        match target {
+            MiddleScrollTarget::Vertical(st) => self.state.set_scroll_y(st, next),
+            MiddleScrollTarget::PillsX => self.state.pills_scroll_x = next,
+            MiddleScrollTarget::TagsX => self.state.tags_scroll_x = next,
+            MiddleScrollTarget::SnippetPillsX => self.state.snippet_pills_scroll_x = next,
+        }
+        true
+    }
+
+    fn is_middle_scroll_target_valid(&self, target: MiddleScrollTarget) -> bool {
+        let (_, max_v) = self.middle_scroll_get_and_max(target);
+        if max_v <= 0.5 {
+            return false;
+        }
+        let in_hotkeys = (self.uses_compact_layout()
+            && self.state.sidebar_view == SidebarView::Hotkeys)
+            || self.state.overlay == ActiveOverlay::CenteredHotkeys;
+        let in_settings = (self.uses_compact_layout()
+            && self.state.sidebar_view == SidebarView::Settings)
+            || self.state.overlay == ActiveOverlay::CenteredSettings;
+        let in_snippets = self.state.sidebar_view == SidebarView::Snippets
+            && self.state.overlay == ActiveOverlay::None;
+        match target {
+            MiddleScrollTarget::Vertical(ScrollbarTarget::UpdateModal) => {
+                self.state.overlay == ActiveOverlay::UpdateAvailable
+            }
+            MiddleScrollTarget::Vertical(ScrollbarTarget::WebDavModal) => {
+                self.state.overlay == ActiveOverlay::WebDavSync
+            }
+            MiddleScrollTarget::Vertical(ScrollbarTarget::ManageModal) => matches!(
+                self.state.overlay,
+                ActiveOverlay::ManageToolbarButtons | ActiveOverlay::ManageCategories
+            ),
+            MiddleScrollTarget::Vertical(ScrollbarTarget::EditCardBody) => matches!(
+                self.state.overlay,
+                ActiveOverlay::EditCard | ActiveOverlay::EditSnippet
+            ),
+            MiddleScrollTarget::Vertical(ScrollbarTarget::Hotkeys) => in_hotkeys,
+            MiddleScrollTarget::Vertical(ScrollbarTarget::Settings) => in_settings,
+            MiddleScrollTarget::Vertical(ScrollbarTarget::SnippetList)
+            | MiddleScrollTarget::SnippetPillsX => in_snippets,
+            MiddleScrollTarget::Vertical(ScrollbarTarget::CardList)
+            | MiddleScrollTarget::PillsX
+            | MiddleScrollTarget::TagsX => {
+                self.state.overlay == ActiveOverlay::None
+                    && self.state.sidebar_view == SidebarView::Clipboard
+            }
+        }
+    }
+
+    fn repaint_middle_autoscroll(&mut self) {
+        if self.uses_layered_surface() {
+            self.paint();
+            unsafe {
+                let _ = ValidateRect(self.hwnd, None);
+            }
+        } else {
+            self.invalidate();
+        }
+    }
+
+    fn start_middle_autoscroll(&mut self, dip_x: f32, dip_y: f32) {
+        let Some((target, axis)) = self.resolve_middle_scroll_target(dip_x, dip_y) else {
+            return;
+        };
+        self.snap_open_anim_if_active();
+        self.cancel_hover_preview();
+        let anchor_screen = get_cursor_pos().unwrap_or_else(|| {
+            if let Some(wr) = get_window_rect(self.hwnd) {
+                POINT {
+                    x: wr.left + (dip_x * self.dpi_scale).round() as i32,
+                    y: wr.top + (dip_y * self.dpi_scale).round() as i32,
+                }
+            } else {
+                POINT { x: 0, y: 0 }
+            }
+        });
+        let uipi_blocking = unsafe { is_foreground_uipi_blocking_input(self.hwnd) };
+        let mid_down = unsafe { is_middle_mouse_down() };
+        let locked = !mid_down && !uipi_blocking;
+        let uipi_no_async_key = !mid_down && uipi_blocking;
+        self.active_middle_scroll = Some(ActiveMiddleAutoScroll {
+            target,
+            axis,
+            anchor_screen,
+            anchor_dip: (dip_x, dip_y),
+            dragged_beyond_deadzone: false,
+            locked,
+            uipi_no_async_key,
+            last_tick: Instant::now(),
+            last_paint: Instant::now(),
+            accum_dip: 0.0,
+        });
+        self.state.middle_autoscroll_visual = Some(MiddleAutoScrollVisual {
+            anchor_x_dip: dip_x,
+            anchor_y_dip: dip_y,
+            axis,
+            dir: MiddleAutoScrollDir::Idle,
+            locked,
+        });
+        MIDDLE_AUTOSCROLL_LOCKED.store(locked, Ordering::SeqCst);
+        unsafe {
+            let _ = SetTimer(self.hwnd, TIMER_DRAG_TRACK, 8, None);
+            if !locked {
+                let _ = SetCapture(self.hwnd);
+            }
+            let _ = SetCursor(match axis {
+                MiddleScrollAxis::Vertical => self.cursors.size_ns,
+                MiddleScrollAxis::Horizontal => self.cursors.size_we,
+            });
+        }
+        self.repaint_middle_autoscroll();
+    }
+
+    fn on_middle_button_up(&mut self) {
+        let Some(mut ms) = self.active_middle_scroll else {
+            return;
+        };
+        if ms.locked {
+            return;
+        }
+        if let Some(pt) = get_cursor_pos() {
+            let dx = (pt.x - ms.anchor_screen.x) as f32 / self.dpi_scale.max(0.5);
+            let dy = (pt.y - ms.anchor_screen.y) as f32 / self.dpi_scale.max(0.5);
+            if dx * dx + dy * dy
+                > MIDDLE_AUTOSCROLL_DEADZONE_DIP * MIDDLE_AUTOSCROLL_DEADZONE_DIP
+            {
+                ms.dragged_beyond_deadzone = true;
+            }
+        }
+        if ms.dragged_beyond_deadzone {
+            self.stop_middle_autoscroll();
+        } else {
+            ms.locked = true;
+            ms.last_tick = Instant::now();
+            ms.last_paint = Instant::now();
+            ms.accum_dip = 0.0;
+            self.active_middle_scroll = Some(ms);
+            if let Some(ref mut vis) = self.state.middle_autoscroll_visual {
+                vis.locked = true;
+            }
+            MIDDLE_AUTOSCROLL_LOCKED.store(true, Ordering::SeqCst);
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+            self.repaint_middle_autoscroll();
+        }
+    }
+
+    fn stop_middle_autoscroll(&mut self) {
+        if self.active_middle_scroll.take().is_none() {
+            MIDDLE_AUTOSCROLL_LOCKED.store(false, Ordering::SeqCst);
+            SWALLOW_NEXT_MID_UP.store(false, Ordering::SeqCst);
+            self.state.middle_autoscroll_visual = None;
+            return;
+        }
+        MIDDLE_AUTOSCROLL_LOCKED.store(false, Ordering::SeqCst);
+        self.state.middle_autoscroll_visual = None;
+        self.last_hover_sig = None;
+        let has_other_drag = self.active_scrollbar.is_some()
+            || self.active_window_move.is_some()
+            || self.active_resize.is_some()
+            || self.state.dragging_slider.is_some();
+        if !has_other_drag {
+            unsafe {
+                let _ = KillTimer(self.hwnd, TIMER_DRAG_TRACK);
+                let _ = ReleaseCapture();
+            }
+        }
+        unsafe {
+            let _ = SetCursor(if self.hover_ibeam_cursor {
+                self.cursors.ibeam
+            } else if self.hover_hand_cursor {
+                self.cursors.hand
+            } else {
+                self.cursors.arrow
+            });
+        }
+        if self.visible {
+            self.repaint_middle_autoscroll();
+        }
+    }
+
+    fn tick_middle_autoscroll(&mut self) {
+        let Some(mut ms) = self.active_middle_scroll else {
+            return;
+        };
+        if !self.visible
+            || !self.is_middle_scroll_target_valid(ms.target)
+            || popup_menu::is_active()
+        {
+            self.stop_middle_autoscroll();
+            return;
+        }
+        if !ms.uipi_no_async_key {
+            let esc = unsafe { (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000) != 0 };
+            if esc {
+                self.suppress_esc_until = Some(Instant::now() + Duration::from_millis(160));
+                self.stop_middle_autoscroll();
+                return;
+            }
+        }
+        let Some(pt) = get_cursor_pos() else {
+            return;
+        };
+        let dx_dip = (pt.x - ms.anchor_screen.x) as f32 / self.dpi_scale.max(0.5);
+        let dy_dip = (pt.y - ms.anchor_screen.y) as f32 / self.dpi_scale.max(0.5);
+        let radial_sq = dx_dip * dx_dip + dy_dip * dy_dip;
+        if radial_sq > MIDDLE_AUTOSCROLL_DEADZONE_DIP * MIDDLE_AUTOSCROLL_DEADZONE_DIP {
+            ms.dragged_beyond_deadzone = true;
+        }
+
+        if !ms.locked {
+            if !ms.uipi_no_async_key && !unsafe { is_middle_mouse_down() } {
+                self.active_middle_scroll = Some(ms);
+                self.on_middle_button_up();
+                return;
+            }
+        } else {
+            let inside_win = get_window_rect(self.hwnd)
+                .map(|wr| {
+                    pt.x >= wr.left && pt.x <= wr.right && pt.y >= wr.top && pt.y <= wr.bottom
+                })
+                .unwrap_or(false);
+            if !inside_win
+                && !ms.uipi_no_async_key
+                && unsafe {
+                    is_primary_mouse_down() || is_secondary_mouse_down() || is_middle_mouse_down()
+                }
+            {
+                self.stop_middle_autoscroll();
+                return;
+            }
+        }
+
+        let offset = match ms.axis {
+            MiddleScrollAxis::Vertical => dy_dip,
+            MiddleScrollAxis::Horizontal => dx_dip,
+        };
+        let vel = compute_middle_autoscroll_velocity_dip_per_sec(offset, ms.axis);
+        let dt = ms.last_tick.elapsed().as_secs_f32().clamp(0.001, 0.05);
+        ms.last_tick = Instant::now();
+        let new_dir = if vel < -0.1 {
+            MiddleAutoScrollDir::Negative
+        } else if vel > 0.1 {
+            MiddleAutoScrollDir::Positive
+        } else {
+            MiddleAutoScrollDir::Idle
+        };
+
+        let mut scrolled = false;
+        if vel.abs() > 0.1 {
+            let delta = vel * dt + ms.accum_dip;
+            let (cur, max_v) = self.middle_scroll_get_and_max(ms.target);
+            let target_val = (cur + delta).clamp(0.0, max_v);
+            if (target_val - cur).abs() >= 0.25 {
+                scrolled = self.middle_scroll_set(ms.target, target_val);
+                ms.accum_dip = 0.0;
+            } else if target_val <= 0.0 || target_val >= max_v {
+                ms.accum_dip = 0.0;
+            } else {
+                ms.accum_dip = delta;
+            }
+        } else {
+            ms.accum_dip = 0.0;
+        }
+
+        self.active_middle_scroll = Some(ms);
+        let mut dir_changed = false;
+        if let Some(ref mut vis) = self.state.middle_autoscroll_visual {
+            if vis.dir != new_dir {
+                vis.dir = new_dir;
+                dir_changed = true;
+            }
+            vis.anchor_x_dip = ms.anchor_dip.0;
+            vis.anchor_y_dip = ms.anchor_dip.1;
+            vis.locked = ms.locked;
+        }
+        // Keep 125Hz input/velocity precision while throttling full ULW repaints to ~60Hz
+        if dir_changed || (scrolled && ms.last_paint.elapsed() >= Duration::from_millis(15)) {
+            if let Some(ref mut cur_ms) = self.active_middle_scroll {
+                cur_ms.last_paint = Instant::now();
+            }
+            self.last_hover_sig = None;
+            self.repaint_middle_autoscroll();
         }
     }
 
@@ -7068,6 +7798,7 @@ impl WindowHost {
         } else {
             if sl == UiAction::SliderOpacity
                 || sl == UiAction::SliderSidebarEdgeDelay
+                || sl == UiAction::SliderSidebarHideDelay
                 || sl == UiAction::SliderSidebarHeight
                 || sl == UiAction::SliderFontSize
             {
@@ -7109,7 +7840,7 @@ impl WindowHost {
         }
     }
 
-    fn exit_search_and_focus(&mut self) {
+    fn exit_search_focus_keep_layout(&mut self) {
         let was_expander_prefix = self.state.focused == FocusedField::ExpanderPrefix;
         self.clear_noactivate_search_mode();
         self.state.focused = FocusedField::None;
@@ -7120,6 +7851,10 @@ impl WindowHost {
             }
         }
         self.ensure_noactivate_style();
+    }
+
+    fn exit_search_and_focus(&mut self) {
+        self.exit_search_focus_keep_layout();
         if self.uses_minimal_layout()
             && self.state.minimal_search_open
             && self.state.search_input.text.is_empty()
@@ -7147,6 +7882,7 @@ impl WindowHost {
             && !(self.uses_compact_layout() && self.state.sidebar_view != SidebarView::Clipboard)
             && self.state.dragging_slider.is_none()
             && self.active_scrollbar.is_none()
+            && self.active_middle_scroll.is_none()
             && self.drag_candidate.is_none()
             && self.state.card_reorder.is_none()
             && self.active_window_move.is_none()
@@ -7669,7 +8405,12 @@ impl WindowHost {
                     };
                     if delta.abs() > 0.1 {
                         let measure_str: Option<String> = self.state.text_field(f).map(|tf| {
-                            if f == FocusedField::BackupPassword {
+                            if matches!(
+                                f,
+                                FocusedField::BackupPassword
+                                    | FocusedField::WebDavPass
+                                    | FocusedField::WebDavE2ePass
+                            ) {
                                 "•".repeat(tf.text.chars().count())
                             } else {
                                 tf.text.clone()
@@ -8019,8 +8760,11 @@ impl WindowHost {
         }
         let font_pct = self.state.settings_mgr.settings.font_size_percent;
         let scale_mode = self.state.settings_mgr.settings.effective_scale_mode();
+        let custom_font = self.state.settings_mgr.settings.custom_font_family.clone();
+        let fallback_font = self.state.settings_mgr.settings.fallback_font_family.clone();
         if let Some(ref mut gfx) = self.gfx {
             gfx.apply_scale_mode(font_pct, scale_mode);
+            gfx.set_font_families(&custom_font, &fallback_font);
         }
         let Some(ref gfx) = self.gfx else { return };
         let mon = get_monitor_bounds_at_point(POINT {
@@ -8481,6 +9225,7 @@ impl WindowHost {
             HWND::default()
         };
         HOST_ABOVE_FOREGROUND.store(true, Ordering::Relaxed);
+        HOST_VISIBLE_FOR_HOOK.store(true, Ordering::Relaxed);
         self.sync_window_topmost_zorder(true, false);
         self.state.memory_text = get_formatted_memory_usage();
         let reset_needs_requery = self.state.settings_mgr.settings.reset_view_on_show
@@ -8721,9 +9466,7 @@ impl WindowHost {
             {
                 self.state.overlay = ActiveOverlay::None;
                 self.state.focused = FocusedField::None;
-                self.state.qr_source_card_id = None;
-                self.state.qr_matrix = None;
-                self.state.qr_text.clear();
+                self.clear_qr_share_state();
                 overlay_closed = true;
             }
         }
@@ -9028,6 +9771,17 @@ impl WindowHost {
         }
 
         if vk == VK_ESCAPE.0 {
+            if self.active_middle_scroll.is_some() {
+                self.stop_middle_autoscroll();
+                return;
+            }
+            if self
+                .suppress_esc_until
+                .take()
+                .is_some_and(|t| Instant::now() < t)
+            {
+                return;
+            }
             if self.alt_drag_paste.is_some() {
                 unsafe {
                     let _ = ReleaseCapture();
@@ -9334,6 +10088,8 @@ impl WindowHost {
         self.pending_dblclk_paste = None;
         self.pending_vv_erase = None;
         self.in_modal_dialog = false;
+        self.suppress_next_rbutton_up = false;
+        popup_menu::clear_suppressed_outside_click();
         DOUBLE_TAP_HIDING_ANIM.store(false, Ordering::SeqCst);
 
         let was_visible = self.visible
@@ -9443,6 +10199,7 @@ impl WindowHost {
             HWND::default()
         };
         HOST_ABOVE_FOREGROUND.store(true, Ordering::Relaxed);
+        HOST_VISIBLE_FOR_HOOK.store(true, Ordering::Relaxed);
 
         unsafe {
             let _ = KillTimer(self.hwnd, TIMER_IDLE_TRIM);
@@ -9612,7 +10369,7 @@ impl WindowHost {
             self.visible = true;
             self.centered_was_minimized = false;
             self.shown_at = Instant::now();
-            self.outside_hover_ticks = 0;
+            self.outside_hover_started_at = None;
             self.mouse_entered_after_show = false;
             self.prev_mouse_down = ((GetAsyncKeyState(VK_LBUTTON.0 as i32)
                 | GetAsyncKeyState(VK_RBUTTON.0 as i32)) as u16
@@ -9663,6 +10420,8 @@ impl WindowHost {
         }
         // Immediately disarm no-activate keyboard capture the instant hide begins
         HOST_ABOVE_FOREGROUND.store(false, Ordering::Relaxed);
+        HOST_VISIBLE_FOR_HOOK.store(false, Ordering::Relaxed);
+        self.stop_middle_autoscroll();
         self.uninstall_noactivate_kb_hook();
         // Compute current alpha if interrupting an active open fade so close animation starts cleanly
         let current_alpha: u8 = match self.window_anim {
@@ -9698,6 +10457,8 @@ impl WindowHost {
         self.pending_snippet_click = None;
         self.pending_multi_toggle = None;
         self.in_modal_dialog = false;
+        self.suppress_next_rbutton_up = false;
+        popup_menu::clear_suppressed_outside_click();
         self.state.focused = FocusedField::None;
         if self.state.search_input.text.is_empty() {
             self.state.minimal_search_open = false;
@@ -9707,6 +10468,7 @@ impl WindowHost {
         self.slider_drag_uipi = false;
         self.slider_drag_start_font_pct = None;
         self.state.dragging_text_field = None;
+        self.state.revealed_snippet_masks.clear();
         self.hover_pt = None;
         self.hover_hand_cursor = false;
         self.hover_ibeam_cursor = false;
@@ -9843,7 +10605,7 @@ impl WindowHost {
         self.hover_ibeam_cursor = false;
         self.suppress_edge_wake_until_exit = true;
         self.last_hide_at = Instant::now();
-        self.outside_hover_ticks = 0;
+        self.outside_hover_started_at = None;
         self.mouse_entered_after_show = false;
         unsafe {
             let _ = KillTimer(self.hwnd, TIMER_CLICK_OUTSIDE);
@@ -9855,10 +10617,12 @@ impl WindowHost {
     }
 
     /// Immediately finishes an active open animation so user clicks/keys never feel delayed.
-    fn snap_open_anim_if_active(&mut self) {
+    /// Returns `true` when an active opening slide/fade animation was snapped to its target rect.
+    fn snap_open_anim_if_active(&mut self) -> bool {
         let Some(anim) = self.window_anim else {
-            return;
+            return false;
         };
+        let mut snapped = false;
         match anim {
             WindowAnim::SidebarSlide {
                 target_x,
@@ -9879,6 +10643,7 @@ impl WindowHost {
                         SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
                     );
                 }
+                snapped = true;
             }
             WindowAnim::PopoverFade {
                 x,
@@ -9898,6 +10663,7 @@ impl WindowHost {
                     self.pending_icon_repaint = false;
                     self.invalidate();
                 }
+                snapped = true;
             }
             _ => {}
         }
@@ -9905,6 +10671,7 @@ impl WindowHost {
             self.pending_icon_repaint = false;
             self.invalidate();
         }
+        snapped
     }
 
     /// Minimizes Centered mode cleanly onto the Windows Taskbar (keeps the Taskbar icon alive,
@@ -9927,8 +10694,11 @@ impl WindowHost {
         self.finish_active_resize(false);
         self.finish_window_move(true);
         self.finish_scrollbar_drag(true);
+        self.stop_middle_autoscroll();
         self.finish_card_reorder(false);
         self.cancel_alt_drag_paste(false);
+        self.suppress_next_rbutton_up = false;
+        popup_menu::clear_suppressed_outside_click();
         self.state.focused = FocusedField::None;
         if self.state.search_input.text.is_empty() {
             self.state.minimal_search_open = false;
@@ -9939,6 +10709,7 @@ impl WindowHost {
         self.slider_drag_start_font_pct = None;
         self.state.dragging_text_field = None;
         self.state.edit_body_input.dragging_selection = false;
+        self.state.revealed_snippet_masks.clear();
         self.hover_pt = None;
         self.uninstall_outside_mouse_hook();
         self.uninstall_noactivate_kb_hook();
@@ -9958,6 +10729,7 @@ impl WindowHost {
         let prev_modal = self.in_modal_dialog;
         self.in_modal_dialog = true;
         HOST_ABOVE_FOREGROUND.store(false, Ordering::Relaxed);
+        HOST_VISIBLE_FOR_HOOK.store(false, Ordering::Relaxed);
         unsafe {
             let cmd = if activate_next {
                 SW_MINIMIZE
@@ -10237,6 +11009,7 @@ impl WindowHost {
             || popup_menu::is_active()
             || self.state.dragging_slider.is_some()
             || self.active_scrollbar.is_some()
+            || self.active_middle_scroll.is_some_and(|m| !m.locked)
             || self.active_window_move.is_some()
             || self.active_resize.is_some()
             || self.drag_candidate.is_some()
@@ -10312,6 +11085,9 @@ impl WindowHost {
         if let (Some(pt), Some(wr)) = (get_cursor_pos(), get_window_rect(self.hwnd)) {
             let inside = pt.x >= wr.left && pt.x <= wr.right && pt.y >= wr.top && pt.y <= wr.bottom;
             if !inside {
+                if self.active_middle_scroll.is_some() {
+                    self.stop_middle_autoscroll();
+                }
                 if self.centered_uses_taskbar() {
                     let clicked = unsafe { WindowFromPoint(pt) };
                     let root = if clicked.0.is_null() {
@@ -10351,7 +11127,7 @@ impl WindowHost {
             }
             self.edge_poll_timer_running = false;
             self.edge_hover_started_at = None;
-            self.outside_hover_ticks = 0;
+            self.outside_hover_started_at = None;
             self.last_edge_poll_pt = None;
         }
     }
@@ -10360,15 +11136,18 @@ impl WindowHost {
         // Edge-hover wake & edge mouse-away retract ONLY apply to Sidebar mode — ZERO accidental triggers in Cursor or Centered!
         if !self.is_sidebar_mode()
             || self.in_modal_dialog
+            || self.active_resize.is_some()
+            || self.active_window_move.is_some()
             || self.state.dragging_slider.is_some()
             || self.active_scrollbar.is_some()
+            || self.active_middle_scroll.is_some()
             || self.drag_candidate.is_some()
             || self.state.card_reorder.is_some()
             || self.state.dragging_text_field.is_some()
             || self.state.edit_body_input.dragging_selection
         {
             self.edge_hover_started_at = None;
-            self.outside_hover_ticks = 0;
+            self.outside_hover_started_at = None;
             return;
         }
         let Some(pt) = get_cursor_pos() else {
@@ -10408,7 +11187,7 @@ impl WindowHost {
 
         // Scenario 1: Hidden -> monitor screen edge hot-zone to slide out
         if !self.visible {
-            self.outside_hover_ticks = 0;
+            self.outside_hover_started_at = None;
             let mon = get_target_monitor_bounds(&self.state.settings_mgr.settings.monitor_strategy);
             let rearmed = if cfg_top {
                 eval_top_edge_rearm_hysteresis(
@@ -10526,14 +11305,14 @@ impl WindowHost {
             || self.state.overlay != ActiveOverlay::None
             || self.shown_at.elapsed().as_millis() < 260
         {
-            self.outside_hover_ticks = 0;
+            self.outside_hover_started_at = None;
             return;
         }
         if let Some(wr) = get_window_rect(self.hwnd) {
             let inside = pt.x >= wr.left && pt.x <= wr.right && pt.y >= wr.top && pt.y <= wr.bottom;
             if inside {
                 self.mouse_entered_after_show = true;
-                self.outside_hover_ticks = 0;
+                self.outside_hover_started_at = None;
             } else {
                 // Check outside margins cleanly for both Left/Right and Top-docked drawers,
                 // while keeping cursor parked on the active dock edge from fighting orthogonal bounds.
@@ -10561,14 +11340,20 @@ impl WindowHost {
                     x_outside || y_outside
                 };
                 if self.mouse_entered_after_show && moved_outside {
-                    self.outside_hover_ticks = self.outside_hover_ticks.saturating_add(1);
-                    if self.outside_hover_ticks >= 7 {
-                        // ~350ms outside drawer -> smooth auto-hide!
-                        self.outside_hover_ticks = 0;
+                    let hide_delay_ms = self
+                        .state
+                        .settings_mgr
+                        .settings
+                        .effective_sidebar_hide_delay_ms();
+                    if check_sidebar_retract_ready(
+                        &mut self.outside_hover_started_at,
+                        hide_delay_ms,
+                        Instant::now(),
+                    ) {
                         self.hide_window(true);
                     }
                 } else {
-                    self.outside_hover_ticks = 0;
+                    self.outside_hover_started_at = None;
                 }
             }
         }
@@ -11138,6 +11923,17 @@ impl WindowHost {
             }
             pasted
         };
+        if ok && settings.move_to_top_after_paste && item.id > 0 {
+            if matches!(self.state.db.promote_item_sort_order_to_top(item.id), Ok(true)) {
+                self.state.refresh_cards();
+                if let Some(new_idx) = self.state.cards.iter().position(|c| c.id == item.id) {
+                    self.state.selected_index = new_idx;
+                }
+                if self.is_effectively_visible() {
+                    self.invalidate();
+                }
+            }
+        }
         if ok && uipi_higher {
             let msg = tr(self.state.lang(), "ToastPasteBlockedByUipi").to_string();
             self.state.set_toast(msg);
@@ -11385,6 +12181,7 @@ impl WindowHost {
             self.state.edit_snippet_title.set_text(s.title.clone());
             self.state.edit_snippet_folder.set_text(s.folder.clone());
             self.state.edit_snippet_alias.set_text(s.shortcut_alias.clone());
+            self.state.edit_snippet_is_sensitive = s.is_sensitive;
             self.state.edit_body_input.set_text(&s.content);
             self.state.focused = FocusedField::EditCardBody;
         } else {
@@ -11398,6 +12195,7 @@ impl WindowHost {
                 .to_string();
             self.state.edit_snippet_folder.set_text(default_folder);
             self.state.edit_snippet_alias.clear();
+            self.state.edit_snippet_is_sensitive = false;
             self.state.edit_body_input.set_text("");
             self.state.focused = FocusedField::SnippetTitle;
         }
@@ -11443,18 +12241,25 @@ impl WindowHost {
         self.state.refresh_snippet_alias_index();
         self.state.edit_card_is_code = false;
         self.state.edit_snippet_id = None;
+        let sens_hit = inspect_if_sensitive(&item.content);
+        let lang = self.state.lang().to_string();
         let prefill_title = custom_card_title(item)
             .map(str::to_string)
             .unwrap_or_else(|| {
-                Self::compact_preview_snippet(&item.content, 28)
-                    .trim_end_matches('…')
-                    .to_string()
+                if let Some(ref info) = sens_hit {
+                    tr(&lang, info.badge_key).to_string()
+                } else {
+                    Self::compact_preview_snippet(&item.content, 28)
+                        .trim_end_matches('…')
+                        .to_string()
+                }
             });
         self.state.edit_snippet_title.set_text(prefill_title);
         self.state
             .edit_snippet_folder
             .set_text(item.custom_tag.trim().to_string());
         self.state.edit_snippet_alias.clear();
+        self.state.edit_snippet_is_sensitive = sens_hit.is_some();
         self.state.edit_body_input.set_text(&item.content);
         self.state.overlay = ActiveOverlay::EditSnippet;
         self.state.focused = FocusedField::SnippetTitle;
@@ -11491,11 +12296,12 @@ impl WindowHost {
             return;
         }
 
+        let is_sensitive = self.state.edit_snippet_is_sensitive;
         let saved_id = if let Some(id) = self.state.edit_snippet_id {
             let _ = self
                 .state
                 .db
-                .update_snippet(id, &title, &body, &folder, &alias);
+                .update_snippet(id, &title, &body, &folder, &alias, is_sensitive);
             id
         } else {
             let mut item = SnippetItem {
@@ -11503,10 +12309,14 @@ impl WindowHost {
                 content: body,
                 folder,
                 shortcut_alias: alias.clone(),
+                is_sensitive,
                 ..Default::default()
             };
             self.state.db.insert_snippet(&mut item).unwrap_or(0)
         };
+        if saved_id > 0 {
+            self.state.revealed_snippet_masks.remove(&saved_id);
+        }
 
         // If the user explicitly configured a valid ASCII trigger alias while Global Text Expander
         // was still turned off by default, auto-enable it and confirm via Toast so `;;alias ` works immediately!
@@ -11618,11 +12428,246 @@ impl WindowHost {
         }
     }
 
+    fn clear_qr_share_state(&mut self) {
+        if let Some(mut srv) = self.state.qr_share_server.take() {
+            srv.stop();
+        }
+        self.state.qr_is_lan_share = false;
+        self.state.qr_is_file_share = false;
+        self.state.qr_preview_label.clear();
+        self.state.qr_source_card_id = None;
+        self.state.qr_matrix = None;
+        self.state.qr_text.clear();
+        self.state.qr_truncated = false;
+    }
+
+    /// Invariant guard: the on-demand LAN QR share server MUST NEVER outlive `ActiveOverlay::CardQrCode`.
+    /// Covers every overlay switch path (hotkeys, tray, update banner, settings, etc.) in one place.
+    fn reconcile_qr_share_lifecycle(&mut self) {
+        if self.state.overlay != ActiveOverlay::CardQrCode
+            && (self.state.qr_share_server.is_some()
+                || self.state.qr_is_lan_share
+                || self.state.qr_is_file_share)
+        {
+            self.clear_qr_share_state();
+        }
+    }
+
+    fn resolve_lan_ip_for_share(&mut self) -> Option<String> {
+        let ip = get_best_lan_ip();
+        let t = ip.trim();
+        if t.is_empty() || t == "127.0.0.1" || t == "::1" || t.eq_ignore_ascii_case("localhost") {
+            let lang = self.state.lang().to_string();
+            self.state.set_toast(tr(&lang, "QrErrNoLanIp"));
+            self.invalidate();
+            return None;
+        }
+        Some(t.to_string())
+    }
+
+    fn open_qr_overlay_for_image(
+        &mut self,
+        image_path: &str,
+        display_name: &str,
+        ocr_text: &str,
+        source_card_id: Option<i64>,
+    ) {
+        let lang = self.state.lang().to_string();
+        let path = std::path::PathBuf::from(image_path.trim());
+        let Ok(meta) = std::fs::metadata(&path) else {
+            self.state.set_toast(tr(&lang, "QrErrImageMissing"));
+            self.invalidate();
+            return;
+        };
+        if !meta.is_file() {
+            self.state.set_toast(tr(&lang, "QrErrImageMissing"));
+            self.invalidate();
+            return;
+        }
+        let Some(lan_ip) = self.resolve_lan_ip_for_share() else {
+            return;
+        };
+        self.clear_qr_share_state();
+        let label_name = {
+            let t = display_name.trim();
+            if t.is_empty() {
+                path.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "image.png".to_string())
+            } else {
+                t.to_string()
+            }
+        };
+        match QuickShareServer::start_image(lan_ip, path, label_name.clone(), ocr_text.to_string())
+        {
+            Ok(srv) => {
+                let url = srv.share_url();
+                let qr_res = encode_to_matrix_checked(&url);
+                self.cancel_hover_preview();
+                self.state.qr_share_server = Some(srv);
+                self.state.qr_is_lan_share = true;
+                self.state.qr_is_file_share = false;
+                let short_n = Self::compact_preview_snippet(&label_name, 26);
+                self.state.qr_preview_label = tr_fmt2(
+                    &lang,
+                    "QrShareSummaryImageFmt",
+                    short_n,
+                    format_file_size(meta.len()),
+                );
+                self.state.qr_matrix = Some(qr_res.matrix);
+                self.state.qr_text = url;
+                self.state.qr_truncated = false;
+                self.state.qr_source_card_id = source_card_id;
+                self.state.overlay = ActiveOverlay::CardQrCode;
+                self.state.focused = FocusedField::None;
+                self.sync_noactivate_kb_hook_policy();
+                self.invalidate();
+            }
+            Err(e) => {
+                self.state
+                    .set_toast(tr_fmt1(&lang, "QrErrShareStartFailed", e));
+                self.invalidate();
+            }
+        }
+    }
+
+    fn open_qr_overlay_for_files(&mut self, raw_paths: &str, source_card_id: Option<i64>) {
+        const MAX_SCAN_LINES: usize = 2000;
+        let lang = self.state.lang().to_string();
+        let mut files: Vec<SharedFileEntry> = Vec::new();
+        let mut skipped_dirs = 0usize;
+        let mut missing_count = 0usize;
+        let mut truncated_count = 0usize;
+        let mut seen = std::collections::HashSet::new();
+        for (line_idx, line) in raw_paths.lines().enumerate() {
+            if line_idx >= MAX_SCAN_LINES {
+                let remaining = raw_paths
+                    .lines()
+                    .skip(line_idx)
+                    .filter(|l| !l.trim().trim_matches('"').is_empty())
+                    .count();
+                truncated_count = truncated_count.saturating_add(remaining);
+                break;
+            }
+            let trimmed = line.trim().trim_matches('"');
+            if trimmed.is_empty() {
+                continue;
+            }
+            let key = trimmed.to_ascii_lowercase();
+            if !seen.insert(key) {
+                continue;
+            }
+            if files.len() >= MAX_QUICK_SHARE_FILES {
+                truncated_count += 1;
+                continue;
+            }
+            let p = std::path::PathBuf::from(trimmed);
+            match std::fs::metadata(&p) {
+                Ok(m) if m.is_file() => {
+                    let file_name = p
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "file".to_string());
+                    files.push(SharedFileEntry {
+                        path: p,
+                        file_name,
+                        size: m.len(),
+                    });
+                }
+                Ok(m) if m.is_dir() => skipped_dirs += 1,
+                _ => missing_count += 1,
+            }
+        }
+        if files.is_empty() {
+            self.state.set_toast(tr(&lang, "QrErrNoShareableFiles"));
+            self.invalidate();
+            return;
+        }
+        let Some(lan_ip) = self.resolve_lan_ip_for_share() else {
+            return;
+        };
+        let total_sz: u64 = files.iter().map(|f| f.size).sum();
+        let file_cnt = files.len();
+        let single_name = files[0].file_name.clone();
+        self.clear_qr_share_state();
+        match QuickShareServer::start_files(
+            lan_ip,
+            files,
+            skipped_dirs,
+            missing_count,
+            truncated_count,
+        ) {
+            Ok(srv) => {
+                let url = srv.share_url();
+                let qr_res = encode_to_matrix_checked(&url);
+                self.cancel_hover_preview();
+                self.state.qr_share_server = Some(srv);
+                self.state.qr_is_lan_share = true;
+                self.state.qr_is_file_share = true;
+                self.state.qr_preview_label = if file_cnt == 1 {
+                    tr_fmt2(
+                        &lang,
+                        "QrShareSummaryImageFmt",
+                        Self::compact_preview_snippet(&single_name, 26),
+                        format_file_size(total_sz),
+                    )
+                } else {
+                    tr_fmt2(
+                        &lang,
+                        "QrShareSummaryFilesFmt",
+                        file_cnt,
+                        format_file_size(total_sz),
+                    )
+                };
+                self.state.qr_matrix = Some(qr_res.matrix);
+                self.state.qr_text = url;
+                self.state.qr_truncated = false;
+                self.state.qr_source_card_id = source_card_id;
+                self.state.overlay = ActiveOverlay::CardQrCode;
+                self.state.focused = FocusedField::None;
+                self.sync_noactivate_kb_hook_policy();
+                self.invalidate();
+            }
+            Err(e) => {
+                self.state
+                    .set_toast(tr_fmt1(&lang, "QrErrShareStartFailed", e));
+                self.invalidate();
+            }
+        }
+    }
+
+    fn open_qr_overlay_for_card(&mut self, item: &ClipboardItem) {
+        if item.is_image() {
+            self.open_qr_overlay_for_image(
+                &item.full_image_path,
+                &item.summary,
+                &item.ocr_text,
+                Some(item.id),
+            );
+        } else if item.is_file() {
+            let full_raw = if item.content_truncated && item.id > 0 {
+                self.state
+                    .db
+                    .get_item_by_id(item.id)
+                    .ok()
+                    .flatten()
+                    .map(|it| it.content)
+                    .unwrap_or_else(|| item.content.clone())
+            } else {
+                item.content.clone()
+            };
+            self.open_qr_overlay_for_files(&full_raw, Some(item.id));
+        } else {
+            self.open_qr_overlay_for_text(&item.content, Some(item.id));
+        }
+    }
+
     fn open_qr_overlay_for_text(&mut self, text: &str, source_card_id: Option<i64>) {
         let trimmed = text.trim();
         if trimmed.is_empty() {
             return;
         }
+        self.clear_qr_share_state();
         // Strictly align UI truncation warning, copied payload, and QR bytes on UTF-8 boundary (up to 858 bytes / V20-L)
         let qr_res = encode_to_matrix_checked(trimmed);
         self.cancel_hover_preview();
@@ -11632,6 +12677,7 @@ impl WindowHost {
         self.state.qr_source_card_id = source_card_id;
         self.state.overlay = ActiveOverlay::CardQrCode;
         self.state.focused = FocusedField::None;
+        self.sync_noactivate_kb_hook_policy();
         self.invalidate();
     }
 
@@ -11764,6 +12810,12 @@ impl WindowHost {
         let lang = self.state.lang().to_string();
         match result {
             Ok(UpdateCheckOutcome::UpdateAvailable(info)) => {
+                if self.is_self_update_busy() {
+                    return;
+                }
+                if matches!(self.state.self_update_state, crate::state::SelfUpdateUiState::Error(_)) {
+                    self.state.self_update_state = crate::state::SelfUpdateUiState::Idle;
+                }
                 let ver = info.version.clone();
                 self.state.available_update = Some(info);
                 if manual {
@@ -11791,6 +12843,10 @@ impl WindowHost {
                 }
             }
             Ok(UpdateCheckOutcome::UpToDate { .. }) => {
+                if self.is_self_update_busy() {
+                    return;
+                }
+                self.state.self_update_state = crate::state::SelfUpdateUiState::Idle;
                 self.state.available_update = None;
                 self.state.update_banner_dismissed = false;
                 if manual {
@@ -11894,6 +12950,344 @@ impl WindowHost {
         self.invalidate();
     }
 
+    fn handle_webdav_done(&mut self) {
+        self.state.webdav_busy = false;
+        let silent = std::mem::take(&mut self.webdav_silent_op);
+        let Some(rx) = self.pending_webdav_rx.take() else {
+            self.invalidate();
+            return;
+        };
+        let Ok((_kind, result)) = rx.try_recv() else {
+            self.invalidate();
+            return;
+        };
+        let lang = self.state.lang().to_string();
+        let now_str = chrono::Local::now().format("%Y-%m-%d %H:%M").to_string();
+        match result {
+            Ok(WebDavExecOutput::TestOk { dir_exists }) => {
+                let msg = tr(
+                    &lang,
+                    if dir_exists {
+                        "WebDavStatusTestOk"
+                    } else {
+                        "WebDavStatusTestDirMissing"
+                    },
+                );
+                self.state.webdav_status_msg = msg.to_string();
+                self.state.webdav_status_is_err = false;
+                if !silent {
+                    play_pop_cue(&self.state.settings_mgr.settings);
+                    self.state.set_toast(msg);
+                }
+            }
+            Ok(WebDavExecOutput::PushOk {
+                bytes,
+                images_uploaded,
+            }) => {
+                self.state.settings_mgr.settings.webdav_last_sync_at = now_str;
+                let _ = self.state.settings_mgr.save();
+                let msg = tr_fmt2(
+                    &lang,
+                    "WebDavToastPushOk",
+                    format_file_size(bytes as u64),
+                    images_uploaded,
+                );
+                self.state.webdav_status_msg = msg.clone();
+                self.state.webdav_status_is_err = false;
+                if !silent {
+                    play_pop_cue(&self.state.settings_mgr.settings);
+                    self.state.set_toast(msg);
+                }
+            }
+            Ok(WebDavExecOutput::PullOk {
+                stats,
+                merged_settings,
+            }) => {
+                let prev_minimal = self.state.settings_mgr.settings.minimal_ui_mode;
+                let prev_wide = self.uses_wide_layout();
+                if let Some(incoming) = merged_settings {
+                    copybox_core::full_data_backup::merge_imported_full_data_settings(
+                        &mut self.state.settings_mgr.settings,
+                        &incoming,
+                    );
+                    self.state.settings_mgr.settings.webdav_last_sync_at = now_str;
+                    let _ = self.state.settings_mgr.save();
+                    self.apply_imported_backup_settings_live(prev_minimal, prev_wide);
+                } else {
+                    self.state.settings_mgr.settings.webdav_last_sync_at = now_str;
+                    let _ = self.state.settings_mgr.save();
+                    self.state.reload_all();
+                    self.sync_text_expander_cache();
+                }
+                let msg = tr_fmt3(
+                    &lang,
+                    "WebDavToastPullOk",
+                    stats.items_added,
+                    stats.tags_synced,
+                    stats.images_downloaded,
+                );
+                self.state.webdav_status_msg = msg.clone();
+                self.state.webdav_status_is_err = false;
+                if !silent {
+                    play_pop_cue(&self.state.settings_mgr.settings);
+                    self.state.set_toast(msg);
+                }
+            }
+            Ok(WebDavExecOutput::SyncOk {
+                had_remote,
+                stats,
+                uploaded_bytes,
+                merged_settings,
+            }) => {
+                let prev_minimal = self.state.settings_mgr.settings.minimal_ui_mode;
+                let prev_wide = self.uses_wide_layout();
+                if let Some(incoming) = merged_settings {
+                    copybox_core::full_data_backup::merge_imported_full_data_settings(
+                        &mut self.state.settings_mgr.settings,
+                        &incoming,
+                    );
+                    self.state.settings_mgr.settings.webdav_last_sync_at = now_str;
+                    let _ = self.state.settings_mgr.save();
+                    self.apply_imported_backup_settings_live(prev_minimal, prev_wide);
+                } else {
+                    self.state.settings_mgr.settings.webdav_last_sync_at = now_str;
+                    let _ = self.state.settings_mgr.save();
+                    self.state.reload_all();
+                    self.sync_text_expander_cache();
+                }
+                let sz = format_file_size(uploaded_bytes as u64);
+                let msg = if had_remote {
+                    tr_fmt4(
+                        &lang,
+                        "WebDavToastSyncOk",
+                        stats.items_added,
+                        sz,
+                        stats.images_uploaded,
+                        stats.images_downloaded,
+                    )
+                } else {
+                    tr_fmt2(&lang, "WebDavToastFirstPushOk", sz, stats.images_uploaded)
+                };
+                self.state.webdav_status_msg = msg.clone();
+                self.state.webdav_status_is_err = false;
+                if !silent || stats.items_added > 0 || stats.images_downloaded > 0 {
+                    if !silent {
+                        play_pop_cue(&self.state.settings_mgr.settings);
+                    }
+                    self.state.set_toast(msg);
+                }
+            }
+            Err(err) => {
+                let msg = Self::format_webdav_error(&lang, &err);
+                self.state.webdav_status_msg = msg.clone();
+                self.state.webdav_status_is_err = true;
+                if !silent {
+                    self.state.set_toast(msg);
+                }
+            }
+        }
+        if self.is_effectively_visible() {
+            self.invalidate();
+        }
+    }
+
+    fn format_webdav_error(lang: &str, err: &WebDavError) -> String {
+        match err {
+            WebDavError::InvalidUrl => tr(lang, "WebDavErrInvalidUrl").to_string(),
+            WebDavError::MissingCredentials => tr(lang, "WebDavErrMissingCreds").to_string(),
+            WebDavError::AuthFailed => tr(lang, "WebDavErrAuthFailed").to_string(),
+            WebDavError::NotFound => tr(lang, "WebDavErrNotFound").to_string(),
+            WebDavError::PayloadTooLarge => tr(lang, "WebDavErrPayloadTooLarge").to_string(),
+            WebDavError::WrongE2ePassword => tr(lang, "WebDavErrWrongE2e").to_string(),
+            WebDavError::CorruptPayload => tr(lang, "WebDavErrCorrupt").to_string(),
+            WebDavError::ServerStatus(code) => {
+                tr_fmt1(lang, "WebDavErrGeneric", format!("HTTP {code}"))
+            }
+            WebDavError::Network(detail) => tr_fmt1(lang, "WebDavErrGeneric", detail),
+        }
+    }
+
+    fn resolve_webdav_config(
+        &mut self,
+        use_modal_inputs: bool,
+    ) -> Result<WebDavConnectionConfig, String> {
+        let lang = self.state.lang().to_string();
+        let (url, username, pass_typed, e2e_typed) = if use_modal_inputs {
+            (
+                self.state.webdav_url_input.text.trim().to_string(),
+                self.state.webdav_user_input.text.trim().to_string(),
+                self.state.webdav_pass_input.text.clone(),
+                self.state.webdav_e2e_input.text.clone(),
+            )
+        } else {
+            (
+                self.state.settings_mgr.settings.webdav_url.trim().to_string(),
+                self.state
+                    .settings_mgr
+                    .settings
+                    .webdav_username
+                    .trim()
+                    .to_string(),
+                String::new(),
+                String::new(),
+            )
+        };
+        if copybox_core::webdav::parse_webdav_url(&url).is_err() {
+            return Err(tr(&lang, "WebDavErrInvalidUrl").to_string());
+        }
+        let password = if !pass_typed.is_empty() {
+            pass_typed
+        } else {
+            unprotect_secret(&self.state.settings_mgr.settings.webdav_password_protected)
+                .unwrap_or_default()
+        };
+        if username.is_empty() || password.is_empty() {
+            return Err(tr(&lang, "WebDavErrMissingCreds").to_string());
+        }
+        let e2e_password = if !e2e_typed.is_empty() {
+            e2e_typed
+        } else {
+            unprotect_secret(
+                &self
+                    .state
+                    .settings_mgr
+                    .settings
+                    .webdav_e2e_password_protected,
+            )
+            .unwrap_or_default()
+        };
+        Ok(WebDavConnectionConfig {
+            url,
+            username,
+            password,
+            e2e_password,
+        })
+    }
+
+    fn save_webdav_config_from_modal(&mut self) -> Result<(), String> {
+        let lang = self.state.lang().to_string();
+        let url = self.state.webdav_url_input.text.trim().to_string();
+        let user = self.state.webdav_user_input.text.trim().to_string();
+        let pass_typed = self.state.webdav_pass_input.text.clone();
+        let e2e_typed = self.state.webdav_e2e_input.text.clone();
+        let tag_filter = self.state.webdav_tag_filter_input.text.trim().to_string();
+        if copybox_core::webdav::parse_webdav_url(&url).is_err() {
+            return Err(tr(&lang, "WebDavErrInvalidUrl").to_string());
+        }
+        let new_pass_prot = if !pass_typed.is_empty() {
+            protect_secret(&pass_typed).map_err(|e| tr_fmt1(&lang, "WebDavErrGeneric", e))?
+        } else {
+            self.state
+                .settings_mgr
+                .settings
+                .webdav_password_protected
+                .clone()
+        };
+        if user.is_empty() || new_pass_prot.is_empty() {
+            return Err(tr(&lang, "WebDavErrMissingCreds").to_string());
+        }
+        let new_e2e_prot = if !e2e_typed.is_empty() {
+            protect_secret(&e2e_typed).map_err(|e| tr_fmt1(&lang, "WebDavErrGeneric", e))?
+        } else {
+            self.state
+                .settings_mgr
+                .settings
+                .webdav_e2e_password_protected
+                .clone()
+        };
+        let s = &mut self.state.settings_mgr.settings;
+        s.webdav_enabled = true;
+        s.webdav_url = url;
+        s.webdav_username = user;
+        s.webdav_password_protected = new_pass_prot;
+        s.webdav_e2e_password_protected = new_e2e_prot;
+        s.webdav_sync_tag_filter = tag_filter;
+        s.sanitize();
+        let _ = self.state.settings_mgr.save();
+        self.state.webdav_pass_input.clear();
+        self.state.webdav_e2e_input.clear();
+        self.state.webdav_has_saved_pass = !self
+            .state
+            .settings_mgr
+            .settings
+            .webdav_password_protected
+            .is_empty();
+        self.state.webdav_has_saved_e2e = !self
+            .state
+            .settings_mgr
+            .settings
+            .webdav_e2e_password_protected
+            .is_empty();
+        Ok(())
+    }
+
+    fn start_webdav_op(&mut self, kind: WebDavOpKind, use_modal_inputs: bool, silent: bool) {
+        let lang = self.state.lang().to_string();
+        if self.state.webdav_busy {
+            if !silent {
+                let msg = tr(&lang, "WebDavStatusBusy");
+                self.state.webdav_status_msg = msg.to_string();
+                self.state.webdav_status_is_err = false;
+                self.state.set_toast(msg);
+                self.invalidate();
+            }
+            return;
+        }
+        let cfg = match self.resolve_webdav_config(use_modal_inputs) {
+            Ok(c) => c,
+            Err(err_msg) => {
+                self.state.webdav_status_msg = err_msg.clone();
+                self.state.webdav_status_is_err = true;
+                if !silent {
+                    self.state.set_toast(err_msg);
+                }
+                self.invalidate();
+                return;
+            }
+        };
+        let mut scope = WebDavSyncScope::from_settings(&self.state.settings_mgr.settings);
+        if use_modal_inputs {
+            scope.tag_filter = self.state.webdav_tag_filter_input.text.trim().to_string();
+        }
+        if kind != WebDavOpKind::Test && !scope.has_any_enabled() {
+            let msg = tr(&lang, "WebDavErrScopeEmpty").to_string();
+            self.state.webdav_status_msg = msg.clone();
+            self.state.webdav_status_is_err = true;
+            if !silent {
+                self.state.set_toast(msg);
+            }
+            self.invalidate();
+            return;
+        }
+        self.state.webdav_busy = true;
+        self.webdav_silent_op = silent;
+        if kind == WebDavOpKind::Test {
+            self.state.webdav_status_msg = tr(&lang, "WebDavStatusTesting").to_string();
+        } else {
+            self.state.webdav_status_msg = tr(&lang, "WebDavStatusBusy").to_string();
+        }
+        self.state.webdav_status_is_err = false;
+        self.invalidate();
+
+        let settings_snap = self.state.settings_mgr.settings.clone();
+        let db = Arc::clone(&self.state.db);
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.pending_webdav_rx = Some(rx);
+        let hwnd_raw = self.hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let res = execute_webdav_sync(kind, &cfg, &scope, &settings_snap, &db);
+            let _ = tx.send((kind, res));
+            unsafe {
+                let _ = PostMessageW(
+                    HWND(hwnd_raw as *mut _),
+                    WM_APP_WEBDAV_DONE,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        });
+    }
+
     fn handle_ditto_import_done(&mut self) {
         self.state.ditto_import_busy = false;
         let Some(rx) = self.pending_ditto_rx.take() else {
@@ -11969,6 +13363,13 @@ impl WindowHost {
         self.state.reload_all();
         let pref = self.state.effective_expander_prefix().to_string();
         self.state.expander_prefix_input.set_text(&pref);
+        let cf = self.state.settings_mgr.settings.custom_font_family.clone();
+        let ff = self.state.settings_mgr.settings.fallback_font_family.clone();
+        self.state.custom_font_input.set_text(&cf);
+        self.state.fallback_font_input.set_text(&ff);
+        if let Some(ref mut gfx) = self.gfx {
+            gfx.set_font_families(&cf, &ff);
+        }
         self.sync_text_expander_cache();
         self.register_all_hotkeys();
         self.update_tray_tooltip();
@@ -12108,7 +13509,10 @@ impl WindowHost {
         let gfx = self.gfx.as_ref()?;
         let layout = self.state.text_field_layout(field)?;
         let tf = self.state.text_field(field)?;
-        if field == FocusedField::BackupPassword {
+        if matches!(
+            field,
+            FocusedField::BackupPassword | FocusedField::WebDavPass | FocusedField::WebDavE2ePass
+        ) {
             let masked = "•".repeat(tf.text.chars().count());
             return Some(gfx.hit_test_text_input(
                 &masked,
@@ -12272,6 +13676,26 @@ impl WindowHost {
                 self.open_snippet_editor(Some(snip));
                 return;
             }
+            SnippetMenuChoice::ToggleReveal => {
+                if !self.state.revealed_snippet_masks.remove(&snip.id) {
+                    self.state.revealed_snippet_masks.insert(snip.id);
+                }
+            }
+            SnippetMenuChoice::ToggleSensitive => {
+                let enabled = self
+                    .state
+                    .db
+                    .toggle_snippet_sensitive(snip.id)
+                    .unwrap_or(false);
+                if enabled {
+                    self.state.revealed_snippet_masks.remove(&snip.id);
+                    self.state.set_toast(tr(&lang, "ToastSnippetMaskOn"));
+                } else {
+                    self.state.revealed_snippet_masks.remove(&snip.id);
+                    self.state.set_toast(tr(&lang, "ToastSnippetMaskOff"));
+                }
+                self.state.refresh_snippets();
+            }
             SnippetMenuChoice::PinScreen => {
                 self.pin_snippet_to_screen(snip);
             }
@@ -12315,13 +13739,19 @@ impl WindowHost {
                 self.refresh_persistent_queue_hud();
             }
             SnippetMenuChoice::ShowQrCode => {
-                let prior = get_clipboard_text();
-                let text = if snip.is_queue_group() {
-                    snip.queue_steps().join("\n")
+                if snip.is_image() {
+                    self.open_qr_overlay_for_image(&snip.full_image_path, &snip.title, "", None);
+                } else if snip.is_file() {
+                    self.open_qr_overlay_for_files(&snip.content, None);
                 } else {
-                    expand_macros(&snip.content, prior.as_deref(), None, &lang)
-                };
-                self.open_qr_overlay_for_text(&text, None);
+                    let prior = get_clipboard_text();
+                    let text = if snip.is_queue_group() {
+                        snip.queue_steps().join("\n")
+                    } else {
+                        expand_macros(&snip.content, prior.as_deref(), None, &lang)
+                    };
+                    self.open_qr_overlay_for_text(&text, None);
+                }
                 return;
             }
             SnippetMenuChoice::Delete => {
@@ -12453,12 +13883,13 @@ impl WindowHost {
                 }
             }
             UiAction::SliderOpacity => {
-                // ratio 0.0 -> 0% transparency (1.0 opacity); ratio 1.0 -> 85% transparency (0.15 opacity)
-                let transp = (ratio * 0.85).clamp(0.0, 0.85);
-                let op = (1.0 - transp as f64).clamp(0.15, 1.0);
+                // ratio 0.0 -> 0% transparency (1.0 opacity, fully opaque);
+                // ratio 1.0 -> 100% transparency (0.0 opacity, fully transparent background with alpha>=1 hit-test guard)
+                let transp_pct = (ratio * 100.0).round().clamp(0.0, 100.0);
+                let op = (1.0 - transp_pct as f64 / 100.0).clamp(0.0, 1.0);
                 self.state.settings_mgr.settings.window_opacity = op;
                 self.apply_visual_chrome();
-            self.sync_edge_poll_timer();
+                self.sync_edge_poll_timer();
                 if self.visible && self.uses_layered_surface() {
                     self.paint();
                     unsafe {
@@ -12474,6 +13905,15 @@ impl WindowHost {
                 let ms = steps * 50;
                 if ms != self.state.settings_mgr.settings.sidebar_edge_delay_ms {
                     self.state.settings_mgr.settings.sidebar_edge_delay_ms = ms;
+                    self.invalidate();
+                }
+            }
+            UiAction::SliderSidebarHideDelay => {
+                // Snap cleanly to 50 ms increments across 0..=2000 ms
+                let steps = (ratio * 40.0).round().clamp(0.0, 40.0) as i32;
+                let ms = steps * 50;
+                if ms != self.state.settings_mgr.settings.sidebar_hide_delay_ms {
+                    self.state.settings_mgr.settings.sidebar_hide_delay_ms = ms;
                     self.invalidate();
                 }
             }
@@ -12730,7 +14170,7 @@ impl WindowHost {
                 return;
             }
             CardMenuChoice::ShowQrCode => {
-                self.open_qr_overlay_for_text(&item.content, Some(item.id));
+                self.open_qr_overlay_for_card(item);
                 return;
             }
             CardMenuChoice::AssignTag(tag) => {
@@ -13248,7 +14688,9 @@ impl WindowHost {
             }
             UiAction::SelectCard(idx) => {
                 self.state.selected_index = idx;
-                self.exit_search_and_focus();
+                // Keep Minimal search bar height stable across mouse-down -> mouse-up so
+                // clicking a card never shifts the list upward and cancels single-click paste!
+                self.exit_search_focus_keep_layout();
             }
             UiAction::CardExtractOcr(id) => {
                 if let Some(it) = self.find_card_by_id(id) {
@@ -13429,6 +14871,14 @@ impl WindowHost {
                 let _ = self.state.db.toggle_snippet_pin(id);
                 self.state.refresh_snippets();
             }
+            UiAction::SnippetToggleMask(id) => {
+                if !self.state.revealed_snippet_masks.remove(&id) {
+                    self.state.revealed_snippet_masks.insert(id);
+                }
+            }
+            UiAction::EditSnippetToggleSensitive => {
+                self.state.edit_snippet_is_sensitive = !self.state.edit_snippet_is_sensitive;
+            }
             UiAction::SnippetPinScreen(id) => {
                 if let Some(snip) = self.find_snippet_by_id(id) {
                     self.pin_snippet_to_screen(&snip);
@@ -13440,10 +14890,12 @@ impl WindowHost {
             UiAction::SnippetContextMenu(id) => {
                 if let Some(snip) = self.find_snippet_by_id(id) {
                     if self.ensure_gfx_ready() {
+                        let auto_m = self.state.settings_mgr.settings.auto_mask_sensitive_data;
+                        let is_rev = self.state.revealed_snippet_masks.contains(&id);
                         self.cancel_hover_preview();
                         self.in_modal_dialog = true;
                         let choice = self.gfx.as_ref().and_then(|gfx| {
-                            show_snippet_context_menu(gfx, &self.state, &lang, &snip)
+                            show_snippet_context_menu(gfx, &self.state, &lang, &snip, auto_m, is_rev)
                         });
                         self.finish_modal_popup_guard();
                         if let Some(ch) = choice {
@@ -13539,18 +14991,24 @@ impl WindowHost {
             }
             UiAction::ShowCardQrCode(id) => {
                 if let Some(it) = self.find_card_by_id(id) {
-                    self.open_qr_overlay_for_text(&it.content, Some(it.id));
+                    self.open_qr_overlay_for_card(&it);
                     return;
                 }
             }
             UiAction::ShowSnippetQrCode(id) => {
                 if let Some(s) = self.find_snippet_by_id(id) {
-                    let txt = if s.is_queue_group() {
-                        s.queue_steps().join("\n")
+                    if s.is_image() {
+                        self.open_qr_overlay_for_image(&s.full_image_path, &s.title, "", None);
+                    } else if s.is_file() {
+                        self.open_qr_overlay_for_files(&s.content, None);
                     } else {
-                        s.content.clone()
-                    };
-                    self.open_qr_overlay_for_text(&txt, None);
+                        let txt = if s.is_queue_group() {
+                            s.queue_steps().join("\n")
+                        } else {
+                            s.content.clone()
+                        };
+                        self.open_qr_overlay_for_text(&txt, None);
+                    }
                     return;
                 }
             }
@@ -13639,6 +15097,7 @@ impl WindowHost {
             | UiAction::SliderVolume
             | UiAction::SliderOpacity
             | UiAction::SliderSidebarEdgeDelay
+            | UiAction::SliderSidebarHideDelay
             | UiAction::SliderSidebarHeight
             | UiAction::SliderFontSize => {
                 self.handle_slider_at(&action, click_x);
@@ -13924,9 +15383,33 @@ impl WindowHost {
                 self.state.settings_scroll_y = 0.0;
             }
             UiAction::JumpSettingsSection(idx) => {
-                if let Some(&off) = self.state.settings_section_offsets.get(idx) {
-                    self.state.settings_scroll_y = off.clamp(0.0, self.state.settings_max_scroll);
+                self.state.settings_active_tab = idx.min(5);
+                self.state.settings_scroll_y = 0.0;
+            }
+            UiAction::SetCustomFontFamily(fam) => {
+                let norm = copybox_core::models::AppSettings::sanitize_font_family(fam);
+                self.state.settings_mgr.settings.custom_font_family = norm.clone();
+                self.state.custom_font_input.set_text(&norm);
+                let _ = self.state.settings_mgr.save();
+                let fb = self.state.settings_mgr.settings.fallback_font_family.clone();
+                if let Some(ref mut gfx) = self.gfx {
+                    gfx.set_font_families(&norm, &fb);
                 }
+                self.state.invalidate_minimal_layout();
+            }
+            UiAction::SetFallbackFontFamily(fam) => {
+                let norm = copybox_core::models::AppSettings::sanitize_font_family(fam);
+                self.state.settings_mgr.settings.fallback_font_family = norm.clone();
+                self.state.fallback_font_input.set_text(&norm);
+                let _ = self.state.settings_mgr.save();
+                let cf = self.state.settings_mgr.settings.custom_font_family.clone();
+                if let Some(ref mut gfx) = self.gfx {
+                    gfx.set_font_families(&cf, &norm);
+                }
+                self.state.invalidate_minimal_layout();
+            }
+            UiAction::SettingsHelpTip(_) => {
+                return;
             }
             UiAction::ToggleWindowAnimations => {
                 let s = &mut self.state.settings_mgr.settings;
@@ -14066,6 +15549,10 @@ impl WindowHost {
             }
             UiAction::SetSidebarEdgeDelay(ms) => {
                 self.state.settings_mgr.settings.sidebar_edge_delay_ms = ms.clamp(0, 2000);
+                let _ = self.state.settings_mgr.save();
+            }
+            UiAction::SetSidebarHideDelay(ms) => {
+                self.state.settings_mgr.settings.sidebar_hide_delay_ms = ms.clamp(0, 2000);
                 let _ = self.state.settings_mgr.save();
             }
             UiAction::SetMonitorStrategy(strat) => {
@@ -14502,6 +15989,11 @@ impl WindowHost {
             UiAction::ToggleDeduplicate => {
                 let s = &mut self.state.settings_mgr.settings;
                 s.deduplicate_on_copy = !s.deduplicate_on_copy;
+                let _ = self.state.settings_mgr.save();
+            }
+            UiAction::ToggleMoveToTopAfterPaste => {
+                let s = &mut self.state.settings_mgr.settings;
+                s.move_to_top_after_paste = !s.move_to_top_after_paste;
                 let _ = self.state.settings_mgr.save();
             }
             UiAction::SetMaxHistory(n) => {
@@ -15134,6 +16626,148 @@ impl WindowHost {
                 self.submit_backup_password(true);
                 return;
             }
+            UiAction::OpenWebDavModal => {
+                let s = &self.state.settings_mgr.settings;
+                self.state.webdav_return_to_centered_settings =
+                    self.state.overlay == ActiveOverlay::CenteredSettings;
+                self.state.webdav_url_input.set_text(&s.webdav_url);
+                self.state.webdav_user_input.set_text(&s.webdav_username);
+                self.state.webdav_pass_input.clear();
+                self.state.webdav_e2e_input.clear();
+                self.state
+                    .webdav_tag_filter_input
+                    .set_text(&s.webdav_sync_tag_filter);
+                self.state.webdav_has_saved_pass = !s.webdav_password_protected.is_empty();
+                self.state.webdav_has_saved_e2e = !s.webdav_e2e_password_protected.is_empty();
+                if !self.state.webdav_busy {
+                    self.state.webdav_status_msg.clear();
+                    self.state.webdav_status_is_err = false;
+                }
+                self.state.webdav_modal_scroll_y = 0.0;
+                self.state.overlay = ActiveOverlay::WebDavSync;
+                self.state.focused = FocusedField::WebDavUrl;
+                self.activate_for_input();
+                self.sync_noactivate_kb_hook_policy();
+            }
+            UiAction::WebDavTestConnection => {
+                self.start_webdav_op(WebDavOpKind::Test, true, false);
+                return;
+            }
+            UiAction::WebDavPush => {
+                self.start_webdav_op(WebDavOpKind::Push, true, false);
+                return;
+            }
+            UiAction::WebDavPull => {
+                self.start_webdav_op(WebDavOpKind::Pull, true, false);
+                return;
+            }
+            UiAction::WebDavSaveConfig => {
+                match self.save_webdav_config_from_modal() {
+                    Ok(()) => {
+                        let msg = tr(&lang, "WebDavStatusSaved").to_string();
+                        self.state.webdav_status_msg = msg.clone();
+                        self.state.webdav_status_is_err = false;
+                        play_pop_cue(&self.state.settings_mgr.settings);
+                        self.state.set_toast(msg);
+                    }
+                    Err(err_msg) => {
+                        self.state.webdav_status_msg = err_msg.clone();
+                        self.state.webdav_status_is_err = true;
+                        self.state.set_toast(err_msg);
+                    }
+                }
+            }
+            UiAction::WebDavSyncNow => {
+                if self.state.overlay == ActiveOverlay::WebDavSync {
+                    if let Err(err_msg) = self.save_webdav_config_from_modal() {
+                        self.state.webdav_status_msg = err_msg.clone();
+                        self.state.webdav_status_is_err = true;
+                        self.state.set_toast(err_msg);
+                        self.invalidate();
+                        return;
+                    }
+                }
+                self.start_webdav_op(WebDavOpKind::SyncNow, false, false);
+                return;
+            }
+            UiAction::ToggleWebDavSyncSnippets => {
+                self.state.settings_mgr.settings.webdav_sync_snippets =
+                    !self.state.settings_mgr.settings.webdav_sync_snippets;
+                let _ = self.state.settings_mgr.save();
+            }
+            UiAction::ToggleWebDavSyncTags => {
+                self.state.settings_mgr.settings.webdav_sync_tags =
+                    !self.state.settings_mgr.settings.webdav_sync_tags;
+                let _ = self.state.settings_mgr.save();
+            }
+            UiAction::ToggleWebDavSyncSettings => {
+                self.state.settings_mgr.settings.webdav_sync_settings =
+                    !self.state.settings_mgr.settings.webdav_sync_settings;
+                let _ = self.state.settings_mgr.save();
+            }
+            UiAction::ToggleWebDavSyncPinned => {
+                self.state.settings_mgr.settings.webdav_sync_pinned_items =
+                    !self.state.settings_mgr.settings.webdav_sync_pinned_items;
+                let _ = self.state.settings_mgr.save();
+            }
+            UiAction::ToggleWebDavSyncAllHistory => {
+                self.state.settings_mgr.settings.webdav_sync_all_history =
+                    !self.state.settings_mgr.settings.webdav_sync_all_history;
+                let _ = self.state.settings_mgr.save();
+            }
+            UiAction::ToggleWebDavSyncImages => {
+                self.state.settings_mgr.settings.webdav_sync_images =
+                    !self.state.settings_mgr.settings.webdav_sync_images;
+                let _ = self.state.settings_mgr.save();
+            }
+            UiAction::WebDavScopeSelectAll => {
+                let s = &mut self.state.settings_mgr.settings;
+                s.webdav_sync_snippets = true;
+                s.webdav_sync_tags = true;
+                s.webdav_sync_settings = true;
+                s.webdav_sync_pinned_items = true;
+                s.webdav_sync_all_history = true;
+                s.webdav_sync_images = true;
+                let _ = self.state.settings_mgr.save();
+            }
+            UiAction::WebDavScopeClearAll => {
+                let s = &mut self.state.settings_mgr.settings;
+                s.webdav_sync_snippets = false;
+                s.webdav_sync_tags = false;
+                s.webdav_sync_settings = false;
+                s.webdav_sync_pinned_items = false;
+                s.webdav_sync_all_history = false;
+                s.webdav_sync_images = false;
+                let _ = self.state.settings_mgr.save();
+            }
+            UiAction::ToggleWebDavAutoSyncStartup => {
+                self.state.settings_mgr.settings.webdav_auto_sync_on_startup =
+                    !self.state.settings_mgr.settings.webdav_auto_sync_on_startup;
+                let _ = self.state.settings_mgr.save();
+            }
+            UiAction::WebDavClearConfig => {
+                let s = &mut self.state.settings_mgr.settings;
+                s.webdav_enabled = false;
+                s.webdav_url.clear();
+                s.webdav_username.clear();
+                s.webdav_password_protected.clear();
+                s.webdav_e2e_password_protected.clear();
+                s.webdav_sync_tag_filter.clear();
+                s.webdav_auto_sync_on_startup = false;
+                s.webdav_last_sync_at.clear();
+                let _ = self.state.settings_mgr.save();
+                self.state.webdav_url_input.clear();
+                self.state.webdav_user_input.clear();
+                self.state.webdav_pass_input.clear();
+                self.state.webdav_e2e_input.clear();
+                self.state.webdav_tag_filter_input.clear();
+                self.state.webdav_has_saved_pass = false;
+                self.state.webdav_has_saved_e2e = false;
+                let msg = tr(&lang, "WebDavStatusCleared").to_string();
+                self.state.webdav_status_msg = msg.clone();
+                self.state.webdav_status_is_err = false;
+                self.state.set_toast(msg);
+            }
             UiAction::VacuumDatabaseNow => {
                 if let Ok((before, after)) = self.state.db.vacuum_database() {
                     self.state.refresh_storage_usage();
@@ -15212,10 +16846,14 @@ impl WindowHost {
                 self.state.update_banner_dismissed = true;
             }
             UiAction::SkipAvailableUpdate => {
+                if self.is_self_update_busy() {
+                    return;
+                }
                 if let Some(info) = self.state.available_update.clone() {
                     self.state.settings_mgr.settings.ignored_update_version = info.version.clone();
                     let _ = self.state.settings_mgr.save();
                     self.state.update_banner_dismissed = true;
+                    self.state.self_update_state = crate::state::SelfUpdateUiState::Idle;
                     if self.state.overlay == ActiveOverlay::UpdateAvailable {
                         self.state.overlay = ActiveOverlay::None;
                         self.ensure_noactivate_style();
@@ -15238,11 +16876,82 @@ impl WindowHost {
                 if open_url_or_uri(url) {
                     self.state.set_toast(tr(&lang, "ToastOpenedGithub"));
                 }
-                if self.state.overlay == ActiveOverlay::UpdateAvailable {
+                if self.state.overlay == ActiveOverlay::UpdateAvailable
+                    && !matches!(
+                        self.state.self_update_state,
+                        crate::state::SelfUpdateUiState::Downloading { .. }
+                            | crate::state::SelfUpdateUiState::Verifying
+                            | crate::state::SelfUpdateUiState::Installing
+                    )
+                {
                     self.state.overlay = ActiveOverlay::None;
                     self.ensure_noactivate_style();
                     self.sync_noactivate_kb_hook_policy();
                 }
+            }
+            UiAction::StartSelfUpdate => {
+                if self.is_self_test {
+                    return;
+                }
+                if matches!(
+                    self.state.self_update_state,
+                    crate::state::SelfUpdateUiState::Downloading { .. }
+                        | crate::state::SelfUpdateUiState::Verifying
+                        | crate::state::SelfUpdateUiState::Installing
+                ) {
+                    return;
+                }
+                let Some(info) = self.state.available_update.clone() else {
+                    return;
+                };
+                if info.download_url.is_none() {
+                    self.dispatch_action(UiAction::OpenUpdateDownloadUrl, 0.0);
+                    return;
+                }
+                self.self_update_cancel = Arc::new(AtomicBool::new(false));
+                if let Ok(mut g) = self.self_update_progress.lock() {
+                    *g = Some(SelfUpdateProgress::Downloading {
+                        downloaded: 0,
+                        total: info.asset_size,
+                    });
+                }
+                self.state.self_update_state = crate::state::SelfUpdateUiState::Downloading {
+                    downloaded: 0,
+                    total: info.asset_size,
+                };
+                self.state.update_banner_dismissed = false;
+                let cancel_flag = Arc::clone(&self.self_update_cancel);
+                let prog_slot = Arc::clone(&self.self_update_progress);
+                let (tx, rx) = std::sync::mpsc::channel();
+                self.pending_self_update_rx = Some(rx);
+                let hwnd_raw = self.hwnd.0 as isize;
+                std::thread::spawn(move || {
+                    let res = download_and_stage_self_update(&info, &cancel_flag, |p| {
+                        if let Ok(mut g) = prog_slot.lock() {
+                            *g = Some(p);
+                        }
+                        unsafe {
+                            let _ = PostMessageW(
+                                HWND(hwnd_raw as *mut _),
+                                WM_APP_SELF_UPDATE_PROGRESS,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    });
+                    let _ = tx.send(res);
+                    unsafe {
+                        let _ = PostMessageW(
+                            HWND(hwnd_raw as *mut _),
+                            WM_APP_SELF_UPDATE_DONE,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                });
+            }
+            UiAction::CancelSelfUpdate => {
+                self.self_update_cancel.store(true, Ordering::SeqCst);
             }
             UiAction::CleanOldImages => {
                 match self.state.db.clean_old_unpinned_images(14) {
@@ -15363,11 +17072,22 @@ impl WindowHost {
                 }
             }
             UiAction::LanHideOverlay | UiAction::OverlayCancel => {
+                if self.state.overlay == ActiveOverlay::UpdateAvailable
+                    && matches!(
+                        self.state.self_update_state,
+                        crate::state::SelfUpdateUiState::Error(_)
+                    )
+                {
+                    self.state.self_update_state = crate::state::SelfUpdateUiState::Idle;
+                }
                 let return_manage = self.state.overlay == ActiveOverlay::EditCategory
                     && self.state.edit_cat_return_to_manage;
-                let return_centered_settings = !return_manage
+                let return_centered_settings = (!return_manage
                     && self.state.overlay == ActiveOverlay::EditCategory
-                    && !self.uses_compact_layout();
+                    && !self.uses_compact_layout())
+                    || (self.state.overlay == ActiveOverlay::WebDavSync
+                        && self.state.webdav_return_to_centered_settings
+                        && !self.uses_compact_layout());
                 self.state.overlay = if return_manage {
                     ActiveOverlay::ManageCategories
                 } else if return_centered_settings {
@@ -15375,6 +17095,9 @@ impl WindowHost {
                 } else {
                     ActiveOverlay::None
                 };
+                self.state.webdav_return_to_centered_settings = false;
+                self.state.webdav_pass_input.clear();
+                self.state.webdav_e2e_input.clear();
                 self.state.pending_delete_confirm = None;
                 self.exit_search_and_focus();
                 self.state.dragging_text_field = None;
@@ -15389,12 +17112,11 @@ impl WindowHost {
                 self.state.backup_pwd_input.clear();
                 self.state.backup_pwd_target_path.clear();
                 self.state.backup_pwd_busy = false;
-                self.state.qr_source_card_id = None;
-                self.state.qr_matrix = None;
-                self.state.qr_text.clear();
+                self.clear_qr_share_state();
                 self.sync_noactivate_kb_hook_policy();
             }
             UiAction::LanStopService => {
+                self.clear_qr_share_state();
                 if let Some(mut srv) = self.state.lan_server.take() {
                     srv.stop();
                 }
@@ -15543,7 +17265,88 @@ impl WindowHost {
                 ScrollbarTarget::UpdateModal => {
                     self.state.update_modal_scroll_y = 0.0;
                 }
+                ScrollbarTarget::WebDavModal => {
+                    self.state.webdav_modal_scroll_y = 0.0;
+                }
             },
+        }
+        self.reconcile_qr_share_lifecycle();
+        self.invalidate();
+    }
+
+    fn is_self_update_busy(&self) -> bool {
+        matches!(
+            self.state.self_update_state,
+            crate::state::SelfUpdateUiState::Downloading { .. }
+                | crate::state::SelfUpdateUiState::Verifying
+                | crate::state::SelfUpdateUiState::Installing
+        )
+    }
+
+    fn handle_self_update_progress(&mut self) {
+        let next = self.self_update_progress.lock().ok().and_then(|mut g| g.take());
+        let Some(p) = next else {
+            return;
+        };
+        if self.pending_self_update_rx.is_none() {
+            return;
+        }
+        self.state.self_update_state = match p {
+            SelfUpdateProgress::Downloading { downloaded, total } => {
+                crate::state::SelfUpdateUiState::Downloading { downloaded, total }
+            }
+            SelfUpdateProgress::Verifying => crate::state::SelfUpdateUiState::Verifying,
+            SelfUpdateProgress::Installing => crate::state::SelfUpdateUiState::Installing,
+        };
+        if self.is_effectively_visible() {
+            self.invalidate();
+        }
+    }
+
+    fn handle_self_update_done(&mut self) {
+        let Some(rx) = self.pending_self_update_rx.take() else {
+            return;
+        };
+        let Ok(result) = rx.try_recv() else {
+            self.state.self_update_state = crate::state::SelfUpdateUiState::Idle;
+            self.invalidate();
+            return;
+        };
+        let lang = self.state.lang().to_string();
+        match result {
+            Ok(exe_path) => {
+                match launch_updated_copybox(&exe_path, copybox_core::APP_VERSION) {
+                    Ok(()) => {
+                        self.request_exit();
+                        return;
+                    }
+                    Err(e) => {
+                        let msg = tr_fmt1(&lang, "UpdateErrNetworkFmt", e);
+                        self.state.self_update_state =
+                            crate::state::SelfUpdateUiState::Error(msg.clone());
+                        self.state.set_toast(msg);
+                    }
+                }
+            }
+            Err(SelfUpdateError::Cancelled) => {
+                self.state.self_update_state = crate::state::SelfUpdateUiState::Idle;
+                self.state.set_toast(tr(&lang, "UpdateErrCancelled"));
+            }
+            Err(SelfUpdateError::DirNotWritable(_)) => {
+                let msg = tr(&lang, "UpdateErrDirNotWritable").to_string();
+                self.state.self_update_state = crate::state::SelfUpdateUiState::Error(msg.clone());
+                self.state.set_toast(msg);
+            }
+            Err(SelfUpdateError::Package(_)) => {
+                let msg = tr(&lang, "UpdateErrVerifyFailed").to_string();
+                self.state.self_update_state = crate::state::SelfUpdateUiState::Error(msg.clone());
+                self.state.set_toast(msg);
+            }
+            Err(other) => {
+                let msg = tr_fmt1(&lang, "UpdateErrNetworkFmt", other);
+                self.state.self_update_state = crate::state::SelfUpdateUiState::Error(msg.clone());
+                self.state.set_toast(msg);
+            }
         }
         self.invalidate();
     }
@@ -15551,6 +17354,8 @@ impl WindowHost {
     fn request_exit(&mut self) {
         popup_menu::dismiss_active_popup_menu();
         self.state.ocr_backfill_cancel.store(true, Ordering::SeqCst);
+        self.self_update_cancel.store(true, Ordering::SeqCst);
+        self.clear_qr_share_state();
         if let Some(mut srv) = self.state.lan_server.take() {
             srv.stop();
         }
@@ -15611,6 +17416,34 @@ impl WindowHost {
                     }
                 }
             }
+            FocusedField::CustomFontFamily => {
+                let norm = copybox_core::models::AppSettings::sanitize_font_family(
+                    &self.state.custom_font_input.text,
+                );
+                if self.state.settings_mgr.settings.custom_font_family != norm {
+                    self.state.settings_mgr.settings.custom_font_family = norm.clone();
+                    let _ = self.state.settings_mgr.save();
+                    let fb = self.state.settings_mgr.settings.fallback_font_family.clone();
+                    if let Some(ref mut gfx) = self.gfx {
+                        gfx.set_font_families(&norm, &fb);
+                    }
+                    self.state.invalidate_minimal_layout();
+                }
+            }
+            FocusedField::FallbackFontFamily => {
+                let norm = copybox_core::models::AppSettings::sanitize_font_family(
+                    &self.state.fallback_font_input.text,
+                );
+                if self.state.settings_mgr.settings.fallback_font_family != norm {
+                    self.state.settings_mgr.settings.fallback_font_family = norm.clone();
+                    let _ = self.state.settings_mgr.save();
+                    let cf = self.state.settings_mgr.settings.custom_font_family.clone();
+                    if let Some(ref mut gfx) = self.gfx {
+                        gfx.set_font_families(&cf, &norm);
+                    }
+                    self.state.invalidate_minimal_layout();
+                }
+            }
             _ => {}
         }
         self.invalidate();
@@ -15644,13 +17477,17 @@ impl WindowHost {
             ((rc.right - rc.left).max(1) as u32, (rc.bottom - rc.top).max(1) as u32)
         };
 
+        self.reconcile_qr_share_lifecycle();
         if self.gfx.is_none() {
             self.gfx = GfxContext::new().ok();
         }
         let font_pct = self.state.settings_mgr.settings.font_size_percent;
         let scale_mode = self.state.settings_mgr.settings.effective_scale_mode();
+        let custom_font = self.state.settings_mgr.settings.custom_font_family.clone();
+        let fallback_font = self.state.settings_mgr.settings.fallback_font_family.clone();
         if let Some(ref mut gfx) = self.gfx {
             gfx.apply_scale_mode(font_pct, scale_mode);
+            gfx.set_font_families(&custom_font, &fallback_font);
         }
         let Some(ref gfx) = self.gfx else { return };
 
@@ -15688,6 +17525,7 @@ impl WindowHost {
                             } else {
                                 render_centered(canvas, state, dip_w, dip_h, hover);
                             }
+                            draw_middle_autoscroll_anchor(canvas, state, dip_w, dip_h);
                         })
                         .and_then(|_| surf.present_at(self.hwnd, pos_override, master_alpha));
                     if res.is_ok() {
@@ -15746,6 +17584,7 @@ impl WindowHost {
                         self.hover_pt,
                     );
                 }
+                draw_middle_autoscroll_anchor(&mut canvas, &self.state, rt_dip.width, rt_dip.height);
             }
             if rt.EndDraw(None, None).is_err() {
                 self.thumbs.clear();
@@ -15779,6 +17618,7 @@ unsafe extern "system" fn main_wnd_proc(
                     || h.window_anim.is_some()
                     || h.state.dragging_slider.is_some()
                     || h.active_scrollbar.is_some()
+                    || h.active_middle_scroll.is_some()
                     || h.drag_candidate.is_some()
                     || h.state.card_reorder.is_some()
                     || h.active_window_move.is_some()
@@ -15810,6 +17650,13 @@ unsafe extern "system" fn main_wnd_proc(
         }
         WM_SETCURSOR => {
             if let Some(h) = get_host(hwnd) {
+                if let Some(ms) = h.active_middle_scroll {
+                    let _ = SetCursor(match ms.axis {
+                        MiddleScrollAxis::Vertical => h.cursors.size_ns,
+                        MiddleScrollAxis::Horizontal => h.cursors.size_we,
+                    });
+                    return LRESULT(1);
+                }
                 if h.active_scrollbar.is_some() {
                     let _ = SetCursor(h.cursors.arrow);
                     return LRESULT(1);
@@ -15855,6 +17702,10 @@ unsafe extern "system" fn main_wnd_proc(
         }
         WM_NCLBUTTONDOWN => {
             if let Some(h) = get_host(hwnd) {
+                if h.active_middle_scroll.is_some() {
+                    h.stop_middle_autoscroll();
+                    return LRESULT(0);
+                }
                 h.prev_mouse_down = true;
                 let ht = wparam.0 as u32;
                 if is_resize_ht(ht) {
@@ -16270,11 +18121,14 @@ unsafe extern "system" fn main_wnd_proc(
                     h.finish_window_move(true);
                     h.finish_scrollbar_drag(true);
                     h.clear_noactivate_search_mode();
+                    HOST_VISIBLE_FOR_HOOK.store(false, Ordering::SeqCst);
+                    h.stop_middle_autoscroll();
                     h.uninstall_outside_mouse_hook();
                     h.uninstall_noactivate_kb_hook();
                     h.centered_was_minimized = true;
                     h.state.focused = FocusedField::None;
                     h.state.dragging_slider = None;
+                    h.state.revealed_snippet_masks.clear();
                     h.slider_drag_px_track = None;
                     h.slider_drag_uipi = false;
                     h.slider_drag_start_font_pct = None;
@@ -16588,6 +18442,17 @@ unsafe extern "system" fn main_wnd_proc(
                             h.start_update_check(false);
                         }
                     }
+                    TIMER_AUTO_WEBDAV_SYNC => {
+                        let _ = KillTimer(hwnd, TIMER_AUTO_WEBDAV_SYNC);
+                        let s = &h.state.settings_mgr.settings;
+                        if !h.is_self_test
+                            && s.webdav_enabled
+                            && s.webdav_auto_sync_on_startup
+                            && !s.webdav_url.trim().is_empty()
+                        {
+                            h.start_webdav_op(WebDavOpKind::SyncNow, false, true);
+                        }
+                    }
                     TIMER_MOUSE_WAKE_HOLD => {
                         let _ = KillTimer(hwnd, TIMER_MOUSE_WAKE_HOLD);
                         let seq = h.mouse_wake_armed_seq;
@@ -16712,6 +18577,25 @@ unsafe extern "system" fn main_wnd_proc(
                 }
 
                 // Active vertical scrollbar drag (125Hz kernel-tracked, works across WS_EX_NOACTIVATE & UIPI)
+                if let Some(mut ms) = h.active_middle_scroll {
+                    let mk_mbtn = (wparam.0 & 0x0010) != 0;
+                    if !ms.locked && !mk_mbtn {
+                        h.on_middle_button_up();
+                        return LRESULT(0);
+                    }
+                    if let Some(pt) = get_cursor_pos() {
+                        let dx = (pt.x - ms.anchor_screen.x) as f32 / h.dpi_scale.max(0.5);
+                        let dy = (pt.y - ms.anchor_screen.y) as f32 / h.dpi_scale.max(0.5);
+                        if dx * dx + dy * dy
+                            > MIDDLE_AUTOSCROLL_DEADZONE_DIP * MIDDLE_AUTOSCROLL_DEADZONE_DIP
+                        {
+                            ms.dragged_beyond_deadzone = true;
+                            h.active_middle_scroll = Some(ms);
+                        }
+                    }
+                    return LRESULT(0);
+                }
+
                 if h.active_scrollbar.is_some() {
                     let mk_lbtn = (wparam.0 & 0x0001) != 0;
                     if !mk_lbtn {
@@ -16867,15 +18751,16 @@ unsafe extern "system" fn main_wnd_proc(
                     return LRESULT(0);
                 }
 
-                // In-app card drag-to-reorder, external OLE drag-out, or Alt+Drag Drop-Paste when dragging > 6px
+                // In-app card drag-to-reorder, external OLE drag-out, or Alt+Drag Drop-Paste when dragging > 8 DIP
                 if let Some((idx, sx, sy, card_rect)) = h.drag_candidate {
                     let lbtn = (wparam.0 & 0x0001) != 0;
+                    let drag_thresh = card_drag_threshold_px(h.monitor_dpi_scale);
                     if !lbtn {
                         h.drag_candidate = None;
                         h.pending_multi_toggle = None;
                         h.pending_single_click_paste = None;
                         let _ = ReleaseCapture();
-                    } else if (raw_x - sx).abs() > 6 || (raw_y - sy).abs() > 6 {
+                    } else if (raw_x - sx).abs() > drag_thresh || (raw_y - sy).abs() > drag_thresh {
                         let alt = (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
                         h.drag_candidate = None;
                         h.pending_multi_toggle = None;
@@ -16909,14 +18794,15 @@ unsafe extern "system" fn main_wnd_proc(
                     }
                 }
 
-                // External OLE drag-out for Snippets & Pinned Favorites (> 6px drag threshold)
+                // External OLE drag-out for Snippets & Pinned Favorites (> 8 DIP drag threshold)
                 if let Some((sid, is_fav, sx, sy)) = h.snippet_drag_candidate {
                     let lbtn = (wparam.0 & 0x0001) != 0;
+                    let drag_thresh = card_drag_threshold_px(h.monitor_dpi_scale);
                     if !lbtn {
                         h.snippet_drag_candidate = None;
                         h.pending_snippet_click = None;
                         let _ = ReleaseCapture();
-                    } else if (raw_x - sx).abs() > 6 || (raw_y - sy).abs() > 6 {
+                    } else if (raw_x - sx).abs() > drag_thresh || (raw_y - sy).abs() > drag_thresh {
                         h.snippet_drag_candidate = None;
                         h.pending_snippet_click = None;
                         let _ = ReleaseCapture();
@@ -16980,6 +18866,10 @@ unsafe extern "system" fn main_wnd_proc(
                 if popup_menu::is_active() || h.in_modal_dialog {
                     return LRESULT(0);
                 }
+                if h.active_middle_scroll.is_some() {
+                    h.stop_middle_autoscroll();
+                    return LRESULT(0);
+                }
                 // Consume the single pass-through click when user clicked main window to dismiss a popup menu!
                 if popup_menu::take_suppressed_outside_click() {
                     return LRESULT(0);
@@ -16987,7 +18877,7 @@ unsafe extern "system" fn main_wnd_proc(
                 h.pending_dblclk_paste = None;
                 h.pending_snippet_dblclk = None;
                 h.last_hover_sig = None;
-                h.snap_open_anim_if_active();
+                let anim_snapped = h.snap_open_anim_if_active();
                 h.cancel_hover_preview();
                 if h.visible
                     && !h.should_keep_window_topmost()
@@ -17005,8 +18895,15 @@ unsafe extern "system" fn main_wnd_proc(
                     );
                     h.sync_tray_icon_visibility(false);
                 }
-                let raw_x = (lparam.0 & 0xFFFF) as i16 as i32;
-                let raw_y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                let lparam_x = (lparam.0 & 0xFFFF) as i16 as i32;
+                let lparam_y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                let (raw_x, raw_y) = resolve_client_click_after_anim_snap(
+                    anim_snapped,
+                    lparam_x,
+                    lparam_y,
+                    get_cursor_pos(),
+                    get_window_rect(hwnd),
+                );
                 let dip_x = raw_x as f32 / h.dpi_scale;
                 let dip_y = raw_y as f32 / h.dpi_scale;
                 let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
@@ -17028,6 +18925,7 @@ unsafe extern "system" fn main_wnd_proc(
                         | UiAction::SliderVolume
                         | UiAction::SliderOpacity
                         | UiAction::SliderSidebarEdgeDelay
+                        | UiAction::SliderSidebarHideDelay
                         | UiAction::SliderSidebarHeight
                         | UiAction::SliderFontSize => {
                             let uipi_blocking = is_foreground_uipi_blocking_input(hwnd);
@@ -17051,6 +18949,7 @@ unsafe extern "system" fn main_wnd_proc(
                                     act,
                                     UiAction::SliderOpacity
                                         | UiAction::SliderSidebarEdgeDelay
+                                        | UiAction::SliderSidebarHideDelay
                                         | UiAction::SliderSidebarHeight
                                         | UiAction::SliderFontSize
                                 ) {
@@ -17075,12 +18974,12 @@ unsafe extern "system" fn main_wnd_proc(
                             return LRESULT(0);
                         }
                         UiAction::SelectCard(ci) if shift => {
-                            h.exit_search_and_focus();
+                            h.exit_search_focus_keep_layout();
                             h.state.range_multi_select_cards(ci);
                             h.invalidate();
                         }
                         UiAction::SelectCard(ci) if ctrl || h.state.multi_select_mode => {
-                            h.exit_search_and_focus();
+                            h.exit_search_focus_keep_layout();
                             let already_sel = h
                                 .state
                                 .cards
@@ -17372,32 +19271,43 @@ unsafe extern "system" fn main_wnd_proc(
         }
         WM_RBUTTONDOWN => {
             if let Some(h) = get_host(hwnd) {
+                if h.active_middle_scroll.is_some() {
+                    h.suppress_next_rbutton_up = true;
+                    h.stop_middle_autoscroll();
+                    return LRESULT(0);
+                }
                 h.prev_mouse_down = true;
                 h.pending_single_click_paste = None;
                 h.pending_dblclk_paste = None;
                 h.snippet_drag_candidate = None;
                 h.pending_snippet_click = None;
                 if h.active_scrollbar.is_some() {
+                    h.suppress_next_rbutton_up = true;
                     h.finish_scrollbar_drag(false);
                     return LRESULT(0);
                 }
                 if h.active_window_move.is_some() {
+                    h.suppress_next_rbutton_up = true;
                     h.finish_window_move(false);
                     return LRESULT(0);
                 }
                 if h.active_resize.is_some() {
+                    h.suppress_next_rbutton_up = true;
                     h.finish_active_resize(false);
                     return LRESULT(0);
                 }
                 if h.state.dragging_slider.is_some() {
+                    h.suppress_next_rbutton_up = true;
                     h.finish_slider_drag(false);
                     return LRESULT(0);
                 }
                 if h.state.card_reorder.is_some() {
+                    h.suppress_next_rbutton_up = true;
                     h.finish_card_reorder(false);
                     return LRESULT(0);
                 }
                 if h.alt_drag_paste.is_some() {
+                    h.suppress_next_rbutton_up = true;
                     let _ = ReleaseCapture();
                     h.cancel_alt_drag_paste(true);
                     return LRESULT(0);
@@ -17451,9 +19361,17 @@ unsafe extern "system" fn main_wnd_proc(
         WM_LBUTTONDBLCLK => {
             if let Some(h) = get_host(hwnd) {
                 h.prev_mouse_down = true;
+                let anim_snapped = h.snap_open_anim_if_active();
                 h.cancel_hover_preview();
-                let raw_x = (lparam.0 & 0xFFFF) as i16 as i32;
-                let raw_y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                let lparam_x = (lparam.0 & 0xFFFF) as i16 as i32;
+                let lparam_y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                let (raw_x, raw_y) = resolve_client_click_after_anim_snap(
+                    anim_snapped,
+                    lparam_x,
+                    lparam_y,
+                    get_cursor_pos(),
+                    get_window_rect(hwnd),
+                );
                 let dip_x = raw_x as f32 / h.dpi_scale;
                 let dip_y = raw_y as f32 / h.dpi_scale;
                 if matches!(
@@ -17558,6 +19476,9 @@ unsafe extern "system" fn main_wnd_proc(
         }
         WM_RBUTTONUP => {
             if let Some(h) = get_host(hwnd) {
+                if std::mem::take(&mut h.suppress_next_rbutton_up) {
+                    return LRESULT(0);
+                }
                 let dip_x = (lparam.0 & 0xFFFF) as i16 as f32 / h.dpi_scale;
                 let dip_y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / h.dpi_scale;
                 if let Some((_, zone)) = h.state.hit_test(dip_x, dip_y) {
@@ -17598,8 +19519,42 @@ unsafe extern "system" fn main_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_MBUTTONDOWN => {
+            if let Some(h) = get_host(hwnd) {
+                if popup_menu::is_active() || h.in_modal_dialog {
+                    return LRESULT(0);
+                }
+                if h.active_middle_scroll.is_some() {
+                    h.stop_middle_autoscroll();
+                    return LRESULT(0);
+                }
+                let anim_snapped = h.snap_open_anim_if_active();
+                let lparam_x = (lparam.0 & 0xFFFF) as i16 as i32;
+                let lparam_y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                let (raw_x, raw_y) = resolve_client_click_after_anim_snap(
+                    anim_snapped,
+                    lparam_x,
+                    lparam_y,
+                    get_cursor_pos(),
+                    get_window_rect(hwnd),
+                );
+                let dip_x = raw_x as f32 / h.dpi_scale.max(0.5);
+                let dip_y = raw_y as f32 / h.dpi_scale.max(0.5);
+                h.start_middle_autoscroll(dip_x, dip_y);
+            }
+            LRESULT(0)
+        }
+        WM_MBUTTONUP => {
+            if let Some(h) = get_host(hwnd) {
+                h.on_middle_button_up();
+            }
+            LRESULT(0)
+        }
         WM_MOUSEWHEEL => {
             if let Some(h) = get_host(hwnd) {
+                if h.active_middle_scroll.is_some() {
+                    h.stop_middle_autoscroll();
+                }
                 if h.state.picking_cursor_custom_pos {
                     return LRESULT(0);
                 }
@@ -17627,6 +19582,8 @@ unsafe extern "system" fn main_wnd_proc(
                     && h.state.update_modal_body_h > 40.0
                 {
                     h.state.update_modal_body_h
+                } else if h.state.overlay == ActiveOverlay::WebDavSync {
+                    320.0
                 } else if in_snippets && h.state.snippet_list_viewport.h > 80.0 {
                     h.state.snippet_list_viewport.h
                 } else if h.state.list_viewport.h > 80.0 {
@@ -17667,6 +19624,12 @@ unsafe extern "system" fn main_wnd_proc(
                         &mut h.state.update_modal_scroll_y,
                         step,
                         h.state.update_modal_max_scroll,
+                    )
+                } else if h.state.overlay == ActiveOverlay::WebDavSync {
+                    scroll_delta(
+                        &mut h.state.webdav_modal_scroll_y,
+                        step,
+                        h.state.webdav_modal_max_scroll,
                     )
                 } else if matches!(
                     h.state.overlay,
@@ -17800,6 +19763,16 @@ unsafe extern "system" fn main_wnd_proc(
                 }
 
                 if vk == VK_ESCAPE.0 {
+                    if h.active_middle_scroll.is_some() {
+                        h.stop_middle_autoscroll();
+                        return LRESULT(0);
+                    }
+                    if h.suppress_esc_until
+                        .take()
+                        .is_some_and(|t| Instant::now() < t)
+                    {
+                        return LRESULT(0);
+                    }
                     if h.active_scrollbar.is_some() {
                         h.finish_scrollbar_drag(false);
                         return LRESULT(0);
@@ -18058,7 +20031,12 @@ unsafe extern "system" fn main_wnd_proc(
                         return LRESULT(0);
                     }
                     if ctrl && !alt && !shift && vk == b'C' as u16 {
-                        if h.state.focused != FocusedField::BackupPassword {
+                        if !matches!(
+                            h.state.focused,
+                            FocusedField::BackupPassword
+                                | FocusedField::WebDavPass
+                                | FocusedField::WebDavE2ePass
+                        ) {
                             let to_copy = h.state.active_text_field_mut().and_then(|f| {
                                 let s = f.selected_text().unwrap_or(f.text.as_str());
                                 if s.is_empty() {
@@ -18080,7 +20058,12 @@ unsafe extern "system" fn main_wnd_proc(
                         return LRESULT(0);
                     }
                     if ctrl && !alt && !shift && vk == b'X' as u16 {
-                        if h.state.focused != FocusedField::BackupPassword {
+                        if !matches!(
+                            h.state.focused,
+                            FocusedField::BackupPassword
+                                | FocusedField::WebDavPass
+                                | FocusedField::WebDavE2ePass
+                        ) {
                             let cut_text = h.state.active_text_field_mut().and_then(|f| {
                                 let sel = f.selected_text()?.to_string();
                                 f.delete_selection();
@@ -18136,6 +20119,11 @@ unsafe extern "system" fn main_wnd_proc(
                                 FocusedField::CategoryKeywords => FocusedField::CategoryName,
                                 FocusedField::CategoryApps => FocusedField::CategoryKeywords,
                                 FocusedField::CategoryTag => FocusedField::CategoryApps,
+                                FocusedField::WebDavUrl => FocusedField::WebDavTagFilter,
+                                FocusedField::WebDavUser => FocusedField::WebDavUrl,
+                                FocusedField::WebDavPass => FocusedField::WebDavUser,
+                                FocusedField::WebDavE2ePass => FocusedField::WebDavPass,
+                                FocusedField::WebDavTagFilter => FocusedField::WebDavE2ePass,
                                 other => other,
                             }
                         } else {
@@ -18160,6 +20148,11 @@ unsafe extern "system" fn main_wnd_proc(
                                 FocusedField::CategoryKeywords => FocusedField::CategoryApps,
                                 FocusedField::CategoryApps => FocusedField::CategoryTag,
                                 FocusedField::CategoryTag => FocusedField::CategoryName,
+                                FocusedField::WebDavUrl => FocusedField::WebDavUser,
+                                FocusedField::WebDavUser => FocusedField::WebDavPass,
+                                FocusedField::WebDavPass => FocusedField::WebDavE2ePass,
+                                FocusedField::WebDavE2ePass => FocusedField::WebDavTagFilter,
+                                FocusedField::WebDavTagFilter => FocusedField::WebDavUrl,
                                 other => other,
                             }
                         };
@@ -18236,6 +20229,14 @@ unsafe extern "system" fn main_wnd_proc(
                             }
                             FocusedField::LanToken => {
                                 h.dispatch_action(UiAction::LanSaveFixedToken, 0.0);
+                                return LRESULT(0);
+                            }
+                            FocusedField::WebDavUrl
+                            | FocusedField::WebDavUser
+                            | FocusedField::WebDavPass
+                            | FocusedField::WebDavE2ePass
+                            | FocusedField::WebDavTagFilter => {
+                                h.dispatch_action(UiAction::WebDavSaveConfig, 0.0);
                                 return LRESULT(0);
                             }
                             FocusedField::ExpanderPrefix => {
@@ -18710,6 +20711,12 @@ unsafe extern "system" fn main_wnd_proc(
                     GetAncestor(clicked, GA_ROOT)
                 };
                 let on_taskbar = is_taskbar_window(clicked) || is_taskbar_window(root);
+                if let Some(ms) = h.active_middle_scroll {
+                    if !ms.locked {
+                        return LRESULT(0);
+                    }
+                    h.stop_middle_autoscroll();
+                }
                 if h.visible
                     && !IsIconic(hwnd).as_bool()
                     && !h.in_modal_dialog
@@ -18866,6 +20873,24 @@ unsafe extern "system" fn main_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_APP_WEBDAV_DONE => {
+            if let Some(h) = get_host(hwnd) {
+                h.handle_webdav_done();
+            }
+            LRESULT(0)
+        }
+        WM_APP_SELF_UPDATE_PROGRESS => {
+            if let Some(h) = get_host(hwnd) {
+                h.handle_self_update_progress();
+            }
+            LRESULT(0)
+        }
+        WM_APP_SELF_UPDATE_DONE => {
+            if let Some(h) = get_host(hwnd) {
+                h.handle_self_update_done();
+            }
+            LRESULT(0)
+        }
         WM_APP_MOUSE_WAKE_ARM => {
             if let Some(h) = get_host(hwnd) {
                 let seq = wparam.0 as u32;
@@ -18931,6 +20956,12 @@ unsafe extern "system" fn main_wnd_proc(
             if let Some(h) = get_host(hwnd) {
                 let btn = MouseWakeButton::from_lparam(lparam.0);
                 h.fire_mouse_wake_toggle(btn);
+            }
+            LRESULT(0)
+        }
+        WM_APP_CANCEL_MIDDLE_SCROLL => {
+            if let Some(h) = get_host(hwnd) {
+                h.stop_middle_autoscroll();
             }
             LRESULT(0)
         }
@@ -19100,8 +21131,11 @@ unsafe extern "system" fn main_wnd_proc(
                 let _ = KillTimer(hwnd, TIMER_DEEP_IDLE_RECLAIM);
                 let _ = KillTimer(hwnd, TIMER_TRAY_VISIBILITY);
                 let _ = KillTimer(hwnd, TIMER_AUTO_UPDATE_CHECK);
+                let _ = KillTimer(hwnd, TIMER_AUTO_WEBDAV_SYNC);
                 let _ = KillTimer(hwnd, TIMER_MOUSE_WAKE_HOLD);
                 stop_vsync_anim_pacer(hwnd);
+                HOST_VISIBLE_FOR_HOOK.store(false, Ordering::SeqCst);
+                h.stop_middle_autoscroll();
                 h.uninstall_outside_mouse_hook();
                 h.uninstall_all_kb_hooks();
                 h.preview_popup.destroy();
@@ -19179,6 +21213,16 @@ pub fn run_app(
     db: Arc<DatabaseService>,
     self_test: bool,
     start_silent: bool,
+) -> Result<(), String> {
+    run_app_with_updated_from(settings_mgr, db, self_test, start_silent, None)
+}
+
+pub fn run_app_with_updated_from(
+    settings_mgr: SettingsManager,
+    db: Arc<DatabaseService>,
+    self_test: bool,
+    start_silent: bool,
+    updated_from: Option<String>,
 ) -> Result<(), String> {
     let t0 = Instant::now();
     let guard = Arc::new(ClipboardGuard::new());
@@ -19291,6 +21335,9 @@ pub fn run_app(
             active_resize: None,
             active_window_move: None,
             active_scrollbar: None,
+            active_middle_scroll: None,
+            suppress_esc_until: None,
+            suppress_next_rbutton_up: false,
             drag_restore_fg: None,
             monitor_dpi_scale: init_mon_dpi,
             dpi_scale: init_dpi_scale,
@@ -19313,6 +21360,11 @@ pub fn run_app(
             pending_full_data_rx: None,
             pending_update_rx: None,
             pending_update_manual: false,
+            pending_webdav_rx: None,
+            webdav_silent_op: false,
+            self_update_cancel: Arc::new(AtomicBool::new(false)),
+            self_update_progress: Arc::new(std::sync::Mutex::new(None)),
+            pending_self_update_rx: None,
             alt_drag_paste: None,
             pending_multi_toggle: None,
             pending_single_click_paste: None,
@@ -19320,7 +21372,7 @@ pub fn run_app(
             pending_vv_erase: None,
             edge_hover_started_at: None,
             suppress_edge_wake_until_exit: false,
-            outside_hover_ticks: 0,
+            outside_hover_started_at: None,
             mouse_entered_after_show: false,
             last_edge_poll_pt: None,
             edge_poll_timer_running: false,
@@ -19404,6 +21456,14 @@ pub fn run_app(
         if !self_test && host.state.settings_mgr.settings.auto_check_updates {
             // Delayed background check (4.5s after boot) so cold start stays 100% instant & zero-network
             let _ = SetTimer(hwnd, TIMER_AUTO_UPDATE_CHECK, 4500, None);
+        }
+        if !self_test
+            && host.state.settings_mgr.settings.webdav_enabled
+            && host.state.settings_mgr.settings.webdav_auto_sync_on_startup
+            && !host.state.settings_mgr.settings.webdav_url.trim().is_empty()
+        {
+            // Only scheduled when explicitly enabled — zero timer/thread/network cost by default.
+            let _ = SetTimer(hwnd, TIMER_AUTO_WEBDAV_SYNC, 6000, None);
         }
 
         if self_test {
@@ -19749,8 +21809,18 @@ pub fn run_app(
         }
 
         // Match v3.9.0 App.xaml.cs: immediately present UI on manual launch unless --silent (Windows startup)
-        if !start_silent {
+        if !start_silent || updated_from.is_some() {
             host.show_window(false);
+        }
+        if updated_from.is_some() {
+            let lang = host.state.lang().to_string();
+            play_pop_cue(&host.state.settings_mgr.settings);
+            host.state.set_toast(tr_fmt1(
+                &lang,
+                "UpdateToastSuccessFmt",
+                copybox_core::APP_DISPLAY_VERSION,
+            ));
+            host.invalidate();
         }
 
         // Standard Windows STA message loop (guard against GetMessageW == -1 infinite loop)
@@ -19806,9 +21876,76 @@ fn check_edge_dwell_ready(
     }
 }
 
+fn check_sidebar_retract_ready(
+    started: &mut Option<Instant>,
+    delay_ms: u32,
+    now: Instant,
+) -> bool {
+    if delay_ms == 0 {
+        *started = None;
+        return true;
+    }
+    match *started {
+        Some(t0) => {
+            if now.saturating_duration_since(t0).as_millis() >= delay_ms as u128 {
+                *started = None;
+                true
+            } else {
+                false
+            }
+        }
+        None => {
+            *started = Some(now);
+            false
+        }
+    }
+}
+
 #[cfg(test)]
 mod edge_dwell_tests {
     use super::*;
+
+    #[test]
+    fn test_sidebar_retract_instant_zero_ms() {
+        let mut started = None;
+        let t0 = Instant::now();
+        assert!(check_sidebar_retract_ready(&mut started, 0, t0));
+        assert!(started.is_none());
+    }
+
+    #[test]
+    fn test_sidebar_retract_waits_for_duration_and_resets() {
+        let mut started = None;
+        let t0 = Instant::now();
+        // First outside poll arms timer without retracting immediately
+        assert!(!check_sidebar_retract_ready(&mut started, 150, t0));
+        assert!(started.is_some());
+        // Partial elapsed below threshold must NOT retract
+        assert!(!check_sidebar_retract_ready(
+            &mut started,
+            150,
+            t0 + Duration::from_millis(120)
+        ));
+        // Returning inside resets timer
+        started = None;
+        assert!(!check_sidebar_retract_ready(
+            &mut started,
+            150,
+            t0 + Duration::from_millis(200)
+        ));
+        assert!(!check_sidebar_retract_ready(
+            &mut started,
+            150,
+            t0 + Duration::from_millis(320)
+        ));
+        // Reaching >= 150ms triggers retract and clears timer
+        assert!(check_sidebar_retract_ready(
+            &mut started,
+            150,
+            t0 + Duration::from_millis(350)
+        ));
+        assert!(started.is_none());
+    }
 
     #[test]
     fn test_edge_dwell_instant_zero_ms() {
@@ -20972,6 +23109,10 @@ mod edge_dwell_tests {
             ActiveOverlay::ManageToolbarButtons,
             ActiveOverlay::EditCategory,
             ActiveOverlay::UpdateAvailable,
+            ActiveOverlay::WebDavSync,
+            ActiveOverlay::CardQrCode,
+            ActiveOverlay::LanSync,
+            ActiveOverlay::BackupPassword,
             ActiveOverlay::CenteredSettings,
             ActiveOverlay::CenteredHotkeys,
         ] {
@@ -21322,5 +23463,169 @@ mod edge_dwell_tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn test_issue41_middle_autoscroll_velocity_and_mouse_wake_isolation() {
+        // 1. Velocity deadzone, symmetry, monotonicity, and axis caps
+        for axis in [MiddleScrollAxis::Vertical, MiddleScrollAxis::Horizontal] {
+            assert_eq!(compute_middle_autoscroll_velocity_dip_per_sec(0.0, axis), 0.0);
+            assert_eq!(
+                compute_middle_autoscroll_velocity_dip_per_sec(MIDDLE_AUTOSCROLL_DEADZONE_DIP, axis),
+                0.0
+            );
+            assert_eq!(
+                compute_middle_autoscroll_velocity_dip_per_sec(-MIDDLE_AUTOSCROLL_DEADZONE_DIP, axis),
+                0.0
+            );
+            let v_small = compute_middle_autoscroll_velocity_dip_per_sec(25.0, axis);
+            let v_mid = compute_middle_autoscroll_velocity_dip_per_sec(80.0, axis);
+            let v_neg = compute_middle_autoscroll_velocity_dip_per_sec(-80.0, axis);
+            assert!(v_small > 0.0 && v_mid > v_small);
+            assert!((v_mid + v_neg).abs() < 0.001, "positive/negative velocity must be symmetric");
+        }
+        assert_eq!(
+            compute_middle_autoscroll_velocity_dip_per_sec(2000.0, MiddleScrollAxis::Vertical),
+            3600.0
+        );
+        assert_eq!(
+            compute_middle_autoscroll_velocity_dip_per_sec(-2000.0, MiddleScrollAxis::Vertical),
+            -3600.0
+        );
+        assert_eq!(
+            compute_middle_autoscroll_velocity_dip_per_sec(2000.0, MiddleScrollAxis::Horizontal),
+            1800.0
+        );
+        assert_eq!(
+            compute_middle_autoscroll_velocity_dip_per_sec(-2000.0, MiddleScrollAxis::Horizontal),
+            -1800.0
+        );
+
+        // 2. Hook isolation matrix: in-window middle scroll vs outside mouse wake
+        for mode in [MouseWakeMode::MiddleHold, MouseWakeMode::MiddleDouble] {
+            assert_eq!(
+                eval_middle_hook_route(mode, MOUSE_WAKE_PHASE_IDLE, WM_MBUTTONDOWN, true, false),
+                MiddleHookRoute::BypassInWindow {
+                    reset_double_wait: false,
+                }
+            );
+            assert_eq!(
+                eval_middle_hook_route(mode, MOUSE_WAKE_PHASE_IDLE, WM_MBUTTONUP, true, false),
+                MiddleHookRoute::BypassInWindow {
+                    reset_double_wait: false,
+                }
+            );
+            // Outside visible window (or hidden) MUST stay NormalWake
+            assert_eq!(
+                eval_middle_hook_route(mode, MOUSE_WAKE_PHASE_IDLE, WM_MBUTTONDOWN, false, false),
+                MiddleHookRoute::NormalWake
+            );
+            // Existing active non-idle wake phases started outside must close cleanly
+            for phase in [
+                MOUSE_WAKE_PHASE_HOLD_PENDING,
+                MOUSE_WAKE_PHASE_SWALLOW_UP,
+                MOUSE_WAKE_PHASE_PENDING_REPLAY_DOWN,
+            ] {
+                assert_eq!(
+                    eval_middle_hook_route(mode, phase, WM_MBUTTONDOWN, true, false),
+                    MiddleHookRoute::NormalWake
+                );
+            }
+        }
+        // Double-wait reset when second click lands inside visible host
+        assert_eq!(
+            eval_middle_hook_route(
+                MouseWakeMode::MiddleDouble,
+                MOUSE_WAKE_PHASE_DOUBLE_WAIT,
+                WM_MBUTTONDOWN,
+                true,
+                false
+            ),
+            MiddleHookRoute::BypassInWindow {
+                reset_double_wait: true,
+            }
+        );
+        // X1/X2 modes never hijack middle button routing
+        for mode in [MouseWakeMode::XButton1Hold, MouseWakeMode::XButton2Hold] {
+            assert_eq!(
+                eval_middle_hook_route(mode, MOUSE_WAKE_PHASE_IDLE, WM_MBUTTONDOWN, true, false),
+                MiddleHookRoute::NormalWake
+            );
+        }
+        // Locked auto-scroll cancels cleanly on outside middle-click (regardless of wake mode)
+        for mode in [
+            MouseWakeMode::Off,
+            MouseWakeMode::MiddleHold,
+            MouseWakeMode::MiddleDouble,
+            MouseWakeMode::XButton1Hold,
+        ] {
+            assert_eq!(
+                eval_middle_hook_route(mode, MOUSE_WAKE_PHASE_IDLE, WM_MBUTTONDOWN, false, true),
+                MiddleHookRoute::CancelLockedOutside
+            );
+        }
+    }
+
+    #[test]
+    fn test_first_click_stability_anim_snap_drag_threshold_and_popup_guard() {
+        // 1. Animation snap coordinate calibration
+        assert_eq!(
+            resolve_client_click_after_anim_snap(
+                false,
+                120,
+                80,
+                Some(POINT { x: 500, y: 400 }),
+                Some(RECT {
+                    left: 300,
+                    top: 300,
+                    right: 700,
+                    bottom: 800,
+                }),
+            ),
+            (120, 80)
+        );
+        // Top-dock slide snapped downward from top=-200 to top=0
+        assert_eq!(
+            resolve_client_click_after_anim_snap(
+                true,
+                120,
+                250,
+                Some(POINT { x: 420, y: 50 }),
+                Some(RECT {
+                    left: 300,
+                    top: 0,
+                    right: 900,
+                    bottom: 320,
+                }),
+            ),
+            (120, 50)
+        );
+        // PopoverFade snapped upward from top=312 to top=300
+        assert_eq!(
+            resolve_client_click_after_anim_snap(
+                true,
+                120,
+                100,
+                Some(POINT { x: 420, y: 412 }),
+                Some(RECT {
+                    left: 300,
+                    top: 300,
+                    right: 660,
+                    bottom: 900,
+                }),
+            ),
+            (120, 112)
+        );
+
+        // 2. HiDPI drag thresholds scale cleanly at 8 DIP
+        assert_eq!(card_drag_threshold_px(1.0), 8);
+        assert_eq!(card_drag_threshold_px(1.25), 10);
+        assert_eq!(card_drag_threshold_px(1.5), 12);
+        assert_eq!(card_drag_threshold_px(2.0), 16);
+        assert_eq!(card_drag_threshold_px(3.0), 24);
+
+        // 3. Clearing popup click suppression leaves no stale swallowed click
+        popup_menu::clear_suppressed_outside_click();
+        assert!(!popup_menu::take_suppressed_outside_click());
     }
 }

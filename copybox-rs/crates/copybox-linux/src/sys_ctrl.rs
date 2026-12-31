@@ -7,7 +7,7 @@ use std::sync::{Mutex, OnceLock};
 
 use copybox_core::models::CustomActionItem;
 use copybox_core::settings::get_user_config_dir;
-use copybox_core::updater::{parse_github_release_json, UpdateCheckError, UpdateCheckOutcome};
+use copybox_core::updater::{UpdateCheckError, UpdateCheckOutcome};
 use copybox_platform::capabilities::PlatformCapabilities;
 use copybox_platform::startup::{StartupDiagnostics, StartupHealth};
 use copybox_platform::traits::SystemServices;
@@ -520,45 +520,7 @@ pub fn resolve_app_icon_nonblocking(storage_dir: &Path, proc_name: &str) -> Opti
 }
 
 pub fn check_latest_release() -> Result<UpdateCheckOutcome, UpdateCheckError> {
-    let url = format!(
-        "https://{}{}",
-        copybox_core::updater::GITHUB_API_HOST,
-        copybox_core::updater::GITHUB_LATEST_RELEASE_API_PATH
-    );
-    let out = Command::new("curl")
-        .args([
-            "-fsSL",
-            "--max-time",
-            "8",
-            "-H",
-            "Accept: application/vnd.github+json",
-            "-H",
-            &format!("User-Agent: CopyBox/{}", copybox_core::APP_VERSION),
-            "-w",
-            "\n%{http_code}",
-            &url,
-        ])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .map_err(|_| UpdateCheckError::Network)?;
-
-    let text = String::from_utf8_lossy(&out.stdout);
-    let (body, code_str) = match text.rsplit_once('\n') {
-        Some((b, c)) => (b, c.trim()),
-        None => ("", text.trim()),
-    };
-    if code_str == "403" || code_str == "429" {
-        return Err(UpdateCheckError::RateLimited);
-    }
-    if code_str == "404" {
-        return Err(UpdateCheckError::NoRelease);
-    }
-    if !out.status.success() || body.trim().is_empty() {
-        return Err(UpdateCheckError::Network);
-    }
-    let is_32bit = cfg!(target_pointer_width = "32");
-    parse_github_release_json(body, copybox_core::APP_VERSION, is_32bit)
+    crate::updater::check_latest_github_release()
 }
 
 pub struct LinuxSystemServices;

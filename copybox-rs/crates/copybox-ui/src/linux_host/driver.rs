@@ -28,10 +28,12 @@ use copybox_core::profile_backup::{
     build_backup_package, is_encrypted_backup_file, read_and_decrypt_backup_package,
     write_backup_package_to_file, ProfileBackupPackage,
 };
-use copybox_core::qrcode::encode_to_matrix;
+use copybox_core::qrcode::{encode_to_matrix, encode_to_matrix_checked};
+use copybox_core::quick_share::{QuickShareServer, SharedFileEntry, MAX_QUICK_SHARE_FILES};
 use copybox_core::sensitive::inspect_if_sensitive;
 use copybox_core::settings::SettingsManager;
 use copybox_core::updater::{UpdateCheckError, UpdateCheckOutcome};
+use copybox_core::webdav::{parse_webdav_url, WebDavError, WebDavOpKind, WebDavSyncScope};
 use copybox_linux::clipboard_wayland::{WaylandClipboardBackend, WaylandClipboardService};
 use copybox_linux::clipboard_x11::{
     start_clipboard_watcher, X11ClipboardBackend, X11ClipboardService,
@@ -43,6 +45,7 @@ use copybox_linux::input_hooks_linux::{
     LinuxInputHookHandle,
 };
 use copybox_linux::ocr::{extract_image_text, is_tesseract_available, OcrOutcome};
+use copybox_linux::optional_tools::find_executable_in_path;
 use copybox_linux::paste_wayland::WaylandPasteBackend;
 use copybox_linux::paste_x11::{trigger_paste_with_backspaces, X11PasteBackend};
 use copybox_linux::quick_actions::{
@@ -61,8 +64,16 @@ use copybox_linux::sys_ctrl::{
     resolve_app_icon_nonblocking, reveal_in_file_manager, set_start_with_linux, trim_working_set,
 };
 use copybox_linux::tray::{LinuxTray, TrayEvent};
+use copybox_linux::updater::{
+    detect_linux_install_kind, download_and_stage_self_update, launch_updated_copybox,
+    LinuxInstallKind, SelfUpdateError, SelfUpdateProgress,
+};
 use copybox_linux::util::{
     compute_border_resize_scale_pct, hit_test_window_resize_edge, ExternalDragPayload, ResizeEdge,
+};
+use copybox_linux::webdav::{
+    execute_webdav_sync, protect_secret, unprotect_secret, WebDavConnectionConfig,
+    WebDavExecOutput,
 };
 use copybox_platform::capabilities::DisplayServerKind;
 use copybox_platform::clipboard::{ClipboardCaptureResult, ClipboardGuard};
@@ -188,6 +199,12 @@ pub struct LinuxAppDriver {
     pub clip_changed: Arc<AtomicBool>,
     pub clip_watch_stop: Arc<AtomicBool>,
     pub update_rx: Option<mpsc::Receiver<Result<UpdateCheckOutcome, UpdateCheckError>>>,
+    webdav_rx: Option<mpsc::Receiver<(WebDavOpKind, Result<WebDavExecOutput, WebDavError>)>>,
+    webdav_silent_op: bool,
+    self_update_rx: Option<mpsc::Receiver<Result<PathBuf, SelfUpdateError>>>,
+    self_update_progress: Arc<Mutex<Option<SelfUpdateProgress>>>,
+    self_update_cancel: Arc<AtomicBool>,
+    active_middle_scroll: Option<(f32, f32, Instant)>,
     backup_rx: Option<mpsc::Receiver<BackupJobResult>>,
     full_data_rx: Option<mpsc::Receiver<FullDataJobResult>>,
     ditto_rx: Option<mpsc::Receiver<Result<DittoImportReport, String>>>,
@@ -255,6 +272,10 @@ impl LinuxAppDriver {
         let mut gfx = GfxContext::new().map_err(|e| format!("GfxContext init failed: {e}"))?;
         let mode = state.settings_mgr.settings.effective_scale_mode();
         gfx.apply_scale_mode(state.settings_mgr.settings.font_size_percent, mode);
+        gfx.set_font_families(
+            &state.settings_mgr.settings.custom_font_family,
+            &state.settings_mgr.settings.fallback_font_family,
+        );
 
         let clip_changed = Arc::new(AtomicBool::new(false));
         let clip_watch_stop = Arc::new(AtomicBool::new(false));
@@ -333,6 +354,12 @@ impl LinuxAppDriver {
             clip_changed,
             clip_watch_stop,
             update_rx: None,
+            webdav_rx: None,
+            webdav_silent_op: false,
+            self_update_rx: None,
+            self_update_progress: Arc::new(Mutex::new(None)),
+            self_update_cancel: Arc::new(AtomicBool::new(false)),
+            active_middle_scroll: None,
             backup_rx: None,
             full_data_rx: None,
             ditto_rx: None,
@@ -385,6 +412,56 @@ impl LinuxAppDriver {
         let mode = self.state.settings_mgr.settings.effective_scale_mode();
         self.gfx
             .apply_scale_mode(self.state.settings_mgr.settings.font_size_percent, mode);
+        self.gfx.set_font_families(
+            &self.state.settings_mgr.settings.custom_font_family,
+            &self.state.settings_mgr.settings.fallback_font_family,
+        );
+    }
+
+    fn sync_font_inputs_from_settings(&mut self) {
+        let cf = self.state.settings_mgr.settings.custom_font_family.clone();
+        let ff = self.state.settings_mgr.settings.fallback_font_family.clone();
+        self.state.custom_font_input.set_text(cf);
+        self.state.fallback_font_input.set_text(ff);
+    }
+
+    fn clear_qr_share_state(&mut self) {
+        self.state.qr_share_server = None;
+        self.state.qr_is_lan_share = false;
+        self.state.qr_is_file_share = false;
+        self.state.qr_preview_label.clear();
+        self.state.qr_matrix = None;
+        self.state.qr_text.clear();
+        self.state.qr_truncated = false;
+        self.state.qr_source_card_id = None;
+    }
+
+    pub fn notify_updated_from(&mut self, prev_version: &str) {
+        let lang = self.state.lang().to_string();
+        self.state.set_toast(tr_fmt2(
+            &lang,
+            "ToastUpdateInstalledFmt",
+            prev_version,
+            copybox_core::APP_VERSION,
+        ));
+        self.dirty = true;
+    }
+
+    pub fn stop_middle_autoscroll(&mut self) {
+        if self.active_middle_scroll.take().is_some() {
+            self.dirty = true;
+        }
+    }
+
+    pub fn on_middle_click(&mut self, dip_x: f32, dip_y: f32) -> HostDirective {
+        if self.active_middle_scroll.is_some() {
+            self.stop_middle_autoscroll();
+        } else {
+            self.active_middle_scroll = Some((dip_x, dip_y, Instant::now()));
+            self.hover_dip = Some((dip_x, dip_y));
+            self.dirty = true;
+        }
+        HostDirective::default()
     }
 
     fn uses_wide_layout(&self) -> bool {
@@ -1081,6 +1158,27 @@ impl LinuxAppDriver {
             }
         }
 
+        // 0b. Browser-style middle-button auto-scroll tick (#41)
+        if let Some((origin_x, origin_y, mut last_tick)) = self.active_middle_scroll {
+            let now = Instant::now();
+            let dt = now.duration_since(last_tick).as_secs_f32().clamp(0.0, 0.1);
+            if dt >= 0.012 {
+                last_tick = now;
+                self.active_middle_scroll = Some((origin_x, origin_y, last_tick));
+                if let Some((_, hy)) = self.hover_dip {
+                    let dy = hy - origin_y;
+                    let dead_zone = 12.0f32;
+                    if dy.abs() > dead_zone {
+                        let mag = (dy.abs() - dead_zone).min(240.0);
+                        let speed = (mag * mag * 0.055 + mag * 1.8).min(1400.0);
+                        let delta_lines = -(dy.signum() * speed * dt) / 42.0;
+                        self.scroll_active_viewport_by(delta_lines);
+                        self.dirty = true;
+                    }
+                }
+            }
+        }
+
         // 0. Global input hook events (XInput2 on X11 / optional evdev on Wayland)
         let mut hook_events = Vec::new();
         if let Some(ref handle) = self.input_hooks {
@@ -1213,6 +1311,200 @@ impl LinuxAppDriver {
             self.update_rx = None;
         }
 
+        // 4b. Async Linux portable self-update progress & completion
+        if matches!(
+            self.state.self_update_state,
+            crate::state::SelfUpdateUiState::Downloading { .. }
+                | crate::state::SelfUpdateUiState::Verifying
+                | crate::state::SelfUpdateUiState::Installing
+        ) {
+            if let Ok(mut g) = self.self_update_progress.lock() {
+                if let Some(p) = g.take() {
+                    self.state.self_update_state = match p {
+                        SelfUpdateProgress::Downloading { downloaded, total } => {
+                            crate::state::SelfUpdateUiState::Downloading { downloaded, total }
+                        }
+                        SelfUpdateProgress::Verifying => crate::state::SelfUpdateUiState::Verifying,
+                        SelfUpdateProgress::Installing => {
+                            crate::state::SelfUpdateUiState::Installing
+                        }
+                    };
+                    self.dirty = true;
+                }
+            }
+        }
+        let mut self_upd_done = None;
+        if let Some(ref rx) = self.self_update_rx {
+            if let Ok(res) = rx.try_recv() {
+                self_upd_done = Some(res);
+            }
+        }
+        if let Some(res) = self_upd_done {
+            self.self_update_rx = None;
+            let lang = self.state.lang().to_string();
+            match res {
+                Ok(exe_path) => match launch_updated_copybox(&exe_path, copybox_core::APP_VERSION) {
+                    Ok(()) => {
+                        self.should_quit = true;
+                        dir.quit = true;
+                    }
+                    Err(e) => {
+                        self.state.self_update_state =
+                            crate::state::SelfUpdateUiState::Error(e.to_string());
+                        self.state.set_toast(tr(&lang, "UpdateSelfFailedNet"));
+                    }
+                },
+                Err(SelfUpdateError::Cancelled) => {
+                    self.state.self_update_state = crate::state::SelfUpdateUiState::Idle;
+                    self.state.set_toast(tr(&lang, "UpdateSelfCancelled"));
+                }
+                Err(SelfUpdateError::DirNotWritable(_)) => {
+                    self.state.self_update_state = crate::state::SelfUpdateUiState::Idle;
+                    if let Some(ref info) = self.state.available_update {
+                        let _ = open_url_or_path(&info.html_url);
+                    }
+                    self.state.set_toast(tr(&lang, "ToastLinuxUpdateDebHint"));
+                }
+                Err(e) => {
+                    self.state.self_update_state =
+                        crate::state::SelfUpdateUiState::Error(e.to_string());
+                    self.state.set_toast(format!("{}: {e}", tr(&lang, "UpdateSelfFailedNet")));
+                }
+            }
+            self.dirty = true;
+        }
+
+        // 4c. Async WebDAV sync completion
+        let mut webdav_done = None;
+        if let Some(ref rx) = self.webdav_rx {
+            if let Ok(res) = rx.try_recv() {
+                webdav_done = Some(res);
+            }
+        }
+        if let Some((kind, res)) = webdav_done {
+            self.webdav_rx = None;
+            self.state.webdav_busy = false;
+            let silent = self.webdav_silent_op;
+            self.webdav_silent_op = false;
+            let lang = self.state.lang().to_string();
+            match res {
+                Ok(WebDavExecOutput::TestOk { dir_exists }) => {
+                    let msg = tr(
+                        &lang,
+                        if dir_exists {
+                            "WebDavStatusTestOk"
+                        } else {
+                            "WebDavStatusTestOkNoDir"
+                        },
+                    )
+                    .to_string();
+                    self.state.webdav_status_msg = msg.clone();
+                    self.state.webdav_status_is_err = false;
+                    if !silent {
+                        self.state.set_toast(msg);
+                        play_pop_cue(&self.state.settings_mgr.settings);
+                    }
+                }
+                Ok(WebDavExecOutput::PushOk {
+                    bytes,
+                    images_uploaded,
+                }) => {
+                    self.state.settings_mgr.settings.webdav_last_sync_at =
+                        copybox_core::models::now_iso_string();
+                    self.save_settings();
+                    let kb = ((bytes as f64) / 1024.0).max(0.1);
+                    let msg = if images_uploaded > 0 {
+                        format!(
+                            "{} · +{images_uploaded} img",
+                            tr_fmt1(&lang, "WebDavStatusPushOkFmt", format!("{kb:.1}"))
+                        )
+                    } else {
+                        tr_fmt1(&lang, "WebDavStatusPushOkFmt", format!("{kb:.1}"))
+                    };
+                    self.state.webdav_status_msg = msg.clone();
+                    self.state.webdav_status_is_err = false;
+                    if !silent {
+                        self.state.set_toast(msg);
+                        play_pop_cue(&self.state.settings_mgr.settings);
+                    }
+                }
+                Ok(WebDavExecOutput::PullOk {
+                    stats,
+                    merged_settings,
+                })
+                | Ok(WebDavExecOutput::SyncOk {
+                    stats,
+                    merged_settings,
+                    ..
+                }) => {
+                    if let Some(new_s) = merged_settings {
+                        self.state.settings_mgr.settings = *new_s;
+                        self.state.settings_mgr.settings.sanitize();
+                        self.sync_font_inputs_from_settings();
+                        self.sync_font_scales();
+                        self.sync_input_hook_config();
+                        dir.reconfigure_geometry = true;
+                        dir.reconfigure_taskbar = true;
+                        dir.rebind_hotkeys = true;
+                    }
+                    self.state.settings_mgr.settings.webdav_last_sync_at =
+                        copybox_core::models::now_iso_string();
+                    self.save_settings();
+                    self.state.invalidate_minimal_layout();
+                    self.state.reload_all();
+                    let msg = tr_fmt2(
+                        &lang,
+                        if kind == WebDavOpKind::Pull {
+                            "WebDavStatusPullOkFmt"
+                        } else {
+                            "WebDavStatusSyncOkFmt"
+                        },
+                        stats.items_added,
+                        stats.tags_synced,
+                    );
+                    self.state.webdav_status_msg = msg.clone();
+                    self.state.webdav_status_is_err = false;
+                    if !silent {
+                        self.state.set_toast(msg);
+                        play_pop_cue(&self.state.settings_mgr.settings);
+                    }
+                }
+                Err(err) => {
+                    let msg = match err {
+                        WebDavError::InvalidUrl => tr(&lang, "WebDavErrInvalidUrl").to_string(),
+                        WebDavError::MissingCredentials => {
+                            tr(&lang, "WebDavErrMissingCreds").to_string()
+                        }
+                        WebDavError::AuthFailed => tr(&lang, "WebDavErrAuth").to_string(),
+                        WebDavError::NotFound => tr(&lang, "WebDavErrNotFound").to_string(),
+                        WebDavError::PayloadTooLarge => {
+                            tr(&lang, "WebDavErrTooLarge").to_string()
+                        }
+                        WebDavError::WrongE2ePassword => {
+                            tr(&lang, "WebDavErrWrongE2e").to_string()
+                        }
+                        WebDavError::CorruptPayload => tr(&lang, "WebDavErrCorrupt").to_string(),
+                        WebDavError::ServerStatus(c) => {
+                            tr_fmt1(&lang, "WebDavErrStatusFmt", c)
+                        }
+                        WebDavError::Network(m) => {
+                            if m.contains("curl not found") {
+                                tr(&lang, "ToastLinuxCurlMissing").to_string()
+                            } else {
+                                tr_fmt1(&lang, "WebDavErrNetworkFmt", m)
+                            }
+                        }
+                    };
+                    self.state.webdav_status_msg = msg.clone();
+                    self.state.webdav_status_is_err = true;
+                    if !silent {
+                        self.state.set_toast(msg);
+                    }
+                }
+            }
+            self.dirty = true;
+        }
+
         // 5. Async encrypted/plain backup job result
         let mut backup_done = false;
         if let Some(ref rx) = self.backup_rx {
@@ -1250,6 +1542,7 @@ impl LinuxAppDriver {
                             &self.state.db,
                         ) {
                             Ok((tags, snips, _)) => {
+                                self.sync_font_inputs_from_settings();
                                 self.sync_font_scales();
                                 self.state.invalidate_minimal_layout();
                                 self.state.reload_all();
@@ -1306,6 +1599,7 @@ impl LinuxAppDriver {
                             );
                             self.save_settings();
                         }
+                        self.sync_font_inputs_from_settings();
                         self.sync_font_scales();
                         self.state.invalidate_minimal_layout();
                         self.state.reload_all();
@@ -1850,8 +2144,14 @@ impl LinuxAppDriver {
         let mut dir = HostDirective::default();
         match action {
             UiAction::SliderOpacity => {
-                let v = (0.15 + ratio * 0.85) as f64;
+                // Slider ratio represents transparency (0.0 = opaque 1.0, 1.0 = fully transparent 0.0)
+                let v = (1.0 - ratio).clamp(0.0, 1.0) as f64;
                 self.state.settings_mgr.settings.window_opacity = (v * 100.0).round() / 100.0;
+                self.dirty = true;
+            }
+            UiAction::SliderSidebarHideDelay => {
+                let ms = (ratio * 2000.0).round() as i32;
+                self.state.settings_mgr.settings.sidebar_hide_delay_ms = ms.clamp(0, 2000);
                 self.dirty = true;
             }
             UiAction::SliderFontSize => {
@@ -1913,6 +2213,10 @@ impl LinuxAppDriver {
                 self.state.update_modal_scroll_y =
                     val.clamp(0.0, self.state.update_modal_max_scroll);
             }
+            ScrollbarTarget::WebDavModal => {
+                self.state.webdav_modal_scroll_y =
+                    val.clamp(0.0, self.state.webdav_modal_max_scroll);
+            }
         }
     }
 
@@ -1925,6 +2229,7 @@ impl LinuxAppDriver {
             ScrollbarTarget::EditCardBody => self.state.edit_body_input.scroll_y,
             ScrollbarTarget::ManageModal => self.state.manage_modal_scroll_y,
             ScrollbarTarget::UpdateModal => self.state.update_modal_scroll_y,
+            ScrollbarTarget::WebDavModal => self.state.webdav_modal_scroll_y,
         }
     }
 
@@ -2088,6 +2393,10 @@ impl LinuxAppDriver {
     pub fn on_mouse_down(&mut self, dip_x: f32, dip_y: f32, button: u8) -> HostDirective {
         self.hover_dip = Some((dip_x, dip_y));
         self.hide_hover_preview();
+        if self.active_middle_scroll.is_some() && (button == 1 || button == 3) {
+            self.stop_middle_autoscroll();
+            return HostDirective::default();
+        }
 
         // 1. Active TemplateInputModal intercepts pointer events first
         if let Some(ref mut modal) = self.template_modal {
@@ -2235,6 +2544,7 @@ impl LinuxAppDriver {
                 | UiAction::SliderFontSize
                 | UiAction::SliderSidebarHeight
                 | UiAction::SliderSidebarEdgeDelay
+                | UiAction::SliderSidebarHideDelay
                 | UiAction::SliderVolume
                 | UiAction::SliderBrightness
         ) {
@@ -2371,7 +2681,12 @@ impl LinuxAppDriver {
     }
 
     pub fn on_mouse_wheel(&mut self, delta_lines: f32) {
+        self.stop_middle_autoscroll();
         self.hide_hover_preview();
+        self.scroll_active_viewport_by(delta_lines);
+    }
+
+    fn scroll_active_viewport_by(&mut self, delta_lines: f32) {
         if let Some(ref mut menu) = self.popup_menu {
             menu.on_mouse_wheel(delta_lines);
             self.dirty = true;
@@ -2389,6 +2704,9 @@ impl LinuxAppDriver {
         } else if self.state.overlay == ActiveOverlay::UpdateAvailable {
             self.state.update_modal_scroll_y = (self.state.update_modal_scroll_y - step)
                 .clamp(0.0, self.state.update_modal_max_scroll);
+        } else if self.state.overlay == ActiveOverlay::WebDavSync {
+            self.state.webdav_modal_scroll_y = (self.state.webdav_modal_scroll_y - step)
+                .clamp(0.0, self.state.webdav_modal_max_scroll);
         } else if matches!(
             self.state.overlay,
             ActiveOverlay::ManageCategories | ActiveOverlay::ManageToolbarButtons
@@ -2804,6 +3122,62 @@ impl LinuxAppDriver {
                 HotkeyAction::InAppTogglePinWindow => {
                     return self.dispatch_action(UiAction::TogglePinWindow);
                 }
+                HotkeyAction::TogglePasteFormatMode => {
+                    return self.dispatch_action(UiAction::ToggleRichDefaultOutputMode);
+                }
+                HotkeyAction::QuickFavoriteLatest => {
+                    let lang = self.state.lang().to_string();
+                    let latest = self
+                        .state
+                        .db
+                        .get_most_recently_copied_item()
+                        .ok()
+                        .flatten()
+                        .or_else(|| self.state.cards.first().cloned());
+                    let Some(it) = latest else {
+                        self.state.set_toast(tr(&lang, "ToastQuickFavoriteEmpty"));
+                        self.dirty = true;
+                        return HostDirective::default();
+                    };
+                    if it.content.trim().is_empty() {
+                        self.state.set_toast(tr(&lang, "ToastQuickFavoriteEmpty"));
+                        self.dirty = true;
+                        return HostDirective::default();
+                    }
+                    let stype = if it.is_image() {
+                        "Image"
+                    } else if it.is_file() {
+                        "File"
+                    } else {
+                        "Text"
+                    };
+                    if self.state.db.snippet_exists_with_content(stype, &it.content) {
+                        self.state.set_toast(tr(&lang, "ToastQuickFavoriteExists"));
+                    } else {
+                        let title = if it.summary.trim().is_empty() {
+                            it.default_auto_summary()
+                        } else {
+                            it.summary.trim().to_string()
+                        };
+                        let is_sensitive =
+                            stype == "Text" && inspect_if_sensitive(&it.content).is_some();
+                        let mut snip = SnippetItem {
+                            snippet_type: stype.to_string(),
+                            title,
+                            content: it.content.clone(),
+                            folder: it.custom_tag.trim().to_string(),
+                            is_pinned: false,
+                            is_sensitive,
+                            ..Default::default()
+                        };
+                        if self.state.db.insert_snippet(&mut snip).is_ok() {
+                            self.state.refresh_snippets();
+                            self.state.set_toast(tr(&lang, "ToastQuickFavoriteAdded"));
+                            play_pop_cue(&self.state.settings_mgr.settings);
+                        }
+                    }
+                    self.dirty = true;
+                }
                 _ => {}
             }
         }
@@ -2859,6 +3233,24 @@ impl LinuxAppDriver {
                     self.state.expander_prefix_input.text.clone();
                 self.save_settings();
                 self.sync_input_hook_config();
+            }
+            FocusedField::CustomFontFamily => {
+                let raw = self.state.custom_font_input.text.clone();
+                self.state.settings_mgr.settings.custom_font_family =
+                    copybox_core::models::AppSettings::sanitize_font_family(&raw);
+                self.save_settings();
+                self.sync_font_scales();
+                self.state.invalidate_minimal_layout();
+                self.dirty = true;
+            }
+            FocusedField::FallbackFontFamily => {
+                let raw = self.state.fallback_font_input.text.clone();
+                self.state.settings_mgr.settings.fallback_font_family =
+                    copybox_core::models::AppSettings::sanitize_font_family(&raw);
+                self.save_settings();
+                self.sync_font_scales();
+                self.state.invalidate_minimal_layout();
+                self.dirty = true;
             }
             _ => {}
         }
@@ -3009,6 +3401,11 @@ impl LinuxAppDriver {
         if !self.copy_card(id, force_plain) {
             return HostDirective::default();
         }
+        if self.state.settings_mgr.settings.move_to_top_after_paste {
+            let _ = self.state.db.promote_item_sort_order_to_top(id);
+            self.state.reload_all();
+            self.dirty = true;
+        }
         let lang = self.state.lang().to_string();
         match self.clip_mode {
             LinuxClipboardMode::X11 => {
@@ -3105,17 +3502,20 @@ impl LinuxAppDriver {
             return HostDirective::default();
         }
         if let Some(id) = self.state.edit_snippet_id {
+            let is_sensitive = self.state.edit_snippet_is_sensitive;
             let _ = self
                 .state
                 .db
-                .update_snippet(id, &title, &body, &folder, &alias);
+                .update_snippet(id, &title, &body, &folder, &alias, is_sensitive);
             self.state.set_toast(tr(&lang, "ToastSnippetUpdated"));
         } else {
+            let is_sensitive = self.state.edit_snippet_is_sensitive;
             let mut item = SnippetItem {
                 title,
                 content: body.clone(),
                 folder,
                 shortcut_alias: alias,
+                is_sensitive,
                 ..Default::default()
             };
             let _ = self.state.db.insert_snippet(&mut item);
@@ -3250,12 +3650,327 @@ impl LinuxAppDriver {
         if text.trim().is_empty() {
             return;
         }
+        self.clear_qr_share_state();
         let mat = encode_to_matrix(text);
         self.state.qr_truncated = text.len() > 1000;
         self.state.qr_matrix = Some(mat);
         self.state.qr_text = text.to_string();
         self.state.qr_source_card_id = source_card_id;
         self.state.overlay = ActiveOverlay::CardQrCode;
+    }
+
+    fn resolve_lan_ip_for_share(&mut self) -> Option<String> {
+        let ip = get_best_lan_ip();
+        let t = ip.trim();
+        if t.is_empty() || t == "127.0.0.1" || t == "::1" || t.eq_ignore_ascii_case("localhost") {
+            let lang = self.state.lang().to_string();
+            self.state.set_toast(tr(&lang, "QrErrNoLanIp"));
+            return None;
+        }
+        Some(t.to_string())
+    }
+
+    fn open_qr_overlay_for_image(
+        &mut self,
+        image_path: &str,
+        display_name: &str,
+        ocr_text: &str,
+        source_card_id: Option<i64>,
+    ) {
+        let lang = self.state.lang().to_string();
+        let path = PathBuf::from(image_path.trim());
+        let Ok(meta) = std::fs::metadata(&path) else {
+            self.state.set_toast(tr(&lang, "QrErrImageMissing"));
+            return;
+        };
+        if !meta.is_file() {
+            self.state.set_toast(tr(&lang, "QrErrImageMissing"));
+            return;
+        }
+        let Some(lan_ip) = self.resolve_lan_ip_for_share() else {
+            return;
+        };
+        self.clear_qr_share_state();
+        let label_name = if display_name.trim().is_empty() {
+            path.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "image.png".to_string())
+        } else {
+            display_name.trim().to_string()
+        };
+        match QuickShareServer::start_image(lan_ip, path, label_name.clone(), ocr_text.to_string())
+        {
+            Ok(srv) => {
+                let url = srv.share_url();
+                let qr_res = encode_to_matrix_checked(&url);
+                self.state.qr_share_server = Some(srv);
+                self.state.qr_is_lan_share = true;
+                self.state.qr_is_file_share = false;
+                let short_n: String = label_name.chars().take(26).collect();
+                self.state.qr_preview_label = tr_fmt2(
+                    &lang,
+                    "QrShareSummaryImageFmt",
+                    short_n,
+                    format_file_size(meta.len()),
+                );
+                self.state.qr_matrix = Some(qr_res.matrix);
+                self.state.qr_text = url;
+                self.state.qr_truncated = false;
+                self.state.qr_source_card_id = source_card_id;
+                self.state.overlay = ActiveOverlay::CardQrCode;
+                self.state.focused = FocusedField::None;
+            }
+            Err(e) => {
+                self.state
+                    .set_toast(tr_fmt1(&lang, "QrErrShareStartFailed", e));
+            }
+        }
+    }
+
+    fn open_qr_overlay_for_files(&mut self, raw_paths: &str, source_card_id: Option<i64>) {
+        let lang = self.state.lang().to_string();
+        let mut files: Vec<SharedFileEntry> = Vec::new();
+        let mut skipped_dirs = 0usize;
+        let mut missing_count = 0usize;
+        let mut truncated_count = 0usize;
+        let mut seen = std::collections::HashSet::new();
+        for (line_idx, line) in raw_paths.lines().enumerate() {
+            if line_idx >= 2000 {
+                truncated_count = truncated_count.saturating_add(1);
+                break;
+            }
+            let trimmed = line.trim().trim_matches('"');
+            if trimmed.is_empty() || !seen.insert(trimmed.to_string()) {
+                continue;
+            }
+            if files.len() >= MAX_QUICK_SHARE_FILES {
+                truncated_count += 1;
+                continue;
+            }
+            let p = PathBuf::from(trimmed);
+            match std::fs::metadata(&p) {
+                Ok(m) if m.is_file() => {
+                    let file_name = p
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "file".to_string());
+                    files.push(SharedFileEntry {
+                        path: p,
+                        file_name,
+                        size: m.len(),
+                    });
+                }
+                Ok(m) if m.is_dir() => skipped_dirs += 1,
+                _ => missing_count += 1,
+            }
+        }
+        if files.is_empty() {
+            self.state.set_toast(tr(&lang, "QrErrNoShareableFiles"));
+            return;
+        }
+        let Some(lan_ip) = self.resolve_lan_ip_for_share() else {
+            return;
+        };
+        let total_sz: u64 = files.iter().map(|f| f.size).sum();
+        let file_cnt = files.len();
+        let single_name: String = files[0].file_name.chars().take(26).collect();
+        self.clear_qr_share_state();
+        match QuickShareServer::start_files(
+            lan_ip,
+            files,
+            skipped_dirs,
+            missing_count,
+            truncated_count,
+        ) {
+            Ok(srv) => {
+                let url = srv.share_url();
+                let qr_res = encode_to_matrix_checked(&url);
+                self.state.qr_share_server = Some(srv);
+                self.state.qr_is_lan_share = true;
+                self.state.qr_is_file_share = true;
+                self.state.qr_preview_label = if file_cnt == 1 {
+                    tr_fmt2(
+                        &lang,
+                        "QrShareSummaryImageFmt",
+                        single_name,
+                        format_file_size(total_sz),
+                    )
+                } else {
+                    tr_fmt2(
+                        &lang,
+                        "QrShareSummaryFilesFmt",
+                        file_cnt,
+                        format_file_size(total_sz),
+                    )
+                };
+                self.state.qr_matrix = Some(qr_res.matrix);
+                self.state.qr_text = url;
+                self.state.qr_truncated = false;
+                self.state.qr_source_card_id = source_card_id;
+                self.state.overlay = ActiveOverlay::CardQrCode;
+                self.state.focused = FocusedField::None;
+            }
+            Err(e) => {
+                self.state
+                    .set_toast(tr_fmt1(&lang, "QrErrShareStartFailed", e));
+            }
+        }
+    }
+
+    fn resolve_webdav_config(
+        &self,
+        use_modal_inputs: bool,
+    ) -> Result<WebDavConnectionConfig, String> {
+        let lang = self.state.lang();
+        let s = &self.state.settings_mgr.settings;
+        let url = if use_modal_inputs {
+            self.state.webdav_url_input.text.trim().to_string()
+        } else {
+            s.webdav_url.trim().to_string()
+        };
+        let username = if use_modal_inputs {
+            self.state.webdav_user_input.text.trim().to_string()
+        } else {
+            s.webdav_username.trim().to_string()
+        };
+        let parsed = parse_webdav_url(&url).map_err(|_| tr(lang, "WebDavErrInvalidUrl").to_string())?;
+        if parsed.is_insecure_remote_http() {
+            return Err(tr(lang, "WebDavErrInsecureHttp").to_string());
+        }
+        let password = if use_modal_inputs && !self.state.webdav_pass_input.text.is_empty() {
+            self.state.webdav_pass_input.text.clone()
+        } else {
+            unprotect_secret(&s.webdav_password_protected).unwrap_or_default()
+        };
+        if username.is_empty() || password.is_empty() {
+            return Err(tr(lang, "WebDavErrMissingCreds").to_string());
+        }
+        let e2e_password = if use_modal_inputs && !self.state.webdav_e2e_input.text.is_empty() {
+            self.state.webdav_e2e_input.text.clone()
+        } else {
+            unprotect_secret(&s.webdav_e2e_password_protected).unwrap_or_default()
+        };
+        Ok(WebDavConnectionConfig {
+            url,
+            username,
+            password,
+            e2e_password,
+        })
+    }
+
+    fn save_webdav_config_from_modal(&mut self) -> Result<(), String> {
+        let lang = self.state.lang().to_string();
+        let url = self.state.webdav_url_input.text.trim().to_string();
+        let username = self.state.webdav_user_input.text.trim().to_string();
+        let tag_filter = self.state.webdav_tag_filter_input.text.trim().to_string();
+        if !url.is_empty() {
+            let parsed = parse_webdav_url(&url)
+                .map_err(|_| tr(&lang, "WebDavErrInvalidUrl").to_string())?;
+            if parsed.is_insecure_remote_http() {
+                return Err(tr(&lang, "WebDavErrInsecureHttp").to_string());
+            }
+        }
+        let new_pass = self.state.webdav_pass_input.text.clone();
+        let new_e2e = self.state.webdav_e2e_input.text.clone();
+        {
+            let s = &mut self.state.settings_mgr.settings;
+            s.webdav_url = url;
+            s.webdav_username = username;
+            s.webdav_sync_tag_filter = tag_filter;
+            if !new_pass.is_empty() {
+                s.webdav_password_protected = protect_secret(&new_pass)?;
+            }
+            if !new_e2e.is_empty() {
+                s.webdav_e2e_password_protected = protect_secret(&new_e2e)?;
+            }
+            s.webdav_enabled = !s.webdav_url.is_empty()
+                && !s.webdav_username.is_empty()
+                && !s.webdav_password_protected.is_empty();
+        }
+        self.save_settings();
+        self.state.webdav_pass_input.clear();
+        self.state.webdav_e2e_input.clear();
+        self.state.webdav_has_saved_pass = !self
+            .state
+            .settings_mgr
+            .settings
+            .webdav_password_protected
+            .is_empty();
+        self.state.webdav_has_saved_e2e = !self
+            .state
+            .settings_mgr
+            .settings
+            .webdav_e2e_password_protected
+            .is_empty();
+        Ok(())
+    }
+
+    fn start_webdav_op(&mut self, kind: WebDavOpKind, use_modal_inputs: bool, silent: bool) {
+        let lang = self.state.lang().to_string();
+        if self.state.webdav_busy {
+            if !silent {
+                let msg = tr(&lang, "WebDavStatusBusy").to_string();
+                self.state.webdav_status_msg = msg.clone();
+                self.state.webdav_status_is_err = false;
+                self.state.set_toast(msg);
+            }
+            return;
+        }
+        if find_executable_in_path("curl").is_none() {
+            let msg = tr(&lang, "ToastLinuxCurlMissing").to_string();
+            self.state.webdav_status_msg = msg.clone();
+            self.state.webdav_status_is_err = true;
+            if !silent {
+                self.state.set_toast(msg);
+            }
+            return;
+        }
+        let cfg = match self.resolve_webdav_config(use_modal_inputs) {
+            Ok(c) => c,
+            Err(err_msg) => {
+                self.state.webdav_status_msg = err_msg.clone();
+                self.state.webdav_status_is_err = true;
+                if !silent {
+                    self.state.set_toast(err_msg);
+                }
+                return;
+            }
+        };
+        let mut scope = WebDavSyncScope::from_settings(&self.state.settings_mgr.settings);
+        if use_modal_inputs {
+            scope.tag_filter = self.state.webdav_tag_filter_input.text.trim().to_string();
+        }
+        if kind != WebDavOpKind::Test && !scope.has_any_enabled() {
+            let msg = tr(&lang, "WebDavErrScopeEmpty").to_string();
+            self.state.webdav_status_msg = msg.clone();
+            self.state.webdav_status_is_err = true;
+            if !silent {
+                self.state.set_toast(msg);
+            }
+            return;
+        }
+        self.state.webdav_busy = true;
+        self.webdav_silent_op = silent;
+        self.state.webdav_status_msg = tr(
+            &lang,
+            if kind == WebDavOpKind::Test {
+                "WebDavStatusTesting"
+            } else {
+                "WebDavStatusBusy"
+            },
+        )
+        .to_string();
+        self.state.webdav_status_is_err = false;
+        let settings_snap = self.state.settings_mgr.settings.clone();
+        let db = Arc::clone(&self.state.db);
+        let (tx, rx) = mpsc::channel();
+        self.webdav_rx = Some(rx);
+        let _ = std::thread::Builder::new()
+            .name("copybox-webdav".to_string())
+            .spawn(move || {
+                let res = execute_webdav_sync(kind, &cfg, &scope, &settings_snap, &db);
+                let _ = tx.send((kind, res));
+            });
     }
 
     fn submit_backup_password(&mut self, use_password: bool) {
@@ -3701,9 +4416,58 @@ impl LinuxAppDriver {
                 if !self.state.settings_search_input.text.is_empty() {
                     self.state.settings_search_input.clear();
                 }
-                if let Some(&off) = self.state.settings_section_offsets.get(idx) {
-                    self.state.settings_scroll_y = off.clamp(0.0, self.state.settings_max_scroll);
+                self.state.settings_active_tab = idx.min(5);
+                self.state.settings_scroll_y = 0.0;
+            }
+            UiAction::SettingsHelpTip(_) => {}
+            UiAction::SetCustomFontFamily(fam) => {
+                let clean = copybox_core::models::AppSettings::sanitize_font_family(fam);
+                self.state.settings_mgr.settings.custom_font_family = clean.clone();
+                self.state.custom_font_input.set_text(clean);
+                self.save_settings();
+                self.sync_font_scales();
+                self.state.invalidate_minimal_layout();
+            }
+            UiAction::SetFallbackFontFamily(fam) => {
+                let clean = copybox_core::models::AppSettings::sanitize_font_family(fam);
+                self.state.settings_mgr.settings.fallback_font_family = clean.clone();
+                self.state.fallback_font_input.set_text(clean);
+                self.save_settings();
+                self.sync_font_scales();
+                self.state.invalidate_minimal_layout();
+            }
+            UiAction::SliderSidebarHideDelay => {
+                // Handled continuously during pointer drag
+            }
+            UiAction::SetSidebarHideDelay(ms) => {
+                self.state.settings_mgr.settings.sidebar_hide_delay_ms = ms.clamp(0, 2000);
+                self.save_settings();
+            }
+            UiAction::ToggleMoveToTopAfterPaste => {
+                self.state.settings_mgr.settings.move_to_top_after_paste =
+                    !self.state.settings_mgr.settings.move_to_top_after_paste;
+                self.save_settings();
+            }
+            UiAction::TogglePreferTextCaret => {
+                self.state.settings_mgr.settings.prefer_text_caret =
+                    !self.state.settings_mgr.settings.prefer_text_caret;
+                self.save_settings();
+            }
+            UiAction::SnippetToggleMask(id) => {
+                if !self.state.revealed_snippet_masks.remove(&id) {
+                    self.state.revealed_snippet_masks.insert(id);
                 }
+            }
+            UiAction::EditSnippetToggleSensitive => {
+                self.state.edit_snippet_is_sensitive = !self.state.edit_snippet_is_sensitive;
+            }
+            UiAction::SwitchStartupToTaskScheduler | UiAction::SwitchStartupToRegistry => {
+                let ok = set_start_with_linux(true);
+                self.state.settings_mgr.settings.start_with_windows = ok;
+                self.save_settings();
+            }
+            UiAction::RestartAsAdmin => {
+                // Not applicable on Linux desktop sessions; safe no-op
             }
             UiAction::SetMainHotkey(mods, key) => {
                 self.state.recording_hotkey = None;
@@ -4003,7 +4767,18 @@ impl LinuxAppDriver {
             }
             UiAction::ShowCardQrCode(id) => {
                 if let Ok(Some(it)) = self.state.db.get_item_by_id(id) {
-                    self.open_qr_overlay_for_text(&it.content, Some(id));
+                    if it.is_image() {
+                        let title = if it.summary.trim().is_empty() {
+                            it.default_auto_summary()
+                        } else {
+                            it.summary.trim().to_string()
+                        };
+                        self.open_qr_overlay_for_image(&it.full_image_path, &title, &it.ocr_text, Some(id));
+                    } else if it.is_file() {
+                        self.open_qr_overlay_for_files(&it.content, Some(id));
+                    } else {
+                        self.open_qr_overlay_for_text(&it.content, Some(id));
+                    }
                 }
             }
 
@@ -4013,6 +4788,7 @@ impl LinuxAppDriver {
                 self.state.edit_snippet_title.clear();
                 self.state.edit_snippet_folder.clear();
                 self.state.edit_snippet_alias.clear();
+                self.state.edit_snippet_is_sensitive = false;
                 self.state.edit_body_input.clear_and_shrink();
                 self.state.overlay = ActiveOverlay::EditSnippet;
                 self.state.focused = FocusedField::EditCardBody;
@@ -4023,6 +4799,7 @@ impl LinuxAppDriver {
                     self.state.edit_snippet_title.set_text(sn.title);
                     self.state.edit_snippet_folder.set_text(sn.folder);
                     self.state.edit_snippet_alias.set_text(sn.shortcut_alias);
+                    self.state.edit_snippet_is_sensitive = sn.is_sensitive;
                     self.state.edit_body_input.set_text(sn.content);
                     self.state.overlay = ActiveOverlay::EditSnippet;
                     self.state.focused = FocusedField::EditCardBody;
@@ -4034,6 +4811,7 @@ impl LinuxAppDriver {
                     self.state.edit_snippet_title.set_text(it.summary);
                     self.state.edit_snippet_folder.clear();
                     self.state.edit_snippet_alias.clear();
+                    self.state.edit_snippet_is_sensitive = inspect_if_sensitive(&it.content).is_some();
                     self.state.edit_body_input.set_text(it.content);
                     self.state.overlay = ActiveOverlay::EditSnippet;
                     self.state.focused = FocusedField::SnippetTitle;
@@ -4223,12 +5001,18 @@ impl LinuxAppDriver {
             }
             UiAction::ShowSnippetQrCode(id) => {
                 if let Ok(Some(sn)) = self.state.db.get_snippet_by_id(id) {
-                    let txt = if sn.is_queue_group() {
-                        sn.queue_steps().join("\n")
+                    if sn.is_image() {
+                        self.open_qr_overlay_for_image(&sn.full_image_path, &sn.title, "", None);
+                    } else if sn.is_file() {
+                        self.open_qr_overlay_for_files(&sn.content, None);
                     } else {
-                        sn.content
-                    };
-                    self.open_qr_overlay_for_text(&txt, None);
+                        let txt = if sn.is_queue_group() {
+                            sn.queue_steps().join("\n")
+                        } else {
+                            sn.content
+                        };
+                        self.open_qr_overlay_for_text(&txt, None);
+                    }
                 }
             }
             UiAction::QrCopyContent => {
@@ -4273,8 +5057,7 @@ impl LinuxAppDriver {
                 self.state.backup_pwd_input.clear();
                 self.state.backup_pwd_target_path.clear();
                 self.state.backup_pwd_busy = false;
-                self.state.qr_matrix = None;
-                self.state.qr_text.clear();
+                self.clear_qr_share_state();
             }
             UiAction::OpenAddTagOverlay => {
                 self.state.add_tag_name.clear();
@@ -5713,6 +6496,198 @@ impl LinuxAppDriver {
                     let _ = open_url_or_path(&info.html_url);
                 }
             }
+            UiAction::StartSelfUpdate => {
+                if matches!(
+                    self.state.self_update_state,
+                    crate::state::SelfUpdateUiState::Downloading { .. }
+                        | crate::state::SelfUpdateUiState::Verifying
+                        | crate::state::SelfUpdateUiState::Installing
+                ) {
+                    self.dirty = true;
+                    return dir;
+                }
+                let Some(info) = self.state.available_update.clone() else {
+                    return dir;
+                };
+                let cur_exe = std::env::current_exe().ok();
+                let is_portable = cur_exe
+                    .as_ref()
+                    .is_some_and(|p| detect_linux_install_kind(p) == LinuxInstallKind::PortableWritable);
+                if !is_portable || !info.is_linux_tarball_asset() || info.download_url.is_none() {
+                    let _ = open_url_or_path(&info.html_url);
+                    self.state.set_toast(tr(&lang, "ToastLinuxUpdateDebHint"));
+                    self.dirty = true;
+                    return dir;
+                }
+                if find_executable_in_path("curl").is_none() {
+                    self.state.set_toast(tr(&lang, "ToastLinuxCurlMissing"));
+                    self.dirty = true;
+                    return dir;
+                }
+                let exe_path = cur_exe.unwrap();
+                self.self_update_cancel = Arc::new(AtomicBool::new(false));
+                if let Ok(mut g) = self.self_update_progress.lock() {
+                    *g = Some(SelfUpdateProgress::Downloading {
+                        downloaded: 0,
+                        total: info.asset_size,
+                    });
+                }
+                self.state.self_update_state = crate::state::SelfUpdateUiState::Downloading {
+                    downloaded: 0,
+                    total: info.asset_size,
+                };
+                let cancel_flag = Arc::clone(&self.self_update_cancel);
+                let prog_slot = Arc::clone(&self.self_update_progress);
+                let (tx, rx) = mpsc::channel();
+                self.self_update_rx = Some(rx);
+                let _ = std::thread::Builder::new()
+                    .name("copybox-self-update".to_string())
+                    .spawn(move || {
+                        let res = download_and_stage_self_update(&info, &exe_path, cancel_flag, |p| {
+                            if let Ok(mut g) = prog_slot.lock() {
+                                *g = Some(p);
+                            }
+                        });
+                        let _ = tx.send(res);
+                    });
+            }
+            UiAction::CancelSelfUpdate => {
+                self.self_update_cancel.store(true, Ordering::Relaxed);
+            }
+            UiAction::OpenWebDavModal => {
+                let s = &self.state.settings_mgr.settings;
+                self.state.webdav_return_to_centered_settings =
+                    self.state.overlay == ActiveOverlay::CenteredSettings;
+                self.state.webdav_url_input.set_text(&s.webdav_url);
+                self.state.webdav_user_input.set_text(&s.webdav_username);
+                self.state.webdav_pass_input.clear();
+                self.state.webdav_e2e_input.clear();
+                self.state
+                    .webdav_tag_filter_input
+                    .set_text(&s.webdav_sync_tag_filter);
+                self.state.webdav_has_saved_pass = !s.webdav_password_protected.is_empty();
+                self.state.webdav_has_saved_e2e = !s.webdav_e2e_password_protected.is_empty();
+                if !self.state.webdav_busy {
+                    self.state.webdav_status_msg.clear();
+                    self.state.webdav_status_is_err = false;
+                }
+                self.state.webdav_modal_scroll_y = 0.0;
+                self.state.overlay = ActiveOverlay::WebDavSync;
+                self.state.focused = FocusedField::WebDavUrl;
+            }
+            UiAction::WebDavTestConnection => {
+                self.start_webdav_op(WebDavOpKind::Test, true, false);
+            }
+            UiAction::WebDavPush => {
+                self.start_webdav_op(WebDavOpKind::Push, true, false);
+            }
+            UiAction::WebDavPull => {
+                self.start_webdav_op(WebDavOpKind::Pull, true, false);
+            }
+            UiAction::WebDavSaveConfig => {
+                match self.save_webdav_config_from_modal() {
+                    Ok(()) => {
+                        let msg = tr(&lang, "WebDavStatusSaved").to_string();
+                        self.state.webdav_status_msg = msg.clone();
+                        self.state.webdav_status_is_err = false;
+                        play_pop_cue(&self.state.settings_mgr.settings);
+                        self.state.set_toast(msg);
+                    }
+                    Err(err_msg) => {
+                        self.state.webdav_status_msg = err_msg.clone();
+                        self.state.webdav_status_is_err = true;
+                        self.state.set_toast(err_msg);
+                    }
+                }
+            }
+            UiAction::WebDavSyncNow => {
+                if self.state.overlay == ActiveOverlay::WebDavSync {
+                    if let Err(err_msg) = self.save_webdav_config_from_modal() {
+                        self.state.webdav_status_msg = err_msg.clone();
+                        self.state.webdav_status_is_err = true;
+                        self.state.set_toast(err_msg);
+                        self.dirty = true;
+                        return dir;
+                    }
+                }
+                self.start_webdav_op(WebDavOpKind::SyncNow, false, false);
+            }
+            UiAction::ToggleWebDavSyncSnippets => {
+                self.state.settings_mgr.settings.webdav_sync_snippets =
+                    !self.state.settings_mgr.settings.webdav_sync_snippets;
+                self.save_settings();
+            }
+            UiAction::ToggleWebDavSyncTags => {
+                self.state.settings_mgr.settings.webdav_sync_tags =
+                    !self.state.settings_mgr.settings.webdav_sync_tags;
+                self.save_settings();
+            }
+            UiAction::ToggleWebDavSyncSettings => {
+                self.state.settings_mgr.settings.webdav_sync_settings =
+                    !self.state.settings_mgr.settings.webdav_sync_settings;
+                self.save_settings();
+            }
+            UiAction::ToggleWebDavSyncPinned => {
+                self.state.settings_mgr.settings.webdav_sync_pinned_items =
+                    !self.state.settings_mgr.settings.webdav_sync_pinned_items;
+                self.save_settings();
+            }
+            UiAction::ToggleWebDavSyncAllHistory => {
+                self.state.settings_mgr.settings.webdav_sync_all_history =
+                    !self.state.settings_mgr.settings.webdav_sync_all_history;
+                self.save_settings();
+            }
+            UiAction::ToggleWebDavSyncImages => {
+                self.state.settings_mgr.settings.webdav_sync_images =
+                    !self.state.settings_mgr.settings.webdav_sync_images;
+                self.save_settings();
+            }
+            UiAction::WebDavScopeSelectAll => {
+                let s = &mut self.state.settings_mgr.settings;
+                s.webdav_sync_snippets = true;
+                s.webdav_sync_tags = true;
+                s.webdav_sync_settings = true;
+                s.webdav_sync_pinned_items = true;
+                s.webdav_sync_all_history = true;
+                s.webdav_sync_images = true;
+                self.save_settings();
+            }
+            UiAction::WebDavScopeClearAll => {
+                let s = &mut self.state.settings_mgr.settings;
+                s.webdav_sync_snippets = false;
+                s.webdav_sync_tags = false;
+                s.webdav_sync_settings = false;
+                s.webdav_sync_pinned_items = false;
+                s.webdav_sync_all_history = false;
+                s.webdav_sync_images = false;
+                self.save_settings();
+            }
+            UiAction::ToggleWebDavAutoSyncStartup => {
+                self.state.settings_mgr.settings.webdav_auto_sync_on_startup =
+                    !self.state.settings_mgr.settings.webdav_auto_sync_on_startup;
+                self.save_settings();
+            }
+            UiAction::WebDavClearConfig => {
+                let s = &mut self.state.settings_mgr.settings;
+                s.webdav_enabled = false;
+                s.webdav_url.clear();
+                s.webdav_username.clear();
+                s.webdav_password_protected.clear();
+                s.webdav_e2e_password_protected.clear();
+                s.webdav_sync_tag_filter.clear();
+                s.webdav_auto_sync_on_startup = false;
+                s.webdav_last_sync_at.clear();
+                self.save_settings();
+                self.state.webdav_url_input.clear();
+                self.state.webdav_user_input.clear();
+                self.state.webdav_pass_input.clear();
+                self.state.webdav_e2e_input.clear();
+                self.state.webdav_tag_filter_input.clear();
+                self.state.webdav_has_saved_pass = false;
+                self.state.webdav_has_saved_e2e = false;
+                self.state.webdav_status_msg.clear();
+                self.state.webdav_status_is_err = false;
+            }
             UiAction::ExitApp => {
                 self.should_quit = true;
                 dir.quit = true;
@@ -5767,5 +6742,7 @@ fn build_input_hook_config(state: &AppState) -> InputHookConfig {
 impl Drop for LinuxAppDriver {
     fn drop(&mut self) {
         self.clip_watch_stop.store(true, Ordering::Relaxed);
+        self.self_update_cancel.store(true, Ordering::Relaxed);
+        self.state.qr_share_server = None;
     }
 }

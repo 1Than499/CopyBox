@@ -888,14 +888,20 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandState {
                 let dy = state.surface_to_dip(state.pointer_y as f64);
                 if btn_state == wl_pointer::ButtonState::Pressed {
                     state.last_pointer_press_serial = serial;
-                    let b = match button {
-                        0x110 => 1,
-                        0x111 => 3,
-                        _ => 0,
-                    };
-                    if b != 0 {
-                        let d = state.driver.on_mouse_down(dx, dy, b);
-                        state.pending_dir.merge(d);
+                    match button {
+                        0x110 => {
+                            let d = state.driver.on_mouse_down(dx, dy, 1);
+                            state.pending_dir.merge(d);
+                        }
+                        0x111 => {
+                            let d = state.driver.on_mouse_down(dx, dy, 3);
+                            state.pending_dir.merge(d);
+                        }
+                        0x112 => {
+                            let d = state.driver.on_middle_click(dx, dy);
+                            state.pending_dir.merge(d);
+                        }
+                        _ => {}
                     }
                 } else if btn_state == wl_pointer::ButtonState::Released {
                     let b = match button {
@@ -987,11 +993,12 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandState {
     }
 }
 
-pub fn run_wayland_host(
+pub fn run_wayland_host_with_updated_from(
     settings_mgr: SettingsManager,
     db: Arc<DatabaseService>,
     start_silent: bool,
     ipc_rx: Option<std::sync::mpsc::Receiver<IpcCommand>>,
+    updated_from: Option<String>,
 ) -> Result<(), String> {
     let conn =
         Connection::connect_to_env().map_err(|e| format!("Wayland connect_to_env failed: {e}"))?;
@@ -1012,6 +1019,9 @@ pub fn run_wayland_host(
         dpi_scale,
         LinuxClipboardMode::Wayland,
     )?;
+    if let Some(prev) = updated_from.as_deref() {
+        driver.notify_updated_from(prev);
+    }
     let init_w = driver.state.settings_mgr.settings.centered_width_dip.clamp(560, 1280) as u32;
     let init_h = driver.state.settings_mgr.settings.centered_height_dip.clamp(400, 900) as u32;
     if !start_silent {

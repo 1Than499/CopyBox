@@ -13,10 +13,17 @@ use uuid::Uuid;
 use crate::auto_rules::AutoRuleItem;
 use crate::database::DatabaseService;
 use crate::models::{
-    now_iso_string, ClipboardItem, CustomActionItem, CustomCategoryDef, CustomTagItem, SnippetItem,
-    UiScaleMode,
+    now_iso_string, AppSettings, ClipboardItem, CustomActionItem, CustomCategoryDef, CustomTagItem,
+    SnippetItem, UiScaleMode,
 };
+use crate::rich_compress::decompress_rich_bytes;
 use crate::settings::SettingsManager;
+use crate::webdav::{
+    base64_decode, base64_encode, extract_safe_webdav_image_filename,
+    is_history_item_eligible_for_webdav_sync, is_item_eligible_for_webdav_sync_ex,
+    WebDavMergeStats, WebDavSyncScope, MAX_WEBDAV_HISTORY_ITEMS, MAX_WEBDAV_IMAGES,
+    MAX_WEBDAV_ITEM_BYTES, MAX_WEBDAV_PINNED_ITEMS,
+};
 use crate::APP_VERSION;
 
 const ENCRYPTED_FORMAT_TAG: &str = "CopyBoxEncryptedBackupV1";
@@ -32,6 +39,14 @@ struct EncryptedBackupEnvelope {
     salt_hex: String,
     nonce_hex: String,
     ciphertext_hex: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "PascalCase")]
+pub struct SyncedRichFormat {
+    pub format_name: String,
+    /// LZ4 (`compress_rich_bytes`) + RFC 4648 Base64 compact payload (~93% smaller than JSON Vec<u8>!).
+    pub data_b64: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -82,6 +97,10 @@ pub struct ProfileBackupPackage {
     pub ui_scale_with_font: Option<bool>,
     pub ui_scale_mode: Option<String>,
     pub resize_scales_ui: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_font_family: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_font_family: Option<String>,
     pub double_tap_wake_mode: Option<String>,
     pub double_tap_interval_ms: Option<i32>,
     pub vv_auto_erase_char: Option<bool>,
@@ -92,12 +111,72 @@ pub struct ProfileBackupPackage {
     pub default_rich_output_mode: Option<String>,
     pub rich_text_max_item_mb: Option<i32>,
     pub rich_text_max_items: Option<i32>,
+    pub move_to_top_after_paste: Option<bool>,
     pub search_toolbar_buttons: Option<Vec<String>>,
     pub visible_categories: Option<Vec<String>>,
     pub minimal_rail_categories: Option<Vec<String>>,
     pub category_custom_labels: Option<std::collections::BTreeMap<String, String>>,
     pub custom_categories: Option<Vec<CustomCategoryDef>>,
     pub link_clipboard_and_snippets_search: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_opacity: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidebar_edge_delay_ms: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidebar_hide_delay_ms: Option<i32>,
+    /// Issue #46: Full clipboard history synced via WebDAV (Text/Code/Link/File/optional Image metadata).
+    pub clipboard_history: Vec<ClipboardItem>,
+    /// Optional LZ4+Base64 compact rich formats keyed by item SHA-256.
+    pub rich_formats_by_sha256: std::collections::BTreeMap<String, Vec<SyncedRichFormat>>,
+}
+
+const BINARY_BLOB_MAGIC: &[u8; 8] = b"CBIMG1\0\0";
+
+/// Encrypts binary image bytes for E2E-protected WebDAV storage using AES-256-GCM.
+pub fn encrypt_webdav_binary(raw: &[u8], password: &str) -> Result<Vec<u8>, std::io::Error> {
+    let mut salt = [0u8; 16];
+    let mut nonce_bytes = [0u8; 12];
+    rand::thread_rng().fill_bytes(&mut salt);
+    rand::thread_rng().fill_bytes(&mut nonce_bytes);
+    let key = derive_backup_key(password, &salt, KDF_ROUNDS);
+    let cipher = Aes256Gcm::new_from_slice(&key)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "AES key init failed"))?;
+    let ct = cipher
+        .encrypt(Nonce::from_slice(&nonce_bytes), raw)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::Other, "AES-GCM encrypt failed"))?;
+    let mut out = Vec::with_capacity(8 + 4 + 16 + 12 + ct.len());
+    out.extend_from_slice(BINARY_BLOB_MAGIC);
+    out.extend_from_slice(&KDF_ROUNDS.to_le_bytes());
+    out.extend_from_slice(&salt);
+    out.extend_from_slice(&nonce_bytes);
+    out.extend_from_slice(&ct);
+    Ok(out)
+}
+
+/// Decrypts binary image bytes produced by `encrypt_webdav_binary`.
+pub fn decrypt_webdav_binary(blob: &[u8], password: &str) -> Result<Vec<u8>, std::io::Error> {
+    if blob.len() < 8 + 4 + 16 + 12 || &blob[..8] != BINARY_BLOB_MAGIC {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Invalid encrypted image envelope",
+        ));
+    }
+    let rounds = u32::from_le_bytes([blob[8], blob[9], blob[10], blob[11]]);
+    if rounds == 0 || rounds > MAX_ACCEPTED_KDF_ROUNDS {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Unsupported KDF rounds",
+        ));
+    }
+    let salt = &blob[12..28];
+    let nonce_bytes = &blob[28..40];
+    let ct = &blob[40..];
+    let key = derive_backup_key(password, salt, rounds);
+    let cipher = Aes256Gcm::new_from_slice(&key)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "AES key init failed"))?;
+    cipher
+        .decrypt(Nonce::from_slice(nonce_bytes), ct)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::PermissionDenied, "Wrong E2E password"))
 }
 
 fn derive_backup_key(password: &str, salt: &[u8], rounds: u32) -> [u8; 32] {
@@ -202,6 +281,20 @@ fn write_file_atomic(file_path: &Path, content: &str) -> std::io::Result<()> {
     }
 }
 
+/// Encodes a `ProfileBackupPackage` to plaintext or AES-256-GCM encrypted JSON string.
+pub fn encode_backup_package_to_string(
+    pkg: &ProfileBackupPackage,
+    password: Option<&str>,
+) -> Result<String, std::io::Error> {
+    let json = serde_json::to_string_pretty(pkg)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+    match password.map(str::trim).filter(|p| !p.is_empty()) {
+        Some(pwd) => encrypt_json_payload(&json, pwd)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string())),
+        None => Ok(json),
+    }
+}
+
 /// Pure JSON payload builder + optional AES-256-GCM encryption + atomic disk write.
 /// Safe to execute on a background worker thread without holding `SettingsManager` or DB locks!
 pub fn write_backup_package_to_file(
@@ -214,37 +307,201 @@ pub fn write_backup_package_to_file(
         pkg.pinned_and_tagged_snippets.len() + pkg.reusable_snippets.len(),
         pkg.custom_actions.len() + pkg.custom_auto_rules.len(),
     );
-    let json = serde_json::to_string_pretty(pkg)?;
-    let output = match password.map(str::trim).filter(|p| !p.is_empty()) {
-        Some(pwd) => encrypt_json_payload(&json, pwd)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?,
-        None => json,
-    };
+    let output = encode_backup_package_to_string(pkg, password)?;
     write_file_atomic(file_path, &output)?;
     Ok(counts)
 }
 
-/// Captures a snapshot `ProfileBackupPackage` from current settings + DB (instant on UI thread).
-pub fn build_backup_package(
-    settings_mgr: &SettingsManager,
-    db: &DatabaseService,
-) -> Result<ProfileBackupPackage, Box<dyn std::error::Error>> {
-    let s = &settings_mgr.settings;
-    let tags = db.get_custom_tags()?;
-    let snippets = db.get_pinned_and_tagged_text_items()?;
-    // Exclude local-disk-only Image snippets (whose relative paths cannot transfer cross-machine)
-    let reusable: Vec<SnippetItem> = db
-        .get_all_snippets()?
-        .into_iter()
-        .filter(|sn| !sn.is_image())
-        .collect();
+fn normalize_portable_image_content(raw_content: &str) -> Option<String> {
+    let fname = extract_safe_webdav_image_filename(raw_content)?;
+    Some(format!("images/{fname}"))
+}
 
-    Ok(ProfileBackupPackage {
+/// Builds a `ProfileBackupPackage` scoped to the user's WebDAV sync selections (Issue #46),
+/// supporting full clipboard history, rich formats, snippets (including images), tags, settings,
+/// and image metadata while always excluding burn-after-reading entries and machine-local secrets.
+pub fn build_scoped_sync_package(
+    settings: &AppSettings,
+    db: &DatabaseService,
+    scope: &WebDavSyncScope,
+) -> Result<ProfileBackupPackage, Box<dyn std::error::Error>> {
+    let custom_tags = if scope.sync_tags {
+        db.get_custom_tags()?
+    } else {
+        Vec::new()
+    };
+    let reusable_snippets = if scope.sync_snippets {
+        db.get_all_snippets()?
+            .into_iter()
+            .filter_map(|mut sn| {
+                if sn.is_image() {
+                    if !scope.sync_images {
+                        return None;
+                    }
+                    sn.content = normalize_portable_image_content(&sn.content)?;
+                }
+                Some(sn)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let pinned_and_tagged_snippets = if scope.sync_pinned_items {
+        db.get_pinned_and_tagged_items_ex(scope.sync_images)?
+            .into_iter()
+            .filter(|it| is_item_eligible_for_webdav_sync_ex(it, &scope.tag_filter, scope.sync_images))
+            .take(MAX_WEBDAV_PINNED_ITEMS)
+            .filter_map(|mut it| {
+                if it.is_image() {
+                    let norm = normalize_portable_image_content(&it.content)?;
+                    it.content = norm;
+                    it.full_image_path.clear();
+                }
+                Some(it)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let clipboard_history = if scope.sync_all_history {
+        db.get_all_items_for_webdav_sync(scope.sync_images, MAX_WEBDAV_HISTORY_ITEMS)?
+            .into_iter()
+            .filter(|it| is_history_item_eligible_for_webdav_sync(it, scope.sync_images))
+            .filter_map(|mut it| {
+                if it.is_image() {
+                    let norm = normalize_portable_image_content(&it.content)?;
+                    it.content = norm;
+                    it.full_image_path.clear();
+                }
+                Some(it)
+            })
+            .collect()
+    } else if scope.sync_images && !scope.sync_pinned_items && !scope.sync_snippets {
+        // Ensure images-only scope still packs image clipboard metadata so remote peers discover them.
+        db.get_image_items_for_webdav_sync(MAX_WEBDAV_IMAGES)?
+            .into_iter()
+            .filter_map(|mut it| {
+                let norm = normalize_portable_image_content(&it.content)?;
+                it.content = norm;
+                it.full_image_path.clear();
+                Some(it)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    // Collect compact LZ4+Base64 rich formats in a single batch query without decompress/recompress
+    let mut rich_formats_by_sha256: std::collections::BTreeMap<String, Vec<SyncedRichFormat>> =
+        std::collections::BTreeMap::new();
+    let mut seen_rich_shas = std::collections::HashSet::new();
+    let mut rich_candidates: Vec<(i64, String)> = Vec::new();
+    for it in pinned_and_tagged_snippets.iter().chain(clipboard_history.iter()) {
+        if !it.has_rich_formats() || it.sha256.trim().is_empty() || it.id <= 0 {
+            continue;
+        }
+        if seen_rich_shas.insert(it.sha256.clone()) {
+            rich_candidates.push((it.id, it.sha256.clone()));
+        }
+    }
+    if !rich_candidates.is_empty() {
+        let rich_ids: Vec<i64> = rich_candidates.iter().map(|(id, _)| *id).collect();
+        if let Ok(batch_map) =
+            db.get_compressed_rich_formats_batch(&rich_ids, MAX_WEBDAV_ITEM_BYTES)
+        {
+            let mut total_rich_bytes = 0usize;
+            const MAX_TOTAL_RICH_SYNC_BYTES: usize = 4 * 1024 * 1024;
+            for (id, sha) in rich_candidates {
+                let Some(fmts) = batch_map.get(&id) else {
+                    continue;
+                };
+                let mut packed = Vec::with_capacity(fmts.len());
+                let mut enc_sz = 0usize;
+                for (fmt_name, comp) in fmts {
+                    if comp.is_empty() || comp.len() > MAX_WEBDAV_ITEM_BYTES {
+                        continue;
+                    }
+                    let b64 = base64_encode(comp);
+                    enc_sz = enc_sz.saturating_add(b64.len());
+                    packed.push(SyncedRichFormat {
+                        format_name: fmt_name.clone(),
+                        data_b64: b64,
+                    });
+                }
+                if !packed.is_empty()
+                    && enc_sz <= MAX_WEBDAV_ITEM_BYTES
+                    && total_rich_bytes.saturating_add(enc_sz) <= MAX_TOTAL_RICH_SYNC_BYTES
+                {
+                    total_rich_bytes += enc_sz;
+                    rich_formats_by_sha256.insert(sha, packed);
+                }
+            }
+        }
+    }
+
+    let mut pkg = if scope.sync_settings {
+        build_package_from_parts(
+            settings,
+            custom_tags,
+            pinned_and_tagged_snippets,
+            reusable_snippets,
+        )
+    } else {
+        ProfileBackupPackage {
+            version: APP_VERSION.to_string(),
+            exported_at: now_iso_string(),
+            custom_tags,
+            pinned_and_tagged_snippets,
+            reusable_snippets,
+            ..Default::default()
+        }
+    };
+    pkg.clipboard_history = clipboard_history;
+    pkg.rich_formats_by_sha256 = rich_formats_by_sha256;
+    Ok(pkg)
+}
+
+/// Collects unique safe image filenames referenced by a WebDAV package (clipboard items + snippets).
+pub fn collect_package_image_filenames(pkg: &ProfileBackupPackage) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for it in pkg
+        .pinned_and_tagged_snippets
+        .iter()
+        .chain(pkg.clipboard_history.iter())
+    {
+        if it.is_image() {
+            if let Some(fname) = extract_safe_webdav_image_filename(&it.content) {
+                if seen.insert(fname.clone()) {
+                    out.push(fname);
+                }
+            }
+        }
+    }
+    for sn in &pkg.reusable_snippets {
+        if sn.is_image() {
+            if let Some(fname) = extract_safe_webdav_image_filename(&sn.content) {
+                if seen.insert(fname.clone()) {
+                    out.push(fname);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn build_package_from_parts(
+    s: &AppSettings,
+    custom_tags: Vec<CustomTagItem>,
+    pinned_and_tagged_snippets: Vec<ClipboardItem>,
+    reusable_snippets: Vec<SnippetItem>,
+) -> ProfileBackupPackage {
+    ProfileBackupPackage {
         version: APP_VERSION.to_string(),
         exported_at: now_iso_string(),
-        custom_tags: tags,
-        pinned_and_tagged_snippets: snippets,
-        reusable_snippets: reusable,
+        custom_tags,
+        pinned_and_tagged_snippets,
+        reusable_snippets,
         custom_actions: s.custom_actions.clone(),
         custom_auto_rules: s.custom_auto_rules.clone(),
         deduplicate_on_copy: Some(s.deduplicate_on_copy),
@@ -285,6 +542,8 @@ pub fn build_backup_package(
         ui_scale_with_font: Some(s.ui_scale_with_font),
         ui_scale_mode: Some(s.effective_scale_mode().as_str().to_string()),
         resize_scales_ui: Some(s.resize_scales_ui),
+        custom_font_family: Some(s.custom_font_family.clone()),
+        fallback_font_family: Some(s.fallback_font_family.clone()),
         double_tap_wake_mode: Some(s.effective_double_tap_wake_mode().as_str().to_string()),
         double_tap_interval_ms: Some(s.double_tap_interval_ms.clamp(150, 550)),
         vv_auto_erase_char: Some(s.vv_auto_erase_char),
@@ -295,13 +554,37 @@ pub fn build_backup_package(
         default_rich_output_mode: Some(s.effective_default_rich_output_mode().as_str().to_string()),
         rich_text_max_item_mb: Some(s.rich_text_max_item_mb.clamp(1, 16)),
         rich_text_max_items: Some(s.effective_rich_text_max_items()),
+        move_to_top_after_paste: Some(s.move_to_top_after_paste),
         search_toolbar_buttons: Some(s.search_toolbar_buttons.clone()),
         visible_categories: Some(s.visible_categories.clone()),
         minimal_rail_categories: Some(s.minimal_rail_categories.clone()),
         category_custom_labels: Some(s.category_custom_labels.clone()),
         custom_categories: Some(s.custom_categories.clone()),
         link_clipboard_and_snippets_search: Some(s.link_clipboard_and_snippets_search),
-    })
+        window_opacity: Some(crate::theme::normalize_window_opacity(s.window_opacity)),
+        sidebar_edge_delay_ms: Some(s.sidebar_edge_delay_ms.clamp(0, 2000)),
+        sidebar_hide_delay_ms: Some(s.sidebar_hide_delay_ms.clamp(0, 2000)),
+        clipboard_history: Vec::new(),
+        rich_formats_by_sha256: std::collections::BTreeMap::new(),
+    }
+}
+
+/// Captures a snapshot `ProfileBackupPackage` from current settings + DB (instant on UI thread).
+pub fn build_backup_package(
+    settings_mgr: &SettingsManager,
+    db: &DatabaseService,
+) -> Result<ProfileBackupPackage, Box<dyn std::error::Error>> {
+    let s = &settings_mgr.settings;
+    let tags = db.get_custom_tags()?;
+    let snippets = db.get_pinned_and_tagged_text_items()?;
+    // Exclude local-disk-only Image snippets (whose relative paths cannot transfer cross-machine)
+    let reusable: Vec<SnippetItem> = db
+        .get_all_snippets()?
+        .into_iter()
+        .filter(|sn| !sn.is_image())
+        .collect();
+
+    Ok(build_package_from_parts(s, tags, snippets, reusable))
 }
 
 pub fn export_package(
@@ -322,31 +605,11 @@ pub fn export_package_with_password(
     write_backup_package_to_file(file_path, &pkg, password).map_err(|e| e as Box<dyn std::error::Error>)
 }
 
-/// Reads, decrypts (if AES-256-GCM encrypted), validates, and parses a `ProfileBackupPackage`.
-/// Safe to run on a background worker thread so KDF (100k+ SHA-256 rounds) never blocks UI / hooks!
-pub fn read_and_decrypt_backup_package(
-    file_path: &Path,
+/// Decodes and (if AES-256-GCM encrypted) decrypts a `ProfileBackupPackage` from raw JSON text.
+pub fn decode_backup_package_from_str(
+    raw: &str,
     password: Option<&str>,
 ) -> Result<ProfileBackupPackage, std::io::Error> {
-    const MAX_BACKUP_FILE_BYTES: u64 = 64 * 1024 * 1024;
-    let f = open_read_delete_safe(file_path)?;
-    if let Ok(meta) = f.metadata() {
-        if meta.len() > MAX_BACKUP_FILE_BYTES {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "Backup file exceeds 64 MiB safety limit",
-            ));
-        }
-    }
-    let mut raw = String::new();
-    use std::io::Read as _;
-    let read_bytes = f.take(MAX_BACKUP_FILE_BYTES + 1).read_to_string(&mut raw)?;
-    if read_bytes as u64 > MAX_BACKUP_FILE_BYTES {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "Backup file exceeds 64 MiB safety limit",
-        ));
-    }
     let trimmed = raw.trim_start_matches('\u{feff}');
 
     // Pre-check JSON envelope format so unknown future `CopyBoxEncryptedBackupV2` or arbitrary JSON
@@ -441,6 +704,34 @@ pub fn read_and_decrypt_backup_package(
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))
 }
 
+/// Reads, decrypts (if AES-256-GCM encrypted), validates, and parses a `ProfileBackupPackage`.
+/// Safe to run on a background worker thread so KDF (100k+ SHA-256 rounds) never blocks UI / hooks!
+pub fn read_and_decrypt_backup_package(
+    file_path: &Path,
+    password: Option<&str>,
+) -> Result<ProfileBackupPackage, std::io::Error> {
+    const MAX_BACKUP_FILE_BYTES: u64 = 64 * 1024 * 1024;
+    let f = open_read_delete_safe(file_path)?;
+    if let Ok(meta) = f.metadata() {
+        if meta.len() > MAX_BACKUP_FILE_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Backup file exceeds 64 MiB safety limit",
+            ));
+        }
+    }
+    let mut raw = String::new();
+    use std::io::Read as _;
+    let read_bytes = f.take(MAX_BACKUP_FILE_BYTES + 1).read_to_string(&mut raw)?;
+    if read_bytes as u64 > MAX_BACKUP_FILE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Backup file exceeds 64 MiB safety limit",
+        ));
+    }
+    decode_backup_package_from_str(&raw, password)
+}
+
 fn auto_rule_dedup_key(r: &AutoRuleItem) -> String {
     format!(
         "{}|{}|{}|{}|{}|{}|{}",
@@ -454,25 +745,10 @@ fn auto_rule_dedup_key(r: &AutoRuleItem) -> String {
     )
 }
 
-/// Applies a validated `ProfileBackupPackage` atomically into SQLite + `SettingsManager`.
-pub fn apply_backup_package(
-    pkg: ProfileBackupPackage,
-    settings_mgr: &mut SettingsManager,
-    db: &DatabaseService,
-) -> Result<(usize, usize, usize), Box<dyn std::error::Error>> {
-    let safe_reusable: Vec<SnippetItem> = pkg
-        .reusable_snippets
-        .into_iter()
-        .filter(|sn| !sn.is_image())
-        .collect();
-    let added_snippets = db.merge_backup_all_tx(
-        &pkg.custom_tags,
-        &pkg.pinned_and_tagged_snippets,
-        &safe_reusable,
-    )?;
-
-    let mut existing_keys: HashSet<String> = settings_mgr
-        .settings
+/// Applies portable settings & actions/rules from a backup/sync package into `target`,
+/// strictly preserving machine-local paths, autostart, and DPAPI WebDAV credentials.
+fn apply_package_settings(pkg: ProfileBackupPackage, target: &mut AppSettings) -> usize {
+    let mut existing_keys: HashSet<String> = target
         .custom_actions
         .iter()
         .map(|a| format!("{}|{}", a.name.to_lowercase(), a.command_or_path.to_lowercase()))
@@ -485,19 +761,17 @@ pub fn apply_backup_package(
         }
         let key = format!("{}|{}", act.name.to_lowercase(), act.command_or_path.to_lowercase());
         if existing_keys.insert(key) {
-            settings_mgr.settings.custom_actions.push(act);
+            target.custom_actions.push(act);
             merged_actions += 1;
         }
     }
 
-    let mut existing_rules: HashSet<String> = settings_mgr
-        .settings
+    let mut existing_rules: HashSet<String> = target
         .custom_auto_rules
         .iter()
         .map(auto_rule_dedup_key)
         .collect();
-    let mut existing_rule_ids: HashSet<String> = settings_mgr
-        .settings
+    let mut existing_rule_ids: HashSet<String> = target
         .custom_auto_rules
         .iter()
         .map(|r| r.id.clone())
@@ -512,96 +786,94 @@ pub fn apply_backup_package(
                 rule.id = Uuid::new_v4().simple().to_string();
                 existing_rule_ids.insert(rule.id.clone());
             }
-            settings_mgr.settings.custom_auto_rules.push(rule);
+            target.custom_auto_rules.push(rule);
             merged_actions += 1;
         }
     }
 
-    // Only overwrite scalar settings that were explicitly present in the backup file
-    // (importing a v4.x backup preserves the user's v5.0.0 settings!).
     if let Some(v) = pkg.deduplicate_on_copy {
-        settings_mgr.settings.deduplicate_on_copy = v;
+        target.deduplicate_on_copy = v;
     }
     if let Some(v) = pkg.max_history_count {
-        settings_mgr.settings.max_history_count = v;
+        target.max_history_count = v;
     }
     if let Some(v) = pkg.custom_privacy_blacklist {
         if !v.trim().is_empty() {
-            settings_mgr.settings.custom_privacy_blacklist = v;
+            target.custom_privacy_blacklist = v;
         }
     }
     if let Some(v) = pkg.theme_mode {
         if !v.trim().is_empty() {
-            settings_mgr.settings.theme_mode = v;
+            target.theme_mode = v;
         }
     }
     if let Some(v) = pkg.backdrop_material {
         if !v.trim().is_empty() {
-            settings_mgr.settings.backdrop_material = v;
+            target.backdrop_material = v;
         }
     }
     if let Some(v) = pkg.enable_sound_effects {
-        settings_mgr.settings.enable_sound_effects = v;
+        target.enable_sound_effects = v;
     }
     if let Some(v) = pkg.copy_capture_sound {
-        settings_mgr.settings.copy_capture_sound = v;
+        target.copy_capture_sound = v;
     }
     if let Some(v) = pkg.auto_check_updates {
-        settings_mgr.settings.auto_check_updates = v;
+        target.auto_check_updates = v;
     }
     if let Some(v) = pkg.ignored_update_version {
-        settings_mgr.settings.ignored_update_version = v.trim().chars().take(32).collect();
+        target.ignored_update_version = v.trim().chars().take(32).collect();
     }
     if let Some(v) = pkg.dock_edge {
         if !v.trim().is_empty() {
-            settings_mgr.settings.dock_edge = v;
+            target.dock_edge = v;
         }
     }
     if let Some(v) = pkg.sidebar_top_height_dip {
-        settings_mgr.settings.sidebar_top_height_dip = v.clamp(220, 640);
+        target.sidebar_top_height_dip = v.clamp(220, 640);
     }
     if let Some(v) = pkg.auto_mask_sensitive_data {
-        settings_mgr.settings.auto_mask_sensitive_data = v;
+        target.auto_mask_sensitive_data = v;
     }
     if let Some(v) = pkg.centered_show_in_taskbar {
-        settings_mgr.settings.centered_show_in_taskbar = v;
+        target.centered_show_in_taskbar = v;
     }
     if let Some(v) = pkg.show_actions_module {
-        settings_mgr.settings.show_actions_module = v;
+        target.show_actions_module = v;
     }
     if let Some(v) = pkg.enable_legacy_system_actions {
-        settings_mgr.settings.enable_legacy_system_actions = v;
+        target.enable_legacy_system_actions = v;
     }
     if let Some(v) = pkg.hide_pinned_in_clipboard_list {
-        settings_mgr.settings.hide_pinned_in_clipboard_list = v;
+        target.hide_pinned_in_clipboard_list = v;
     }
     if let Some(v) = pkg.enable_text_expander {
-        settings_mgr.settings.enable_text_expander = v;
+        target.enable_text_expander = v;
     }
     if let Some(v) = pkg.text_expander_prefix {
         if !v.trim().is_empty() {
-            settings_mgr.settings.text_expander_prefix = v;
+            target.text_expander_prefix = v;
         }
     }
     if let Some(v) = pkg.auto_clean_url_tracking {
-        settings_mgr.settings.auto_clean_url_tracking = v;
+        target.auto_clean_url_tracking = v;
     }
     if let Some(v) = pkg.auto_merge_pdf_lines {
-        settings_mgr.settings.auto_merge_pdf_lines = v;
+        target.auto_merge_pdf_lines = v;
     }
     if let Some(v) = pkg.auto_tag_by_source_app {
-        settings_mgr.settings.auto_tag_by_source_app = v;
+        target.auto_tag_by_source_app = v;
     }
     if let Some(v) = pkg.sensitive_burn_after_mins {
-        settings_mgr.settings.sensitive_burn_after_mins = v;
+        target.sensitive_burn_after_mins = v;
     }
     if let Some(v) = pkg.default_file_output_mode {
         if !v.trim().is_empty() {
-            settings_mgr.settings.default_file_output_mode = v;
+            target.default_file_output_mode = v;
         }
     }
     if let Some(v) = pkg.detect_text_file_paths {
-        settings_mgr.settings.detect_text_file_paths = v;
+        target.detect_text_file_paths = v;
     }
     if let Some(v) = pkg
         .tray_icon_mode
@@ -609,130 +881,307 @@ pub fn apply_backup_package(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        settings_mgr.settings.set_tray_icon_mode(v);
+        target.set_tray_icon_mode(v);
     } else if let Some(v) = pkg.show_tray_icon {
-        settings_mgr
-            .settings
-            .set_tray_icon_mode(if v { "Always" } else { "Hide" });
+        target.set_tray_icon_mode(if v { "Always" } else { "Hide" });
     }
     if let Some(v) = pkg.cursor_anchor {
         if !v.trim().is_empty() {
-            settings_mgr.settings.cursor_anchor = v;
+            target.cursor_anchor = v;
         }
     }
     if let (Some(cx), Some(cy)) = (pkg.cursor_custom_x, pkg.cursor_custom_y) {
-        settings_mgr.settings.cursor_custom_x = Some(cx);
-        settings_mgr.settings.cursor_custom_y = Some(cy);
+        target.cursor_custom_x = Some(cx);
+        target.cursor_custom_y = Some(cy);
     }
     if let Some(v) = pkg.lan_fixed_token {
-        settings_mgr.settings.lan_fixed_token = v;
+        target.lan_fixed_token = v;
     }
     if let Some(v) = pkg.card_density {
         if !v.trim().is_empty() {
-            settings_mgr.settings.set_card_density(&v);
+            target.set_card_density(&v);
         }
     }
     if let Some(v) = pkg.minimal_ui_mode {
-        settings_mgr.settings.minimal_ui_mode = v;
+        target.minimal_ui_mode = v;
     }
     if let Some(v) = pkg.minimal_show_source_icon {
-        settings_mgr.settings.minimal_show_source_icon = v;
+        target.minimal_show_source_icon = v;
     }
     if let Some(v) = pkg.card_source_display_mode {
         if !v.trim().is_empty() {
-            settings_mgr.settings.set_card_source_display_mode(&v);
+            target.set_card_source_display_mode(&v);
         }
     }
     if let Some(v) = pkg.font_size_percent {
-        settings_mgr.settings.font_size_percent = v.clamp(85, 140);
+        target.font_size_percent = v.clamp(85, 140);
     }
     let valid_imported_scale_mode = pkg
         .ui_scale_mode
         .as_deref()
         .and_then(UiScaleMode::from_str_lossy);
     if let Some(v) = pkg.ui_scale_with_font {
-        settings_mgr.settings.ui_scale_with_font = v;
+        target.ui_scale_with_font = v;
         if valid_imported_scale_mode.is_none() {
-            settings_mgr.settings.ui_scale_mode.clear();
+            target.ui_scale_mode.clear();
         }
     }
     if let Some(mode) = valid_imported_scale_mode {
-        settings_mgr.settings.set_scale_mode(mode);
+        target.set_scale_mode(mode);
     }
     if let Some(v) = pkg.resize_scales_ui {
-        settings_mgr.settings.resize_scales_ui = v;
+        target.resize_scales_ui = v;
+    }
+    if let Some(v) = pkg.custom_font_family {
+        target.custom_font_family = crate::models::AppSettings::sanitize_font_family(&v);
+    }
+    if let Some(v) = pkg.fallback_font_family {
+        target.fallback_font_family = crate::models::AppSettings::sanitize_font_family(&v);
     }
     if let Some(v) = pkg.double_tap_wake_mode {
         if !v.trim().is_empty() {
-            settings_mgr.settings.double_tap_wake_mode = v;
+            target.double_tap_wake_mode = v;
         }
     }
     if let Some(v) = pkg.double_tap_interval_ms {
-        settings_mgr.settings.double_tap_interval_ms = v.clamp(150, 550);
+        target.double_tap_interval_ms = v.clamp(150, 550);
     }
     if let Some(v) = pkg.vv_auto_erase_char {
-        settings_mgr.settings.vv_auto_erase_char = v;
+        target.vv_auto_erase_char = v;
     }
     if let Some(v) = pkg.mouse_wake_mode {
         if !v.trim().is_empty() {
-            settings_mgr.settings.mouse_wake_mode = v;
+            target.mouse_wake_mode = v;
         }
     }
     if let Some(v) = pkg.mouse_wake_hold_ms {
-        settings_mgr.settings.mouse_wake_hold_ms = v.clamp(200, 700);
+        target.mouse_wake_hold_ms = v.clamp(200, 700);
     }
     if let Some(v) = pkg.reset_view_on_show {
-        settings_mgr.settings.reset_view_on_show = v;
+        target.reset_view_on_show = v;
     }
     if let Some(v) = pkg.preserve_rich_text {
-        settings_mgr.settings.preserve_rich_text = v;
+        target.preserve_rich_text = v;
     }
     if let Some(v) = pkg.default_rich_output_mode {
         if !v.trim().is_empty() {
-            settings_mgr.settings.default_rich_output_mode = v;
+            target.default_rich_output_mode = v;
         }
     }
     if let Some(v) = pkg.rich_text_max_item_mb {
-        settings_mgr.settings.rich_text_max_item_mb = v.clamp(1, 16);
+        target.rich_text_max_item_mb = v.clamp(1, 16);
     }
     if let Some(v) = pkg.rich_text_max_items {
-        settings_mgr.settings.rich_text_max_items = v;
+        target.rich_text_max_items = v;
+    }
+    if let Some(v) = pkg.move_to_top_after_paste {
+        target.move_to_top_after_paste = v;
     }
     if let Some(v) = pkg.search_toolbar_buttons {
-        settings_mgr.settings.search_toolbar_buttons = v;
+        target.search_toolbar_buttons = v;
     }
     if let Some(incoming_cats) = pkg.custom_categories {
-        // Merge by id instead of wiping local custom categories so older backups without
-        // `minimal_rail_categories` never cause local rail-pinned custom categories to be stripped!
         for cc in incoming_cats {
-            if let Some(existing) = settings_mgr
-                .settings
-                .custom_categories
-                .iter_mut()
-                .find(|c| c.id == cc.id)
-            {
+            if let Some(existing) = target.custom_categories.iter_mut().find(|c| c.id == cc.id) {
                 *existing = cc;
             } else {
-                settings_mgr.settings.custom_categories.push(cc);
+                target.custom_categories.push(cc);
             }
         }
     }
     if let Some(v) = pkg.category_custom_labels {
-        settings_mgr.settings.category_custom_labels = v;
+        target.category_custom_labels = v;
     }
     if let Some(v) = pkg.visible_categories {
-        settings_mgr.settings.visible_categories = v;
+        target.visible_categories = v;
     }
     if let Some(v) = pkg.minimal_rail_categories {
-        settings_mgr.settings.minimal_rail_categories = v;
+        target.minimal_rail_categories = v;
     }
     if let Some(v) = pkg.link_clipboard_and_snippets_search {
-        settings_mgr.settings.link_clipboard_and_snippets_search = v;
+        target.link_clipboard_and_snippets_search = v;
     }
-    settings_mgr.settings.sanitize();
+    if let Some(v) = pkg.window_opacity {
+        target.window_opacity = crate::theme::normalize_window_opacity(v);
+    }
+    if let Some(v) = pkg.sidebar_edge_delay_ms {
+        target.sidebar_edge_delay_ms = v.clamp(0, 2000);
+    }
+    if let Some(v) = pkg.sidebar_hide_delay_ms {
+        target.sidebar_hide_delay_ms = v.clamp(0, 2000);
+    }
+    target.sanitize();
+    merged_actions
+}
+
+/// Applies only the dimensions enabled in `scope` from a synced WebDAV package (idempotent merge).
+/// Safe to execute on a background worker thread against a cloned `AppSettings`.
+pub fn apply_scoped_sync_package(
+    pkg: ProfileBackupPackage,
+    target_settings: &mut AppSettings,
+    db: &DatabaseService,
+    scope: &WebDavSyncScope,
+) -> Result<WebDavMergeStats, Box<dyn std::error::Error>> {
+    let tags = if scope.sync_tags {
+        pkg.custom_tags.clone()
+    } else {
+        Vec::new()
+    };
+    let mut items: Vec<ClipboardItem> = Vec::new();
+    let mut seen_sha = std::collections::HashSet::new();
+    let mut seen_tc = std::collections::HashSet::new();
+    let mut push_unique = |mut copy: ClipboardItem| {
+        if copy.is_image() {
+            let Some(norm) = normalize_portable_image_content(&copy.content) else {
+                return;
+            };
+            copy.content = norm;
+        }
+        let sha_key = copy.sha256.trim().to_string();
+        let itype = if copy.item_type.trim().is_empty() {
+            "Text".to_string()
+        } else {
+            copy.item_type.clone()
+        };
+        if !sha_key.is_empty() && !seen_sha.insert(sha_key) {
+            return;
+        }
+        if !seen_tc.insert((itype, copy.content.clone())) {
+            return;
+        }
+        items.push(copy);
+    };
+    if scope.sync_pinned_items {
+        for it in pkg
+            .pinned_and_tagged_snippets
+            .iter()
+            .filter(|it| is_item_eligible_for_webdav_sync_ex(it, &scope.tag_filter, scope.sync_images))
+            .take(MAX_WEBDAV_PINNED_ITEMS)
+        {
+            push_unique(it.clone());
+        }
+    }
+    if scope.sync_all_history {
+        for it in pkg
+            .clipboard_history
+            .iter()
+            .filter(|it| is_history_item_eligible_for_webdav_sync(it, scope.sync_images))
+            .take(MAX_WEBDAV_HISTORY_ITEMS)
+        {
+            push_unique(it.clone());
+        }
+    } else if scope.sync_images && !scope.sync_pinned_items {
+        for it in pkg
+            .clipboard_history
+            .iter()
+            .chain(pkg.pinned_and_tagged_snippets.iter())
+            .filter(|it| it.is_image() && is_history_item_eligible_for_webdav_sync(it, true))
+            .take(MAX_WEBDAV_IMAGES)
+        {
+            push_unique(it.clone());
+        }
+    }
+    let snippets: Vec<SnippetItem> = if scope.sync_snippets {
+        pkg.reusable_snippets
+            .iter()
+            .filter_map(|sn| {
+                let mut copy = sn.clone();
+                if copy.is_image() {
+                    if !scope.sync_images {
+                        return None;
+                    }
+                    copy.content = normalize_portable_image_content(&copy.content)?;
+                }
+                Some(copy)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let items_added = db.merge_backup_all_tx_ex(&tags, &items, &snippets, scope.sync_images)?;
+    // Validate & decode synced LZ4+Base64 rich payloads OFF the DB mutex, then attach in a single tx
+    if !pkg.rich_formats_by_sha256.is_empty() && (scope.sync_pinned_items || scope.sync_all_history) {
+        let mut prepared: Vec<(String, Vec<(String, Vec<u8>, i64)>)> = Vec::new();
+        for (sha, fmts) in &pkg.rich_formats_by_sha256 {
+            if fmts.is_empty() || sha.trim().is_empty() {
+                continue;
+            }
+            let mut valid_fmts = Vec::with_capacity(fmts.len());
+            for sf in fmts {
+                let Some(comp) = base64_decode(&sf.data_b64) else {
+                    continue;
+                };
+                if comp.is_empty() {
+                    continue;
+                }
+                let Some(raw_bytes) = decompress_rich_bytes(&comp, MAX_WEBDAV_ITEM_BYTES) else {
+                    continue;
+                };
+                if !raw_bytes.is_empty() {
+                    valid_fmts.push((sf.format_name.clone(), comp, raw_bytes.len() as i64));
+                }
+            }
+            if !valid_fmts.is_empty() {
+                prepared.push((sha.clone(), valid_fmts));
+            }
+        }
+        if !prepared.is_empty() {
+            let _ = db.attach_missing_compressed_rich_formats_tx(&prepared);
+        }
+    }
+    let settings_applied = if scope.sync_settings {
+        let has_scalar = pkg.theme_mode.is_some()
+            || pkg.font_size_percent.is_some()
+            || pkg.deduplicate_on_copy.is_some()
+            || pkg.custom_categories.is_some()
+            || pkg.search_toolbar_buttons.is_some()
+            || pkg.visible_categories.is_some()
+            || pkg.move_to_top_after_paste.is_some()
+            || pkg.window_opacity.is_some()
+            || pkg.sidebar_edge_delay_ms.is_some()
+            || pkg.sidebar_hide_delay_ms.is_some()
+            || pkg.custom_font_family.is_some()
+            || pkg.fallback_font_family.is_some();
+        let merged = apply_package_settings(pkg, target_settings);
+        if merged > 0 || has_scalar {
+            merged.max(1)
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+    Ok(WebDavMergeStats {
+        tags_synced: tags.len(),
+        items_added,
+        settings_applied,
+        images_uploaded: 0,
+        images_downloaded: 0,
+    })
+}
+
+/// Applies a validated `ProfileBackupPackage` atomically into SQLite + `SettingsManager`.
+pub fn apply_backup_package(
+    pkg: ProfileBackupPackage,
+    settings_mgr: &mut SettingsManager,
+    db: &DatabaseService,
+) -> Result<(usize, usize, usize), Box<dyn std::error::Error>> {
+    let safe_reusable: Vec<SnippetItem> = pkg
+        .reusable_snippets
+        .iter()
+        .filter(|sn| !sn.is_image())
+        .cloned()
+        .collect();
+    let tag_count = pkg.custom_tags.len();
+    let added_snippets = db.merge_backup_all_tx(
+        &pkg.custom_tags,
+        &pkg.pinned_and_tagged_snippets,
+        &safe_reusable,
+    )?;
+    let merged_actions = apply_package_settings(pkg, &mut settings_mgr.settings);
     settings_mgr.save()?;
 
-    Ok((pkg.custom_tags.len(), added_snippets, merged_actions))
+    Ok((tag_count, added_snippets, merged_actions))
 }
 
 pub fn import_package(

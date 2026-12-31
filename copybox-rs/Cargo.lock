@@ -201,7 +201,7 @@ checksum = "3d7b894f5411737b7867f4827955924d7c254fc9f4d91a6aad6b097804b1018b"
 
 [[package]]
 name = "copybox-app"
-version = "5.2.2"
+version = "5.2.5"
 dependencies = [
  "copybox-core",
  "copybox-linux",
@@ -213,7 +213,7 @@ dependencies = [
 
 [[package]]
 name = "copybox-core"
-version = "5.2.2"
+version = "5.2.5"
 dependencies = [
  "aes-gcm",
  "chrono",
@@ -229,14 +229,18 @@ dependencies = [
 
 [[package]]
 name = "copybox-linux"
-version = "5.2.2"
+version = "5.2.5"
 dependencies = [
+ "aes-gcm",
  "chrono",
  "copybox-core",
  "copybox-platform",
+ "hex",
  "image",
  "ksni",
  "libc",
+ "rand",
+ "sha2",
  "wayland-client",
  "wayland-protocols-wlr",
  "x11rb",
@@ -244,14 +248,14 @@ dependencies = [
 
 [[package]]
 name = "copybox-platform"
-version = "5.2.2"
+version = "5.2.5"
 dependencies = [
  "copybox-core",
 ]
 
 [[package]]
 name = "copybox-ui"
-version = "5.2.2"
+version = "5.2.5"
 dependencies = [
  "chrono",
  "copybox-core",
@@ -262,6 +266,7 @@ dependencies = [
  "image",
  "libc",
  "tiny-skia",
+ "unicode-script",
  "wayland-client",
  "wayland-protocols",
  "wayland-protocols-wlr",
@@ -272,7 +277,7 @@ dependencies = [
 
 [[package]]
 name = "copybox-win"
-version = "5.2.2"
+version = "5.2.5"
 dependencies = [
  "copybox-core",
  "copybox-platform",

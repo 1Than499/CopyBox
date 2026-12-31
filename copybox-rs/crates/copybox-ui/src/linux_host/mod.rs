@@ -120,7 +120,16 @@ fn run_linux_self_test(settings_mgr: SettingsManager, db: Arc<DatabaseService>) 
 
     let mut st = AppState::new(st_mgr, test_db, Arc::new(ClipboardGuard::new()));
     st.memory_text = copybox_linux::sys_ctrl::get_formatted_memory_usage();
-    let gfx = GfxContext::new().map_err(|e| format!("GfxContext::new: {e}"))?;
+    let mut gfx = GfxContext::new().map_err(|e| format!("GfxContext::new: {e}"))?;
+    // Verify custom primary & fallback font switching and O(1) reset
+    gfx.set_font_families("DejaVu Sans", "Noto Sans CJK SC");
+    if gfx.custom_font_family != "DejaVu Sans" || gfx.fallback_font_family != "Noto Sans CJK SC" {
+        return Err("Linux custom/fallback font state did not update".to_string());
+    }
+    gfx.set_font_families("", "");
+    if !gfx.custom_font_family.is_empty() || !gfx.fallback_font_family.is_empty() {
+        return Err("Linux custom/fallback font reset failed".to_string());
+    }
 
     // Pure controller smoke check
     let ctrl_out = try_dispatch_pure_action(&mut st, &UiAction::ToggleMultiSelectMode);
@@ -174,29 +183,102 @@ fn run_linux_self_test(settings_mgr: SettingsManager, db: Arc<DatabaseService>) 
         render_minimal(c, &mut st, 340.0, 600.0, None);
     })?;
 
-    // Render Settings Dark
+    // Render Settings Dark (6-tab redesign: Tab 0, Tab 1 w/ tooltip, Tab 1 Light, Tab 4, Tab 5)
     st.settings_mgr.settings.minimal_ui_mode = false;
     st.settings_mgr.settings.window_mode = "Sidebar".to_string();
+    st.settings_mgr.settings.language = "zh-CN".to_string();
     st.sidebar_view = SidebarView::Settings;
+    st.settings_search_input.clear();
+    st.settings_active_tab = 0;
     st.settings_scroll_y = 0.0;
     let set_dark = out_dir.join("settings_dark.png");
-    gfx.render_offscreen_png(360, 680, 1.0, &set_dark, |c| {
-        render_sidebar(c, &mut st, 360.0, 680.0, None);
+    let set_tab0 = out_dir.join("settings_tab0_general_dark.png");
+    gfx.render_offscreen_png(380, 720, 1.0, &set_dark, |c| {
+        render_sidebar(c, &mut st, 380.0, 720.0, None);
+    })?;
+    let _ = std::fs::copy(&set_dark, &set_tab0);
+
+    // Tab 1 Appearance + hover `?` tooltip on FontFamilyTip (Dark)
+    st.settings_active_tab = 1;
+    st.settings_scroll_y = 0.0;
+    st.settings_mgr.settings.theme_mode = "Dark".to_string();
+    st.settings_mgr.settings.custom_font_family = "DejaVu Sans".to_string();
+    st.custom_font_input.set_text("DejaVu Sans");
+    st.settings_mgr.settings.fallback_font_family = "Noto Sans CJK SC".to_string();
+    st.fallback_font_input.set_text("Noto Sans CJK SC");
+    gfx.set_font_families("DejaVu Sans", "Noto Sans CJK SC");
+    let set_tab1_probe = out_dir.join("settings_tab1_probe.png");
+    gfx.render_offscreen_png(380, 720, 1.0, &set_tab1_probe, |c| {
+        render_sidebar(c, &mut st, 380.0, 720.0, None);
+    })?;
+    let _ = std::fs::remove_file(&set_tab1_probe);
+    let tip_rect = st
+        .hit_zones
+        .iter()
+        .find(|z| z.action == UiAction::SettingsHelpTip("FontFamilyTip"))
+        .ok_or_else(|| "Missing FontFamilyTip `?` badge on Tab 1".to_string())?
+        .rect;
+    let resolved_tip =
+        crate::widgets::tooltip_for_action(&st, &UiAction::SettingsHelpTip("FontFamilyTip"), tip_rect)
+            .ok_or_else(|| "SettingsHelpTip resolved to None".to_string())?;
+    if resolved_tip == "FontFamilyTip" {
+        return Err("SettingsHelpTip returned raw key instead of localized tooltip".to_string());
+    }
+    let tip_hover = Some((tip_rect.x + tip_rect.w * 0.5, tip_rect.y + tip_rect.h * 0.5));
+    let set_tab1_tip = out_dir.join("settings_tab1_appearance_tooltip_dark.png");
+    gfx.render_offscreen_png(380, 720, 1.0, &set_tab1_tip, |c| {
+        render_sidebar(c, &mut st, 380.0, 720.0, tip_hover);
+    })?;
+
+    // Tab 1 Appearance (Light)
+    st.settings_mgr.settings.theme_mode = "Light".to_string();
+    let set_tab1_light = out_dir.join("settings_tab1_appearance_light.png");
+    gfx.render_offscreen_png(380, 720, 1.0, &set_tab1_light, |c| {
+        render_sidebar(c, &mut st, 380.0, 720.0, None);
+    })?;
+
+    // Reset font families to default for remaining captures
+    st.settings_mgr.settings.theme_mode = "Dark".to_string();
+    st.settings_mgr.settings.custom_font_family.clear();
+    st.custom_font_input.clear();
+    st.settings_mgr.settings.fallback_font_family.clear();
+    st.fallback_font_input.clear();
+    gfx.set_font_families("", "");
+
+    // Tab 4 Storage & WebDAV card (Dark)
+    st.settings_active_tab = 4;
+    st.settings_scroll_y = 0.0;
+    let set_tab4 = out_dir.join("settings_tab4_storage_webdav_dark.png");
+    gfx.render_offscreen_png(380, 720, 1.0, &set_tab4, |c| {
+        render_sidebar(c, &mut st, 380.0, 720.0, None);
+    })?;
+    st.settings_scroll_y = st.settings_max_scroll;
+    gfx.render_offscreen_png(380, 720, 1.0, &set_tab4, |c| {
+        render_sidebar(c, &mut st, 380.0, 720.0, None);
+    })?;
+
+    // Tab 5 About & Linux Optional Components card (Dark)
+    st.settings_active_tab = 5;
+    st.settings_scroll_y = 0.0;
+    let set_tab5 = out_dir.join("settings_tab5_about_linux_tools_dark.png");
+    gfx.render_offscreen_png(380, 720, 1.0, &set_tab5, |c| {
+        render_sidebar(c, &mut st, 380.0, 720.0, None);
     })?;
 
     // Render Settings scrolled to Linux Optional Components card (search filter makes it top-most)
     st.settings_search_input.set_text("linux");
     st.settings_scroll_y = 0.0;
     let set_linux_tools = out_dir.join("settings_linux_tools_dark.png");
-    gfx.render_offscreen_png(360, 680, 1.0, &set_linux_tools, |c| {
-        render_sidebar(c, &mut st, 360.0, 680.0, None);
+    gfx.render_offscreen_png(380, 720, 1.0, &set_linux_tools, |c| {
+        render_sidebar(c, &mut st, 380.0, 720.0, None);
     })?;
     st.settings_scroll_y = 900.0;
     let set_linux_tools_bottom = out_dir.join("settings_linux_tools_bottom_dark.png");
-    gfx.render_offscreen_png(360, 680, 1.0, &set_linux_tools_bottom, |c| {
-        render_sidebar(c, &mut st, 360.0, 680.0, None);
+    gfx.render_offscreen_png(380, 720, 1.0, &set_linux_tools_bottom, |c| {
+        render_sidebar(c, &mut st, 380.0, 720.0, None);
     })?;
     st.settings_scroll_y = 0.0;
+    st.settings_active_tab = 0;
     st.settings_search_input.clear();
 
     // Render themed Card Context Menu atop dark sidebar
@@ -288,6 +370,11 @@ fn run_linux_self_test(settings_mgr: SettingsManager, db: Arc<DatabaseService>) 
         &ct_light,
         &min_dark,
         &set_dark,
+        &set_tab0,
+        &set_tab1_tip,
+        &set_tab1_light,
+        &set_tab4,
+        &set_tab5,
         &set_linux_tools,
         &set_linux_tools_bottom,
         &menu_dark,
@@ -327,16 +414,35 @@ pub fn run_app(
     start_silent: bool,
     ipc_rx: Option<Receiver<IpcCommand>>,
 ) -> Result<(), String> {
+    run_app_with_updated_from(settings_mgr, db, self_test, start_silent, ipc_rx, None)
+}
+
+pub fn run_app_with_updated_from(
+    settings_mgr: SettingsManager,
+    db: Arc<DatabaseService>,
+    self_test: bool,
+    start_silent: bool,
+    ipc_rx: Option<Receiver<IpcCommand>>,
+    updated_from: Option<String>,
+) -> Result<(), String> {
     if self_test {
         return run_linux_self_test(settings_mgr, db);
     }
 
     match select_backend()? {
-        LinuxBackendChoice::X11 => {
-            x11_host::run_x11_host(settings_mgr, db, start_silent, ipc_rx)
-        }
-        LinuxBackendChoice::Wayland => {
-            wayland_host::run_wayland_host(settings_mgr, db, start_silent, ipc_rx)
-        }
+        LinuxBackendChoice::X11 => x11_host::run_x11_host_with_updated_from(
+            settings_mgr,
+            db,
+            start_silent,
+            ipc_rx,
+            updated_from,
+        ),
+        LinuxBackendChoice::Wayland => wayland_host::run_wayland_host_with_updated_from(
+            settings_mgr,
+            db,
+            start_silent,
+            ipc_rx,
+            updated_from,
+        ),
     }
 }

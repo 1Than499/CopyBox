@@ -1017,7 +1017,7 @@ pub fn render_centered(
     if st.overlay == ActiveOverlay::CenteredSettings || st.overlay == ActiveOverlay::CenteredHotkeys {
         let is_hotkeys = st.overlay == ActiveOverlay::CenteredHotkeys;
         let op = copybox_core::theme::normalize_window_opacity(st.settings_mgr.settings.window_opacity);
-        let dim_a = (36.0 + op * 79.0).round().clamp(36.0, 115.0) as u8;
+        let dim_a = (12.0 + op * 103.0).round().clamp(12.0, 115.0) as u8;
         let drawer_a = (176.0 + op * 74.0).round().clamp(176.0, 250.0) as u8;
         if is_top_dock {
             c.fill_bottom_rounded(bounds, 12.0, Rgba::new(0, 0, 0, dim_a));

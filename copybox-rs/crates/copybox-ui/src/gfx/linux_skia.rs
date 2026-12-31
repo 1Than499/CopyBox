@@ -6,9 +6,10 @@ use std::time::{Duration, Instant};
 
 use copybox_core::theme::Rgba;
 use cosmic_text::{
-    Attrs, Buffer, Color as CtColor, Family, FontSystem, Metrics, Shaping, SwashCache,
-    SwashContent, Weight, Wrap,
+    Attrs, Buffer, Color as CtColor, Fallback, Family, FontSystem, Metrics, PlatformFallback,
+    Shaping, SwashCache, SwashContent, Weight, Wrap,
 };
+use unicode_script::Script;
 use image::imageops::FilterType;
 use tiny_skia::{
     FillRule, FilterQuality, Mask, MaskType, Paint, Path as SkiaPath, PathBuilder, Pattern,
@@ -127,9 +128,88 @@ fn role_spec(role: FontRole, content_scale: f32, ui_scale: f32) -> RoleSpec {
     }
 }
 
-fn role_attrs(spec: RoleSpec) -> Attrs<'static> {
+fn intern_font_family(name: &str) -> Option<&'static str> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    static INTERNED: std::sync::OnceLock<std::sync::Mutex<HashMap<String, &'static str>>> =
+        std::sync::OnceLock::new();
+    let map = INTERNED.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&s) = guard.get(trimmed) {
+        return Some(s);
+    }
+    if guard.len() >= 64 {
+        return None;
+    }
+    let leaked: &'static str = Box::leak(trimmed.to_string().into_boxed_str());
+    guard.insert(trimmed.to_string(), leaked);
+    Some(leaked)
+}
+
+struct CustomLinuxFallback {
+    common: Vec<&'static str>,
+    overrides: Vec<(Script, Vec<&'static str>)>,
+    inner: PlatformFallback,
+}
+
+impl CustomLinuxFallback {
+    fn new(fallback_family: &'static str, locale: &str) -> Self {
+        let inner = PlatformFallback;
+        let mut common = Vec::with_capacity(inner.common_fallback().len() + 1);
+        common.push(fallback_family);
+        common.extend_from_slice(inner.common_fallback());
+
+        let key_scripts = [
+            Script::Han,
+            Script::Hiragana,
+            Script::Katakana,
+            Script::Hangul,
+            Script::Latin,
+            Script::Common,
+            Script::Inherited,
+        ];
+        let mut overrides = Vec::with_capacity(key_scripts.len());
+        for sc in key_scripts {
+            let base = inner.script_fallback(sc, locale);
+            let mut list = Vec::with_capacity(base.len() + 1);
+            list.push(fallback_family);
+            list.extend_from_slice(base);
+            overrides.push((sc, list));
+        }
+        Self {
+            common,
+            overrides,
+            inner,
+        }
+    }
+}
+
+impl Fallback for CustomLinuxFallback {
+    fn common_fallback(&self) -> &[&'static str] {
+        &self.common
+    }
+
+    fn forbidden_fallback(&self) -> &[&'static str] {
+        self.inner.forbidden_fallback()
+    }
+
+    fn script_fallback(&self, script: Script, locale: &str) -> &[&'static str] {
+        for (sc, list) in &self.overrides {
+            if *sc == script {
+                return list.as_slice();
+            }
+        }
+        self.inner.script_fallback(script, locale)
+    }
+}
+
+fn role_attrs_with_family(spec: RoleSpec, primary_family: Option<&'static str>) -> Attrs<'static> {
     let family = if spec.mono {
         Family::Monospace
+    } else if let Some(name) = primary_family {
+        Family::Name(name)
     } else {
         Family::SansSerif
     };
@@ -240,6 +320,9 @@ impl TextLayout {
 pub struct GfxContext {
     pub font_scale: f32,
     pub ui_font_scale: f32,
+    pub custom_font_family: String,
+    pub fallback_font_family: String,
+    primary_family_static: Option<&'static str>,
     font_system: RefCell<FontSystem>,
     swash_cache: RefCell<SwashCache>,
     text_width_cache: RefCell<HashMap<(u8, u64), f32>>,
@@ -272,11 +355,51 @@ impl GfxContext {
         Ok(Self {
             font_scale: content_scale,
             ui_font_scale: ui_scale,
+            custom_font_family: String::new(),
+            fallback_font_family: String::new(),
+            primary_family_static: None,
             font_system: RefCell::new(font_system),
             swash_cache: RefCell::new(SwashCache::new()),
             text_width_cache: RefCell::new(HashMap::with_capacity(128)),
             text_height_cache: RefCell::new(HashMap::with_capacity(64)),
         })
+    }
+
+    /// Updates custom primary and fallback font families with zero cost when unchanged.
+    /// Reuses the already-loaded `fontdb::Database` in O(1) without rescanning disk fonts.
+    pub fn set_font_families(&mut self, primary: &str, fallback: &str) {
+        let p = primary.trim();
+        let f = fallback.trim();
+        if self.custom_font_family == p && self.fallback_font_family == f {
+            return;
+        }
+        let fallback_changed = self.fallback_font_family != f;
+        self.custom_font_family.clear();
+        self.custom_font_family.push_str(p);
+        self.primary_family_static = intern_font_family(p);
+
+        if fallback_changed {
+            self.fallback_font_family.clear();
+            self.fallback_font_family.push_str(f);
+            let fb_static = intern_font_family(f);
+            let empty = FontSystem::new_with_locale_and_db(
+                "zh-CN".to_string(),
+                cosmic_text::fontdb::Database::new(),
+            );
+            let old_fs = self.font_system.replace(empty);
+            let (locale, db) = old_fs.into_locale_and_db();
+            let new_fs = if let Some(fb_name) = fb_static {
+                let fb = CustomLinuxFallback::new(fb_name, &locale);
+                FontSystem::new_with_locale_and_db_and_fallback(locale, db, fb)
+            } else {
+                FontSystem::new_with_locale_and_db(locale, db)
+            };
+            self.font_system.replace(new_fs);
+        }
+
+        self.text_width_cache.borrow_mut().clear();
+        self.text_height_cache.borrow_mut().clear();
+        *self.swash_cache.borrow_mut() = SwashCache::new();
     }
 
     pub fn set_font_scales(&mut self, content_scale: f32, ui_scale: f32) {
@@ -327,7 +450,12 @@ impl GfxContext {
         let mut buf = Buffer::new(&mut fs, metrics);
         buf.set_wrap(wrap_mode);
         buf.set_size(max_w, None);
-        buf.set_text(text, &role_attrs(spec), Shaping::Advanced, None);
+        buf.set_text(
+            text,
+            &role_attrs_with_family(spec, self.primary_family_static),
+            Shaping::Advanced,
+            None,
+        );
         buf.shape_until_scroll(&mut fs, false);
         (buf, spec.line_height)
     }
@@ -2059,7 +2187,7 @@ impl<'a> Canvas<'a> {
             return;
         }
         let spec = role_spec(role, self.gfx.font_scale, self.gfx.ui_font_scale);
-        let base_attrs = role_attrs(spec);
+        let base_attrs = role_attrs_with_family(spec, self.gfx.primary_family_static);
         let mut full_text = String::new();
         let mut spans: Vec<(&str, Attrs<'_>)> = Vec::with_capacity(runs.len());
         for &(seg, col) in runs {

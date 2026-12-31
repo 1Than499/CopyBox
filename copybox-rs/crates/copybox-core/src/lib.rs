@@ -1,6 +1,6 @@
-pub const APP_VERSION: &str = "5.2.2";
+pub const APP_VERSION: &str = "5.2.5";
 /// User-facing display version shown in UI badges, Settings, and Tray header.
-pub const APP_DISPLAY_VERSION: &str = "5.2.2";
+pub const APP_DISPLAY_VERSION: &str = "5.2.5";
 pub const GITHUB_REPO_URL: &str = "https://github.com/1Than499/CopyBox";
 pub const GITHUB_RELEASES_URL: &str = "https://github.com/1Than499/CopyBox/releases";
 
@@ -20,12 +20,15 @@ pub mod pinyin_search;
 pub mod profile_backup;
 pub mod qrcode;
 pub mod queue;
+pub mod quick_share;
 pub mod rich_compress;
 pub mod sensitive;
 pub mod settings;
 pub mod text_transform;
 pub mod theme;
+pub mod update_pkg;
 pub mod updater;
+pub mod webdav;
 
 #[cfg(test)]
 mod tests {
@@ -149,9 +152,11 @@ mod tests {
 
     #[test]
     fn test_theme_opacity_normalization_and_alphas() {
-        assert!((theme::normalize_window_opacity(0.0) - 1.0).abs() < 1e-9);
+        assert!((theme::normalize_window_opacity(0.0) - 0.0).abs() < 1e-9);
+        assert!((theme::normalize_window_opacity(0.05) - 0.05).abs() < 1e-9);
         assert!((theme::normalize_window_opacity(1.0) - 1.0).abs() < 1e-9);
-        assert!((theme::normalize_window_opacity(0.05) - 0.15).abs() < 1e-9);
+        assert!((theme::normalize_window_opacity(-0.5) - 1.0).abs() < 1e-9);
+        assert!((theme::normalize_window_opacity(f64::NAN) - 1.0).abs() < 1e-9);
         let a = theme::compute_alphas("Default", 1.0);
         assert_eq!(a.canvas_alpha, 255);
         assert_eq!(a.header_alpha, 255);
@@ -162,6 +167,16 @@ mod tests {
         let a_tr = theme::compute_alphas("Default", 0.25);
         assert!(a_tr.canvas_alpha >= 30 && a_tr.canvas_alpha <= 60);
         assert!(a_tr.card_alpha > a_tr.canvas_alpha && a_tr.card_alpha <= 95);
+        // At 100% transparency (op=0.0), canvas keeps alpha=1 to prevent ULW click-through
+        let a_zero = theme::compute_alphas("Default", 0.0);
+        assert_eq!(a_zero.canvas_alpha, 1);
+        assert_eq!(a_zero.header_alpha, 0);
+        assert_eq!(a_zero.card_alpha, 0);
+        // Strictly monotonic across 0.5 -> 0.25 -> 0.1 -> 0.0
+        let a50 = theme::compute_alphas("Default", 0.5);
+        let a10 = theme::compute_alphas("Default", 0.1);
+        assert!(a50.canvas_alpha > a_tr.canvas_alpha && a_tr.canvas_alpha > a10.canvas_alpha && a10.canvas_alpha > a_zero.canvas_alpha);
+        assert!(a50.card_alpha > a_tr.card_alpha && a_tr.card_alpha > a10.card_alpha && a10.card_alpha > a_zero.card_alpha);
     }
 
     #[test]
@@ -242,7 +257,7 @@ mod tests {
                 fs::copy(real_db, compat_dir.join("clipboard.db")).unwrap();
             }
             let compat_mgr = SettingsManager::load_with_root(compat_dir.clone());
-            assert!(compat_mgr.settings.window_opacity >= 0.15);
+            assert!((0.0..=1.0).contains(&compat_mgr.settings.window_opacity));
             let compat_db = DatabaseService::open(&compat_dir).unwrap();
             let items = compat_db.get_recent_items("", "all", 50).unwrap();
             assert!(!items.is_empty());
@@ -1000,7 +1015,7 @@ mod tests {
         let cid = db.insert_snippet(&mut custom).unwrap();
         assert!(cid > 0);
         assert!(db
-            .update_snippet(cid, "公司收货地址", "北京市朝阳区 {{date}}", "个人", "addr")
+            .update_snippet(cid, "公司收货地址", "北京市朝阳区 {{date}}", "个人", "addr", false)
             .unwrap());
         db.increment_snippet_use_count(cid).unwrap();
         let updated = db
@@ -1965,6 +1980,317 @@ mod tests {
         drop(db);
         drop(db2);
         let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn test_issue42_snippet_sensitive_mask_db_migration_and_backup() {
+        use crate::sensitive::{mask_entire_text, mask_snippet_preview};
+
+        // 1. mask_entire_text hides all plaintext across multiple lines & caps preview to 3 lines
+        let single = mask_entire_text("my-secret-pw");
+        assert!(!single.contains("my") && !single.contains("pw"));
+        assert!(single.chars().all(|c| c == '•'));
+        let multi = mask_entire_text("line1\nline2\nline3\nline4");
+        assert!(multi.ends_with('…'));
+        assert_eq!(multi.lines().count(), 3);
+        assert!(mask_entire_text("   \n  ").is_empty());
+
+        // 2. mask_snippet_preview respects manual flag even when global auto_mask is OFF
+        let manual = mask_snippet_preview("internal-pass-1234", true, false).unwrap();
+        assert!(manual.is_sensitive);
+        assert_eq!(manual.badge_key, "MaskTagHidden");
+        assert!(!manual.masked_text.contains("internal"));
+        assert!(!manual.masked_text.contains("1234"));
+
+        // Manual flag preserves detected specific badge while STILL hiding entire text (no head/tail leak!)
+        let api_manual =
+            mask_snippet_preview("sk-proj-1234567890abcdef1234", true, false).unwrap();
+        assert_eq!(api_manual.badge_key, "MaskTagApiKey");
+        assert!(!api_manual.masked_text.contains("sk-"));
+        assert!(!api_manual.masked_text.contains("1234"));
+
+        // Auto detection works when auto_mask is ON and force_sensitive is OFF
+        assert!(mask_snippet_preview("sk-proj-1234567890abcdef1234", false, true).is_some());
+        assert!(mask_snippet_preview("hello world", false, true).is_none());
+        assert!(mask_snippet_preview("sk-proj-1234567890abcdef1234", false, false).is_none());
+
+        // 3. DB CRUD + toggle_snippet_sensitive + profile backup roundtrip
+        let dir = temp_dir("issue42_snip_mask");
+        let db = DatabaseService::open(&dir).unwrap();
+        let mut sn = crate::models::SnippetItem {
+            title: "数据库账号".to_string(),
+            content: "admin / super_secret_pw".to_string(),
+            folder: "运维".to_string(),
+            shortcut_alias: "dbpwd".to_string(),
+            is_sensitive: true,
+            ..Default::default()
+        };
+        let sid = db.insert_snippet(&mut sn).unwrap();
+        let loaded = db.get_snippet_by_id(sid).unwrap().unwrap();
+        assert!(loaded.is_sensitive);
+
+        assert!(!db.toggle_snippet_sensitive(sid).unwrap());
+        assert!(!db.get_snippet_by_id(sid).unwrap().unwrap().is_sensitive);
+        assert!(db.toggle_snippet_sensitive(sid).unwrap());
+        assert!(db.get_snippet_by_id(sid).unwrap().unwrap().is_sensitive);
+
+        let sm = SettingsManager::load_with_root(dir.clone());
+        let bak_path = dir.join("issue42_bak.json");
+        profile_backup::export_package(&bak_path, &sm, &db).unwrap();
+
+        let dir2 = temp_dir("issue42_snip_mask2");
+        let db2 = DatabaseService::open(&dir2).unwrap();
+        let mut sm2 = SettingsManager::load_with_root(dir2.clone());
+        profile_backup::import_package(&bak_path, &mut sm2, &db2).unwrap();
+        let restored = db2.get_all_snippets().unwrap();
+        assert_eq!(restored.len(), 1);
+        assert!(restored[0].is_sensitive);
+
+        // 4. Legacy DB missing `IsSensitive` column migrates cleanly on open
+        let dir_legacy = temp_dir("issue42_legacy_db");
+        let legacy_db_path = dir_legacy.join("clipboard.db");
+        {
+            let conn = rusqlite::Connection::open(&legacy_db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE Snippets (
+                    Id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    SnippetType TEXT NOT NULL DEFAULT 'Text',
+                    Title TEXT NOT NULL DEFAULT '',
+                    Content TEXT NOT NULL,
+                    Folder TEXT NOT NULL DEFAULT '',
+                    ShortcutAlias TEXT NOT NULL DEFAULT '',
+                    IsPinned INTEGER NOT NULL DEFAULT 0,
+                    UseCount INTEGER NOT NULL DEFAULT 0,
+                    SortOrder INTEGER NOT NULL DEFAULT 0,
+                    CreatedAt TEXT NOT NULL,
+                    UpdatedAt TEXT NOT NULL
+                );
+                INSERT INTO Snippets (Title, Content, CreatedAt, UpdatedAt)
+                VALUES ('旧片段', 'legacy content', '2026-01-01T00:00:00', '2026-01-01T00:00:00');",
+            )
+            .unwrap();
+        }
+        let legacy_db = DatabaseService::open(&dir_legacy).unwrap();
+        let legacy_snips = legacy_db.get_all_snippets().unwrap();
+        assert_eq!(legacy_snips.len(), 1);
+        assert!(!legacy_snips[0].is_sensitive);
+        assert!(legacy_db.toggle_snippet_sensitive(legacy_snips[0].id).unwrap());
+
+        // 5. Legacy full-data snapshot lacking `IsSensitive` imports without error
+        let dir_snap = temp_dir("issue42_legacy_snap");
+        let snap_path = dir_snap.join("legacy_snap.db");
+        {
+            let conn = rusqlite::Connection::open(&snap_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE CustomTags (Id INTEGER PRIMARY KEY, TagName TEXT, TagIcon TEXT, SortOrder INTEGER, CreatedAt TEXT);
+                 CREATE TABLE ClipboardItems (Id INTEGER PRIMARY KEY, ItemType TEXT, Content TEXT, Summary TEXT, SourceApp TEXT, SourceProcess TEXT, CreatedAt TEXT, IsPinned INTEGER, CharCount INTEGER, Sha256 TEXT, CustomTag TEXT, OcrText TEXT, SortOrder INTEGER, ExpiresAt TEXT, RichFormatMask INTEGER DEFAULT 0, RichTotalBytes INTEGER DEFAULT 0);
+                 CREATE TABLE ClipboardRichFormats (ItemId INTEGER, FormatName TEXT, Payload BLOB, RawSize INTEGER);
+                 CREATE TABLE Snippets (Id INTEGER PRIMARY KEY AUTOINCREMENT, SnippetType TEXT, Title TEXT, Content TEXT, Folder TEXT, ShortcutAlias TEXT, IsPinned INTEGER, UseCount INTEGER, SortOrder INTEGER, CreatedAt TEXT, UpdatedAt TEXT);
+                 INSERT INTO Snippets (SnippetType, Title, Content, Folder, ShortcutAlias, IsPinned, UseCount, SortOrder, CreatedAt, UpdatedAt)
+                 VALUES ('Text', '旧备份片段', 'from old backup', '', '', 0, 0, 1000, '2026-01-01T00:00:00', '2026-01-01T00:00:00');",
+            )
+            .unwrap();
+        }
+        let merge_counts = db2.merge_full_data_snapshot(&snap_path).unwrap();
+        assert_eq!(merge_counts.snippets_added, 1);
+
+        drop(db);
+        drop(db2);
+        drop(legacy_db);
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir2);
+        let _ = fs::remove_dir_all(&dir_legacy);
+        let _ = fs::remove_dir_all(&dir_snap);
+    }
+
+    #[test]
+    fn test_v523_mask_entire_text_and_snippet_preview_large_text_bounds() {
+        use crate::sensitive::{mask_entire_text, mask_snippet_preview};
+
+        let mut big = String::with_capacity(64 * 1024);
+        for i in 0..5000 {
+            big.push_str(&format!("第{i}行 密码片段测试数据 中文字符边界校验\n"));
+        }
+        assert!(big.len() > 32 * 1024);
+
+        let masked = mask_entire_text(&big);
+        assert!(masked.ends_with('…'));
+        assert_eq!(masked.lines().count(), 3);
+        for line in masked.lines() {
+            let clean = line.trim_end_matches('…');
+            let dots = clean.chars().count();
+            assert!((8..=16).contains(&dots), "unexpected dot count: {dots}");
+            assert!(clean.chars().all(|c| c == '•'));
+        }
+
+        // UTF-8 prefix truncation must never panic on multi-byte CJK input
+        let forced = mask_snippet_preview(&big, true, false).expect("forced mask");
+        assert!(forced.is_sensitive);
+        assert_eq!(forced.badge_key, "MaskTagHidden");
+        assert!(forced.masked_text.ends_with('…'));
+
+        assert!(mask_snippet_preview(&big, false, true).is_none());
+
+        // Short secret within prefix still retains exact badge key
+        let secret = "api_key = sk-1234567890abcdefghijklmnop\n".to_string() + &big;
+        let detected = mask_snippet_preview(&secret, true, true).expect("secret detected");
+        assert!(detected.is_sensitive);
+        assert_ne!(detected.badge_key, "MaskTagHidden");
+        assert!(!detected.masked_text.contains("sk-1234"));
+    }
+
+    #[test]
+    fn test_sidebar_hide_delay_and_opacity_backup_roundtrip() {
+        let mut s = models::AppSettings::default();
+        assert_eq!(s.sidebar_hide_delay_ms, 150);
+        assert_eq!(s.effective_sidebar_hide_delay_ms(), 150);
+
+        s.sidebar_hide_delay_ms = -50;
+        assert_eq!(s.effective_sidebar_hide_delay_ms(), 0);
+        s.sidebar_hide_delay_ms = 5000;
+        assert_eq!(s.effective_sidebar_hide_delay_ms(), 2000);
+        s.sanitize();
+        assert_eq!(s.sidebar_hide_delay_ms, 2000);
+
+        let legacy: models::AppSettings =
+            serde_json::from_str(r#"{"WindowMode":"Sidebar","SidebarEdgeDelayMs":250}"#)
+                .expect("legacy deserialize");
+        assert_eq!(legacy.sidebar_edge_delay_ms, 250);
+        assert_eq!(legacy.sidebar_hide_delay_ms, 150);
+
+        // Backup & restore roundtrip preserves 100% transparency (0.0) and sidebar wake/retract delays
+        let dir1 = temp_dir("backup_op_src");
+        let dir2 = temp_dir("backup_op_dst");
+        let db1 = DatabaseService::open(&dir1).unwrap();
+        let db2 = DatabaseService::open(&dir2).unwrap();
+        let mut mgr1 = SettingsManager::load_with_root(dir1.clone());
+        mgr1.settings.window_opacity = 0.0;
+        mgr1.settings.sidebar_edge_delay_ms = 300;
+        mgr1.settings.sidebar_hide_delay_ms = 0;
+
+        let pkg_path = dir1.join("op_delays.copybox.json");
+        profile_backup::export_package(&pkg_path, &mgr1, &db1).unwrap();
+
+        let mut mgr2 = SettingsManager::load_with_root(dir2.clone());
+        assert!(mgr2.settings.window_opacity > 0.5);
+        assert_eq!(mgr2.settings.sidebar_hide_delay_ms, 150);
+
+        profile_backup::import_package(&pkg_path, &mut mgr2, &db2).unwrap();
+        assert!((mgr2.settings.window_opacity - 0.0).abs() < 1e-9);
+        assert_eq!(mgr2.settings.sidebar_edge_delay_ms, 300);
+        assert_eq!(mgr2.settings.sidebar_hide_delay_ms, 0);
+
+        drop(db1);
+        drop(db2);
+        let _ = fs::remove_dir_all(&dir1);
+        let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn test_batch_compressed_rich_formats_zero_recompress_roundtrip() {
+        use crate::models::{ClipboardItem, RichFormatPayload, RICH_FORMAT_NAME_HTML, RICH_FORMAT_NAME_RTF};
+        use crate::rich_compress::compress_rich_bytes;
+
+        let dir1 = temp_dir("rich_batch_src");
+        let dir2 = temp_dir("rich_batch_dst");
+        let db1 = DatabaseService::open(&dir1).unwrap();
+        let db2 = DatabaseService::open(&dir2).unwrap();
+
+        let html = b"Version:0.9\r\n<html><body><b>CopyBox v5.2.5</b></body></html>".to_vec();
+        let rtf = br"{\rtf1\ansi\b CopyBox v5.2.5\b0}".to_vec();
+        let mut it1 = ClipboardItem {
+            item_type: "Text".to_string(),
+            content: "CopyBox v5.2.5".to_string(),
+            sha256: "sha_rich_batch_1".to_string(),
+            pending_rich_formats: vec![
+                RichFormatPayload {
+                    format_name: RICH_FORMAT_NAME_HTML.to_string(),
+                    raw_bytes: html.clone(),
+                },
+                RichFormatPayload {
+                    format_name: RICH_FORMAT_NAME_RTF.to_string(),
+                    raw_bytes: rtf.clone(),
+                },
+            ],
+            ..Default::default()
+        };
+        db1.insert_item(&mut it1).unwrap();
+        assert!(it1.id > 0);
+
+        let empty_map = db1.get_compressed_rich_formats_batch(&[], 512 * 1024).unwrap();
+        assert!(empty_map.is_empty());
+
+        let batch = db1
+            .get_compressed_rich_formats_batch(&[it1.id], 512 * 1024)
+            .unwrap();
+        let rows = batch.get(&it1.id).expect("compressed rich rows");
+        assert_eq!(rows.len(), 2);
+
+        // Destination DB has matching row without rich formats, plus one already populated
+        let mut dst_empty = ClipboardItem {
+            item_type: "Text".to_string(),
+            content: "CopyBox v5.2.5".to_string(),
+            sha256: "sha_rich_batch_1".to_string(),
+            ..Default::default()
+        };
+        db2.insert_item(&mut dst_empty).unwrap();
+
+        let mut dst_existing = ClipboardItem {
+            item_type: "Text".to_string(),
+            content: "Already rich".to_string(),
+            sha256: "sha_rich_batch_existing".to_string(),
+            pending_rich_formats: vec![RichFormatPayload {
+                format_name: RICH_FORMAT_NAME_HTML.to_string(),
+                raw_bytes: b"<b>keep</b>".to_vec(),
+            }],
+            ..Default::default()
+        };
+        db2.insert_item(&mut dst_existing).unwrap();
+
+        let entries = vec![
+            (
+                "sha_rich_batch_1".to_string(),
+                vec![
+                    (
+                        RICH_FORMAT_NAME_HTML.to_string(),
+                        compress_rich_bytes(&html),
+                        html.len() as i64,
+                    ),
+                    (
+                        RICH_FORMAT_NAME_RTF.to_string(),
+                        compress_rich_bytes(&rtf),
+                        rtf.len() as i64,
+                    ),
+                    // Unknown format name or non-positive raw size must be ignored
+                    ("UnknownFmt".to_string(), vec![1, 2, 3], 3),
+                    (RICH_FORMAT_NAME_HTML.to_string(), vec![1, 2, 3], 0),
+                ],
+            ),
+            (
+                "sha_rich_batch_existing".to_string(),
+                vec![(
+                    RICH_FORMAT_NAME_HTML.to_string(),
+                    compress_rich_bytes(b"<b>overwrite_bad</b>"),
+                    20,
+                )],
+            ),
+        ];
+        let attached = db2.attach_missing_compressed_rich_formats_tx(&entries).unwrap();
+        assert_eq!(attached, 1);
+
+        let restored = db2.get_item_rich_formats(dst_empty.id).unwrap();
+        assert_eq!(restored.len(), 2);
+        assert!(restored.iter().any(|r| r.format_name == RICH_FORMAT_NAME_HTML && r.raw_bytes == html));
+        assert!(restored.iter().any(|r| r.format_name == RICH_FORMAT_NAME_RTF && r.raw_bytes == rtf));
+
+        let kept = db2.get_item_rich_formats(dst_existing.id).unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].raw_bytes, b"<b>keep</b>");
+
+        drop(db1);
+        drop(db2);
+        let _ = fs::remove_dir_all(&dir1);
         let _ = fs::remove_dir_all(&dir2);
     }
 }

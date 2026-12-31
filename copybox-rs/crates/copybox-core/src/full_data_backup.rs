@@ -12,6 +12,9 @@ use crate::APP_VERSION;
 
 pub fn serialize_settings_json(settings: &AppSettings) -> String {
     let mut copy = settings.clone();
+    // Never export machine-bound DPAPI secret blobs into portable full-data ZIP archives.
+    copy.webdav_password_protected.clear();
+    copy.webdav_e2e_password_protected.clear();
     copy.sanitize();
     serde_json::to_string_pretty(&copy).unwrap_or_else(|_| "{}".to_string())
 }
@@ -30,14 +33,42 @@ pub fn merge_imported_full_data_settings(target: &mut AppSettings, incoming: &Ap
     let local_custom_rules = target.custom_auto_rules.clone();
     let local_custom_actions = target.custom_actions.clone();
     let local_persisted_queue_ids = target.persisted_queue_ids.clone();
+    let local_webdav_enabled = target.webdav_enabled;
+    let local_webdav_url = target.webdav_url.clone();
+    let local_webdav_username = target.webdav_username.clone();
+    let local_webdav_pwd = target.webdav_password_protected.clone();
+    let local_webdav_e2e = target.webdav_e2e_password_protected.clone();
+    let local_webdav_sync_snippets = target.webdav_sync_snippets;
+    let local_webdav_sync_tags = target.webdav_sync_tags;
+    let local_webdav_sync_settings = target.webdav_sync_settings;
+    let local_webdav_sync_pinned = target.webdav_sync_pinned_items;
+    let local_webdav_sync_all_history = target.webdav_sync_all_history;
+    let local_webdav_sync_images = target.webdav_sync_images;
+    let local_webdav_tag_filter = target.webdav_sync_tag_filter.clone();
+    let local_webdav_auto_startup = target.webdav_auto_sync_on_startup;
+    let local_webdav_last_sync = target.webdav_last_sync_at.clone();
 
     *target = incoming.clone();
     target.storage_directory = local_storage_dir;
     target.follow_app_directory = local_follow_app_dir;
     target.portable_mode = local_portable_mode;
     target.start_with_windows = local_start_with_windows;
-    // Never overwrite local SQLite row IDs with foreign machine IDs from another DB!
+    // Never overwrite local SQLite row IDs or machine-bound WebDAV DPAPI credentials!
     target.persisted_queue_ids = local_persisted_queue_ids;
+    target.webdav_enabled = local_webdav_enabled;
+    target.webdav_url = local_webdav_url;
+    target.webdav_username = local_webdav_username;
+    target.webdav_password_protected = local_webdav_pwd;
+    target.webdav_e2e_password_protected = local_webdav_e2e;
+    target.webdav_sync_snippets = local_webdav_sync_snippets;
+    target.webdav_sync_tags = local_webdav_sync_tags;
+    target.webdav_sync_settings = local_webdav_sync_settings;
+    target.webdav_sync_pinned_items = local_webdav_sync_pinned;
+    target.webdav_sync_all_history = local_webdav_sync_all_history;
+    target.webdav_sync_images = local_webdav_sync_images;
+    target.webdav_sync_tag_filter = local_webdav_tag_filter;
+    target.webdav_auto_sync_on_startup = local_webdav_auto_startup;
+    target.webdav_last_sync_at = local_webdav_last_sync;
     if target.custom_background_image_path.trim().is_empty()
         || !Path::new(&target.custom_background_image_path).exists()
     {

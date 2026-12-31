@@ -18,6 +18,8 @@ pub enum HotkeyAction {
     StepBackQueue,
     PasteAllQueue,
     PastePlainLatest,
+    TogglePasteFormatMode,
+    QuickFavoriteLatest,
     ToggleWindowMode,
     ToggleDnd,
     TogglePause,
@@ -60,6 +62,8 @@ impl HotkeyAction {
         HotkeyAction::StepBackQueue,
         HotkeyAction::PasteAllQueue,
         HotkeyAction::PastePlainLatest,
+        HotkeyAction::TogglePasteFormatMode,
+        HotkeyAction::QuickFavoriteLatest,
         HotkeyAction::ToggleWindowMode,
         HotkeyAction::ToggleDnd,
         HotkeyAction::TogglePause,
@@ -103,6 +107,8 @@ impl HotkeyAction {
             Self::StepBackQueue => "step_back_queue",
             Self::PasteAllQueue => "paste_all_queue",
             Self::PastePlainLatest => "paste_plain_latest",
+            Self::TogglePasteFormatMode => "toggle_paste_format_mode",
+            Self::QuickFavoriteLatest => "quick_favorite_latest",
             Self::ToggleWindowMode => "toggle_window_mode",
             Self::ToggleDnd => "toggle_dnd",
             Self::TogglePause => "toggle_pause",
@@ -144,6 +150,8 @@ impl HotkeyAction {
             | Self::StepBackQueue
             | Self::PasteAllQueue
             | Self::PastePlainLatest
+            | Self::TogglePasteFormatMode
+            | Self::QuickFavoriteLatest
             | Self::ToggleWindowMode
             | Self::ToggleDnd
             | Self::TogglePause
@@ -168,6 +176,8 @@ impl HotkeyAction {
             Self::StepBackQueue => "",
             Self::PasteAllQueue => "",
             Self::PastePlainLatest => "",
+            Self::TogglePasteFormatMode => "",
+            Self::QuickFavoriteLatest => "",
             Self::ToggleWindowMode => "",
             Self::ToggleDnd => "",
             Self::TogglePause => "",
@@ -209,6 +219,8 @@ impl HotkeyAction {
             Self::StepBackQueue => "HkStepBackQueue",
             Self::PasteAllQueue => "HkPasteAllQueue",
             Self::PastePlainLatest => "HkPastePlainLatest",
+            Self::TogglePasteFormatMode => "HkTogglePasteFormatMode",
+            Self::QuickFavoriteLatest => "HkQuickFavoriteLatest",
             Self::ToggleWindowMode => "HkToggleWindowMode",
             Self::ToggleDnd => "HkToggleDnd",
             Self::TogglePause => "HkTogglePause",

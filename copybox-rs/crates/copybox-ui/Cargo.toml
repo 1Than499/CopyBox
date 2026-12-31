@@ -17,6 +17,7 @@ windows-core.workspace = true
 copybox-linux = { path = "../copybox-linux" }
 tiny-skia = "0.12"
 cosmic-text = { version = "0.19", default-features = false, features = ["std", "swash"] }
+unicode-script = "0.5"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif", "ico"] }
 x11rb = { version = "0.14", features = ["randr"] }
 wayland-client = "0.31"

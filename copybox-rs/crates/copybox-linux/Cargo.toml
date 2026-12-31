@@ -8,7 +8,11 @@ copybox-core = { path = "../copybox-core" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 copybox-platform = { path = "../copybox-platform" }
+aes-gcm.workspace = true
 chrono.workspace = true
+hex.workspace = true
+rand.workspace = true
+sha2.workspace = true
 x11rb = { version = "0.14", features = ["xfixes", "xtest", "randr", "xinput"] }
 wayland-client = "0.31"
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }

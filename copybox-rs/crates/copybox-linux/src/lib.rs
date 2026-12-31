@@ -25,6 +25,10 @@ pub mod sys_ctrl;
 #[cfg(target_os = "linux")]
 pub mod tray;
 #[cfg(target_os = "linux")]
+pub mod updater;
+#[cfg(target_os = "linux")]
+pub mod webdav;
+#[cfg(target_os = "linux")]
 pub mod x11_window_info;
 #[cfg(target_os = "linux")]
 pub mod xdnd_x11;

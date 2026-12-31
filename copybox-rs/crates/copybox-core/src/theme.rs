@@ -200,12 +200,13 @@ pub fn is_light_theme_with_system(theme_mode: &str, system_is_light: bool) -> bo
     resolve_theme_mode(theme_mode, system_is_light).eq_ignore_ascii_case("Light")
 }
 
-/// 0% transparency = 1.0 fully opaque; prevent bogus <= 0.001 values from clamping to 0.15 (85% transparency)
+/// 0% transparency = 1.0 fully opaque; 100% transparency = 0.0 fully transparent background.
+/// Non-finite or negative values fall back to 1.0 (fully opaque).
 pub fn normalize_window_opacity(raw: f64) -> f64 {
-    if !raw.is_finite() || raw <= 0.001 {
+    if !raw.is_finite() || raw < 0.0 {
         1.0
     } else {
-        raw.clamp(0.15, 1.0)
+        raw.clamp(0.0, 1.0)
     }
 }
 
@@ -242,20 +243,17 @@ pub fn compute_alphas(backdrop_material: &str, raw_opacity: f64) -> ComputedAlph
             card_alpha: 255,
         }
     } else {
-        // Per-pixel background-only translucency with Porter-Duff SRC_OVER compensation:
-        // Header and cards composite on top of canvas_bg, so solving each layer's alpha
-        // against a linear target composite opacity prevents heavy double-alpha stacking
-        // while keeping clean glass backing behind 100% opaque (alpha=255) text & icons.
-        let a_canvas = (0.08 + 0.92 * op.powf(1.6)).clamp(0.12, 0.98);
-        let eff_header = (0.22 + 0.78 * op).clamp(0.28, 0.99);
-        let eff_card = (0.24 + 0.76 * op).clamp(0.30, 0.99);
-        let inv = (1.0 - a_canvas).max(0.01);
-        let a_header = ((eff_header - a_canvas) / inv).clamp(0.20, 0.95);
-        let a_card = ((eff_card - a_canvas) / inv).clamp(0.24, 0.96);
+        // Per-pixel background-only translucency spanning full 0%..=100% transparency:
+        // Continuously approaches true transparency at op = 0.0 while keeping
+        // canvas_alpha >= 1 so UpdateLayeredWindow never passes clicks through the window,
+        // and foreground text/icons remain strictly 100% opaque (alpha = 255).
+        let canvas_alpha = (op.powf(1.5) * 255.0).round().clamp(1.0, 255.0) as u8;
+        let header_alpha = (op.powf(1.15) * 255.0).round().clamp(0.0, 255.0) as u8;
+        let card_alpha = (op.powf(1.05) * 255.0).round().clamp(0.0, 255.0) as u8;
         ComputedAlphas {
-            canvas_alpha: (a_canvas * 255.0).round().clamp(30.0, 255.0) as u8,
-            header_alpha: (a_header * 255.0).round().clamp(48.0, 255.0) as u8,
-            card_alpha: (a_card * 255.0).round().clamp(60.0, 255.0) as u8,
+            canvas_alpha,
+            header_alpha,
+            card_alpha,
         }
     }
 }
