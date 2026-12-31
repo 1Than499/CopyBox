@@ -589,6 +589,55 @@ impl DatabaseService {
         Ok(Some(item))
     }
 
+    /// Issue #45: Promotes an item to the top of its pin group (`IsPinned` and `CreatedAt` untouched)
+    /// by raising its `SortOrder` above the current maximum.
+    /// Returns `Ok(true)` if updated, or `Ok(false)` (zero DB write) if missing or already first.
+    pub fn promote_item_sort_order_to_top(&self, id: i64) -> rusqlite::Result<bool> {
+        if id <= 0 {
+            return Ok(false);
+        }
+        let guard = self.lock_inner();
+        let Some((is_pinned, cur_sort)) = guard
+            .conn
+            .query_row(
+                "SELECT COALESCE(IsPinned, 0), COALESCE(SortOrder, 0) FROM ClipboardItems WHERE Id = ?1",
+                params![id],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+            )
+            .optional()?
+        else {
+            return Ok(false);
+        };
+        let has_ahead: bool = guard
+            .conn
+            .query_row(
+                "SELECT 1 FROM ClipboardItems
+                 WHERE COALESCE(IsPinned, 0) = ?1 AND Id != ?2
+                   AND (COALESCE(SortOrder, 0) > ?3 OR (COALESCE(SortOrder, 0) = ?3 AND Id > ?2))
+                 LIMIT 1",
+                params![is_pinned, id, cur_sort],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if !has_ahead {
+            return Ok(false);
+        }
+        let next_sort: i64 = guard
+            .conn
+            .query_row(
+                "SELECT COALESCE(MAX(SortOrder), 0) + 1000 FROM ClipboardItems",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(1000);
+        guard.conn.execute(
+            "UPDATE ClipboardItems SET SortOrder = ?1 WHERE Id = ?2",
+            params![next_sort, id],
+        )?;
+        Ok(true)
+    }
+
     pub fn get_item_by_id(&self, id: i64) -> rusqlite::Result<Option<ClipboardItem>> {
         let guard = self.lock_inner();
         let mut stmt = guard.conn.prepare(
@@ -1143,6 +1192,89 @@ impl DatabaseService {
         )?;
         let rows = stmt.query_map([], |r| read_item_row(r, &guard.storage_dir))?;
         rows.collect()
+    }
+
+    pub fn get_pinned_and_tagged_items_ex(
+        &self,
+        include_images: bool,
+    ) -> rusqlite::Result<Vec<ClipboardItem>> {
+        let guard = self.lock_inner();
+        let sql = if include_images {
+            "SELECT Id, ItemType, Content, Summary, SourceApp, SourceProcess, CreatedAt, IsPinned, CharCount, Sha256, CustomTag, OcrText, COALESCE(ExpiresAt, ''), COALESCE(RichFormatMask, 0), COALESCE(RichBytes, 0)
+             FROM ClipboardItems
+             WHERE (IsPinned = 1 OR (CustomTag IS NOT NULL AND CustomTag != ''))
+               AND COALESCE(ExpiresAt, '') = ''
+             ORDER BY IsPinned DESC, SortOrder DESC, CreatedAt DESC, Id DESC"
+        } else {
+            "SELECT Id, ItemType, Content, Summary, SourceApp, SourceProcess, CreatedAt, IsPinned, CharCount, Sha256, CustomTag, OcrText, COALESCE(ExpiresAt, ''), COALESCE(RichFormatMask, 0), COALESCE(RichBytes, 0)
+             FROM ClipboardItems
+             WHERE ItemType != 'Image'
+               AND (IsPinned = 1 OR (CustomTag IS NOT NULL AND CustomTag != ''))
+               AND COALESCE(ExpiresAt, '') = ''
+             ORDER BY IsPinned DESC, SortOrder DESC, CreatedAt DESC, Id DESC"
+        };
+        let mut stmt = guard.conn.prepare(sql)?;
+        let rows = stmt.query_map([], |r| read_item_row(r, &guard.storage_dir))?;
+        rows.collect()
+    }
+
+    pub fn get_all_items_for_webdav_sync(
+        &self,
+        include_images: bool,
+        limit: usize,
+    ) -> rusqlite::Result<Vec<ClipboardItem>> {
+        let guard = self.lock_inner();
+        let sql = if include_images {
+            "SELECT Id, ItemType, Content, Summary, SourceApp, SourceProcess, CreatedAt, IsPinned, CharCount, Sha256, CustomTag, OcrText, COALESCE(ExpiresAt, ''), COALESCE(RichFormatMask, 0), COALESCE(RichBytes, 0)
+             FROM ClipboardItems
+             WHERE COALESCE(ExpiresAt, '') = ''
+             ORDER BY IsPinned DESC, SortOrder DESC, CreatedAt DESC, Id DESC
+             LIMIT ?1"
+        } else {
+            "SELECT Id, ItemType, Content, Summary, SourceApp, SourceProcess, CreatedAt, IsPinned, CharCount, Sha256, CustomTag, OcrText, COALESCE(ExpiresAt, ''), COALESCE(RichFormatMask, 0), COALESCE(RichBytes, 0)
+             FROM ClipboardItems
+             WHERE ItemType != 'Image' AND COALESCE(ExpiresAt, '') = ''
+             ORDER BY IsPinned DESC, SortOrder DESC, CreatedAt DESC, Id DESC
+             LIMIT ?1"
+        };
+        let mut stmt = guard.conn.prepare(sql)?;
+        let rows = stmt.query_map(params![limit as i64], |r| {
+            read_item_row(r, &guard.storage_dir)
+        })?;
+        rows.collect()
+    }
+
+    pub fn get_image_items_for_webdav_sync(
+        &self,
+        limit: usize,
+    ) -> rusqlite::Result<Vec<ClipboardItem>> {
+        let guard = self.lock_inner();
+        let mut stmt = guard.conn.prepare(
+            "SELECT Id, ItemType, Content, Summary, SourceApp, SourceProcess, CreatedAt, IsPinned, CharCount, Sha256, CustomTag, OcrText, COALESCE(ExpiresAt, ''), COALESCE(RichFormatMask, 0), COALESCE(RichBytes, 0)
+             FROM ClipboardItems
+             WHERE ItemType = 'Image' AND COALESCE(ExpiresAt, '') = ''
+             ORDER BY IsPinned DESC, SortOrder DESC, CreatedAt DESC, Id DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |r| {
+            read_item_row(r, &guard.storage_dir)
+        })?;
+        rows.collect()
+    }
+
+    pub fn snippet_exists_with_content(&self, snippet_type: &str, content: &str) -> bool {
+        let guard = self.lock_inner();
+        guard
+            .conn
+            .query_row(
+                "SELECT 1 FROM Snippets WHERE SnippetType = ?1 AND Content = ?2 LIMIT 1",
+                params![snippet_type, content],
+                |_| Ok(true),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .unwrap_or(false)
     }
 
     pub fn merge_backup_tags_and_items(
@@ -1936,6 +2068,18 @@ impl DatabaseService {
         items: &[ClipboardItem],
         snippets: &[SnippetItem],
     ) -> rusqlite::Result<usize> {
+        self.merge_backup_all_tx_ex(tags, items, snippets, false)
+    }
+
+    /// Extended atomic merge supporting optional Image items/snippets and OCR text preservation (Issue #46).
+    /// Returns `(added_count, inserted_item_ids_by_sha256)`.
+    pub fn merge_backup_all_tx_ex(
+        &self,
+        tags: &[CustomTagItem],
+        items: &[ClipboardItem],
+        snippets: &[SnippetItem],
+        allow_images: bool,
+    ) -> rusqlite::Result<usize> {
         let mut guard = self.lock_inner();
         let tx = guard.conn.transaction()?;
         let mut added = 0usize;
@@ -1961,44 +2105,67 @@ impl DatabaseService {
             )?;
         }
 
+        let (mut existing_shas, mut existing_tc): (HashSet<String>, HashSet<(String, String)>) = {
+            let mut shas = HashSet::new();
+            let mut tc = HashSet::new();
+            let mut stmt = tx.prepare("SELECT ItemType, Content, COALESCE(Sha256, '') FROM ClipboardItems")?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?.unwrap_or_default(),
+                    r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                    r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                ))
+            })?;
+            for row in rows.flatten() {
+                if !row.2.is_empty() {
+                    shas.insert(row.2);
+                }
+                if !row.1.is_empty() {
+                    tc.insert((row.0, row.1));
+                }
+            }
+            (shas, tc)
+        };
         let mut next_item_sort: i64 = tx
             .query_row("SELECT COALESCE(MAX(SortOrder), 0) FROM ClipboardItems", [], |r| r.get(0))
             .unwrap_or(0);
-        for s in items {
-            if s.content.is_empty() || s.is_image() {
-                continue;
-            }
-            let itype = if s.item_type.trim().is_empty() { "Text" } else { s.item_type.as_str() };
-            let norm_sha = if s.sha256.trim().is_empty() {
-                let mut hasher = Sha256::new();
-                hasher.update(itype.as_bytes());
-                hasher.update(b":");
-                hasher.update(s.content.as_bytes());
-                format!("{:x}", hasher.finalize())
-            } else {
-                s.sha256.clone()
-            };
-            let exists: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM ClipboardItems WHERE (Sha256 = ?1 AND Sha256 != '') OR (ItemType = ?2 AND Content = ?3)",
-                params![norm_sha, itype, s.content],
-                |r| r.get(0),
-            )?;
-            if exists > 0 {
-                continue;
-            }
-            let app = if s.source_app.trim().is_empty() { "BackupImport" } else { s.source_app.as_str() };
-            let created = if s.created_at.trim().is_empty() { now_iso_string() } else { s.created_at.clone() };
-            let chars = if s.char_count > 0 { s.char_count } else { s.content.chars().count() as i64 };
-            next_item_sort += 1000;
-            tx.execute(
+        // Reverse so newest incoming entries end up with higher SortOrder on first import.
+        {
+            let mut ins_item = tx.prepare(
                 "INSERT INTO ClipboardItems (ItemType, Content, Summary, SourceApp, SourceProcess, CreatedAt, IsPinned, CharCount, Sha256, CustomTag, OcrText, SortOrder)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, '', ?11)",
-                params![
-                    itype, s.content, s.summary, app, s.source_process, created,
-                    if s.is_pinned { 1 } else { 0 }, chars, norm_sha, s.custom_tag, next_item_sort,
-                ],
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             )?;
-            added += 1;
+            for s in items.iter().rev() {
+                if s.content.is_empty() || (s.is_image() && !allow_images) {
+                    continue;
+                }
+                let itype = if s.item_type.trim().is_empty() { "Text" } else { s.item_type.as_str() };
+                let norm_sha = if s.sha256.trim().is_empty() {
+                    let mut hasher = Sha256::new();
+                    hasher.update(itype.as_bytes());
+                    hasher.update(b":");
+                    hasher.update(s.content.as_bytes());
+                    format!("{:x}", hasher.finalize())
+                } else {
+                    s.sha256.clone()
+                };
+                if existing_shas.contains(&norm_sha)
+                    || existing_tc.contains(&(itype.to_string(), s.content.clone()))
+                {
+                    continue;
+                }
+                let app = if s.source_app.trim().is_empty() { "BackupImport" } else { s.source_app.as_str() };
+                let created = if s.created_at.trim().is_empty() { now_iso_string() } else { s.created_at.clone() };
+                let chars = if s.char_count > 0 { s.char_count } else { s.content.chars().count() as i64 };
+                next_item_sort += 1000;
+                ins_item.execute(params![
+                    itype, s.content, s.summary, app, s.source_process, created,
+                    if s.is_pinned { 1 } else { 0 }, chars, norm_sha, s.custom_tag, s.ocr_text, next_item_sort,
+                ])?;
+                existing_shas.insert(norm_sha);
+                existing_tc.insert((itype.to_string(), s.content.clone()));
+                added += 1;
+            }
         }
 
         let mut existing_snips: HashSet<(String, String)> = {
@@ -2015,7 +2182,7 @@ impl DatabaseService {
             .query_row("SELECT COALESCE(MAX(SortOrder), 0) FROM Snippets", [], |r| r.get(0))
             .unwrap_or(0);
         for s in snippets {
-            if s.content.is_empty() || s.is_image() {
+            if s.content.is_empty() || (s.is_image() && !allow_images) {
                 continue;
             }
             let dedup_key = (s.title.trim().to_lowercase(), s.content.clone());
@@ -2041,6 +2208,156 @@ impl DatabaseService {
 
         tx.commit()?;
         Ok(added)
+    }
+
+    pub fn get_item_id_by_sha256(&self, sha256: &str) -> rusqlite::Result<Option<i64>> {
+        if sha256.trim().is_empty() {
+            return Ok(None);
+        }
+        let guard = self.lock_inner();
+        guard
+            .conn
+            .query_row(
+                "SELECT Id FROM ClipboardItems WHERE Sha256 = ?1 ORDER BY Id DESC LIMIT 1",
+                params![sha256],
+                |r| r.get(0),
+            )
+            .optional()
+    }
+
+    pub fn get_item_id_if_missing_rich_by_sha256(
+        &self,
+        sha256: &str,
+    ) -> rusqlite::Result<Option<i64>> {
+        if sha256.trim().is_empty() {
+            return Ok(None);
+        }
+        let guard = self.lock_inner();
+        guard
+            .conn
+            .query_row(
+                "SELECT Id FROM ClipboardItems WHERE Sha256 = ?1 AND COALESCE(RichFormatMask, 0) = 0 ORDER BY Id DESC LIMIT 1",
+                params![sha256],
+                |r| r.get(0),
+            )
+            .optional()
+    }
+
+    /// Batch-fetches already-compressed LZ4 rich-format blobs for `item_ids` in chunks of 200
+    /// under a single mutex acquisition — eliminating N round-trips and redundant decompress/recompress
+    /// during WebDAV sync packaging.
+    pub fn get_compressed_rich_formats_batch(
+        &self,
+        item_ids: &[i64],
+        max_raw_bytes: usize,
+    ) -> rusqlite::Result<std::collections::HashMap<i64, Vec<(String, Vec<u8>)>>> {
+        let mut out: std::collections::HashMap<i64, Vec<(String, Vec<u8>)>> =
+            std::collections::HashMap::new();
+        if item_ids.is_empty() || max_raw_bytes == 0 {
+            return Ok(out);
+        }
+        let guard = self.lock_inner();
+        let max_raw = max_raw_bytes as i64;
+        for chunk in item_ids.chunks(200) {
+            let mut placeholders = String::with_capacity(chunk.len() * 2);
+            for i in 0..chunk.len() {
+                if i > 0 {
+                    placeholders.push(',');
+                }
+                placeholders.push('?');
+            }
+            let sql = format!(
+                "SELECT ItemId, FormatName, Payload
+                 FROM ClipboardRichFormats
+                 WHERE ItemId IN ({placeholders}) AND RawSize > 0 AND RawSize <= ?
+                 ORDER BY ItemId ASC, FormatName ASC"
+            );
+            let mut sql_params: Vec<rusqlite::types::Value> =
+                Vec::with_capacity(chunk.len() + 1);
+            for &id in chunk {
+                sql_params.push(rusqlite::types::Value::Integer(id));
+            }
+            sql_params.push(rusqlite::types::Value::Integer(max_raw));
+            let mut stmt = guard.conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(sql_params), |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                ))
+            })?;
+            for row in rows.flatten() {
+                if !row.2.is_empty() {
+                    out.entry(row.0).or_default().push((row.1, row.2));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Attaches validated pre-compressed LZ4 rich-format payloads to local rows that are still
+    /// missing rich formats (`RichFormatMask == 0`) inside a single SQLite transaction.
+    pub fn attach_missing_compressed_rich_formats_tx(
+        &self,
+        entries: &[(String, Vec<(String, Vec<u8>, i64)>)],
+    ) -> rusqlite::Result<usize> {
+        if entries.is_empty() {
+            return Ok(0);
+        }
+        let mut guard = self.lock_inner();
+        let tx = guard.conn.transaction()?;
+        let mut attached = 0usize;
+        {
+            let mut find_stmt = tx.prepare(
+                "SELECT Id FROM ClipboardItems
+                 WHERE Sha256 = ?1 AND COALESCE(RichFormatMask, 0) = 0
+                 ORDER BY Id DESC LIMIT 1",
+            )?;
+            let mut ins_stmt = tx.prepare(
+                "INSERT OR REPLACE INTO ClipboardRichFormats (ItemId, FormatName, Payload, RawSize)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            let mut upd_stmt = tx.prepare(
+                "UPDATE ClipboardItems SET RichFormatMask = ?1, RichBytes = ?2 WHERE Id = ?3",
+            )?;
+            for (sha, fmts) in entries {
+                if sha.trim().is_empty() || fmts.is_empty() {
+                    continue;
+                }
+                let Some(item_id) = find_stmt
+                    .query_row(params![sha], |r| r.get::<_, i64>(0))
+                    .optional()?
+                else {
+                    continue;
+                };
+                let mut mask = 0u32;
+                let mut raw_total = 0i64;
+                let mut inserted = 0usize;
+                for (fmt_name, comp, raw_len) in fmts {
+                    if comp.is_empty() || *raw_len <= 0 {
+                        continue;
+                    }
+                    let bit = RichFormatPayload {
+                        format_name: fmt_name.clone(),
+                        raw_bytes: Vec::new(),
+                    }
+                    .mask_bit();
+                    if bit == 0 {
+                        continue;
+                    }
+                    ins_stmt.execute(params![item_id, fmt_name, comp, raw_len])?;
+                    mask |= bit;
+                    raw_total = raw_total.saturating_add(*raw_len);
+                    inserted += 1;
+                }
+                if inserted > 0 && mask != 0 {
+                    upd_stmt.execute(params![mask as i64, raw_total, item_id])?;
+                    attached += 1;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(attached)
     }
 
     pub fn insert_starter_snippets(&self, lang: &str) -> rusqlite::Result<usize> {
@@ -2938,6 +3255,10 @@ fn ensure_v5_columns(conn: &Connection) -> rusqlite::Result<()> {
         "CREATE INDEX IF NOT EXISTS idx_items_custom_tag_nocase ON ClipboardItems(CustomTag COLLATE NOCASE)",
         [],
     )?;
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_items_created_id ON ClipboardItems(CreatedAt DESC, Id DESC)",
+        [],
+    )?;
     Ok(())
 }
 
@@ -2950,15 +3271,15 @@ fn seed_if_empty(conn: &Connection) -> rusqlite::Result<()> {
     let seeds = [
         (
             "Code",
-            "{\n  \"app\": \"CopyBox\",\n  \"version\": \"5.2.4\",\n  \"engine\": \"Rust + Direct2D\"\n}",
+            "{\n  \"app\": \"CopyBox\",\n  \"version\": \"5.2.5\",\n  \"engine\": \"Rust + Direct2D\"\n}",
             "[代码] JSON Config",
             "VS Code",
             "Code.exe",
         ),
         (
             "Text",
-            "欢迎使用 CopyBox v5.2.4：纯 Rust 原生极速离线剪贴板，新增 WebDAV 轻量加密同步（DPAPI 凭据加密、可选端到端 AES-256-GCM），支持常用片段敏感遮罩、中键自动滚动与 32/64 位双架构。",
-            "欢迎使用 CopyBox v5.2.4",
+            "欢迎使用 CopyBox v5.2.5：纯 Rust 原生极速离线剪贴板，支持 WebDAV 全量/图片/压缩富文本同步、0%~100% 透明度调节、侧边栏移出收回时长自定义与粘贴后自动移至顶部。",
+            "欢迎使用 CopyBox v5.2.5",
             "CopyBox",
             "CopyBox.exe",
         ),

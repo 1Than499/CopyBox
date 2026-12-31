@@ -1,6 +1,6 @@
-pub const APP_VERSION: &str = "5.2.4";
+pub const APP_VERSION: &str = "5.2.5";
 /// User-facing display version shown in UI badges, Settings, and Tray header.
-pub const APP_DISPLAY_VERSION: &str = "5.2.4";
+pub const APP_DISPLAY_VERSION: &str = "5.2.5";
 pub const GITHUB_REPO_URL: &str = "https://github.com/1Than499/CopyBox";
 pub const GITHUB_RELEASES_URL: &str = "https://github.com/1Than499/CopyBox/releases";
 
@@ -152,9 +152,11 @@ mod tests {
 
     #[test]
     fn test_theme_opacity_normalization_and_alphas() {
-        assert!((theme::normalize_window_opacity(0.0) - 1.0).abs() < 1e-9);
+        assert!((theme::normalize_window_opacity(0.0) - 0.0).abs() < 1e-9);
+        assert!((theme::normalize_window_opacity(0.05) - 0.05).abs() < 1e-9);
         assert!((theme::normalize_window_opacity(1.0) - 1.0).abs() < 1e-9);
-        assert!((theme::normalize_window_opacity(0.05) - 0.15).abs() < 1e-9);
+        assert!((theme::normalize_window_opacity(-0.5) - 1.0).abs() < 1e-9);
+        assert!((theme::normalize_window_opacity(f64::NAN) - 1.0).abs() < 1e-9);
         let a = theme::compute_alphas("Default", 1.0);
         assert_eq!(a.canvas_alpha, 255);
         assert_eq!(a.header_alpha, 255);
@@ -165,6 +167,16 @@ mod tests {
         let a_tr = theme::compute_alphas("Default", 0.25);
         assert!(a_tr.canvas_alpha >= 30 && a_tr.canvas_alpha <= 60);
         assert!(a_tr.card_alpha > a_tr.canvas_alpha && a_tr.card_alpha <= 95);
+        // At 100% transparency (op=0.0), canvas keeps alpha=1 to prevent ULW click-through
+        let a_zero = theme::compute_alphas("Default", 0.0);
+        assert_eq!(a_zero.canvas_alpha, 1);
+        assert_eq!(a_zero.header_alpha, 0);
+        assert_eq!(a_zero.card_alpha, 0);
+        // Strictly monotonic across 0.5 -> 0.25 -> 0.1 -> 0.0
+        let a50 = theme::compute_alphas("Default", 0.5);
+        let a10 = theme::compute_alphas("Default", 0.1);
+        assert!(a50.canvas_alpha > a_tr.canvas_alpha && a_tr.canvas_alpha > a10.canvas_alpha && a10.canvas_alpha > a_zero.canvas_alpha);
+        assert!(a50.card_alpha > a_tr.card_alpha && a_tr.card_alpha > a10.card_alpha && a10.card_alpha > a_zero.card_alpha);
     }
 
     #[test]
@@ -245,7 +257,7 @@ mod tests {
                 fs::copy(real_db, compat_dir.join("clipboard.db")).unwrap();
             }
             let compat_mgr = SettingsManager::load_with_root(compat_dir.clone());
-            assert!(compat_mgr.settings.window_opacity >= 0.15);
+            assert!((0.0..=1.0).contains(&compat_mgr.settings.window_opacity));
             let compat_db = DatabaseService::open(&compat_dir).unwrap();
             let items = compat_db.get_recent_items("", "all", 50).unwrap();
             assert!(!items.is_empty());
@@ -2126,5 +2138,159 @@ mod tests {
         assert!(detected.is_sensitive);
         assert_ne!(detected.badge_key, "MaskTagHidden");
         assert!(!detected.masked_text.contains("sk-1234"));
+    }
+
+    #[test]
+    fn test_sidebar_hide_delay_and_opacity_backup_roundtrip() {
+        let mut s = models::AppSettings::default();
+        assert_eq!(s.sidebar_hide_delay_ms, 150);
+        assert_eq!(s.effective_sidebar_hide_delay_ms(), 150);
+
+        s.sidebar_hide_delay_ms = -50;
+        assert_eq!(s.effective_sidebar_hide_delay_ms(), 0);
+        s.sidebar_hide_delay_ms = 5000;
+        assert_eq!(s.effective_sidebar_hide_delay_ms(), 2000);
+        s.sanitize();
+        assert_eq!(s.sidebar_hide_delay_ms, 2000);
+
+        let legacy: models::AppSettings =
+            serde_json::from_str(r#"{"WindowMode":"Sidebar","SidebarEdgeDelayMs":250}"#)
+                .expect("legacy deserialize");
+        assert_eq!(legacy.sidebar_edge_delay_ms, 250);
+        assert_eq!(legacy.sidebar_hide_delay_ms, 150);
+
+        // Backup & restore roundtrip preserves 100% transparency (0.0) and sidebar wake/retract delays
+        let dir1 = temp_dir("backup_op_src");
+        let dir2 = temp_dir("backup_op_dst");
+        let db1 = DatabaseService::open(&dir1).unwrap();
+        let db2 = DatabaseService::open(&dir2).unwrap();
+        let mut mgr1 = SettingsManager::load_with_root(dir1.clone());
+        mgr1.settings.window_opacity = 0.0;
+        mgr1.settings.sidebar_edge_delay_ms = 300;
+        mgr1.settings.sidebar_hide_delay_ms = 0;
+
+        let pkg_path = dir1.join("op_delays.copybox.json");
+        profile_backup::export_package(&pkg_path, &mgr1, &db1).unwrap();
+
+        let mut mgr2 = SettingsManager::load_with_root(dir2.clone());
+        assert!(mgr2.settings.window_opacity > 0.5);
+        assert_eq!(mgr2.settings.sidebar_hide_delay_ms, 150);
+
+        profile_backup::import_package(&pkg_path, &mut mgr2, &db2).unwrap();
+        assert!((mgr2.settings.window_opacity - 0.0).abs() < 1e-9);
+        assert_eq!(mgr2.settings.sidebar_edge_delay_ms, 300);
+        assert_eq!(mgr2.settings.sidebar_hide_delay_ms, 0);
+
+        drop(db1);
+        drop(db2);
+        let _ = fs::remove_dir_all(&dir1);
+        let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn test_batch_compressed_rich_formats_zero_recompress_roundtrip() {
+        use crate::models::{ClipboardItem, RichFormatPayload, RICH_FORMAT_NAME_HTML, RICH_FORMAT_NAME_RTF};
+        use crate::rich_compress::compress_rich_bytes;
+
+        let dir1 = temp_dir("rich_batch_src");
+        let dir2 = temp_dir("rich_batch_dst");
+        let db1 = DatabaseService::open(&dir1).unwrap();
+        let db2 = DatabaseService::open(&dir2).unwrap();
+
+        let html = b"Version:0.9\r\n<html><body><b>CopyBox v5.2.5</b></body></html>".to_vec();
+        let rtf = br"{\rtf1\ansi\b CopyBox v5.2.5\b0}".to_vec();
+        let mut it1 = ClipboardItem {
+            item_type: "Text".to_string(),
+            content: "CopyBox v5.2.5".to_string(),
+            sha256: "sha_rich_batch_1".to_string(),
+            pending_rich_formats: vec![
+                RichFormatPayload {
+                    format_name: RICH_FORMAT_NAME_HTML.to_string(),
+                    raw_bytes: html.clone(),
+                },
+                RichFormatPayload {
+                    format_name: RICH_FORMAT_NAME_RTF.to_string(),
+                    raw_bytes: rtf.clone(),
+                },
+            ],
+            ..Default::default()
+        };
+        db1.insert_item(&mut it1).unwrap();
+        assert!(it1.id > 0);
+
+        let empty_map = db1.get_compressed_rich_formats_batch(&[], 512 * 1024).unwrap();
+        assert!(empty_map.is_empty());
+
+        let batch = db1
+            .get_compressed_rich_formats_batch(&[it1.id], 512 * 1024)
+            .unwrap();
+        let rows = batch.get(&it1.id).expect("compressed rich rows");
+        assert_eq!(rows.len(), 2);
+
+        // Destination DB has matching row without rich formats, plus one already populated
+        let mut dst_empty = ClipboardItem {
+            item_type: "Text".to_string(),
+            content: "CopyBox v5.2.5".to_string(),
+            sha256: "sha_rich_batch_1".to_string(),
+            ..Default::default()
+        };
+        db2.insert_item(&mut dst_empty).unwrap();
+
+        let mut dst_existing = ClipboardItem {
+            item_type: "Text".to_string(),
+            content: "Already rich".to_string(),
+            sha256: "sha_rich_batch_existing".to_string(),
+            pending_rich_formats: vec![RichFormatPayload {
+                format_name: RICH_FORMAT_NAME_HTML.to_string(),
+                raw_bytes: b"<b>keep</b>".to_vec(),
+            }],
+            ..Default::default()
+        };
+        db2.insert_item(&mut dst_existing).unwrap();
+
+        let entries = vec![
+            (
+                "sha_rich_batch_1".to_string(),
+                vec![
+                    (
+                        RICH_FORMAT_NAME_HTML.to_string(),
+                        compress_rich_bytes(&html),
+                        html.len() as i64,
+                    ),
+                    (
+                        RICH_FORMAT_NAME_RTF.to_string(),
+                        compress_rich_bytes(&rtf),
+                        rtf.len() as i64,
+                    ),
+                    // Unknown format name or non-positive raw size must be ignored
+                    ("UnknownFmt".to_string(), vec![1, 2, 3], 3),
+                    (RICH_FORMAT_NAME_HTML.to_string(), vec![1, 2, 3], 0),
+                ],
+            ),
+            (
+                "sha_rich_batch_existing".to_string(),
+                vec![(
+                    RICH_FORMAT_NAME_HTML.to_string(),
+                    compress_rich_bytes(b"<b>overwrite_bad</b>"),
+                    20,
+                )],
+            ),
+        ];
+        let attached = db2.attach_missing_compressed_rich_formats_tx(&entries).unwrap();
+        assert_eq!(attached, 1);
+
+        let restored = db2.get_item_rich_formats(dst_empty.id).unwrap();
+        assert_eq!(restored.len(), 2);
+        assert!(restored.iter().any(|r| r.format_name == RICH_FORMAT_NAME_HTML && r.raw_bytes == html));
+        assert!(restored.iter().any(|r| r.format_name == RICH_FORMAT_NAME_RTF && r.raw_bytes == rtf));
+
+        let kept = db2.get_item_rich_formats(dst_existing.id).unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].raw_bytes, b"<b>keep</b>");
+
+        drop(db1);
+        drop(db2);
+        let _ = fs::remove_dir_all(&dir1);
+        let _ = fs::remove_dir_all(&dir2);
     }
 }

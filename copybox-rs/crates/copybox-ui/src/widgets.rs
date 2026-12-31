@@ -63,17 +63,23 @@ impl ThemeRuntime {
         let op = normalize_window_opacity(window_opacity);
         let alphas = compute_alphas(backdrop_material, op);
         let border_a = if spec.is_light {
-            (150.0 + op * 85.0).round().clamp(145.0, 235.0) as u8
+            (85.0 + op * 150.0).round().clamp(85.0, 235.0) as u8
         } else {
-            (135.0 + op * 85.0).round().clamp(130.0, 220.0) as u8
+            (75.0 + op * 145.0).round().clamp(75.0, 220.0) as u8
         };
-        let input_a = alphas.card_alpha.saturating_add(16).max(68);
-        let code_a = alphas.card_alpha.saturating_add(24).max(78);
-        let hover_a = alphas.card_alpha.saturating_add(28);
+        let input_a = ((alphas.card_alpha as f64) + 16.0 * op.sqrt())
+            .round()
+            .clamp(0.0, 255.0) as u8;
+        let code_a = ((alphas.card_alpha as f64) + 24.0 * op.sqrt())
+            .round()
+            .clamp(0.0, 255.0) as u8;
+        let hover_a = alphas
+            .card_alpha
+            .saturating_add(if op < 0.05 { 22 } else { 28 });
         // Boost foreground contrast as background becomes translucent so secondary text, icons,
         // and accent links stay crisp even when CopyBox floats over a bright white desktop,
         // while keeping ALL foreground text & icons strictly 100% opaque (alpha = 255).
-        let transp_t = ((0.90 - op) / 0.75).clamp(0.0, 1.0) as f32;
+        let transp_t = ((0.90 - op) / 0.90).clamp(0.0, 1.0) as f32;
         let sec_boost = if spec.is_light {
             transp_t * 0.55
         } else {
@@ -141,6 +147,14 @@ pub fn draw_window_chrome(
     c.clear(Rgba::new(0, 0, 0, 0));
 
     if is_custom {
+        // Keep alpha >= 1 backing at extreme transparency so UpdateLayeredWindow never passes clicks through
+        if op < 0.02 {
+            if radius > 0.5 {
+                c.fill_rounded(bounds, radius, th.canvas_bg);
+            } else {
+                c.fill_rect(bounds, th.canvas_bg);
+            }
+        }
         let drew_img = if radius > 0.5 {
             c.draw_image_cover_rounded_alpha(
                 &s.custom_background_image_path,
@@ -200,6 +214,10 @@ pub fn draw_window_chrome_bottom_rounded(
     c.clear(Rgba::new(0, 0, 0, 0));
 
     if is_custom {
+        // Keep alpha >= 1 backing at extreme transparency so UpdateLayeredWindow never passes clicks through
+        if op < 0.02 {
+            c.fill_bottom_rounded(bounds, radius, th.canvas_bg);
+        }
         c.push_clip(bounds);
         let ext = RectF::new(bounds.x, bounds.y - radius, bounds.w, bounds.h + radius);
         let drew_img = if radius > 0.5 {
@@ -372,8 +390,13 @@ pub fn draw_segmented(
         );
         let hov = hover_pt.map(|(x, y)| cr.contains(x, y)).unwrap_or(false);
         if *active {
-            c.fill_rounded(cr, 5.0, th.card_bg);
-            c.stroke_rounded(cr.inset(0.5), 5.0, 1.0, th.border);
+            let (act_fill, act_border) = if th.card_bg.a < 42 {
+                (th.accent_soft, th.accent.with_alpha_override(175))
+            } else {
+                (th.card_bg, th.border)
+            };
+            c.fill_rounded(cr, 5.0, act_fill);
+            c.stroke_rounded(cr.inset(0.5), 5.0, 1.0, act_border);
         } else if hov {
             c.fill_rounded(cr, 5.0, th.card_hover);
         }
@@ -403,6 +426,83 @@ pub fn draw_segmented(
     }
 }
 
+pub fn draw_settings_group_header(
+    c: &Canvas<'_>,
+    th: &ThemeRuntime,
+    x: f32,
+    y: f32,
+    w: f32,
+    title: &str,
+) -> f32 {
+    c.draw_text(
+        title,
+        RectF::new(x + 2.0, y, w.max(40.0), 20.0),
+        FontRole::Ui115Med,
+        th.text_primary,
+        TextAlign::Left,
+        true,
+    );
+    y + 23.0
+}
+
+pub fn draw_settings_card_bg(c: &Canvas<'_>, th: &ThemeRuntime, rect: RectF) {
+    c.fill_rounded(rect, 8.0, th.card_bg);
+    c.stroke_rounded(rect.inset(0.5), 7.5, 1.0, th.border);
+}
+
+pub fn draw_help_badge(
+    c: &Canvas<'_>,
+    st: &mut AppState,
+    th: &ThemeRuntime,
+    x: f32,
+    center_y: f32,
+    tip_key: &'static str,
+    hover_pt: Option<(f32, f32)>,
+) -> RectF {
+    let sz = 15.0;
+    let r = RectF::new(x, center_y - sz * 0.5, sz, sz);
+    let hov = hover_pt.is_some_and(|(hx, hy)| r.inset(-2.0).contains(hx, hy));
+    let bg = if hov { th.accent_soft } else { th.input_bg };
+    let border = if hov { th.accent } else { th.border };
+    let fg = if hov { th.accent } else { th.text_secondary };
+    c.fill_circle(r.x + sz * 0.5, center_y, sz * 0.5, bg);
+    c.stroke_circle(r.x + sz * 0.5, center_y, sz * 0.5 - 0.5, 1.0, border);
+    c.draw_text("?", r, FontRole::Ui10, fg, TextAlign::Center, true);
+    st.push_hit(r.inset(-2.0), UiAction::SettingsHelpTip(tip_key), true);
+    r
+}
+
+pub fn draw_field_label_with_tip(
+    c: &Canvas<'_>,
+    st: &mut AppState,
+    th: &ThemeRuntime,
+    x: f32,
+    y: f32,
+    w: f32,
+    label: &str,
+    tip_key: Option<&'static str>,
+    hover_pt: Option<(f32, f32)>,
+) -> f32 {
+    let h = 20.0;
+    let reserve_tip = if tip_key.is_some() { 22.0 } else { 0.0 };
+    let max_lbl_w = (w - reserve_tip).max(24.0);
+    let measured = c.gfx.measure_text_width(label, FontRole::Ui115).ceil();
+    let drawn_w = measured.min(max_lbl_w);
+    c.draw_text(
+        label,
+        RectF::new(x, y, max_lbl_w, h),
+        FontRole::Ui115,
+        th.text_primary,
+        TextAlign::Left,
+        true,
+    );
+    if let Some(tk) = tip_key {
+        let bx = (x + drawn_w + 6.0).min((x + w - 16.0).max(x));
+        draw_help_badge(c, st, th, bx, y + h * 0.5, tk, hover_pt);
+    }
+    y + 22.0
+}
+
 pub fn draw_toggle_row(
     c: &Canvas<'_>,
     st: &mut AppState,
@@ -413,18 +513,21 @@ pub fn draw_toggle_row(
     hover_pt: Option<(f32, f32)>,
     action: UiAction,
 ) {
-    let hov = hover_pt.map(|(x, y)| rect.contains(x, y)).unwrap_or(false);
-    if hov {
-        c.fill_rounded(rect, 6.0, th.card_hover);
-    }
-    c.draw_text(
-        label,
-        RectF::new(rect.x + 6.0, rect.y, (rect.w - 48.0).max(20.0), rect.h),
-        FontRole::Ui115,
-        th.text_primary,
-        TextAlign::Left,
-        true,
-    );
+    draw_toggle_row_with_tip(c, st, th, rect, label, checked, None, hover_pt, action);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw_toggle_row_with_tip(
+    c: &Canvas<'_>,
+    st: &mut AppState,
+    th: &ThemeRuntime,
+    rect: RectF,
+    label: &str,
+    checked: bool,
+    tip_key: Option<&'static str>,
+    hover_pt: Option<(f32, f32)>,
+    action: UiAction,
+) {
     let sw_w = 32.0;
     let sw_h = 18.0;
     let sw = RectF::new(
@@ -432,6 +535,22 @@ pub fn draw_toggle_row(
         rect.y + (rect.h - sw_h) * 0.5,
         sw_w,
         sw_h,
+    );
+    let hov = hover_pt.map(|(x, y)| rect.contains(x, y)).unwrap_or(false);
+    if hov {
+        c.fill_rounded(rect, 6.0, th.card_hover);
+    }
+    let reserve_tip = if tip_key.is_some() { 22.0 } else { 0.0 };
+    let max_lbl_w = (sw.x - rect.x - 14.0 - reserve_tip).max(20.0);
+    let measured = c.gfx.measure_text_width(label, FontRole::Ui115).ceil();
+    let drawn_w = measured.min(max_lbl_w);
+    c.draw_text(
+        label,
+        RectF::new(rect.x + 6.0, rect.y, max_lbl_w, rect.h),
+        FontRole::Ui115,
+        th.text_primary,
+        TextAlign::Left,
+        true,
     );
     let track_col = if checked {
         th.accent
@@ -448,6 +567,10 @@ pub fn draw_toggle_row(
     };
     c.fill_circle(kx, sw.y + sw.h * 0.5, 6.5, Rgba::new(255, 255, 255, 255));
     st.push_hit(rect, action, true);
+    if let Some(tk) = tip_key {
+        let bx = (rect.x + 6.0 + drawn_w + 6.0).min((sw.x - 21.0).max(rect.x + 6.0));
+        draw_help_badge(c, st, th, bx, rect.y + rect.h * 0.5, tk, hover_pt);
+    }
 }
 
 pub fn draw_slider_row(
@@ -461,6 +584,23 @@ pub fn draw_slider_row(
     ratio: f32,
     action: UiAction,
 ) -> RectF {
+    draw_slider_row_with_tip(c, st, th, rect, icon, label, value_text, ratio, None, None, action)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw_slider_row_with_tip(
+    c: &Canvas<'_>,
+    st: &mut AppState,
+    th: &ThemeRuntime,
+    rect: RectF,
+    icon: Option<IconKind>,
+    label: &str,
+    value_text: &str,
+    ratio: f32,
+    tip_key: Option<&'static str>,
+    hover_pt: Option<(f32, f32)>,
+    action: UiAction,
+) -> RectF {
     let r = ratio.clamp(0.0, 1.0);
     let mut lx = rect.x + 4.0;
     if let Some(ic) = icon {
@@ -472,17 +612,28 @@ pub fn draw_slider_row(
         );
         lx += 20.0;
     }
+    let avail_w = (rect.x + rect.w - 4.0 - lx).max(60.0);
+    let val_w = (c.gfx.measure_text_width(value_text, FontRole::Mono10) + 6.0)
+        .clamp(48.0, (avail_w * 0.50).max(48.0));
+    let reserve_tip = if tip_key.is_some() { 22.0 } else { 0.0 };
+    let lbl_w = (avail_w - val_w - 6.0 - reserve_tip).max(36.0);
+    let measured = c.gfx.measure_text_width(label, FontRole::Ui115).ceil();
+    let drawn_w = measured.min(lbl_w);
     c.draw_text(
         label,
-        RectF::new(lx, rect.y, rect.w * 0.55, 20.0),
+        RectF::new(lx, rect.y, lbl_w, 20.0),
         FontRole::Ui115,
         th.text_primary,
         TextAlign::Left,
         true,
     );
+    if let Some(tk) = tip_key {
+        let bx = (lx + drawn_w + 6.0).min((rect.x + rect.w - 4.0 - val_w - 21.0).max(lx));
+        draw_help_badge(c, st, th, bx, rect.y + 10.0, tk, hover_pt);
+    }
     c.draw_text(
         value_text,
-        RectF::new(rect.x + rect.w - 56.0, rect.y, 52.0, 20.0),
+        RectF::new(rect.x + rect.w - 4.0 - val_w, rect.y, val_w, 20.0),
         FontRole::Mono10,
         th.text_secondary,
         TextAlign::Right,
@@ -4422,6 +4573,7 @@ pub fn compute_tooltip_rect(anchor: RectF, tip_w: f32, tip_h: f32, bounds: RectF
 pub fn tooltip_for_action(st: &AppState, action: &UiAction, zone_rect: RectF) -> Option<&'static str> {
     let lang = st.lang();
     let key = match action {
+        UiAction::SettingsHelpTip(k) => k,
         UiAction::ToggleCursorPanelStyle => {
             if st.settings_mgr.settings.uses_compact_layout() {
                 "TipLayoutToWide"
@@ -4927,39 +5079,60 @@ pub fn draw_hover_tooltip(
         return;
     };
 
-    let max_w = (bounds.w - 16.0).max(80.0);
-    let tip_w = (c.gfx.measure_text_width(text, FontRole::Ui105) + 18.0).clamp(48.0, max_w);
-    let tip_h = 24.0;
+    let max_tip_w = (bounds.w - 16.0).clamp(140.0, 272.0);
+    let single_w = c.gfx.measure_text_width(text, FontRole::Ui105) + 18.0;
+    let multiline = single_w > max_tip_w;
+    let (tip_w, tip_h) = if multiline {
+        let inner_w = (max_tip_w - 16.0).max(80.0);
+        let text_h = c
+            .gfx
+            .measure_text_height(text, FontRole::Ui105, inner_w)
+            .ceil();
+        (max_tip_w, (text_h + 12.0).clamp(28.0, 140.0))
+    } else {
+        (single_w.clamp(48.0, max_tip_w), 24.0)
+    };
     let r = compute_tooltip_rect(zone.rect, tip_w, tip_h, bounds);
 
     // Subtle elevation shadow
     let sh = Rgba::new(0, 0, 0, if th.spec.is_light { 38 } else { 96 });
     c.fill_rounded(RectF::new(r.x, r.y + 2.0, r.w, r.h), 6.5, sh);
 
-    // High-contrast crisp floating pill
+    // High-contrast crisp floating pill/card
     let (bg, border, fg) = if th.spec.is_light {
         (
-            Rgba::new(0x1C, 0x1E, 0x26, 244),
-            Rgba::new(0x3F, 0x44, 0x54, 210),
-            Rgba::new(255, 255, 255, 250),
+            Rgba::new(0x1C, 0x1E, 0x26, 246),
+            Rgba::new(0x3F, 0x44, 0x54, 215),
+            Rgba::new(255, 255, 255, 252),
         )
     } else {
         (
-            Rgba::new(0x20, 0x24, 0x30, 248),
-            Rgba::new(0x64, 0x74, 0x8B, 175),
+            Rgba::new(0x20, 0x24, 0x30, 250),
+            Rgba::new(0x64, 0x74, 0x8B, 180),
             Rgba::new(0xF8, 0xFA, 0xFC, 255),
         )
     };
     c.fill_rounded(r, 6.0, bg);
     c.stroke_rounded(r.inset(0.5), 5.5, 1.0, border);
-    c.draw_text(
-        text,
-        RectF::new(r.x + 7.0, r.y, (r.w - 14.0).max(16.0), r.h),
-        FontRole::Ui105,
-        fg,
-        TextAlign::Center,
-        true,
-    );
+    if multiline {
+        c.draw_text_wrapped(
+            text,
+            RectF::new(r.x + 8.0, r.y + 6.0, (r.w - 16.0).max(20.0), (r.h - 12.0).max(16.0)),
+            FontRole::Ui105,
+            fg,
+            TextAlign::Left,
+            false,
+        );
+    } else {
+        c.draw_text(
+            text,
+            RectF::new(r.x + 7.0, r.y, (r.w - 14.0).max(16.0), r.h),
+            FontRole::Ui105,
+            fg,
+            TextAlign::Center,
+            true,
+        );
+    }
 }
 
 /// Floating "Back to Top" circular pill button displayed cleanly in the bottom-right corner

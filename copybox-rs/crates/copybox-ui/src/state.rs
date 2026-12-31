@@ -96,6 +96,8 @@ pub enum FocusedField {
     Scratchpad,
     Blacklist,
     ExpanderPrefix,
+    CustomFontFamily,
+    FallbackFontFamily,
     AddTagName,
     AddTagIcon,
     AddTagTemplate,
@@ -337,6 +339,8 @@ pub enum UiAction {
     SetDockEdge(&'static str),
     SliderSidebarEdgeDelay,
     SetSidebarEdgeDelay(i32),
+    SliderSidebarHideDelay,
+    SetSidebarHideDelay(i32),
     SetMonitorStrategy(&'static str),
     SliderSidebarHeight,
     SetSidebarHeight(i32),
@@ -370,6 +374,9 @@ pub enum UiAction {
     SetFontSizePercent(i32),
     SetUiScaleMode(UiScaleMode),
     SetResizeScalesUi(bool),
+    SetCustomFontFamily(&'static str),
+    SetFallbackFontFamily(&'static str),
+    SettingsHelpTip(&'static str),
     SetBackdrop(&'static str),
     ToggleSoundEffects,
     ToggleCopyCaptureSound,
@@ -378,6 +385,7 @@ pub enum UiAction {
     ToggleAutoMask,
     ToggleIgnorePwdManagers,
     ToggleDeduplicate,
+    ToggleMoveToTopAfterPaste,
     SetMaxHistory(i32),
     SetCloseAction(&'static str),
     SetTrayIconMode(&'static str),
@@ -420,6 +428,10 @@ pub enum UiAction {
     ToggleWebDavSyncTags,
     ToggleWebDavSyncSettings,
     ToggleWebDavSyncPinned,
+    ToggleWebDavSyncAllHistory,
+    ToggleWebDavSyncImages,
+    WebDavScopeSelectAll,
+    WebDavScopeClearAll,
     ToggleWebDavAutoSyncStartup,
     WebDavClearConfig,
     ToggleSearchToolbarButton(&'static str),
@@ -754,6 +766,8 @@ pub struct AppState {
     pub scratchpad_expanded: bool,
     pub blacklist_input: TextFieldState,
     pub expander_prefix_input: TextFieldState,
+    pub custom_font_input: TextFieldState,
+    pub fallback_font_input: TextFieldState,
 
     // Add Tag modal fields
     pub add_tag_name: TextFieldState,
@@ -870,6 +884,7 @@ pub struct AppState {
     pub list_max_scroll: f32,
     pub settings_scroll_y: f32,
     pub settings_max_scroll: f32,
+    pub settings_active_tab: usize,
     pub settings_section_offsets: [f32; 6],
     pub hotkeys_scroll_y: f32,
     pub hotkeys_max_scroll: f32,
@@ -957,6 +972,8 @@ impl AppState {
         let scratch = settings_mgr.settings.scratchpad_content.clone();
         let scratch_expanded = !scratch.is_empty();
         let blacklist = settings_mgr.settings.custom_privacy_blacklist.clone();
+        let custom_font = settings_mgr.settings.custom_font_family.clone();
+        let fallback_font = settings_mgr.settings.fallback_font_family.clone();
         let expander_prefix = {
             let p = settings_mgr.settings.text_expander_prefix.trim();
             if p.is_empty() {
@@ -1047,6 +1064,8 @@ impl AppState {
             scratchpad_expanded: scratch_expanded,
             blacklist_input: TextFieldState::new(blacklist),
             expander_prefix_input: TextFieldState::new(expander_prefix),
+            custom_font_input: TextFieldState::new(custom_font),
+            fallback_font_input: TextFieldState::new(fallback_font),
             add_tag_name: TextFieldState::new(""),
             add_tag_icon: TextFieldState::new("#"),
             add_tag_template: TextFieldState::new(""),
@@ -1139,6 +1158,7 @@ impl AppState {
             list_max_scroll: 0.0,
             settings_scroll_y: 0.0,
             settings_max_scroll: 0.0,
+            settings_active_tab: 0,
             settings_section_offsets: [0.0; 6],
             hotkeys_scroll_y: 0.0,
             hotkeys_max_scroll: 0.0,
@@ -2085,6 +2105,8 @@ impl AppState {
             FocusedField::Scratchpad => Some(&self.scratchpad_input),
             FocusedField::Blacklist => Some(&self.blacklist_input),
             FocusedField::ExpanderPrefix => Some(&self.expander_prefix_input),
+            FocusedField::CustomFontFamily => Some(&self.custom_font_input),
+            FocusedField::FallbackFontFamily => Some(&self.fallback_font_input),
             FocusedField::AddTagName => Some(&self.add_tag_name),
             FocusedField::AddTagIcon => Some(&self.add_tag_icon),
             FocusedField::AddTagTemplate => Some(&self.add_tag_template),
@@ -2123,6 +2145,8 @@ impl AppState {
             FocusedField::Scratchpad => Some(&mut self.scratchpad_input),
             FocusedField::Blacklist => Some(&mut self.blacklist_input),
             FocusedField::ExpanderPrefix => Some(&mut self.expander_prefix_input),
+            FocusedField::CustomFontFamily => Some(&mut self.custom_font_input),
+            FocusedField::FallbackFontFamily => Some(&mut self.fallback_font_input),
             FocusedField::AddTagName => Some(&mut self.add_tag_name),
             FocusedField::AddTagIcon => Some(&mut self.add_tag_icon),
             FocusedField::AddTagTemplate => Some(&mut self.add_tag_template),

@@ -25,7 +25,7 @@ use copybox_core::hotkeys::{
     is_valid_for_scope, match_in_app_hotkey, parse_gesture, reset_all_bindings, set_binding,
     HotkeyAction, HotkeyScope,
 };
-use copybox_core::i18n::{tr, tr_fmt1, tr_fmt2, tr_fmt3};
+use copybox_core::i18n::{tr, tr_fmt1, tr_fmt2, tr_fmt3, tr_fmt4};
 use copybox_core::lan_crypto::sha256_hex;
 use copybox_core::lan_sync::{
     generate_random_lan_token, validate_lan_fixed_token, LanEvent, LanSyncServer, LanTokenError,
@@ -3815,7 +3815,7 @@ struct WindowHost {
     pending_vv_erase: Option<(HWND, Instant)>,
     edge_hover_started_at: Option<(bool, Instant)>,
     suppress_edge_wake_until_exit: bool,
-    outside_hover_ticks: u8,
+    outside_hover_started_at: Option<Instant>,
     mouse_entered_after_show: bool,
     last_edge_poll_pt: Option<(i32, i32)>,
     edge_poll_timer_running: bool,
@@ -4195,7 +4195,7 @@ impl WindowHost {
                 }
                 // Reset click/grace timers so the click that switched mode NEVER auto-hides the new window!
                 self.shown_at = Instant::now();
-                self.outside_hover_ticks = 0;
+                self.outside_hover_started_at = None;
                 self.mouse_entered_after_show = false;
                 self.prev_mouse_down = true;
             } else {
@@ -5056,11 +5056,107 @@ impl WindowHost {
                     self.invalidate();
                 }
             }
+            HotkeyAction::TogglePasteFormatMode => {
+                self.dispatch_action(UiAction::ToggleRichDefaultOutputMode, 0.0);
+            }
+            HotkeyAction::QuickFavoriteLatest => {
+                if self.db_dirty {
+                    self.state.reload_all();
+                    self.db_dirty = false;
+                }
+                let lang = self.state.lang().to_string();
+                let latest = self
+                    .state
+                    .db
+                    .get_most_recently_copied_item()
+                    .ok()
+                    .flatten()
+                    .or_else(|| self.state.cards.first().cloned());
+                let Some(it) = latest else {
+                    self.state.set_toast(tr(&lang, "ToastQuickFavoriteEmpty"));
+                    if self.is_effectively_visible() {
+                        self.invalidate();
+                    }
+                    return;
+                };
+                let resolved = self.resolve_full_item(&it);
+                let it = resolved.as_ref();
+                if it.content.trim().is_empty() {
+                    self.state.set_toast(tr(&lang, "ToastQuickFavoriteEmpty"));
+                    if self.is_effectively_visible() {
+                        self.invalidate();
+                    }
+                    return;
+                }
+                let stype = if it.is_image() {
+                    "Image"
+                } else if it.is_file() {
+                    "File"
+                } else {
+                    "Text"
+                };
+                if stype == "Text" && it.content.len() > 256 * 1024 {
+                    self.state.set_toast(tr(&lang, "ToastCardTooLargeToEdit"));
+                    if self.is_effectively_visible() {
+                        self.invalidate();
+                    }
+                    return;
+                }
+                if self
+                    .state
+                    .db
+                    .snippet_exists_with_content(stype, &it.content)
+                {
+                    self.state.set_toast(tr(&lang, "ToastQuickFavoriteExists"));
+                    if self.is_effectively_visible() {
+                        self.invalidate();
+                    }
+                    return;
+                }
+                let title = custom_card_title(it)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| it.default_auto_summary());
+                let is_sensitive = stype == "Text" && inspect_if_sensitive(&it.content).is_some();
+                let mut snip = SnippetItem {
+                    snippet_type: stype.to_string(),
+                    title,
+                    content: it.content.clone(),
+                    folder: it.custom_tag.trim().to_string(),
+                    is_pinned: false,
+                    is_sensitive,
+                    ..Default::default()
+                };
+                if self.state.db.insert_snippet(&mut snip).is_ok() {
+                    self.state.refresh_snippets();
+                    self.sync_text_expander_cache();
+                    play_copy_cue(&self.state.settings_mgr.settings);
+                    self.state.set_toast(tr(&lang, "ToastQuickFavoriteSaved"));
+                    if self.is_effectively_visible() {
+                        self.invalidate();
+                    }
+                }
+            }
             HotkeyAction::TogglePause => {
-                let cur = self.state.clip_guard.is_paused.load(Ordering::Relaxed);
-                self.state.clip_guard.is_paused.store(!cur, Ordering::SeqCst);
+                let next_paused = !self.state.clip_guard.is_paused.load(Ordering::Relaxed);
+                self.state
+                    .clip_guard
+                    .is_paused
+                    .store(next_paused, Ordering::SeqCst);
                 play_pop_cue(&self.state.settings_mgr.settings);
                 self.update_tray_tooltip();
+                let msg = tr(
+                    self.state.lang(),
+                    if next_paused {
+                        "ToastMonitorPaused"
+                    } else {
+                        "ToastMonitorResumed"
+                    },
+                )
+                .to_string();
+                self.state.set_toast(msg);
+                if self.is_effectively_visible() {
+                    self.invalidate();
+                }
             }
             HotkeyAction::OpenScratchpad => {
                 self.clear_qr_share_state();
@@ -6212,7 +6308,7 @@ impl WindowHost {
         // NEVER misclassify the toggle click itself as an outside click and hide the window!
         self.prev_mouse_down = unsafe { is_any_mouse_button_down() };
         self.shown_at = Instant::now();
-        self.outside_hover_ticks = 0;
+        self.outside_hover_started_at = None;
         self.mouse_entered_after_show = false;
     }
 
@@ -6361,8 +6457,11 @@ impl WindowHost {
         self.sync_effective_dpi_scale();
         let font_pct = self.state.settings_mgr.settings.font_size_percent;
         let scale_mode = self.state.settings_mgr.settings.effective_scale_mode();
+        let custom_font = self.state.settings_mgr.settings.custom_font_family.clone();
+        let fallback_font = self.state.settings_mgr.settings.fallback_font_family.clone();
         if let Some(ref mut gfx) = self.gfx {
             gfx.apply_scale_mode(font_pct, scale_mode);
+            gfx.set_font_families(&custom_font, &fallback_font);
         }
         if let Some(ref rt) = self.rt {
             let d = 96.0 * self.dpi_scale;
@@ -6740,6 +6839,7 @@ impl WindowHost {
                 | UiAction::SliderVolume
                 | UiAction::SliderOpacity
                 | UiAction::SliderSidebarEdgeDelay
+                | UiAction::SliderSidebarHideDelay
                 | UiAction::SliderSidebarHeight
                 | UiAction::SliderFontSize
                 | UiAction::Scrollbar(_) => true,
@@ -7687,6 +7787,7 @@ impl WindowHost {
         } else {
             if sl == UiAction::SliderOpacity
                 || sl == UiAction::SliderSidebarEdgeDelay
+                || sl == UiAction::SliderSidebarHideDelay
                 || sl == UiAction::SliderSidebarHeight
                 || sl == UiAction::SliderFontSize
             {
@@ -8648,8 +8749,11 @@ impl WindowHost {
         }
         let font_pct = self.state.settings_mgr.settings.font_size_percent;
         let scale_mode = self.state.settings_mgr.settings.effective_scale_mode();
+        let custom_font = self.state.settings_mgr.settings.custom_font_family.clone();
+        let fallback_font = self.state.settings_mgr.settings.fallback_font_family.clone();
         if let Some(ref mut gfx) = self.gfx {
             gfx.apply_scale_mode(font_pct, scale_mode);
+            gfx.set_font_families(&custom_font, &fallback_font);
         }
         let Some(ref gfx) = self.gfx else { return };
         let mon = get_monitor_bounds_at_point(POINT {
@@ -10254,7 +10358,7 @@ impl WindowHost {
             self.visible = true;
             self.centered_was_minimized = false;
             self.shown_at = Instant::now();
-            self.outside_hover_ticks = 0;
+            self.outside_hover_started_at = None;
             self.mouse_entered_after_show = false;
             self.prev_mouse_down = ((GetAsyncKeyState(VK_LBUTTON.0 as i32)
                 | GetAsyncKeyState(VK_RBUTTON.0 as i32)) as u16
@@ -10490,7 +10594,7 @@ impl WindowHost {
         self.hover_ibeam_cursor = false;
         self.suppress_edge_wake_until_exit = true;
         self.last_hide_at = Instant::now();
-        self.outside_hover_ticks = 0;
+        self.outside_hover_started_at = None;
         self.mouse_entered_after_show = false;
         unsafe {
             let _ = KillTimer(self.hwnd, TIMER_CLICK_OUTSIDE);
@@ -11012,7 +11116,7 @@ impl WindowHost {
             }
             self.edge_poll_timer_running = false;
             self.edge_hover_started_at = None;
-            self.outside_hover_ticks = 0;
+            self.outside_hover_started_at = None;
             self.last_edge_poll_pt = None;
         }
     }
@@ -11021,6 +11125,8 @@ impl WindowHost {
         // Edge-hover wake & edge mouse-away retract ONLY apply to Sidebar mode — ZERO accidental triggers in Cursor or Centered!
         if !self.is_sidebar_mode()
             || self.in_modal_dialog
+            || self.active_resize.is_some()
+            || self.active_window_move.is_some()
             || self.state.dragging_slider.is_some()
             || self.active_scrollbar.is_some()
             || self.active_middle_scroll.is_some()
@@ -11030,7 +11136,7 @@ impl WindowHost {
             || self.state.edit_body_input.dragging_selection
         {
             self.edge_hover_started_at = None;
-            self.outside_hover_ticks = 0;
+            self.outside_hover_started_at = None;
             return;
         }
         let Some(pt) = get_cursor_pos() else {
@@ -11070,7 +11176,7 @@ impl WindowHost {
 
         // Scenario 1: Hidden -> monitor screen edge hot-zone to slide out
         if !self.visible {
-            self.outside_hover_ticks = 0;
+            self.outside_hover_started_at = None;
             let mon = get_target_monitor_bounds(&self.state.settings_mgr.settings.monitor_strategy);
             let rearmed = if cfg_top {
                 eval_top_edge_rearm_hysteresis(
@@ -11188,14 +11294,14 @@ impl WindowHost {
             || self.state.overlay != ActiveOverlay::None
             || self.shown_at.elapsed().as_millis() < 260
         {
-            self.outside_hover_ticks = 0;
+            self.outside_hover_started_at = None;
             return;
         }
         if let Some(wr) = get_window_rect(self.hwnd) {
             let inside = pt.x >= wr.left && pt.x <= wr.right && pt.y >= wr.top && pt.y <= wr.bottom;
             if inside {
                 self.mouse_entered_after_show = true;
-                self.outside_hover_ticks = 0;
+                self.outside_hover_started_at = None;
             } else {
                 // Check outside margins cleanly for both Left/Right and Top-docked drawers,
                 // while keeping cursor parked on the active dock edge from fighting orthogonal bounds.
@@ -11223,14 +11329,20 @@ impl WindowHost {
                     x_outside || y_outside
                 };
                 if self.mouse_entered_after_show && moved_outside {
-                    self.outside_hover_ticks = self.outside_hover_ticks.saturating_add(1);
-                    if self.outside_hover_ticks >= 7 {
-                        // ~350ms outside drawer -> smooth auto-hide!
-                        self.outside_hover_ticks = 0;
+                    let hide_delay_ms = self
+                        .state
+                        .settings_mgr
+                        .settings
+                        .effective_sidebar_hide_delay_ms();
+                    if check_sidebar_retract_ready(
+                        &mut self.outside_hover_started_at,
+                        hide_delay_ms,
+                        Instant::now(),
+                    ) {
                         self.hide_window(true);
                     }
                 } else {
-                    self.outside_hover_ticks = 0;
+                    self.outside_hover_started_at = None;
                 }
             }
         }
@@ -11800,6 +11912,17 @@ impl WindowHost {
             }
             pasted
         };
+        if ok && settings.move_to_top_after_paste && item.id > 0 {
+            if matches!(self.state.db.promote_item_sort_order_to_top(item.id), Ok(true)) {
+                self.state.refresh_cards();
+                if let Some(new_idx) = self.state.cards.iter().position(|c| c.id == item.id) {
+                    self.state.selected_index = new_idx;
+                }
+                if self.is_effectively_visible() {
+                    self.invalidate();
+                }
+            }
+        }
         if ok && uipi_higher {
             let msg = tr(self.state.lang(), "ToastPasteBlockedByUipi").to_string();
             self.state.set_toast(msg);
@@ -12846,10 +12969,18 @@ impl WindowHost {
                     self.state.set_toast(msg);
                 }
             }
-            Ok(WebDavExecOutput::PushOk { bytes }) => {
+            Ok(WebDavExecOutput::PushOk {
+                bytes,
+                images_uploaded,
+            }) => {
                 self.state.settings_mgr.settings.webdav_last_sync_at = now_str;
                 let _ = self.state.settings_mgr.save();
-                let msg = tr_fmt1(&lang, "WebDavToastPushOk", format_file_size(bytes as u64));
+                let msg = tr_fmt2(
+                    &lang,
+                    "WebDavToastPushOk",
+                    format_file_size(bytes as u64),
+                    images_uploaded,
+                );
                 self.state.webdav_status_msg = msg.clone();
                 self.state.webdav_status_is_err = false;
                 if !silent {
@@ -12877,7 +13008,13 @@ impl WindowHost {
                     self.state.reload_all();
                     self.sync_text_expander_cache();
                 }
-                let msg = tr_fmt2(&lang, "WebDavToastPullOk", stats.items_added, stats.tags_synced);
+                let msg = tr_fmt3(
+                    &lang,
+                    "WebDavToastPullOk",
+                    stats.items_added,
+                    stats.tags_synced,
+                    stats.images_downloaded,
+                );
                 self.state.webdav_status_msg = msg.clone();
                 self.state.webdav_status_is_err = false;
                 if !silent {
@@ -12909,13 +13046,20 @@ impl WindowHost {
                 }
                 let sz = format_file_size(uploaded_bytes as u64);
                 let msg = if had_remote {
-                    tr_fmt2(&lang, "WebDavToastSyncOk", stats.items_added, sz)
+                    tr_fmt4(
+                        &lang,
+                        "WebDavToastSyncOk",
+                        stats.items_added,
+                        sz,
+                        stats.images_uploaded,
+                        stats.images_downloaded,
+                    )
                 } else {
-                    tr_fmt1(&lang, "WebDavToastFirstPushOk", sz)
+                    tr_fmt2(&lang, "WebDavToastFirstPushOk", sz, stats.images_uploaded)
                 };
                 self.state.webdav_status_msg = msg.clone();
                 self.state.webdav_status_is_err = false;
-                if !silent || stats.items_added > 0 {
+                if !silent || stats.items_added > 0 || stats.images_downloaded > 0 {
                     if !silent {
                         play_pop_cue(&self.state.settings_mgr.settings);
                     }
@@ -13208,6 +13352,13 @@ impl WindowHost {
         self.state.reload_all();
         let pref = self.state.effective_expander_prefix().to_string();
         self.state.expander_prefix_input.set_text(&pref);
+        let cf = self.state.settings_mgr.settings.custom_font_family.clone();
+        let ff = self.state.settings_mgr.settings.fallback_font_family.clone();
+        self.state.custom_font_input.set_text(&cf);
+        self.state.fallback_font_input.set_text(&ff);
+        if let Some(ref mut gfx) = self.gfx {
+            gfx.set_font_families(&cf, &ff);
+        }
         self.sync_text_expander_cache();
         self.register_all_hotkeys();
         self.update_tray_tooltip();
@@ -13721,12 +13872,13 @@ impl WindowHost {
                 }
             }
             UiAction::SliderOpacity => {
-                // ratio 0.0 -> 0% transparency (1.0 opacity); ratio 1.0 -> 85% transparency (0.15 opacity)
-                let transp = (ratio * 0.85).clamp(0.0, 0.85);
-                let op = (1.0 - transp as f64).clamp(0.15, 1.0);
+                // ratio 0.0 -> 0% transparency (1.0 opacity, fully opaque);
+                // ratio 1.0 -> 100% transparency (0.0 opacity, fully transparent background with alpha>=1 hit-test guard)
+                let transp_pct = (ratio * 100.0).round().clamp(0.0, 100.0);
+                let op = (1.0 - transp_pct as f64 / 100.0).clamp(0.0, 1.0);
                 self.state.settings_mgr.settings.window_opacity = op;
                 self.apply_visual_chrome();
-            self.sync_edge_poll_timer();
+                self.sync_edge_poll_timer();
                 if self.visible && self.uses_layered_surface() {
                     self.paint();
                     unsafe {
@@ -13742,6 +13894,15 @@ impl WindowHost {
                 let ms = steps * 50;
                 if ms != self.state.settings_mgr.settings.sidebar_edge_delay_ms {
                     self.state.settings_mgr.settings.sidebar_edge_delay_ms = ms;
+                    self.invalidate();
+                }
+            }
+            UiAction::SliderSidebarHideDelay => {
+                // Snap cleanly to 50 ms increments across 0..=2000 ms
+                let steps = (ratio * 40.0).round().clamp(0.0, 40.0) as i32;
+                let ms = steps * 50;
+                if ms != self.state.settings_mgr.settings.sidebar_hide_delay_ms {
+                    self.state.settings_mgr.settings.sidebar_hide_delay_ms = ms;
                     self.invalidate();
                 }
             }
@@ -15074,6 +15235,7 @@ impl WindowHost {
             | UiAction::SliderVolume
             | UiAction::SliderOpacity
             | UiAction::SliderSidebarEdgeDelay
+            | UiAction::SliderSidebarHideDelay
             | UiAction::SliderSidebarHeight
             | UiAction::SliderFontSize => {
                 self.handle_slider_at(&action, click_x);
@@ -15374,9 +15536,33 @@ impl WindowHost {
                 self.state.settings_scroll_y = 0.0;
             }
             UiAction::JumpSettingsSection(idx) => {
-                if let Some(&off) = self.state.settings_section_offsets.get(idx) {
-                    self.state.settings_scroll_y = off.clamp(0.0, self.state.settings_max_scroll);
+                self.state.settings_active_tab = idx.min(5);
+                self.state.settings_scroll_y = 0.0;
+            }
+            UiAction::SetCustomFontFamily(fam) => {
+                let norm = copybox_core::models::AppSettings::sanitize_font_family(fam);
+                self.state.settings_mgr.settings.custom_font_family = norm.clone();
+                self.state.custom_font_input.set_text(&norm);
+                let _ = self.state.settings_mgr.save();
+                let fb = self.state.settings_mgr.settings.fallback_font_family.clone();
+                if let Some(ref mut gfx) = self.gfx {
+                    gfx.set_font_families(&norm, &fb);
                 }
+                self.state.invalidate_minimal_layout();
+            }
+            UiAction::SetFallbackFontFamily(fam) => {
+                let norm = copybox_core::models::AppSettings::sanitize_font_family(fam);
+                self.state.settings_mgr.settings.fallback_font_family = norm.clone();
+                self.state.fallback_font_input.set_text(&norm);
+                let _ = self.state.settings_mgr.save();
+                let cf = self.state.settings_mgr.settings.custom_font_family.clone();
+                if let Some(ref mut gfx) = self.gfx {
+                    gfx.set_font_families(&cf, &norm);
+                }
+                self.state.invalidate_minimal_layout();
+            }
+            UiAction::SettingsHelpTip(_) => {
+                return;
             }
             UiAction::ToggleWindowAnimations => {
                 let s = &mut self.state.settings_mgr.settings;
@@ -15516,6 +15702,10 @@ impl WindowHost {
             }
             UiAction::SetSidebarEdgeDelay(ms) => {
                 self.state.settings_mgr.settings.sidebar_edge_delay_ms = ms.clamp(0, 2000);
+                let _ = self.state.settings_mgr.save();
+            }
+            UiAction::SetSidebarHideDelay(ms) => {
+                self.state.settings_mgr.settings.sidebar_hide_delay_ms = ms.clamp(0, 2000);
                 let _ = self.state.settings_mgr.save();
             }
             UiAction::SetMonitorStrategy(strat) => {
@@ -15952,6 +16142,11 @@ impl WindowHost {
             UiAction::ToggleDeduplicate => {
                 let s = &mut self.state.settings_mgr.settings;
                 s.deduplicate_on_copy = !s.deduplicate_on_copy;
+                let _ = self.state.settings_mgr.save();
+            }
+            UiAction::ToggleMoveToTopAfterPaste => {
+                let s = &mut self.state.settings_mgr.settings;
+                s.move_to_top_after_paste = !s.move_to_top_after_paste;
                 let _ = self.state.settings_mgr.save();
             }
             UiAction::SetMaxHistory(n) => {
@@ -16668,6 +16863,36 @@ impl WindowHost {
                     !self.state.settings_mgr.settings.webdav_sync_pinned_items;
                 let _ = self.state.settings_mgr.save();
             }
+            UiAction::ToggleWebDavSyncAllHistory => {
+                self.state.settings_mgr.settings.webdav_sync_all_history =
+                    !self.state.settings_mgr.settings.webdav_sync_all_history;
+                let _ = self.state.settings_mgr.save();
+            }
+            UiAction::ToggleWebDavSyncImages => {
+                self.state.settings_mgr.settings.webdav_sync_images =
+                    !self.state.settings_mgr.settings.webdav_sync_images;
+                let _ = self.state.settings_mgr.save();
+            }
+            UiAction::WebDavScopeSelectAll => {
+                let s = &mut self.state.settings_mgr.settings;
+                s.webdav_sync_snippets = true;
+                s.webdav_sync_tags = true;
+                s.webdav_sync_settings = true;
+                s.webdav_sync_pinned_items = true;
+                s.webdav_sync_all_history = true;
+                s.webdav_sync_images = true;
+                let _ = self.state.settings_mgr.save();
+            }
+            UiAction::WebDavScopeClearAll => {
+                let s = &mut self.state.settings_mgr.settings;
+                s.webdav_sync_snippets = false;
+                s.webdav_sync_tags = false;
+                s.webdav_sync_settings = false;
+                s.webdav_sync_pinned_items = false;
+                s.webdav_sync_all_history = false;
+                s.webdav_sync_images = false;
+                let _ = self.state.settings_mgr.save();
+            }
             UiAction::ToggleWebDavAutoSyncStartup => {
                 self.state.settings_mgr.settings.webdav_auto_sync_on_startup =
                     !self.state.settings_mgr.settings.webdav_auto_sync_on_startup;
@@ -17343,6 +17568,34 @@ impl WindowHost {
                     }
                 }
             }
+            FocusedField::CustomFontFamily => {
+                let norm = copybox_core::models::AppSettings::sanitize_font_family(
+                    &self.state.custom_font_input.text,
+                );
+                if self.state.settings_mgr.settings.custom_font_family != norm {
+                    self.state.settings_mgr.settings.custom_font_family = norm.clone();
+                    let _ = self.state.settings_mgr.save();
+                    let fb = self.state.settings_mgr.settings.fallback_font_family.clone();
+                    if let Some(ref mut gfx) = self.gfx {
+                        gfx.set_font_families(&norm, &fb);
+                    }
+                    self.state.invalidate_minimal_layout();
+                }
+            }
+            FocusedField::FallbackFontFamily => {
+                let norm = copybox_core::models::AppSettings::sanitize_font_family(
+                    &self.state.fallback_font_input.text,
+                );
+                if self.state.settings_mgr.settings.fallback_font_family != norm {
+                    self.state.settings_mgr.settings.fallback_font_family = norm.clone();
+                    let _ = self.state.settings_mgr.save();
+                    let cf = self.state.settings_mgr.settings.custom_font_family.clone();
+                    if let Some(ref mut gfx) = self.gfx {
+                        gfx.set_font_families(&cf, &norm);
+                    }
+                    self.state.invalidate_minimal_layout();
+                }
+            }
             _ => {}
         }
         self.invalidate();
@@ -17382,8 +17635,11 @@ impl WindowHost {
         }
         let font_pct = self.state.settings_mgr.settings.font_size_percent;
         let scale_mode = self.state.settings_mgr.settings.effective_scale_mode();
+        let custom_font = self.state.settings_mgr.settings.custom_font_family.clone();
+        let fallback_font = self.state.settings_mgr.settings.fallback_font_family.clone();
         if let Some(ref mut gfx) = self.gfx {
             gfx.apply_scale_mode(font_pct, scale_mode);
+            gfx.set_font_families(&custom_font, &fallback_font);
         }
         let Some(ref gfx) = self.gfx else { return };
 
@@ -18821,6 +19077,7 @@ unsafe extern "system" fn main_wnd_proc(
                         | UiAction::SliderVolume
                         | UiAction::SliderOpacity
                         | UiAction::SliderSidebarEdgeDelay
+                        | UiAction::SliderSidebarHideDelay
                         | UiAction::SliderSidebarHeight
                         | UiAction::SliderFontSize => {
                             let uipi_blocking = is_foreground_uipi_blocking_input(hwnd);
@@ -18844,6 +19101,7 @@ unsafe extern "system" fn main_wnd_proc(
                                     act,
                                     UiAction::SliderOpacity
                                         | UiAction::SliderSidebarEdgeDelay
+                                        | UiAction::SliderSidebarHideDelay
                                         | UiAction::SliderSidebarHeight
                                         | UiAction::SliderFontSize
                                 ) {
@@ -21266,7 +21524,7 @@ pub fn run_app_with_updated_from(
             pending_vv_erase: None,
             edge_hover_started_at: None,
             suppress_edge_wake_until_exit: false,
-            outside_hover_ticks: 0,
+            outside_hover_started_at: None,
             mouse_entered_after_show: false,
             last_edge_poll_pt: None,
             edge_poll_timer_running: false,
@@ -21770,9 +22028,76 @@ fn check_edge_dwell_ready(
     }
 }
 
+fn check_sidebar_retract_ready(
+    started: &mut Option<Instant>,
+    delay_ms: u32,
+    now: Instant,
+) -> bool {
+    if delay_ms == 0 {
+        *started = None;
+        return true;
+    }
+    match *started {
+        Some(t0) => {
+            if now.saturating_duration_since(t0).as_millis() >= delay_ms as u128 {
+                *started = None;
+                true
+            } else {
+                false
+            }
+        }
+        None => {
+            *started = Some(now);
+            false
+        }
+    }
+}
+
 #[cfg(test)]
 mod edge_dwell_tests {
     use super::*;
+
+    #[test]
+    fn test_sidebar_retract_instant_zero_ms() {
+        let mut started = None;
+        let t0 = Instant::now();
+        assert!(check_sidebar_retract_ready(&mut started, 0, t0));
+        assert!(started.is_none());
+    }
+
+    #[test]
+    fn test_sidebar_retract_waits_for_duration_and_resets() {
+        let mut started = None;
+        let t0 = Instant::now();
+        // First outside poll arms timer without retracting immediately
+        assert!(!check_sidebar_retract_ready(&mut started, 150, t0));
+        assert!(started.is_some());
+        // Partial elapsed below threshold must NOT retract
+        assert!(!check_sidebar_retract_ready(
+            &mut started,
+            150,
+            t0 + Duration::from_millis(120)
+        ));
+        // Returning inside resets timer
+        started = None;
+        assert!(!check_sidebar_retract_ready(
+            &mut started,
+            150,
+            t0 + Duration::from_millis(200)
+        ));
+        assert!(!check_sidebar_retract_ready(
+            &mut started,
+            150,
+            t0 + Duration::from_millis(320)
+        ));
+        // Reaching >= 150ms triggers retract and clears timer
+        assert!(check_sidebar_retract_ready(
+            &mut started,
+            150,
+            t0 + Duration::from_millis(350)
+        ));
+        assert!(started.is_none());
+    }
 
     #[test]
     fn test_edge_dwell_instant_zero_ms() {

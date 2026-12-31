@@ -424,6 +424,77 @@ mod tests {
             .unwrap();
         }
         st.settings_mgr.settings.theme_mode = "Dark".to_string();
+        // Verify 100% transparency (window_opacity = 0.0): background is truly clear
+        // while keeping canvas_alpha >= 1 (anti click-through) and text/icons 100% opaque.
+        st.settings_mgr.settings.window_opacity = 0.0;
+        let th_full_tr = crate::widgets::ThemeRuntime::from_state(&st);
+        assert_eq!(th_full_tr.canvas_bg.a, 1);
+        assert_eq!(th_full_tr.header_bg.a, 0);
+        assert_eq!(th_full_tr.card_bg.a, 0);
+        assert_eq!(th_full_tr.input_bg.a, 0);
+        assert_eq!(th_full_tr.code_bg.a, 0);
+        assert_eq!(th_full_tr.text_primary.a, 255);
+
+        let (sb0_min_a, sb0_max_a, sb0_opaque_px) = gfx
+            .sample_offscreen_region_alpha_stats(
+                360,
+                720,
+                crate::gfx::RectF::new(10.0, 120.0, 340.0, 520.0),
+                |c| render_sidebar(c, &mut st, 360.0, 720.0, None),
+            )
+            .unwrap();
+        assert!(
+            sb0_min_a >= 1 && sb0_min_a <= 5,
+            "Sidebar 100% transparency canvas must stay nearly clear with alpha>=1 guard, got min_alpha={sb0_min_a}"
+        );
+        assert_eq!(sb0_max_a, 255);
+        assert!(sb0_opaque_px >= 400);
+
+        let (ct0_min_a, ct0_max_a, ct0_opaque_px) = gfx
+            .sample_offscreen_region_alpha_stats(
+                860,
+                580,
+                crate::gfx::RectF::new(16.0, 110.0, 828.0, 420.0),
+                |c| render_centered(c, &mut st, 860.0, 580.0, None),
+            )
+            .unwrap();
+        assert!(
+            ct0_min_a >= 1 && ct0_min_a <= 5,
+            "Centered 100% transparency canvas must stay nearly clear with alpha>=1 guard, got min_alpha={ct0_min_a}"
+        );
+        assert_eq!(ct0_max_a, 255);
+        assert!(ct0_opaque_px >= 400);
+
+        // Render Settings (with "100% (全透明)" / "0 ms (即时)" sliders) and WebDavSync modal at 100% transparency
+        st.sidebar_view = SidebarView::Settings;
+        st.settings_search_input.set_text("");
+        gfx.render_offscreen_png(
+            360,
+            760,
+            1.5,
+            &out_dir.join("sidebar_settings_transp_100.png"),
+            |c| {
+                render_sidebar(c, &mut st, 360.0, 760.0, None);
+            },
+        )
+        .unwrap();
+        st.overlay = crate::state::ActiveOverlay::WebDavSync;
+        let modal_th_stats = gfx
+            .sample_offscreen_region_alpha_stats(
+                360,
+                720,
+                crate::gfx::RectF::new(100.0, 260.0, 160.0, 160.0),
+                |c| render_sidebar(c, &mut st, 360.0, 720.0, None),
+            )
+            .unwrap();
+        assert!(
+            modal_th_stats.0 >= 200,
+            "WebDavSync modal interior must stay opaque/readable even at 100% window transparency, got min_alpha={}",
+            modal_th_stats.0
+        );
+        st.overlay = crate::state::ActiveOverlay::None;
+        st.sidebar_view = SidebarView::Clipboard;
+
         st.settings_mgr.settings.window_opacity = 1.0;
 
         // 6h. Verify dedicated "文件" category filter + structured File cards + File hover preview
@@ -2662,11 +2733,11 @@ mod tests {
             st.settings_search_input.set_text("自动");
             gfx.render_offscreen_png(
                 380,
-                680,
+                1120,
                 1.5,
                 &preview_dir.join("v500_settings_auto_rules_dark.png"),
                 |c| {
-                    render_sidebar(c, &mut st, 380.0, 680.0, None);
+                    render_sidebar(c, &mut st, 380.0, 1120.0, None);
                 },
             )
             .unwrap();
@@ -4011,16 +4082,20 @@ mod tests {
                     "Missing JumpSettingsSection({idx}) hit zone"
                 );
             }
-            for i in 1..6 {
-                assert!(
-                    st.settings_section_offsets[i] > st.settings_section_offsets[i - 1],
-                    "Section offsets must strictly increase: {:?}",
-                    st.settings_section_offsets
-                );
-            }
-
-            // Jump straight to Rules section (idx=3) and verify Edit + Delete hit zones
-            st.settings_scroll_y = st.settings_section_offsets[3].clamp(0.0, st.settings_max_scroll);
+            // Jump straight to Rules tab (idx=3), scroll to bottom card, and verify Edit + Delete hit zones
+            st.settings_active_tab = 3;
+            st.settings_scroll_y = 0.0;
+            gfx.render_offscreen_png(
+                320,
+                560,
+                1.5,
+                &out_dir.join("v500_p1_settings_rules_section_320.png"),
+                |c| {
+                    render_sidebar(c, &mut st, 320.0, 560.0, None);
+                },
+            )
+            .unwrap();
+            st.settings_scroll_y = st.settings_max_scroll;
             gfx.render_offscreen_png(
                 320,
                 560,
@@ -4047,6 +4122,7 @@ mod tests {
             // Light English anchor bar check
             st.settings_mgr.settings.theme_mode = "Light".to_string();
             st.settings_mgr.settings.language = "en-US".to_string();
+            st.settings_active_tab = 0;
             st.settings_scroll_y = 0.0;
             gfx.render_offscreen_png(
                 320,
@@ -8013,7 +8089,7 @@ mod tests {
             st.settings_mgr.settings.minimal_ui_mode = false;
             st.settings_mgr.settings.window_mode = "Centered".to_string();
             st.list_scroll_y = 0.0;
-            st.overlay = ActiveOverlay::WebDavSync;
+            st.overlay = crate::state::ActiveOverlay::WebDavSync;
             st.focused = FocusedField::None;
             st.webdav_url_input
                 .set_text("https://dav.jianguoyun.com/dav/CopyBox/");
@@ -8545,8 +8621,8 @@ mod tests {
         use crate::state::{ActiveOverlay, AppState, SidebarView, UiAction};
         use crate::widgets::ThemeRuntime;
 
-        assert_eq!(copybox_core::APP_VERSION, "5.2.4");
-        assert_eq!(copybox_core::APP_DISPLAY_VERSION, "5.2.4");
+        assert_eq!(copybox_core::APP_VERSION, "5.2.5");
+        assert_eq!(copybox_core::APP_DISPLAY_VERSION, "5.2.5");
 
         unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -8571,10 +8647,10 @@ mod tests {
             let mut st = AppState::new(mgr, db.clone(), Arc::new(ClipboardGuard::new()));
             let mut gfx = GfxContext::new().unwrap();
 
-            // 1. Seeded welcome card & JSON snippet carry `5.2.4`
+            // 1. Seeded welcome card & JSON snippet carry `5.2.5`
             assert!(
-                st.cards.iter().any(|it| it.content.contains("5.2.4")),
-                "seeded items should mention 5.2.4"
+                st.cards.iter().any(|it| it.content.contains("5.2.5")),
+                "seeded items should mention 5.2.5"
             );
 
             // 2. Sidebar Settings (header version pill + About card) at 100% and 140% scale
@@ -8656,10 +8732,10 @@ mod tests {
                 .iter()
                 .any(|z| z.action == UiAction::OpenGithubReleases));
 
-            // 5. Tray Popup Menu header displays `v5.2.4`
+            // 5. Tray Popup Menu header displays `v5.2.5`
             let (tray_hdr, tray_entries) =
                 build_tray_context_menu("zh-CN", false, false, false, false);
-            assert_eq!(tray_hdr.version, "v5.2.4");
+            assert_eq!(tray_hdr.version, "v5.2.5");
             let tray_metrics = measure_popup_menu(&gfx, Some(&tray_hdr), &tray_entries, 700.0);
             let th = ThemeRuntime::from_state(&st);
             gfx.render_offscreen_png(
@@ -10961,8 +11037,8 @@ mod tests {
     #[test]
     fn test_v523_snippet_visual_cache_and_version_sync() {
         let _mem_guard = TEST_MEM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        assert_eq!(copybox_core::APP_VERSION, "5.2.4");
-        assert_eq!(copybox_core::APP_DISPLAY_VERSION, "5.2.4");
+        assert_eq!(copybox_core::APP_VERSION, "5.2.5");
+        assert_eq!(copybox_core::APP_DISPLAY_VERSION, "5.2.5");
 
         let tmp_dir = std::env::temp_dir()
             .join(format!("copybox_ui_v523_cache_{}", std::process::id()));
@@ -11069,7 +11145,7 @@ mod tests {
             assert!(!rects_overlap(cfg_r, sync_r));
 
             // 3. Modal render in narrow (360x680), wide (860x580), and ultra-narrow (290x520) viewports
-            st.overlay = ActiveOverlay::WebDavSync;
+            st.overlay = crate::state::ActiveOverlay::WebDavSync;
             st.webdav_url_input.set_text("http://nas.local:5005/dav");
             st.webdav_user_input.set_text("alice");
             st.webdav_pass_input.set_text("TopSecretPwd");
@@ -11169,6 +11245,8 @@ mod tests {
                     UiAction::ToggleWebDavSyncTags,
                     UiAction::ToggleWebDavSyncSettings,
                     UiAction::ToggleWebDavSyncPinned,
+                    UiAction::ToggleWebDavSyncAllHistory,
+                    UiAction::ToggleWebDavSyncImages,
                     UiAction::ToggleWebDavAutoSyncStartup,
                     UiAction::WebDavTestConnection,
                     UiAction::WebDavPush,
@@ -11181,6 +11259,56 @@ mod tests {
                     );
                 }
             }
+
+            // Issue #45 & #44: Move-to-top toggle in settings + promote_item_sort_order_to_top + new hotkeys
+            st.overlay = ActiveOverlay::None;
+            st.sidebar_view = SidebarView::Settings;
+            st.settings_search_input.set_text("粘贴后");
+            gfx.render_offscreen_png(360, 680, 1.0, &tmp_dir.join("move_top_set.png"), |c| {
+                render_sidebar(c, &mut st, 360.0, 680.0, None);
+            })
+            .unwrap();
+            assert!(
+                st.hit_zones
+                    .iter()
+                    .any(|z| z.action == UiAction::ToggleMoveToTopAfterPaste),
+                "missing ToggleMoveToTopAfterPaste in Settings"
+            );
+            let mut it1 = copybox_core::models::ClipboardItem {
+                item_type: "Text".to_string(),
+                content: "first_old".to_string(),
+                sha256: "mt_1".to_string(),
+                ..Default::default()
+            };
+            let mut it2 = copybox_core::models::ClipboardItem {
+                item_type: "Text".to_string(),
+                content: "second_new".to_string(),
+                sha256: "mt_2".to_string(),
+                ..Default::default()
+            };
+            let mut it_pin = copybox_core::models::ClipboardItem {
+                item_type: "Text".to_string(),
+                content: "pinned_stay_top".to_string(),
+                is_pinned: true,
+                sha256: "mt_pin".to_string(),
+                ..Default::default()
+            };
+            db.insert_item(&mut it1).unwrap();
+            db.insert_item(&mut it2).unwrap();
+            db.insert_item(&mut it_pin).unwrap();
+            assert!(db.promote_item_sort_order_to_top(it1.id).unwrap());
+            assert!(
+                !db.promote_item_sort_order_to_top(it1.id).unwrap(),
+                "promoting an item already at top of its pin group must be a zero-write no-op"
+            );
+            let ordered = db.get_recent_items("", "all", 10).unwrap();
+            assert_eq!(ordered[0].sha256, "mt_pin", "pinned card must remain #1");
+            assert_eq!(ordered[1].sha256, "mt_1", "promoted card must move to top of unpinned list");
+            assert_eq!(ordered[2].sha256, "mt_2");
+            assert!(copybox_core::hotkeys::HotkeyAction::ALL_GLOBAL
+                .contains(&copybox_core::hotkeys::HotkeyAction::TogglePasteFormatMode));
+            assert!(copybox_core::hotkeys::HotkeyAction::ALL_GLOBAL
+                .contains(&copybox_core::hotkeys::HotkeyAction::QuickFavoriteLatest));
 
             // Ensure reset_to_default_view clears typed secrets
             st.reset_to_default_view();
@@ -11469,6 +11597,166 @@ mod tests {
             assert!(!st.qr_is_lan_share);
             assert!(!st.qr_is_file_share);
             assert!(st.qr_preview_label.is_empty());
+
+            drop(st);
+            drop(db);
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
+        unsafe {
+            CoUninitialize();
+        }
+    }
+
+    #[test]
+    fn test_v525_custom_font_and_tabbed_settings_help_tooltips() {
+        use crate::state::{SidebarView, UiAction};
+        use copybox_core::auto_rules::AutoRuleItem;
+
+        let _mem_guard = TEST_MEM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        {
+            let tmp_dir = std::env::temp_dir()
+                .join(format!("copybox_ui_v525_settings_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            let _ = std::fs::create_dir_all(&tmp_dir);
+            let out_dir = std::path::PathBuf::from(
+                r"C:\Users\47389\.gemini\antigravity\brain\fdaf0f82-362f-4ae4-960d-adbc6b2562f5\scratch\settings_redesign",
+            );
+            let _ = std::fs::create_dir_all(&out_dir);
+
+            let db = Arc::new(DatabaseService::open(&tmp_dir).unwrap());
+            let mut mgr = SettingsManager::load_with_root(tmp_dir.clone());
+            mgr.settings.theme_mode = "Dark".to_string();
+            mgr.settings.language = "zh-CN".to_string();
+            mgr.settings.custom_auto_rules.push(AutoRuleItem {
+                name: "工作链接清洗".to_string(),
+                enabled: true,
+                match_process: "chrome, msedge".to_string(),
+                match_keyword: "utm_".to_string(),
+                action_tag: "链接".to_string(),
+                action_clean_url: true,
+                ..Default::default()
+            });
+            let mut st = AppState::new(mgr, db.clone(), Arc::new(ClipboardGuard::new()));
+            let mut gfx = GfxContext::new().expect("GfxContext::new");
+
+            // Test custom primary + fallback font chain and clean reset to system default
+            gfx.set_font_families("Microsoft YaHei UI", "Segoe UI Symbol");
+            assert_eq!(gfx.custom_font_family, "Microsoft YaHei UI");
+            assert_eq!(gfx.fallback_font_family, "Segoe UI Symbol");
+            gfx.set_font_families("", "");
+            assert_eq!(gfx.custom_font_family, "");
+            assert_eq!(gfx.fallback_font_family, "");
+
+            let rects_overlap = |a: crate::gfx::RectF, b: crate::gfx::RectF| -> bool {
+                a.x < b.x + b.w - 0.5
+                    && a.x + a.w > b.x + 0.5
+                    && a.y < b.y + b.h - 0.5
+                    && a.y + a.h > b.y + 0.5
+            };
+
+            st.sidebar_view = SidebarView::Settings;
+            st.settings_scroll_y = 0.0;
+
+            // Verify all 6 independent tabs render without overlapping tab buttons
+            for tab_idx in 0..6usize {
+                st.settings_active_tab = tab_idx;
+                st.settings_scroll_y = 0.0;
+                let snap_path = tmp_dir.join(format!("tab_{tab_idx}.png"));
+                gfx.render_offscreen_png(380, 720, 1.5, &snap_path, |c| {
+                    render_sidebar(c, &mut st, 380.0, 720.0, None);
+                })
+                .unwrap();
+                let mut tab_rects = Vec::new();
+                for i in 0..6usize {
+                    let r = st
+                        .hit_zones
+                        .iter()
+                        .find(|z| z.action == UiAction::JumpSettingsSection(i))
+                        .unwrap_or_else(|| panic!("tab {tab_idx}: missing JumpSettingsSection({i})"))
+                        .rect;
+                    tab_rects.push(r);
+                }
+                for i in 0..6 {
+                    for j in (i + 1)..6 {
+                        assert!(
+                            !rects_overlap(tab_rects[i], tab_rects[j]),
+                            "tab {tab_idx}: tab buttons {i} and {j} overlap: {:?} vs {:?}",
+                            tab_rects[i],
+                            tab_rects[j]
+                        );
+                    }
+                }
+            }
+
+            // Capture 1: Tab 0 General (Dark)
+            st.settings_active_tab = 0;
+            st.settings_scroll_y = 0.0;
+            st.settings_mgr.settings.theme_mode = "Dark".to_string();
+            gfx.render_offscreen_png(380, 720, 1.5, &out_dir.join("tab0_general_dark.png"), |c| {
+                render_sidebar(c, &mut st, 380.0, 720.0, None);
+            })
+            .unwrap();
+
+            // Capture 2: Tab 1 Appearance + hover `?` tooltip on FontFamilyTip (Dark)
+            st.settings_active_tab = 1;
+            st.settings_scroll_y = 0.0;
+            st.settings_mgr.settings.custom_font_family = "Microsoft YaHei UI".to_string();
+            st.custom_font_input.set_text("Microsoft YaHei UI");
+            st.settings_mgr.settings.fallback_font_family = "Segoe UI Symbol".to_string();
+            st.fallback_font_input.set_text("Segoe UI Symbol");
+            gfx.set_font_families("Microsoft YaHei UI", "Segoe UI Symbol");
+            gfx.render_offscreen_png(380, 720, 1.5, &tmp_dir.join("tab1_probe.png"), |c| {
+                render_sidebar(c, &mut st, 380.0, 720.0, None);
+            })
+            .unwrap();
+            let tip_rect = st
+                .hit_zones
+                .iter()
+                .find(|z| z.action == UiAction::SettingsHelpTip("FontFamilyTip"))
+                .expect("Missing FontFamilyTip `?` help badge on Tab 1")
+                .rect;
+            let resolved_tip =
+                crate::widgets::tooltip_for_action(&st, &UiAction::SettingsHelpTip("FontFamilyTip"), tip_rect)
+                    .expect("SettingsHelpTip must resolve localized tooltip");
+            assert_ne!(resolved_tip, "FontFamilyTip", "Tooltip must be translated text, not raw i18n key");
+            let hover_pt = Some((tip_rect.x + tip_rect.w * 0.5, tip_rect.y + tip_rect.h * 0.5));
+            gfx.render_offscreen_png(
+                380,
+                720,
+                1.5,
+                &out_dir.join("tab1_appearance_font_tooltip_dark.png"),
+                |c| {
+                    render_sidebar(c, &mut st, 380.0, 720.0, hover_pt);
+                },
+            )
+            .unwrap();
+
+            // Capture 3: Tab 1 Appearance (Light)
+            st.settings_mgr.settings.theme_mode = "Light".to_string();
+            gfx.render_offscreen_png(380, 720, 1.5, &out_dir.join("tab1_appearance_light.png"), |c| {
+                render_sidebar(c, &mut st, 380.0, 720.0, None);
+            })
+            .unwrap();
+
+            // Capture 4: Tab 3 Rules (Dark)
+            st.settings_mgr.settings.theme_mode = "Dark".to_string();
+            st.settings_active_tab = 3;
+            st.settings_scroll_y = 0.0;
+            gfx.render_offscreen_png(380, 720, 1.5, &out_dir.join("tab3_rules_dark.png"), |c| {
+                render_sidebar(c, &mut st, 380.0, 720.0, None);
+            })
+            .unwrap();
+
+            // Capture 5: Tab 4 Storage (Dark)
+            st.settings_active_tab = 4;
+            st.settings_scroll_y = 0.0;
+            gfx.render_offscreen_png(380, 720, 1.5, &out_dir.join("tab4_storage_dark.png"), |c| {
+                render_sidebar(c, &mut st, 380.0, 720.0, None);
+            })
+            .unwrap();
 
             drop(st);
             drop(db);

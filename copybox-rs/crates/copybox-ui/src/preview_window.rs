@@ -120,7 +120,10 @@ impl PreviewPopup {
         let Some(hwnd) = self.ensure_window() else {
             return;
         };
-        let th = ThemeRuntime::from_state(st);
+        let s = &st.settings_mgr.settings;
+        let spec = copybox_core::theme::get_spec_with_system(&s.theme_mode, st.system_is_light_theme);
+        let preview_op = copybox_core::theme::normalize_window_opacity(s.window_opacity).max(0.92);
+        let th = ThemeRuntime::from_spec(spec, "Default", preview_op);
         let lang = st.lang();
         let is_masked = compute_is_masked(st, item);
         let (mut dip_w, mut dip_h) = compute_preview_dip_size(gfx, item, is_masked);

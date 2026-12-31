@@ -42,6 +42,8 @@ pub fn merge_imported_full_data_settings(target: &mut AppSettings, incoming: &Ap
     let local_webdav_sync_tags = target.webdav_sync_tags;
     let local_webdav_sync_settings = target.webdav_sync_settings;
     let local_webdav_sync_pinned = target.webdav_sync_pinned_items;
+    let local_webdav_sync_all_history = target.webdav_sync_all_history;
+    let local_webdav_sync_images = target.webdav_sync_images;
     let local_webdav_tag_filter = target.webdav_sync_tag_filter.clone();
     let local_webdav_auto_startup = target.webdav_auto_sync_on_startup;
     let local_webdav_last_sync = target.webdav_last_sync_at.clone();
@@ -62,6 +64,8 @@ pub fn merge_imported_full_data_settings(target: &mut AppSettings, incoming: &Ap
     target.webdav_sync_tags = local_webdav_sync_tags;
     target.webdav_sync_settings = local_webdav_sync_settings;
     target.webdav_sync_pinned_items = local_webdav_sync_pinned;
+    target.webdav_sync_all_history = local_webdav_sync_all_history;
+    target.webdav_sync_images = local_webdav_sync_images;
     target.webdav_sync_tag_filter = local_webdav_tag_filter;
     target.webdav_auto_sync_on_startup = local_webdav_auto_startup;
     target.webdav_last_sync_at = local_webdav_last_sync;
